@@ -1,0 +1,217 @@
+// Offline browser regressions for photo-sphere persistence. Only synthetic canvas
+// images and a loopback module server are used; no bridge or camera is contacted.
+// Run: node tools/sphere-storage-test.mjs
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { chromium } from 'playwright-core';
+
+const moduleSource = await readFile(
+  new URL('../web/sphere.js', import.meta.url),
+);
+const server = createServer((req, res) => {
+  res.setHeader(
+    'Content-Type',
+    req.url === '/sphere.js' ? 'text/javascript' : 'text/html',
+  );
+  res.end(
+    req.url === '/sphere.js'
+      ? moduleSource
+      : '<!doctype html><title>Sphere storage tests</title>',
+  );
+});
+let browser;
+try {
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(6116, '127.0.0.1', resolve);
+  });
+  browser = await chromium.launch();
+  const cases = [
+    [
+      'save keeps the bridge key from before encoding',
+      async () => {
+        const { createSphere, keep } = await import('/sphere.js');
+        const sphere = createSphere();
+        sphere.painted = 1;
+        sphere.ages.fill(11);
+        sphere.calib = { room: 'A' };
+        const snapshot = await sphere.pack();
+        let release;
+        sphere.pack = () =>
+          new Promise((resolve) => {
+            release = () => resolve(snapshot);
+          });
+        const storage = keep(sphere);
+        await storage.use('A');
+        const saving = storage.save();
+        sphere.clear();
+        await storage.use('B');
+        release();
+        await saving;
+        const db = await new Promise((resolve, reject) => {
+          const r = indexedDB.open('ghostjack-sphere', 1);
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        const read = (key) =>
+          new Promise((resolve, reject) => {
+            const r = db.transaction('spheres').objectStore('spheres').get(key);
+            r.onsuccess = () => resolve(r.result?.calib.room ?? null);
+            r.onerror = () => reject(r.error);
+          });
+        const result = [await read('A'), await read('B')];
+        db.close();
+        return result;
+      },
+      ['A', null],
+    ],
+    [
+      'a late decode cannot replace the newly selected bridge',
+      async () => {
+        const { createSphere, keep } = await import('/sphere.js');
+        const sphere = createSphere();
+        sphere.painted = 1;
+        sphere.ages.fill(11);
+        const storage = keep(sphere);
+        await storage.use('A');
+        const cx = sphere.canvas.getContext('2d');
+        cx.fillStyle = 'red';
+        cx.fillRect(0, 0, sphere.canvas.width, sphere.canvas.height);
+        sphere.calib = { room: 'A' };
+        await storage.save();
+        await storage.use('B');
+        cx.fillStyle = 'blue';
+        cx.fillRect(0, 0, sphere.canvas.width, sphere.canvas.height);
+        sphere.calib = { room: 'B' };
+        await storage.save();
+        const decode = globalThis.createImageBitmap;
+        let release, started;
+        const decoding = new Promise((resolve) => {
+          started = resolve;
+        });
+        let first = true;
+        const bitmaps = [];
+        globalThis.createImageBitmap = async (...args) => {
+          if (first) {
+            first = false;
+            await new Promise((resolve) => {
+              release = resolve;
+              started();
+            });
+          }
+          const bitmap = await decode(...args);
+          bitmaps.push(bitmap);
+          return bitmap;
+        };
+        const oldLoad = storage.use('A');
+        await decoding;
+        await storage.use('B');
+        release();
+        await oldLoad;
+        globalThis.createImageBitmap = decode;
+        const pixel = cx.getImageData(100, 100, 1, 1).data;
+        return [
+          sphere.calib.room,
+          pixel[2] > 240 && pixel[0] < 10,
+          bitmaps.every((bitmap) => bitmap.width === 0),
+        ];
+      },
+      ['B', true, true],
+    ],
+    [
+      'pack snapshots ages and calibration with its JPEG',
+      async () => {
+        const { createSphere } = await import('/sphere.js');
+        const sphere = createSphere();
+        const cx = sphere.canvas.getContext('2d');
+        cx.fillStyle = 'red';
+        cx.fillRect(0, 0, sphere.canvas.width, sphere.canvas.height);
+        sphere.ages.fill(11);
+        sphere.calib = { room: 'A' };
+        const toBlob = HTMLCanvasElement.prototype.toBlob;
+        let release, ready;
+        const encoded = new Promise((resolve) => {
+          ready = resolve;
+        });
+        HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+          toBlob.call(
+            this,
+            (blob) => {
+              release = () => callback(blob);
+              ready();
+            },
+            ...args,
+          );
+        };
+        const saving = sphere.pack();
+        await encoded;
+        sphere.ages.fill(22);
+        sphere.calib = { room: 'B' };
+        release();
+        const packed = await saving;
+        HTMLCanvasElement.prototype.toBlob = toBlob;
+        const restored = createSphere();
+        await restored.unpack(packed);
+        const pixel = restored.canvas
+          .getContext('2d')
+          .getImageData(100, 100, 1, 1).data;
+        return [
+          packed.ages[0],
+          packed.calib.room,
+          pixel[0] > 240 && pixel[1] < 10,
+        ];
+      },
+      [11, 'A', true],
+    ],
+    [
+      'normal saves restore the selected room',
+      async () => {
+        const { createSphere, keep } = await import('/sphere.js');
+        const sphere = createSphere();
+        const storage = keep(sphere);
+        await storage.use('A');
+        sphere.painted = 1;
+        sphere.ages.fill(11);
+        sphere.calib = { room: 'A' };
+        await storage.save();
+        sphere.clear();
+        sphere.calib = null;
+        await storage.use('A');
+        return [sphere.painted > 0, sphere.ages[0], sphere.calib.room];
+      },
+      [true, 11, 'A'],
+    ],
+  ];
+  let failed = 0;
+  for (const [name, test, expected] of cases) {
+    const context = await browser.newContext();
+    let timeout;
+    try {
+      const page = await context.newPage();
+      page.setDefaultTimeout(10000);
+      await page.goto('http://127.0.0.1:6116/');
+      const result = await Promise.race([
+        page.evaluate(test),
+        new Promise((_, reject) => {
+          timeout = setTimeout(
+            () => reject(new Error('test timed out')),
+            10000,
+          );
+        }),
+      ]);
+      assert.deepEqual(result, expected);
+      console.log(`PASS ${name}`);
+    } catch (error) {
+      failed++;
+      console.error(`FAIL ${name}: ${error.message}`);
+    } finally {
+      clearTimeout(timeout);
+      await context.close();
+    }
+  }
+  if (failed) process.exitCode = 1;
+} finally {
+  await browser?.close();
+  await new Promise((resolve) => server.close(resolve));
+}
