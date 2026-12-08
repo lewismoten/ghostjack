@@ -166,11 +166,17 @@ export function createSphere() {
       g.fillStyle = '#000';
       g.fillRect(0, 0, W, H);
       g.drawImage(canvas, 0, 0);
+      const savedAges = new Uint32Array(ages),
+        calib = me.calib;
       const blob = await new Promise((r) => flat.toBlob(r, 'image/jpeg', 0.85));
-      return { blob, ages: new Uint32Array(ages), calib: me.calib };
+      return { blob, ages: savedAges, calib };
     },
-    async unpack(p) {
+    async unpack(p, current = () => true) {
       const bmp = await createImageBitmap(p.blob);
+      if (!current()) {
+        bmp.close();
+        return;
+      }
       cx.clearRect(0, 0, W, H);
       cx.drawImage(bmp, 0, 0);
       bmp.close();
@@ -218,12 +224,14 @@ const run = async (mode, fn) => {
 };
 export function keep(sphere) {
   let key = '',
-    timer = 0;
+    timer = 0,
+    version = 0;
   const save = async () => {
     if (!key || !sphere.painted) return;
+    const savedKey = key;
     try {
       const p = await sphere.pack();
-      await run('readwrite', (s) => s.put(p, key));
+      await run('readwrite', (s) => s.put(p, savedKey));
     } catch {
       /* no storage here: the sphere lives until the page closes */
     }
@@ -236,9 +244,11 @@ export function keep(sphere) {
     async use(k) {
       clearTimeout(timer);
       key = k;
+      const loadVersion = ++version,
+        current = () => loadVersion === version;
       try {
         const p = await run('readonly', (s) => s.get(k));
-        if (p) await sphere.unpack(p);
+        if (p && current()) await sphere.unpack(p, current);
       } catch {
         /* nothing saved */
       }

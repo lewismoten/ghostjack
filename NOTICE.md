@@ -42,3 +42,6 @@ and the voices installed on your Mac; they are not included either.
 Glassmouth's character sketch came from Lewis Moten's conversation with GPT-6.1
 Sol (OpenAI). The code was written with Claude (Anthropic: Opus 5.5 and Sonnet
 5.5).
+
+The photo-sphere storage race fixes and browser regression checks were written
+with OpenAI Codex.
