@@ -295,7 +295,9 @@ setInterval(() => {
   });
 }, 1000);
 
-function showImage(src) {
+let displayedShot = null;
+function showImage(blob) {
+  const src = URL.createObjectURL(blob);
   const old = $('snap').dataset.url;
   if (old) URL.revokeObjectURL(old);
   $('snap').src = src;
@@ -303,8 +305,9 @@ function showImage(src) {
   $('snap').hidden = false;
   $('placeholder').setAttribute('hidden', '');
   $('video').hidden = true;
+  displayedShot = blob;
+  $('shotSave').disabled = $('shotDl').disabled = false;
 }
-let lastShot = null; // the most recently received picture, with any digital-zoom crop already applied
 let displayGeneration = 0; // snapshot and live actions supersede older display updates
 // Keep the obligation across superseded reloads and while live owns the camera.
 // Any snapshot attempt on the ready connection satisfies it, even if it fails.
@@ -345,13 +348,11 @@ async function snapshot(auto = false) {
     if (!r.ok) throw new Error((await r.json()).error);
     const blob = await r.blob();
     if (request !== bridgeRequest) return;
-    lastShot = blob;
-    rememberFrame(lastShot);
-    rememberPose(lastShot);
-    if (!crop) paintBlob(lastShot);
-    $('shotSave').disabled = $('shotDl').disabled = false;
+    rememberFrame(blob);
+    rememberPose(blob);
+    if (!crop) paintBlob(blob);
     if (!isCurrent()) return false;
-    showImage(URL.createObjectURL(lastShot));
+    showImage(blob);
     setStatus(
       auto
         ? 'Fresh frame.'
@@ -488,14 +489,15 @@ $('sound').onclick = () => {
 };
 $('shot').onclick = snapshot;
 $('shotDl').onclick = () => {
-  if (lastShot) tape.download(lastShot, tape.stamp('jpg'));
+  if (displayedShot) tape.download(displayedShot, tape.stamp('jpg'));
 };
 $('shotSave').onclick = async () => {
-  if (!lastShot) return;
+  const blob = displayedShot;
+  if (!blob) return;
   try {
-    await tape.add({ kind: 'image', blob: lastShot, name: tape.stamp('jpg') });
+    await tape.add({ kind: 'image', blob, name: tape.stamp('jpg') });
     setStatus(
-      `Saved to the Tape (${tape.bytes(lastShot.size)}). It stays in this browser.`,
+      `Saved to the Tape (${tape.bytes(blob.size)}). It stays in this browser.`,
     );
     renderTape();
   } catch {
@@ -593,14 +595,12 @@ async function renderTape() {
         return b;
       };
       row.append(
-        mk('View', () =>
-          it.kind === 'image'
-            ? (displayGeneration++,
-              showImage(URL.createObjectURL(it.blob)),
-              (lastShot = it.blob),
-              ($('shotSave').disabled = $('shotDl').disabled = false))
-            : media.requestFullscreen?.().catch(() => media.play()),
-        ),
+        mk('View', () => {
+          if (it.kind === 'image') {
+            displayGeneration++;
+            showImage(it.blob);
+          } else media.requestFullscreen?.().catch(() => media.play());
+        }),
         mk('Download', () => tape.download(it.blob, it.name)),
         mk('Delete', async () => {
           await tape.remove(it.id);
@@ -1567,7 +1567,7 @@ async function storeShot(n, shot) {
   try {
     await saveShots();
     delete shotPics[n];
-    if (shot && lastShot) rememberShotPic([n], lastShot);
+    if (shot && displayedShot) rememberShotPic([n], displayedShot);
     else saveShotPics();
     atSlot = shot ? n : 0;
     setStatus(shot ? `Shot ${n} saved: ${shot.name}.` : `Shot ${n} cleared.`);

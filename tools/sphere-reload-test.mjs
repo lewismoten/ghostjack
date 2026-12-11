@@ -1,6 +1,7 @@
 // App-level cases for sphere-storage-test.mjs. Each case gets a fresh browser
 // context. Serve the real page and answer its bridge calls with synthetic data.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 async function openApp(page, prepareReload = true) {
@@ -59,9 +60,12 @@ async function openApp(page, prepareReload = true) {
         return restored.ages[0];
       },
     });
+    const nativeFetch = window.fetch.bind(window);
     window.fetch = async (url, options) => {
+      if (url.startsWith('blob:')) return nativeFetch(url);
       const [, bridge, , resource] = new URL(url).pathname.split('/');
       if (resource === 'snapshot.jpg') {
+        const responseFrame = state.snapshotFrame ?? frame;
         state.snapshots++;
         state.snapshotBridges.push(bridge);
         if (state.holdSnapshot)
@@ -69,7 +73,7 @@ async function openApp(page, prepareReload = true) {
         state.snapshotResponded = true;
         if (state.failSnapshot)
           return Response.json({ error: 'failed' }, { status: 500 });
-        return new Response(frame);
+        return new Response(responseFrame);
       }
       if (resource === 'aim') {
         if (options.method === 'POST')
@@ -116,6 +120,87 @@ async function releaseSave(page) {
 }
 
 export const reloadCases = [
+  ...['Tape View', 'a newer snapshot'].map((source) => [
+    `Save and Download keep the image shown by ${source} after a late snapshot`,
+    async (page) => {
+      const connect = await openApp(page, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      const expected = await page.evaluate(async () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 1;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = 'red';
+        ctx.fillRect(0, 0, 1, 1);
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+        globalThis.probe.viewedFrame = blob;
+        return Array.from(new Uint8Array(await blob.arrayBuffer()));
+      });
+      const shot = page.locator('#shot');
+      const save = page.locator('#shotSave');
+      if (source === 'Tape View') {
+        await page.evaluate(() => {
+          globalThis.probe.snapshotFrame = globalThis.probe.viewedFrame;
+        });
+        await shot.evaluate((button) => button.onclick());
+        await save.evaluate((button) => button.onclick());
+        // Put a different image on screen so View must select the saved one.
+        await page.evaluate(() => (globalThis.probe.snapshotFrame = null));
+        await shot.evaluate((button) => button.onclick());
+      }
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.holdSnapshot = true;
+        probe.olderSnapshot = document.getElementById('shot').onclick();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      if (source === 'Tape View') {
+        await page
+          .locator('#tapeList button', { hasText: 'View' })
+          .evaluate((button) => button.click());
+      } else {
+        await page.evaluate(() => {
+          globalThis.probe.holdSnapshot = false;
+          globalThis.probe.snapshotFrame = globalThis.probe.viewedFrame;
+        });
+        await shot.evaluate((button) => button.onclick());
+      }
+      await page.evaluate(async () => {
+        globalThis.probe.resumeSnapshot();
+        await globalThis.probe.olderSnapshot;
+      });
+      const snap = page.locator('#snap');
+      assert.equal(await snap.isVisible(), true);
+      const shown = await snap.evaluate(async (img) =>
+        Array.from(new Uint8Array(await (await fetch(img.src)).arrayBuffer())),
+      );
+      assert.deepEqual(shown, expected);
+      await save.evaluate((button) => button.click());
+      const count = source === 'Tape View' ? 2 : 1;
+      await page.waitForFunction(
+        (n) => document.querySelectorAll('#tapeList li').length === n,
+        count,
+      );
+      const saved = await page.evaluate(async () => {
+        const tape = await import('/tape.js');
+        const [newest] = await tape.list();
+        return Array.from(new Uint8Array(await newest.blob.arrayBuffer()));
+      });
+      const downloading = page.waitForEvent('download');
+      await page.locator('#shotDl').evaluate((button) => button.click());
+      const downloaded = await readFile(await (await downloading).path());
+      const bytes = Buffer.from(expected);
+      assert.deepEqual(
+        {
+          saved: bytes.equals(Buffer.from(saved)),
+          downloaded: bytes.equals(downloaded),
+        },
+        { saved: true, downloaded: true },
+      );
+    },
+  ]),
   ...[false, true].flatMap((auto) =>
     [false, true].map((fail) => [
       `${auto ? 'initial' : 'manual'} snapshot ${fail ? 'failure' : 'success'} cannot replace live`,
@@ -150,9 +235,7 @@ export const reloadCases = [
         await page.evaluate(() => globalThis.probe.resumeSnapshot());
         await page.waitForFunction(() => globalThis.probe.snapshotResponded);
         if (!fail)
-          await page.waitForFunction(
-            () => !document.getElementById('shotSave').disabled,
-          );
+          await page.waitForFunction(() => localStorage.getItem('lastFrame'));
         await page.clock.fastForward(1000);
         assert.deepEqual(
           await page.evaluate(() => ({
@@ -160,6 +243,8 @@ export const reloadCases = [
             live: document.getElementById('live').getAttribute('aria-pressed'),
             videoHidden: document.getElementById('video').hidden,
             snapHidden: document.getElementById('snap').hidden,
+            saveDisabled: document.getElementById('shotSave').disabled,
+            downloadDisabled: document.getElementById('shotDl').disabled,
             status: document.getElementById('status').textContent,
           })),
           {
@@ -167,6 +252,8 @@ export const reloadCases = [
             live: 'true',
             videoHidden: false,
             snapHidden: true,
+            saveDisabled: true,
+            downloadDisabled: true,
             status: before,
           },
         );
