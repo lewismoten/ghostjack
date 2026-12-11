@@ -136,6 +136,64 @@ try {
       'new',
     ],
     [
+      'a slow save in one tab cannot overwrite a sphere committed by another tab',
+      async () => {
+        const tabA = await import('/sphere.js#tab-a');
+        const tabB = await import('/sphere.js#tab-b');
+        const sphereA = tabA.createSphere();
+        const sphereB = tabB.createSphere();
+        const storageA = tabA.keep(sphereA);
+        const storageB = tabB.keep(sphereB);
+        await Promise.all([storageA.use('A'), storageB.use('A')]);
+
+        sphereA.painted = sphereB.painted = 1;
+        let release;
+        sphereA.pack = () =>
+          new Promise((resolve) => {
+            release = () => resolve({ room: 'old' });
+          });
+        sphereB.pack = async () => ({ room: 'new' });
+        const loaded = [];
+        sphereB.unpack = (record) => loaded.push(record.room);
+
+        const older = storageA.save();
+        await storageB.save();
+        await storageB.use('A');
+        release();
+        await older;
+        await storageB.use('A');
+        return loaded;
+      },
+      ['new', 'new'],
+    ],
+    [
+      'a failed newer encode still lets an older save commit',
+      async () => {
+        const { createSphere, keep } = await import('/sphere.js');
+        const sphere = createSphere();
+        const storage = keep(sphere);
+        await storage.use('A');
+        sphere.painted = 1;
+        let release;
+        sphere.pack = () =>
+          new Promise((resolve) => {
+            release = () => resolve({ room: 'older' });
+          });
+        const older = storage.save();
+        sphere.pack = async () => {
+          throw new Error('encode failed');
+        };
+        await storage.save();
+        release();
+        await older;
+        let loaded;
+        sphere.unpack = (record) => (loaded = record.room);
+        await storage.use('A');
+        return loaded;
+      },
+      'older',
+    ],
+    [
       'save keeps the bridge key from before encoding',
       async () => {
         const { createSphere, keep } = await import('/sphere.js');
