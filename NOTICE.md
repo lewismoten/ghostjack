@@ -47,3 +47,6 @@ The photo-sphere storage race fixes and browser regression checks were written
 with OpenAI Codex.
 
 Initial snapshot fix: OpenAI Codex (exact model ID unavailable in session).
+
+Q714 snapshot Save and Download fix and browser regression checks: OpenAI Codex
+(`gpt-6.2-astra`).
