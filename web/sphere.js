@@ -201,7 +201,8 @@ export function createSphere() {
 // Keeping it: one record per bridge address, saved a moment after the last change.
 const DB = 'ghostjack-sphere',
   STORE = 'spheres';
-let dbp = null;
+let dbp = null,
+  db;
 const open = () =>
   (dbp ??= new Promise((resolve, reject) => {
     try {
@@ -214,7 +215,8 @@ const open = () =>
     }
   }));
 const run = async (mode, fn) => {
-  const db = await open();
+  // Once open, queue the transaction before returning to the caller.
+  db ??= await open();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE, mode);
     const req = fn(tx.objectStore(STORE));
@@ -222,7 +224,20 @@ const run = async (mode, fn) => {
     tx.onerror = tx.onabort = () => reject(tx.error);
   });
 };
-// Share ordering across keepers, but only while saves for a key are in flight.
+// Array keys hold counters, separate from the string keys used for spheres.
+async function reserveSequence(key) {
+  let sequence;
+  await run('readwrite', (store) => {
+    const counterKey = [key];
+    const get = store.get(counterKey);
+    get.onsuccess = () => {
+      sequence = (get.result ?? 0) + 1;
+      store.put(sequence, counterKey);
+    };
+  });
+  return sequence;
+}
+// Reloads in this page wait for its pending encodes and writes.
 const saves = new Map();
 export function keep(sphere) {
   let key = '',
@@ -231,34 +246,33 @@ export function keep(sphere) {
   const save = async () => {
     if (!key || !sphere.painted) return;
     const savedKey = key;
-    let state = saves.get(savedKey);
-    if (!state) {
-      state = {
-        next: 0,
-        committed: 0,
-        pending: new Set(),
-        tail: Promise.resolve(),
-      };
-      saves.set(savedKey, state);
+    let pending = saves.get(savedKey);
+    if (!pending) {
+      pending = new Set();
+      saves.set(savedKey, pending);
     }
-    const sequence = ++state.next;
     let finished;
     const completion = new Promise((resolve) => (finished = resolve));
-    state.pending.add(completion);
+    pending.add(completion);
     try {
-      const p = await sphere.pack();
-      const write = state.tail.then(async () => {
-        if (sequence <= state.committed) return;
-        await run('readwrite', (s) => s.put(p, savedKey));
-        state.committed = sequence;
+      const [sequence, p] = await Promise.all([
+        reserveSequence(savedKey),
+        sphere.pack(),
+      ]);
+      await run('readwrite', (store) => {
+        const get = store.get(savedKey);
+        get.onsuccess = () => {
+          // Older records predate sequence numbers. Compare and put atomically.
+          if (sequence > (get.result?.sequence ?? 0)) {
+            store.put({ ...p, sequence }, savedKey);
+          }
+        };
       });
-      state.tail = write.catch(() => {});
-      await write;
     } catch {
       /* no storage here: the sphere lives until the page closes */
     } finally {
-      state.pending.delete(completion);
-      if (state.pending.size === 0) saves.delete(savedKey);
+      pending.delete(completion);
+      if (pending.size === 0) saves.delete(savedKey);
       finished();
     }
   };
@@ -273,8 +287,7 @@ export function keep(sphere) {
       const loadVersion = ++version,
         current = () => loadVersion === version;
       try {
-        // Include encoding, not just writes already queued in state.tail.
-        await Promise.all(saves.get(k)?.pending ?? []);
+        await Promise.all(saves.get(k) ?? []);
         if (!current()) return;
         const p = await run('readonly', (s) => s.get(k));
         if (p && current()) await sphere.unpack(p, current);
