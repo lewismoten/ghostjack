@@ -29,6 +29,39 @@ try {
   browser = await chromium.launch();
   const cases = [
     [
+      'a slow older save cannot overwrite a newer save for the same bridge',
+      async () => {
+        const { createSphere, keep } = await import('/sphere.js');
+        const sphere = createSphere();
+        sphere.painted = 1;
+        let release;
+        sphere.pack = () =>
+          new Promise((resolve) => {
+            release = () => resolve({ room: 'old' });
+          });
+        const storage = keep(sphere);
+        await storage.use('A');
+        const older = storage.save();
+        sphere.pack = async () => ({ room: 'new' });
+        await storage.save();
+        release();
+        await older;
+        const db = await new Promise((resolve, reject) => {
+          const r = indexedDB.open('ghostjack-sphere', 1);
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        const room = await new Promise((resolve, reject) => {
+          const r = db.transaction('spheres').objectStore('spheres').get('A');
+          r.onsuccess = () => resolve(r.result?.room);
+          r.onerror = () => reject(r.error);
+        });
+        db.close();
+        return room;
+      },
+      'new',
+    ],
+    [
       'save keeps the bridge key from before encoding',
       async () => {
         const { createSphere, keep } = await import('/sphere.js');

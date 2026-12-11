@@ -222,6 +222,8 @@ const run = async (mode, fn) => {
     tx.onerror = tx.onabort = () => reject(tx.error);
   });
 };
+// Share ordering across keepers, but only while saves for a key are in flight.
+const saves = new Map();
 export function keep(sphere) {
   let key = '',
     timer = 0,
@@ -229,11 +231,26 @@ export function keep(sphere) {
   const save = async () => {
     if (!key || !sphere.painted) return;
     const savedKey = key;
+    let state = saves.get(savedKey);
+    if (!state) {
+      state = { next: 0, committed: 0, pending: 0, tail: Promise.resolve() };
+      saves.set(savedKey, state);
+    }
+    const sequence = ++state.next;
+    state.pending++;
     try {
       const p = await sphere.pack();
-      await run('readwrite', (s) => s.put(p, savedKey));
+      const write = state.tail.then(async () => {
+        if (sequence <= state.committed) return;
+        await run('readwrite', (s) => s.put(p, savedKey));
+        state.committed = sequence;
+      });
+      state.tail = write.catch(() => {});
+      await write;
     } catch {
       /* no storage here: the sphere lives until the page closes */
+    } finally {
+      if (--state.pending === 0) saves.delete(savedKey);
     }
   };
   sphere.onChange(() => {
