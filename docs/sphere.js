@@ -233,11 +233,18 @@ export function keep(sphere) {
     const savedKey = key;
     let state = saves.get(savedKey);
     if (!state) {
-      state = { next: 0, committed: 0, pending: 0, tail: Promise.resolve() };
+      state = {
+        next: 0,
+        committed: 0,
+        pending: new Set(),
+        tail: Promise.resolve(),
+      };
       saves.set(savedKey, state);
     }
     const sequence = ++state.next;
-    state.pending++;
+    let finished;
+    const completion = new Promise((resolve) => (finished = resolve));
+    state.pending.add(completion);
     try {
       const p = await sphere.pack();
       const write = state.tail.then(async () => {
@@ -250,7 +257,9 @@ export function keep(sphere) {
     } catch {
       /* no storage here: the sphere lives until the page closes */
     } finally {
-      if (--state.pending === 0) saves.delete(savedKey);
+      state.pending.delete(completion);
+      if (state.pending.size === 0) saves.delete(savedKey);
+      finished();
     }
   };
   sphere.onChange(() => {
@@ -264,6 +273,9 @@ export function keep(sphere) {
       const loadVersion = ++version,
         current = () => loadVersion === version;
       try {
+        // Include encoding, not just writes already queued in state.tail.
+        await Promise.all(saves.get(k)?.pending ?? []);
+        if (!current()) return;
         const p = await run('readonly', (s) => s.get(k));
         if (p && current()) await sphere.unpack(p, current);
       } catch {

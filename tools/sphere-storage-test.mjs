@@ -29,6 +29,80 @@ try {
   browser = await chromium.launch();
   const cases = [
     [
+      'a waiting reload cannot replace a later bridge selection',
+      async () => {
+        const { createSphere, keep } = await import('/sphere.js');
+        const sphere = createSphere();
+        const storage = keep(sphere);
+        await storage.use('A');
+        sphere.painted = 1;
+        sphere.ages.fill(1);
+        sphere.calib = { room: 'A' };
+        const snapshot = await sphere.pack();
+        let release;
+        sphere.pack = () => new Promise((resolve) => (release = resolve));
+        const saving = storage.save();
+        const loading = storage.use('A');
+        sphere.clear();
+        await storage.use('B');
+        sphere.calib = { room: 'B' };
+        release(snapshot);
+        await Promise.all([saving, loading]);
+        return sphere.calib.room;
+      },
+      'B',
+    ],
+    [
+      'reloading a bridge waits for its in-flight save before autosaving',
+      async () => {
+        const { createSphere, keep } = await import('/sphere.js');
+        const sphere = createSphere();
+        const storage = keep(sphere);
+        await storage.use('A');
+        sphere.painted = 1;
+        sphere.ages.fill(1);
+        sphere.calib = { room: 'old' };
+        await storage.save();
+        const pack = sphere.pack;
+        let release, ready;
+        const encoded = new Promise((resolve) => (ready = resolve));
+        sphere.pack = async () => {
+          const snapshot = await pack();
+          await new Promise((resolve) => {
+            release = resolve;
+            ready();
+          });
+          return snapshot;
+        };
+        sphere.calib = { room: 'new' };
+        const saving = storage.save();
+        await encoded;
+        sphere.clear();
+        await storage.use('B');
+        sphere.clear();
+        const loading = storage.use('A');
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        sphere.pack = pack;
+        release();
+        await Promise.all([saving, loading]);
+        const loaded = sphere.calib.room;
+        await new Promise((resolve) => setTimeout(resolve, 4500));
+        const db = await new Promise((resolve, reject) => {
+          const r = indexedDB.open('ghostjack-sphere', 1);
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        const room = await new Promise((resolve, reject) => {
+          const r = db.transaction('spheres').objectStore('spheres').get('A');
+          r.onsuccess = () => resolve(r.result?.calib.room);
+          r.onerror = () => reject(r.error);
+        });
+        db.close();
+        return [loaded, room];
+      },
+      ['new', 'new'],
+    ],
+    [
       'a slow older save cannot overwrite a newer save for the same bridge',
       async () => {
         const { createSphere, keep } = await import('/sphere.js');
