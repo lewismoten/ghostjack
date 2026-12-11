@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 
-async function openApp(page) {
+async function openApp(page, prepareReload = true) {
   const origin = new URL(page.url()).origin;
   await page.clock.install();
   await page.route('**/*', (route) => {
@@ -40,6 +40,7 @@ async function openApp(page) {
     const frame = await new Promise((resolve) => canvas.toBlob(resolve));
     const state = (globalThis.probe = {
       snapshots: 0,
+      snapshotBridges: [],
       posts: [],
       holdSave() {
         const pack = sphere.pack;
@@ -62,18 +63,23 @@ async function openApp(page) {
       const [, bridge, , resource] = new URL(url).pathname.split('/');
       if (resource === 'snapshot.jpg') {
         state.snapshots++;
+        state.snapshotBridges.push(bridge);
         return new Response(frame);
       }
       if (resource === 'aim') {
         if (options.method === 'POST')
           state.posts.push([bridge, JSON.parse(options.body).fovH]);
-        else
+        else {
+          if (state.holdAim === bridge) {
+            await new Promise((resolve) => (state.resumeAim = resolve));
+          }
           return Response.json({
             panMin: -100,
             panMax: 100,
             tiltMin: -20,
             tiltMax: 20,
           });
+        }
       }
       return Response.json(resource === 'voices' ? [] : { ok: true });
     };
@@ -83,6 +89,7 @@ async function openApp(page) {
       document.getElementById('addr').value = location.origin + '/' + name;
       document.getElementById('conn').requestSubmit();
     }, bridge);
+  if (!prepareReload) return connect;
   await connect('A');
   await page.waitForFunction(
     () => globalThis.gjSpherePainted() > 1 && globalThis.probe.posts.length,
@@ -104,6 +111,70 @@ async function releaseSave(page) {
 }
 
 export const reloadCases = [
+  [
+    'a single connection gets one initial snapshot',
+    async (page) => {
+      const connect = await openApp(page, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.fastForward(1000);
+      await page.waitForFunction(() => globalThis.probe.snapshots > 0);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A'],
+      );
+    },
+  ],
+  [
+    'the selected bridge gets one initial snapshot after a superseded reload',
+    async (page) => {
+      const connect = await openApp(page, false);
+      await page.evaluate(() => (globalThis.probe.holdAim = 'A'));
+      await connect('A');
+      await page.waitForFunction(() => globalThis.probe.resumeAim);
+      await connect('B');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.evaluate(() => globalThis.probe.resumeAim());
+      await page.clock.fastForward(1000);
+      await page.waitForFunction(() => globalThis.probe.snapshots > 0);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['B'],
+      );
+    },
+  ],
+  [
+    'a pending initial timer waits for the newly selected bridge to finish reload',
+    async (page) => {
+      const connect = await openApp(page, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.evaluate(() => (globalThis.probe.holdAim = 'B'));
+      await connect('B');
+      await page.waitForFunction(() => globalThis.probe.resumeAim);
+      await page.clock.fastForward(1000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        [],
+      );
+      await page.evaluate(() => globalThis.probe.resumeAim());
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.fastForward(1000);
+      await page.waitForFunction(() => globalThis.probe.snapshots > 0);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['B'],
+      );
+    },
+  ],
   [
     'Snapshot during reload preserves the saved panorama',
     async (page) => {
