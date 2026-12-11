@@ -304,7 +304,8 @@ function showImage(src) {
   $('placeholder').setAttribute('hidden', '');
   $('video').hidden = true;
 }
-let lastShot = null; // the picture on screen, with any digital-zoom crop already applied
+let lastShot = null; // the most recently received picture, with any digital-zoom crop already applied
+let displayGeneration = 0; // snapshot and live actions supersede older display updates
 // Keep the obligation across superseded reloads and while live owns the camera.
 // Any snapshot attempt on the ready connection satisfies it, even if it fails.
 function scheduleInitialSnapshot() {
@@ -331,6 +332,9 @@ async function snapshot(auto = false) {
   initialSnapshotPending = false;
   clearTimeout(initialSnapshotTimer);
   stopLive();
+  const generation = ++displayGeneration;
+  const isCurrent = () =>
+    request === bridgeRequest && generation === displayGeneration;
   if (!auto) {
     setStatus(glass.line('snapshot'));
     setTimeout(foley.shutter, 450);
@@ -346,6 +350,7 @@ async function snapshot(auto = false) {
     rememberPose(lastShot);
     if (!crop) paintBlob(lastShot);
     $('shotSave').disabled = $('shotDl').disabled = false;
+    if (!isCurrent()) return false;
     showImage(URL.createObjectURL(lastShot));
     setStatus(
       auto
@@ -354,9 +359,12 @@ async function snapshot(auto = false) {
           ? 'Hold that frame. Zoomed snapshot taken.'
           : 'Hold that frame. Snapshot taken.',
     );
+    return true;
   } catch (e) {
+    if (!isCurrent()) return false;
     setStatus(`Lost the angle. Snapshot failed: ${e.message}`, true);
     foley.staticBurst();
+    return true;
   }
 }
 
@@ -413,6 +421,7 @@ function liveStarted() {
   );
 }
 async function startLive() {
+  displayGeneration++;
   const v = $('video'),
     me = ++liveToken;
   liveOn = true;
@@ -586,7 +595,8 @@ async function renderTape() {
       row.append(
         mk('View', () =>
           it.kind === 'image'
-            ? (showImage(URL.createObjectURL(it.blob)),
+            ? (displayGeneration++,
+              showImage(URL.createObjectURL(it.blob)),
               (lastShot = it.blob),
               ($('shotSave').disabled = $('shotDl').disabled = false))
             : media.requestFullscreen?.().catch(() => media.play()),
@@ -2645,11 +2655,12 @@ function stillsTick() {
     return;
   }
   const started = Date.now();
-  snapshot(true).then(() => {
+  snapshot(true).then((current) => {
     stillsCount++;
-    setStatus(
-      `Stills every ${$('stills').selectedOptions[0].text}. Frame ${stillsCount}.`,
-    );
+    if (current)
+      setStatus(
+        `Stills every ${$('stills').selectedOptions[0].text}. Frame ${stillsCount}.`,
+      );
     stillsTimer = setTimeout(
       stillsTick,
       Math.max(250, every - (Date.now() - started)),

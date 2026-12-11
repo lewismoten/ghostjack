@@ -64,6 +64,9 @@ async function openApp(page, prepareReload = true) {
       if (resource === 'snapshot.jpg') {
         state.snapshots++;
         state.snapshotBridges.push(bridge);
+        if (state.holdSnapshot)
+          await new Promise((resolve) => (state.resumeSnapshot = resolve));
+        state.snapshotResponded = true;
         if (state.failSnapshot)
           return Response.json({ error: 'failed' }, { status: 500 });
         return new Response(frame);
@@ -113,6 +116,63 @@ async function releaseSave(page) {
 }
 
 export const reloadCases = [
+  ...[false, true].flatMap((auto) =>
+    [false, true].map((fail) => [
+      `${auto ? 'initial' : 'manual'} snapshot ${fail ? 'failure' : 'success'} cannot replace live`,
+      async (page) => {
+        const connect = await openApp(page, false);
+        await page.evaluate(() => {
+          HTMLMediaElement.prototype.play = () => new Promise(() => {});
+          HTMLMediaElement.prototype.load = () => {};
+          Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+            set() {},
+            get() {
+              return '';
+            },
+            configurable: true,
+          });
+          globalThis.probe.holdSnapshot = true;
+        });
+        await connect('A');
+        await page.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+        await page.evaluate((failure) => {
+          globalThis.probe.failSnapshot = failure;
+        }, fail);
+        if (auto) await page.clock.fastForward(300);
+        else await page.evaluate(() => document.getElementById('shot').click());
+        await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+        const before = await page.evaluate(() => {
+          document.getElementById('live').click();
+          return document.getElementById('status').textContent;
+        });
+        await page.evaluate(() => globalThis.probe.resumeSnapshot());
+        await page.waitForFunction(() => globalThis.probe.snapshotResponded);
+        if (!fail)
+          await page.waitForFunction(
+            () => !document.getElementById('shotSave').disabled,
+          );
+        await page.clock.fastForward(1000);
+        assert.deepEqual(
+          await page.evaluate(() => ({
+            snapshots: globalThis.probe.snapshotBridges,
+            live: document.getElementById('live').getAttribute('aria-pressed'),
+            videoHidden: document.getElementById('video').hidden,
+            snapHidden: document.getElementById('snap').hidden,
+            status: document.getElementById('status').textContent,
+          })),
+          {
+            snapshots: ['A'],
+            live: 'true',
+            videoHidden: false,
+            snapHidden: true,
+            status: before,
+          },
+        );
+      },
+    ]),
+  ),
   ...[
     ['live spans the initial timer', 'spans'],
     ['live is on when reload completes', 'reload'],
