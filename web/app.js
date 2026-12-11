@@ -76,6 +76,7 @@ let lost = false,
   token = '',
   connected = false,
   initialSnapshotPending = false,
+  initialSnapshotTimer = null,
   crop = null,
   lastMove = 0;
 const updateArrowsSoon = () => queueMicrotask(() => updateArrows());
@@ -134,6 +135,7 @@ function setConnected(on) {
   if (!on) {
     bridgeRequest = null;
     initialSnapshotPending = false;
+    clearTimeout(initialSnapshotTimer);
     $('shot').disabled = true;
     stopLive();
     setEye('Nobody');
@@ -223,15 +225,7 @@ async function connect(e) {
         request.ready = true;
         $('shot').disabled = false;
         showLimitsInfo();
-        if (initialSnapshotPending) {
-          if (liveOn) initialSnapshotPending = false;
-          else
-            setTimeout(() => {
-              if (!current() || !initialSnapshotPending) return;
-              initialSnapshotPending = false;
-              if (connected && !liveOn) snapshot(true);
-            }, 300);
-        }
+        scheduleInitialSnapshot();
       });
       loadShotPics();
       loadShots();
@@ -311,11 +305,31 @@ function showImage(src) {
   $('video').hidden = true;
 }
 let lastShot = null; // the picture on screen, with any digital-zoom crop already applied
+// Keep the obligation across superseded reloads and while live owns the camera.
+// Any snapshot attempt on the ready connection satisfies it, even if it fails.
+function scheduleInitialSnapshot() {
+  clearTimeout(initialSnapshotTimer);
+  const request = bridgeRequest;
+  if (!connected || !request?.ready || !initialSnapshotPending || liveOn)
+    return;
+  initialSnapshotTimer = setTimeout(() => {
+    if (
+      request !== bridgeRequest ||
+      !connected ||
+      !initialSnapshotPending ||
+      liveOn
+    )
+      return;
+    snapshot(true);
+  }, 300);
+}
 // auto: a quiet refresh (after jacking in or a move while not live): no voice
 // line or shutter sound, just a fresh frame.
 async function snapshot(auto = false) {
   const request = bridgeRequest;
   if (!request?.ready) return;
+  initialSnapshotPending = false;
+  clearTimeout(initialSnapshotTimer);
   stopLive();
   if (!auto) {
     setStatus(glass.line('snapshot'));
@@ -380,6 +394,7 @@ function stopLive() {
   $('live').textContent = 'Go live';
   $('live').setAttribute('aria-pressed', 'false');
   setEye('Nobody');
+  scheduleInitialSnapshot();
 }
 // The picture is really playing: settle the loop sound, then Glassmouth says so.
 function liveStarted() {
