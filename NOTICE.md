@@ -45,3 +45,5 @@ Sol (OpenAI). The code was written with Claude (Anthropic: Opus 5.5 and Sonnet
 
 The photo-sphere storage race fixes and browser regression checks were written
 with OpenAI Codex.
+
+Initial snapshot fix: OpenAI Codex (exact model ID unavailable in session).

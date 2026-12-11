@@ -75,6 +75,7 @@ let lost = false,
   bridgeRequest = null,
   token = '',
   connected = false,
+  initialSnapshotPending = false,
   crop = null,
   lastMove = 0;
 const updateArrowsSoon = () => queueMicrotask(() => updateArrows());
@@ -132,6 +133,7 @@ function setConnected(on) {
   $('hConn').textContent = on ? 'JACKED IN' : 'FLATLINE';
   if (!on) {
     bridgeRequest = null;
+    initialSnapshotPending = false;
     $('shot').disabled = true;
     stopLive();
     setEye('Nobody');
@@ -204,6 +206,7 @@ async function connect(e) {
       if (!current()) return;
       if (!r.ok) throw new Error(s.error);
       const first = !connected;
+      if (first) initialSnapshotPending = true;
       ok = true;
       setConnected(true);
       if (first && tabNow() === 'uplink') selectTab('rig');
@@ -220,7 +223,15 @@ async function connect(e) {
         request.ready = true;
         $('shot').disabled = false;
         showLimitsInfo();
-        if (first && !liveOn) autoSnapSoon(300);
+        if (initialSnapshotPending) {
+          if (liveOn) initialSnapshotPending = false;
+          else
+            setTimeout(() => {
+              if (!current() || !initialSnapshotPending) return;
+              initialSnapshotPending = false;
+              if (connected && !liveOn) snapshot(true);
+            }, 300);
+        }
       });
       loadShotPics();
       loadShots();
