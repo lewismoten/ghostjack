@@ -281,11 +281,11 @@ export function keep(sphere) {
     timer = setTimeout(save, 4000);
   });
   return {
-    async use(k) {
+    async use(k, selected = () => true) {
       clearTimeout(timer);
       key = k;
       const loadVersion = ++version,
-        current = () => loadVersion === version;
+        current = () => loadVersion === version && selected();
       try {
         await Promise.all(saves.get(k) ?? []);
         if (!current()) return;

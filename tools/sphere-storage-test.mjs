@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
+import { reloadCases } from './sphere-reload-test.mjs';
 
 const moduleSource = await readFile(
   new URL('../web/sphere.js', import.meta.url),
@@ -349,15 +350,19 @@ try {
     ],
   ];
   let failed = 0;
-  for (const [name, test, expected] of cases) {
+  const storageCases = cases.map(([name, test, expected]) => [
+    name,
+    async (page) => assert.deepEqual(await page.evaluate(test), expected),
+  ]);
+  for (const [name, test] of [...storageCases, ...reloadCases]) {
     const context = await browser.newContext();
     let timeout;
     try {
       const page = await context.newPage();
       page.setDefaultTimeout(10000);
       await page.goto('http://127.0.0.1:6116/');
-      const result = await Promise.race([
-        page.evaluate(test),
+      await Promise.race([
+        test(page),
         new Promise((_, reject) => {
           timeout = setTimeout(
             () => reject(new Error('test timed out')),
@@ -365,7 +370,6 @@ try {
           );
         }),
       ]);
-      assert.deepEqual(result, expected);
       console.log(`PASS ${name}`);
     } catch (error) {
       failed++;
