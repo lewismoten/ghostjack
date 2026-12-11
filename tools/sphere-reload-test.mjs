@@ -64,6 +64,8 @@ async function openApp(page, prepareReload = true) {
       if (resource === 'snapshot.jpg') {
         state.snapshots++;
         state.snapshotBridges.push(bridge);
+        if (state.failSnapshot)
+          return Response.json({ error: 'failed' }, { status: 500 });
         return new Response(frame);
       }
       if (resource === 'aim') {
@@ -111,6 +113,155 @@ async function releaseSave(page) {
 }
 
 export const reloadCases = [
+  ...[
+    ['live spans the initial timer', 'spans'],
+    ['live is on when reload completes', 'reload'],
+    ['live fails to start', 'failure'],
+  ].map(([name, scenario]) => [
+    name,
+    async (page) => {
+      const connect = await openApp(page, false);
+      await page.evaluate(() => {
+        HTMLMediaElement.prototype.play = () => new Promise(() => {});
+        HTMLMediaElement.prototype.load = () => {};
+        Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+          set() {},
+          get() {
+            return '';
+          },
+          configurable: true,
+        });
+      });
+      if (scenario === 'reload')
+        await page.evaluate(() => (globalThis.probe.holdAim = 'A'));
+      await connect('A');
+      if (scenario === 'reload')
+        await page.waitForFunction(() => globalThis.probe.resumeAim);
+      else
+        await page.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+      await page.evaluate(() => document.getElementById('live').click());
+      if (scenario === 'reload') {
+        await page.evaluate(() => globalThis.probe.resumeAim());
+        await page.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+      }
+      await page.clock.fastForward(400);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        [],
+      );
+      await page.evaluate((failed) => {
+        if (failed) document.getElementById('video').onerror();
+        else document.getElementById('live').click();
+      }, scenario === 'failure');
+      await page.clock.fastForward(1000);
+      await page.waitForFunction(() => globalThis.probe.snapshots > 0);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A'],
+      );
+    },
+  ]),
+  ...[false, true].map((fail) => [
+    `manual snapshot ${fail ? 'failure' : 'success'} consumes the initial obligation`,
+    async (page) => {
+      const connect = await openApp(page, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.evaluate((failure) => {
+        globalThis.probe.failSnapshot = failure;
+        document.getElementById('shot').click();
+      }, fail);
+      await page.clock.fastForward(1000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A'],
+      );
+    },
+  ]),
+  [
+    'a manual snapshot before supersession does not trigger a duplicate',
+    async (page) => {
+      const connect = await openApp(page, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.evaluate(() => document.getElementById('shot').click());
+      await connect('B');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.fastForward(1000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A'],
+      );
+    },
+  ],
+  [
+    'disconnect cancels the pending initial snapshot',
+    async (page) => {
+      const connect = await openApp(page, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.evaluate(() => document.getElementById('jackOut').click());
+      await page.clock.fastForward(1000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        [],
+      );
+    },
+  ],
+  [
+    'a stopped live view cannot send a pending snapshot to a superseded connection',
+    async (page) => {
+      const connect = await openApp(page, false);
+      await page.evaluate(() => {
+        HTMLMediaElement.prototype.play = () => new Promise(() => {});
+        HTMLMediaElement.prototype.load = () => {};
+        Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+          set() {},
+          get() {
+            return '';
+          },
+          configurable: true,
+        });
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.evaluate(() => document.getElementById('live').click());
+      await page.clock.fastForward(400);
+      await page.evaluate(() => document.getElementById('live').click());
+      await page.evaluate(() => (globalThis.probe.holdAim = 'B'));
+      await connect('B');
+      await page.waitForFunction(() => globalThis.probe.resumeAim);
+      await page.clock.fastForward(1000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        [],
+      );
+      await page.evaluate(() => globalThis.probe.resumeAim());
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.fastForward(1000);
+      await page.waitForFunction(() => globalThis.probe.snapshots > 0);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['B'],
+      );
+    },
+  ],
   [
     'a single connection gets one initial snapshot',
     async (page) => {
