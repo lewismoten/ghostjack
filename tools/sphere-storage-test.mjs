@@ -24,7 +24,7 @@ let browser;
 try {
   await new Promise((resolve, reject) => {
     server.once('error', reject);
-    server.listen(6116, '127.0.0.1', resolve);
+    server.listen(0, '127.0.0.1', resolve);
   });
   browser = await chromium.launch();
   const cases = [
@@ -85,7 +85,7 @@ try {
         sphere.pack = pack;
         release();
         await Promise.all([saving, loading]);
-        const loaded = sphere.calib.room;
+        const loaded = [sphere.calib.room, sphere.painted > 0, sphere.ages[0]];
         await new Promise((resolve) => setTimeout(resolve, 4500));
         const db = await new Promise((resolve, reject) => {
           const r = indexedDB.open('ghostjack-sphere', 1);
@@ -100,7 +100,57 @@ try {
         db.close();
         return [loaded, room];
       },
-      ['new', 'new'],
+      [['new', true, 1], 'new'],
+    ],
+    [
+      'a stalled autosave reloads its painted pixels after a bounded wait',
+      async () => {
+        const { createSphere, keep } = await import('/sphere.js');
+        const sphere = createSphere();
+        const storage = keep(sphere);
+        await storage.use('A');
+        const tile = document.createElement('canvas');
+        const brush = tile.getContext('2d');
+        const paint = (color, takenAt) => {
+          brush.fillStyle = color;
+          brush.fillRect(0, 0, tile.width, tile.height);
+          sphere.paint(tile, 0, 0, 60, 40, takenAt);
+        };
+        const now = Date.now();
+        paint('red', now - 60000);
+        await storage.save();
+
+        // Let the four-second autosave start, but withhold its JPEG callback.
+        const nativeToBlob = HTMLCanvasElement.prototype.toBlob;
+        const encoding = new Promise((resolve) => {
+          HTMLCanvasElement.prototype.toBlob = function (_callback, ...args) {
+            nativeToBlob.call(this, () => resolve(), ...args);
+          };
+        });
+        paint('blue', now);
+        await encoding;
+        HTMLCanvasElement.prototype.toBlob = nativeToBlob;
+        const cx = sphere.canvas.getContext('2d');
+        const center = () => Array.from(cx.getImageData(1024, 512, 1, 1).data);
+        const cell = 128 * 512 + 256;
+        const age = sphere.ages[cell];
+        sphere.clear();
+        const cleared = center();
+        const start = performance.now();
+        await storage.use('A');
+        const waited = performance.now() - start >= 2000;
+        const restored = center();
+        sphere.clear();
+        await storage.use('A');
+        return [
+          cleared,
+          waited,
+          restored,
+          center(),
+          sphere.painted > 0 && sphere.ages[cell] === age,
+        ];
+      },
+      [[0, 0, 0, 0], true, [0, 0, 255, 255], [0, 0, 255, 255], true],
     ],
     [
       'a slow older save cannot overwrite a newer save for the same bridge',
@@ -355,7 +405,7 @@ try {
     try {
       const page = await context.newPage();
       page.setDefaultTimeout(10000);
-      await page.goto('http://127.0.0.1:6116/');
+      await page.goto(`http://127.0.0.1:${server.address().port}/`);
       const result = await Promise.race([
         page.evaluate(test),
         new Promise((_, reject) => {

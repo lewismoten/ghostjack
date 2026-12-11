@@ -158,7 +158,7 @@ export function createSphere() {
       return c;
     },
     // Saved form: a JPEG of the canvas plus the age map (so unpainted places stay empty).
-    async pack() {
+    async pack(onSnapshot) {
       const flat = document.createElement('canvas');
       flat.width = W;
       flat.height = H;
@@ -168,18 +168,19 @@ export function createSphere() {
       g.drawImage(canvas, 0, 0);
       const savedAges = new Uint32Array(ages),
         calib = me.calib;
+      onSnapshot?.({ canvas: flat, ages: savedAges, calib });
       const blob = await new Promise((r) => flat.toBlob(r, 'image/jpeg', 0.85));
       return { blob, ages: savedAges, calib };
     },
     async unpack(p, current = () => true) {
-      const bmp = await createImageBitmap(p.blob);
+      const bmp = p.canvas ? null : await createImageBitmap(p.blob);
       if (!current()) {
-        bmp.close();
+        bmp?.close();
         return;
       }
       cx.clearRect(0, 0, W, H);
-      cx.drawImage(bmp, 0, 0);
-      bmp.close();
+      cx.drawImage(bmp ?? p.canvas, 0, 0);
+      bmp?.close();
       ages.set(p.ages);
       const d = cx.getImageData(0, 0, W, H);
       let any = 0;
@@ -239,6 +240,29 @@ async function reserveSequence(key) {
 }
 // Reloads in this page wait for its pending encodes and writes.
 const saves = new Map();
+const SAVE_WAIT_MS = 3000;
+// Keep at most one timed-out snapshot per bridge until a newer write commits.
+const fallbacks = new Map();
+async function waitForSaves(key) {
+  const pending = saves.get(key);
+  if (!pending) return;
+  const waiting = [...pending];
+  const timer = setTimeout(() => {
+    console.warn('Sphere reload timed out waiting for a pending save.');
+    for (const entry of waiting) {
+      if (!pending.has(entry)) continue;
+      // The pending set is in capture order. Retain only its newest snapshot.
+      if (entry.snapshot.canvas) fallbacks.set(key, entry.snapshot);
+      // Release all reloads waiting for this save. A late encode can still commit.
+      entry.finish();
+    }
+  }, SAVE_WAIT_MS);
+  try {
+    await Promise.all(waiting.map((entry) => entry.done));
+  } finally {
+    clearTimeout(timer);
+  }
+}
 export function keep(sphere) {
   let key = '',
     timer = 0,
@@ -251,13 +275,21 @@ export function keep(sphere) {
       pending = new Set();
       saves.set(savedKey, pending);
     }
-    let finished;
-    const completion = new Promise((resolve) => (finished = resolve));
-    pending.add(completion);
+    let resolveDone;
+    const snapshot = {};
+    const entry = {
+      snapshot,
+      done: new Promise((resolve) => (resolveDone = resolve)),
+      finish() {
+        if (pending.delete(entry) && !pending.size) saves.delete(savedKey);
+        resolveDone();
+      },
+    };
+    pending.add(entry);
     try {
       const [sequence, p] = await Promise.all([
-        reserveSequence(savedKey),
-        sphere.pack(),
+        reserveSequence(savedKey).then((n) => (snapshot.sequence = n)),
+        sphere.pack((data) => Object.assign(snapshot, data)),
       ]);
       await run('readwrite', (store) => {
         const get = store.get(savedKey);
@@ -268,12 +300,12 @@ export function keep(sphere) {
           }
         };
       });
+      if (sequence >= fallbacks.get(savedKey)?.sequence)
+        fallbacks.delete(savedKey);
     } catch {
       /* no storage here: the sphere lives until the page closes */
     } finally {
-      pending.delete(completion);
-      if (pending.size === 0) saves.delete(savedKey);
-      finished();
+      entry.finish();
     }
   };
   sphere.onChange(() => {
@@ -287,9 +319,14 @@ export function keep(sphere) {
       const loadVersion = ++version,
         current = () => loadVersion === version;
       try {
-        await Promise.all(saves.get(k) ?? []);
+        await waitForSaves(k);
         if (!current()) return;
-        const p = await run('readonly', (s) => s.get(k));
+        const snapshot = fallbacks.get(k);
+        const stored = await run('readonly', (s) => s.get(k)).catch(() => null);
+        const p =
+          snapshot && (!stored || snapshot.sequence > (stored.sequence ?? 0))
+            ? snapshot
+            : stored;
         if (p && current()) await sphere.unpack(p, current);
       } catch {
         /* nothing saved */
