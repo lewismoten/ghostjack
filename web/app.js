@@ -72,6 +72,7 @@ if (snd.state.music)
 
 let lost = false,
   base = '',
+  bridgeRequest = null,
   token = '',
   connected = false,
   crop = null,
@@ -80,7 +81,6 @@ const updateArrowsSoon = () => queueMicrotask(() => updateArrows());
 const controls = [
   'live',
   'sound',
-  'shot',
   'stills',
   'rec',
   'zoom',
@@ -131,6 +131,8 @@ function setConnected(on) {
   $('light').classList.toggle('on', on);
   $('hConn').textContent = on ? 'JACKED IN' : 'FLATLINE';
   if (!on) {
+    bridgeRequest = null;
+    $('shot').disabled = true;
     stopLive();
     setEye('Nobody');
   }
@@ -165,6 +167,11 @@ const net = netpath($('radar'), reduced);
 
 async function connect(e) {
   e?.preventDefault();
+  // Reconnecting to the same address also supersedes its previous reload.
+  const request = { ready: false };
+  bridgeRequest = request;
+  const current = () => request === bridgeRequest;
+  $('shot').disabled = true;
   base = $('addr').value.trim().replace(/\/+$/, '');
   token = $('token').value.trim();
   store.set('bridge', base);
@@ -175,8 +182,10 @@ async function connect(e) {
   try {
     try {
       const hello = await fetch(base + '/api/hello').then((r) => r.json());
+      if (!current()) return;
       if (!hello.ok) throw new Error('not a camera bridge');
     } catch {
+      if (!current()) return;
       setConnected(false);
       $('demo').hidden = false;
       return setStatus(
@@ -186,11 +195,13 @@ async function connect(e) {
     }
     try {
       const r = await api('/api/status');
+      if (!current()) return;
       if (r.status === 401) {
         setConnected(false);
         return setStatus('Wrong token. The ICE held.', true);
       }
       const s = await r.json();
+      if (!current()) return;
       if (!r.ok) throw new Error(s.error);
       const first = !connected;
       ok = true;
@@ -204,11 +215,17 @@ async function connect(e) {
       );
       lost = false;
       loadDevice();
-      loadAim().then(showLimitsInfo);
+      loadAim(current).then(() => {
+        if (!current()) return;
+        request.ready = true;
+        $('shot').disabled = false;
+        showLimitsInfo();
+        if (first && !liveOn) autoSnapSoon(300);
+      });
       loadShotPics();
       loadShots();
-      if (first && !liveOn) autoSnapSoon(300);
     } catch (err) {
+      if (!current()) return;
       setConnected(false);
       lost = true;
       setStatus(`Lost the angle. The rig did not answer: ${err.message}`, true);
@@ -286,6 +303,8 @@ let lastShot = null; // the picture on screen, with any digital-zoom crop alread
 // auto: a quiet refresh (after jacking in or a move while not live): no voice
 // line or shutter sound, just a fresh frame.
 async function snapshot(auto = false) {
+  const request = bridgeRequest;
+  if (!request?.ready) return;
   stopLive();
   if (!auto) {
     setStatus(glass.line('snapshot'));
@@ -295,7 +314,9 @@ async function snapshot(auto = false) {
   try {
     const r = await api('/api/snapshot.jpg' + q);
     if (!r.ok) throw new Error((await r.json()).error);
-    lastShot = await r.blob();
+    const blob = await r.blob();
+    if (request !== bridgeRequest) return;
+    lastShot = blob;
     rememberFrame(lastShot);
     rememberPose(lastShot);
     if (!crop) paintBlob(lastShot);
@@ -644,9 +665,11 @@ function showRange() {
 const aimKey = () => `gm-aim:${base}`;
 let aimSaveTimer = 0;
 function saveAim(now) {
+  const request = bridgeRequest;
   clearTimeout(aimSaveTimer);
   aimSaveTimer = setTimeout(
     () => {
+      if (request !== bridgeRequest || (request && !request.ready)) return;
       store.set(aimKey(), JSON.stringify({ pan, tilt, limits, lens }));
       if (connected)
         api('/api/aim', {
@@ -657,11 +680,12 @@ function saveAim(now) {
     now ? 0 : 800,
   );
 }
-async function loadAim() {
+async function loadAim(current) {
   try {
     const mine = JSON.parse(store.get(aimKey(), 'null'));
     const r = await api('/api/aim');
     const theirs = r.ok ? await r.json() : null;
+    if (!current()) return;
     // The bridge's copy wins when it has a range (shared), else this browser's.
     if (theirs && theirs.panMax !== undefined) {
       limits = {
@@ -686,7 +710,16 @@ async function loadAim() {
       pan = mine.pan ?? pan;
       tilt = mine.tilt ?? tilt;
     }
-    await loadSphere();
+    const sp = sphereNow();
+    sp.clear();
+    await sphereKeep.use(`gm-sphere:${base}`, current);
+    if (!current()) return;
+    if (sp.calib && !lens && limits)
+      lens = {
+        fovH: sp.calib.fovH,
+        fovV: sp.calib.fovV,
+        tiltDegPerUnit: sp.calib.tiltDegPerUnit,
+      };
     showPose(true);
   } catch {
     /* keep the estimate as it is */
@@ -1947,23 +1980,17 @@ function sphereNow() {
 }
 const calibNow = () =>
   lens && limits ? { ...lens, panDegPerUnit: degPer() } : null;
-async function loadSphere() {
-  const sp = sphereNow();
-  sp.clear();
-  await sphereKeep.use(`gm-sphere:${base}`);
-  if (sp.calib && !lens && limits)
-    lens = {
-      fovH: sp.calib.fovH,
-      fovV: sp.calib.fovV,
-      tiltDegPerUnit: sp.calib.tiltDegPerUnit,
-    };
-}
 // Paint a picture the camera just took at the estimated pose (not while it is moving, and not zoomed).
 function paintBlob(blob) {
-  if (aim || finding || !lens || !limits) return;
+  const request = bridgeRequest;
+  if (!request?.ready || aim || finding || !lens || !limits) return;
   const at = { p: pan, t: tilt };
   createImageBitmap(blob)
     .then((bmp) => {
+      if (request !== bridgeRequest) {
+        bmp.close();
+        return;
+      }
       const sp = sphereNow();
       sp.calib = calibNow();
       sp.paint(bmp, at.p * degPer(), at.t * degPerTilt(), lens.fovH, lens.fovV);
