@@ -199,6 +199,9 @@ export function createSphere() {
         calib = me.calib;
       onSnapshot?.({ canvas: flat, ages: savedAges, calib });
       const blob = await new Promise((r) => flat.toBlob(r, 'image/jpeg', 0.85));
+      // toBlob reports an encoder failure as null. Reject it here, before any
+      // write, so the last readable record stays in place.
+      if (!blob?.size) throw new Error('Sphere JPEG encode failed.');
       return { blob, ages: savedAges, calib };
     },
     async unpack(p, current = () => true) {
@@ -444,8 +447,10 @@ export function keep(sphere) {
       }
       if (sequence >= fallbacks.get(savedKey)?.sequence)
         fallbacks.delete(savedKey);
-    } catch {
-      /* no storage here: the sphere lives until the page closes */
+    } catch (error) {
+      // No storage here, or the JPEG encode failed: the stored record is
+      // unchanged and the next paint retries the unsaved edits.
+      console.warn('Sphere save skipped:', error?.message ?? error);
     } finally {
       entry.finish();
     }
