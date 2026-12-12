@@ -129,7 +129,134 @@ async function releaseSave(page) {
   });
 }
 
+// Hold every image decode from now on until probe.releaseDecodes() runs.
+async function holdDecodes(page) {
+  await page.evaluate(() => {
+    const probe = globalThis.probe;
+    const decode = window.createImageBitmap;
+    const gate = new Promise((resolve) => (probe.releaseDecodes = resolve));
+    probe.heldDecodes = 0;
+    probe.decodes = [];
+    window.createImageBitmap = (...args) => {
+      probe.heldDecodes++;
+      const p = gate.then(() => decode(...args));
+      probe.decodes.push(p.catch(() => {}));
+      return p;
+    };
+  });
+}
+
+// Each bridge's stored shot-thumbnail record, summarized as slot -> color.
+async function shotPicRecords(page) {
+  return page.evaluate(async () => {
+    const color = async (u) => {
+      const img = new Image();
+      img.src = u;
+      await img.decode();
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth;
+      c.height = img.naturalHeight;
+      const g = c.getContext('2d');
+      g.drawImage(img, 0, 0);
+      const [r, gr, b] = g.getImageData(c.width / 2, c.height / 2, 1, 1).data;
+      return r > 200 && gr < 60 && b < 60 ? 'red' : `${r},${gr},${b}`;
+    };
+    const out = {};
+    for (const bridge of ['A', 'B']) {
+      const raw = localStorage.getItem(
+        'gm-shotpics:' + location.origin + '/' + bridge,
+      );
+      const record = raw ? JSON.parse(raw) : null;
+      if (!record) {
+        out[bridge] = null;
+        continue;
+      }
+      out[bridge] = {};
+      for (const [n, pic] of Object.entries(record))
+        out[bridge][n] = await color(pic.u);
+    }
+    return out;
+  });
+}
+
+async function redSnapshots(page) {
+  await page.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    const g = canvas.getContext('2d');
+    g.fillStyle = '#f00';
+    g.fillRect(0, 0, canvas.width, canvas.height);
+    globalThis.probe.snapshotFrame = await new Promise((r) => canvas.toBlob(r));
+  });
+}
+
 export const reloadCases = [
+  [
+    "a thumbnail decoded after a bridge switch stays out of the new bridge's shots",
+    async (page) => {
+      // No seeded panoramas: restoring one would wait on the held decodes.
+      const connect = await openApp(page, false, false);
+      await redSnapshots(page);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await holdDecodes(page);
+      await page.clock.fastForward(305);
+      // A's frame arrived and its shot thumbnail is waiting on its decode.
+      await page.waitForFunction(() => globalThis.probe.heldDecodes >= 2);
+      await connect('B');
+      await page.waitForFunction(
+        () =>
+          !document.getElementById('shot').disabled &&
+          document.getElementById('addr').value.endsWith('/B'),
+      );
+      await page.evaluate(async () => {
+        globalThis.probe.releaseDecodes();
+        await Promise.all(globalThis.probe.decodes);
+        // Let the awaiting writers run after their decodes settle.
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      await page.clock.runFor(10);
+      const result = {
+        snapshots: await page.evaluate(() => globalThis.probe.snapshotBridges),
+        records: await shotPicRecords(page),
+      };
+      assert.deepEqual(result.snapshots, ['A']);
+      // B never took a picture, so it has no thumbnails; A's late one is
+      // dropped rather than written under either bridge.
+      assert.deepEqual(result.records, { A: null, B: null });
+    },
+  ],
+  [
+    'a thumbnail decoded on the same bridge still fills its shots',
+    async (page) => {
+      // No seeded panoramas: restoring one would wait on the held decodes.
+      const connect = await openApp(page, false, false);
+      await redSnapshots(page);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await holdDecodes(page);
+      await page.clock.fastForward(305);
+      await page.waitForFunction(() => globalThis.probe.heldDecodes >= 2);
+      await page.evaluate(async () => {
+        globalThis.probe.releaseDecodes();
+        await Promise.all(globalThis.probe.decodes);
+      });
+      await page.waitForFunction(() =>
+        localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+      );
+      const records = await shotPicRecords(page);
+      assert.equal(records.B, null);
+      assert.deepEqual(
+        records.A,
+        Object.fromEntries(
+          Array.from({ length: 9 }, (_, i) => [String(i + 1), 'red']),
+        ),
+      );
+    },
+  ],
   ...['measured', 'defaults', 'range only'].map((response) => [
     `Q740: a fresh bridge with ${response} never inherits the preceding bridge's aim`,
     async (page) => {
