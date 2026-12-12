@@ -7,9 +7,9 @@ import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
 import { reloadCases } from './sphere-reload-test.mjs';
 
-const moduleSource = await readFile(
-  new URL('../web/sphere.js', import.meta.url),
-);
+const moduleSource =
+  (await readFile(new URL('../web/sphere.js', import.meta.url), 'utf8')) +
+  '\nexport { saves as testPendingSaves };\n';
 const server = createServer((req, res) => {
   res.setHeader(
     'Content-Type',
@@ -182,6 +182,66 @@ const autosaveCases = [
   ],
 ];
 const crossTabCases = [
+  [
+    'Q747: stalled encoders expire across keys and ignore late callbacks',
+    async (page) => {
+      await page.clock.install();
+      await page.evaluate(async () => {
+        const { createSphere, keep, testPendingSaves } =
+          await import('/sphere.js');
+        const nativeToBlob = HTMLCanvasElement.prototype.toBlob;
+        const callbacks = [];
+        HTMLCanvasElement.prototype.toBlob = (callback) =>
+          callbacks.push(callback);
+        const pending = [];
+        try {
+          for (let i = 0; i < 4; i++) {
+            const sphere = createSphere();
+            const storage = keep(sphere);
+            await storage.use(`stalled-${i}`);
+            sphere.painted = 1;
+            pending.push(storage.save());
+          }
+        } finally {
+          HTMLCanvasElement.prototype.toBlob = nativeToBlob;
+        }
+        globalThis.stalledTest = { callbacks, pending, testPendingSaves };
+      });
+      assert.equal(
+        await page.evaluate(() => globalThis.stalledTest.testPendingSaves.size),
+        4,
+      );
+      await page.clock.runFor(30001);
+      assert.deepEqual(
+        await page.evaluate(async () => {
+          const { callbacks, pending, testPendingSaves } =
+            globalThis.stalledTest;
+          await Promise.all(pending);
+          callbacks.forEach((callback) => callback(new Blob(['late'])));
+          await Promise.resolve();
+          const db = await new Promise((resolve, reject) => {
+            const request = indexedDB.open('ghostjack-sphere', 1);
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+          const records = await new Promise((resolve, reject) => {
+            const request = db
+              .transaction('spheres')
+              .objectStore('spheres')
+              .getAllKeys();
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+          db.close();
+          return [
+            testPendingSaves.size,
+            records.filter((key) => typeof key === 'string'),
+          ];
+        }),
+        [0, []],
+      );
+    },
+  ],
   [
     'restoring an older sphere leaves the newer JPEG and sequence intact after four seconds',
     async (page) => {
