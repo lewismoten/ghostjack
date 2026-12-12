@@ -21,6 +21,220 @@ const server = createServer((req, res) => {
       : '<!doctype html><title>Sphere storage tests</title>',
   );
 });
+async function openPainter(page) {
+  await page.evaluate(async () => {
+    const { createSphere, keep, EPOCH, AW, H } = await import('/sphere.js');
+    const sphere = createSphere();
+    const storage = keep(sphere);
+    await storage.use('A');
+    const tile = document.createElement('canvas');
+    const brush = tile.getContext('2d');
+    globalThis.painter = {
+      sphere,
+      storage,
+      paint(color, yaw, age) {
+        brush.fillStyle = color;
+        brush.fillRect(0, 0, tile.width, tile.height);
+        sphere.paint(tile, yaw, 0, 60, 40, (EPOCH + age) * 1000);
+      },
+      holdSave() {
+        const pack = sphere.pack;
+        const gate = new Promise((resolve) => (this.release = resolve));
+        sphere.pack = async (...args) => {
+          const record = await pack(...args);
+          await gate;
+          return record;
+        };
+        this.saving = storage.save();
+        sphere.pack = pack;
+      },
+      async stored(xs) {
+        const db = await new Promise((resolve, reject) => {
+          const r = indexedDB.open('ghostjack-sphere', 1);
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        const record = await new Promise((resolve, reject) => {
+          const r = db.transaction('spheres').objectStore('spheres').get('A');
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        db.close();
+        const restored = createSphere();
+        await restored.unpack(record);
+        const cx = restored.canvas.getContext('2d');
+        const y = H / 2;
+        return {
+          sequence: record.sequence,
+          samples: xs.map((x) => {
+            const [r, g, b] = cx.getImageData(x, y, 1, 1).data;
+            const color =
+              r > 240 && g < 10 && b < 10
+                ? 'red'
+                : b > 240 && r < 10 && g < 10
+                  ? 'blue'
+                  : [r, g, b];
+            return [color, restored.ages[(y >> 2) * AW + (x >> 2)]];
+          }),
+        };
+      },
+    };
+  });
+}
+async function secondPainter(page) {
+  const other = await page.context().newPage();
+  await other.goto(page.url());
+  await openPainter(other);
+  return other;
+}
+const crossTabCases = [
+  [
+    'restoring an older sphere leaves the newer JPEG and sequence intact after four seconds',
+    async (page) => {
+      await openPainter(page);
+      await page.evaluate(() => {
+        globalThis.painter.paint('red', 0, 11);
+        return globalThis.painter.storage.save();
+      });
+      const other = await secondPainter(page);
+      assert.equal(
+        await other.evaluate(
+          () => globalThis.painter.sphere.ages[128 * 512 + 256],
+        ),
+        11,
+      );
+      // Close the writer after its newer commit to isolate the restoring tab's timer.
+      await page.evaluate(() => {
+        globalThis.painter.paint('blue', 0, 22);
+        return globalThis.painter.storage.save();
+      });
+      const newer = { sequence: 2, samples: [['blue', 22]] };
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        newer,
+      );
+      await page.close();
+      await other.evaluate(
+        () => new Promise((resolve) => setTimeout(resolve, 4500)),
+      );
+      assert.deepEqual(
+        await other.evaluate(() => globalThis.painter.stored([1024])),
+        newer,
+      );
+    },
+  ],
+  ...[false, true].map((reverse) => [
+    `two tabs preserve distinct painted regions when saves finish ${reverse ? 'in reverse order' : 'in order'}`,
+    async (page) => {
+      await openPainter(page);
+      const other = await secondPainter(page);
+      await page.evaluate(async (hold) => {
+        const painter = globalThis.painter;
+        painter.paint('red', -90, 11);
+        if (!hold) return painter.storage.save();
+        painter.holdSave();
+      }, reverse);
+      await other.evaluate(() => {
+        globalThis.painter.paint('blue', 90, 22);
+        return globalThis.painter.storage.save();
+      });
+      if (reverse)
+        await page.evaluate(() => {
+          globalThis.painter.release();
+          return globalThis.painter.saving;
+        });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1536])),
+        {
+          sequence: 2,
+          samples: [
+            ['red', 11],
+            ['blue', 22],
+          ],
+        },
+      );
+    },
+  ]),
+  [
+    'a second paint while encoding retains the original order of overlapping pixels',
+    async (page) => {
+      await openPainter(page);
+      const other = await secondPainter(page);
+      await page.evaluate(() => {
+        const painter = globalThis.painter;
+        painter.paint('red', -90, 11);
+        painter.holdSave();
+      });
+      await other.evaluate(() => {
+        globalThis.painter.paint('blue', -90, 22);
+        return globalThis.painter.storage.save();
+      });
+      await page.evaluate(async () => {
+        const painter = globalThis.painter;
+        painter.paint('red', 90, 33);
+        await painter.storage.save();
+        painter.release();
+        await painter.saving;
+      });
+      assert.deepEqual(
+        await other.evaluate(() => globalThis.painter.stored([512, 1536])),
+        {
+          sequence: 3,
+          samples: [
+            ['blue', 22],
+            ['red', 33],
+          ],
+        },
+      );
+    },
+  ],
+  [
+    'a save retries if the stored revision changes during its rebase',
+    async (page) => {
+      await openPainter(page);
+      const other = await secondPainter(page);
+      await page.evaluate(() => {
+        globalThis.painter.paint('red', -90, 11);
+        return globalThis.painter.storage.save();
+      });
+      await other.evaluate(async () => {
+        const painter = globalThis.painter;
+        const decode = globalThis.createImageBitmap;
+        const gate = new Promise((resolve) => (painter.release = resolve));
+        const decoding = new Promise((started) => {
+          globalThis.createImageBitmap = async (...args) => {
+            globalThis.createImageBitmap = decode;
+            started();
+            await gate;
+            return decode(...args);
+          };
+        });
+        painter.paint('blue', 90, 22);
+        painter.saving = painter.storage.save();
+        await decoding;
+      });
+      await page.evaluate(() => {
+        globalThis.painter.paint('red', 0, 33);
+        return globalThis.painter.storage.save();
+      });
+      await other.evaluate(() => {
+        globalThis.painter.release();
+        return globalThis.painter.saving;
+      });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
+        {
+          sequence: 3,
+          samples: [
+            ['red', 11],
+            ['red', 33],
+            ['blue', 22],
+          ],
+        },
+      );
+    },
+  ],
+];
 let browser;
 try {
   await new Promise((resolve, reject) => {
@@ -404,7 +618,11 @@ try {
     name,
     async (page) => assert.deepEqual(await page.evaluate(test), expected),
   ]);
-  for (const [name, test] of [...storageCases, ...reloadCases]) {
+  for (const [name, test] of [
+    ...crossTabCases,
+    ...storageCases,
+    ...reloadCases,
+  ]) {
     const context = await browser.newContext();
     let timeout;
     try {
