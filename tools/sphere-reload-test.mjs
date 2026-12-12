@@ -200,6 +200,70 @@ async function redSnapshots(page) {
 }
 
 export const reloadCases = [
+  ...[false, true].map((switchBridge) => [
+    `Q752: a held survey response cannot overwrite ${switchBridge ? 'a new bridge' : 'a newer survey'}`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.fastForward(305);
+      await page.waitForFunction(() => globalThis.probe.snapshotResponses >= 1);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      await page.evaluate(() => (globalThis.probe.holdProfiled = false));
+      await redSnapshots(page);
+      if (switchBridge) {
+        await connect('B');
+        await page.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+      }
+      await page.evaluate(() => document.getElementById('keyAll').click());
+      await page.waitForFunction(() =>
+        document
+          .getElementById('status')
+          .textContent.startsWith('All shots taken.'),
+      );
+      const bridge = switchBridge ? 'B' : 'A';
+      await page.waitForFunction((name) => {
+        const raw = localStorage.getItem(
+          'gm-shotpics:' + location.origin + '/' + name,
+        );
+        return raw && Object.keys(JSON.parse(raw)).length === 9;
+      }, bridge);
+      const newer = await shotPicRecords(page);
+      assert.deepEqual(
+        newer[bridge],
+        Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [n, 'red'])),
+      );
+      const before = await page.evaluate(() => ({
+        status: document.getElementById('status').textContent,
+        grid: [...document.querySelectorAll('#grid img')].map((img) => img.src),
+        responses: globalThis.probe.snapshotResponses,
+      }));
+      await page.evaluate(() => globalThis.probe.resumeProfiled());
+      await page.waitForFunction(
+        (count) => globalThis.probe.snapshotResponses > count,
+        before.responses,
+      );
+      await page.clock.runFor(50);
+      assert.deepEqual(await shotPicRecords(page), newer);
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          status: document.getElementById('status').textContent,
+          grid: [...document.querySelectorAll('#grid img')].map(
+            (img) => img.src,
+          ),
+        })),
+        { status: before.status, grid: before.grid },
+      );
+    },
+  ]),
   ...[true, false].map((auto) => [
     `Q743: a zero-byte 200 JPEG fails the ${auto ? 'initial' : 'manual'} snapshot`,
     async (page) => {
