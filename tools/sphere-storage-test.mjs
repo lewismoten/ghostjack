@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
-import { reloadCases } from './sphere-reload-test.mjs';
+import { reloadCases, surveyRaceCases } from './sphere-reload-test.mjs';
 
 const moduleSource =
   (await readFile(new URL('../web/sphere.js', import.meta.url), 'utf8')) +
@@ -894,8 +894,11 @@ try {
     ...crossTabCases,
     ...storageCases,
     ...reloadCases,
+    ...surveyRaceCases,
     ...autosaveCases,
   ]) {
+    // GJ_ONLY=text runs only the cases whose names contain it.
+    if (process.env.GJ_ONLY && !name.includes(process.env.GJ_ONLY)) continue;
     const context = await browser.newContext();
     let timeout;
     try {

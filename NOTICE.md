@@ -104,3 +104,8 @@ Q752 survey ownership fix and browser regression checks: OpenAI Codex
 
 Q753 last-frame bridge and snapshot-order guard and browser regression checks:
 Claude (Anthropic: Sonnet 5.5, `claude-sonnet-5-5`), via the CLI.
+
+Q757 survey and thumbnail race fixes (trip settling, nudge invalidation, capture
+order, survey outcomes and deadline, per-slot tab merge, sphere checkpoint on
+switch) and browser regression checks: Claude (Anthropic: Sonnet 5.5,
+`claude-sonnet-5-5`), via the CLI.

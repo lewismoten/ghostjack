@@ -133,6 +133,7 @@ function setConnected(on) {
   $('light').classList.toggle('on', on);
   $('hConn').textContent = on ? 'JACKED IN' : 'FLATLINE';
   if (!on) {
+    stopSurvey();
     bridgeRequest?.aimController?.abort();
     bridgeRequest = null;
     initialSnapshotPending = false;
@@ -176,6 +177,7 @@ async function connect(e) {
   // Discard the previous connection's debounce and estimates before selecting
   // another bridge: an empty aim response must not inherit its calibration.
   clearTimeout(aimSaveTimer);
+  stopSurvey();
   pan = tilt = 0;
   aim = null;
   scene?.setMoving(false);
@@ -322,6 +324,13 @@ function showImage(blob) {
   $('shotSave').disabled = $('shotDl').disabled = false;
 }
 let displayGeneration = 0; // snapshot and live actions supersede older display updates
+// Capture order: a strictly rising millisecond stamp taken when a picture is
+// asked for. Writes to shot slots and the sphere carry it, so a slow decode of
+// an older picture cannot overwrite a newer one (Q757). Stamps are real times,
+// so they also order captures from different tabs.
+let captureClock = 0;
+const captureStamp = () =>
+  (captureClock = Math.max(Date.now(), captureClock + 1));
 // A scan taking the camera voids every snapshot already in flight (Q750).
 let scanGeneration = 0;
 // Keep the obligation across superseded reloads and while live owns the camera.
@@ -350,6 +359,7 @@ async function snapshot(auto = false) {
   stopLive();
   const generation = ++displayGeneration;
   const scanAt = scanGeneration;
+  const cap = captureStamp();
   const isCurrent = () =>
     request === bridgeRequest && generation === displayGeneration;
   if (!auto) {
@@ -368,8 +378,8 @@ async function snapshot(auto = false) {
     if (scanAt !== scanGeneration) return false;
     if (!blob.size) throw new Error('empty snapshot response');
     rememberFrame(blob, scanAt, request, generation);
-    rememberPose(blob, scanAt);
-    if (!crop) paintBlob(blob, scanAt);
+    rememberPose(blob, scanAt, cap);
+    if (!crop) paintBlob(blob, scanAt, request, undefined, cap);
     if (!isCurrent()) return false;
     showImage(blob);
     setStatus(
@@ -805,6 +815,9 @@ async function loadAim(request, current) {
   }
   try {
     const sp = sphereNow();
+    // Paint the previous bridge's keeper has not saved yet (its autosave timer
+    // is still running) goes to storage before the clear below drops it (Q757).
+    sphereKeep.checkpoint();
     sp.clear();
     const key = `gm-sphere:${base}`;
     sp.calib = null;
@@ -876,6 +889,7 @@ function autoSnapSoon(ms) {
   }, ms);
 }
 async function move(dx, dy, quiet) {
+  stopSurvey(); // moving stops the survey, even a capture still on its way
   closeGrid();
   if (!connected || finding || Date.now() - lastMove < 1100) return false;
   [dx, dy] = room(dx, dy);
@@ -1071,6 +1085,7 @@ addEventListener('blur', () => {
 let aimRun = 0; // a new drag cancels the steps still waiting to be sent
 async function aimTo(tp, tt, fast) {
   const me = ++aimRun;
+  stopSurvey();
   if (limits) {
     tp = Math.max(limits.panMin, Math.min(limits.panMax, tp));
     tt = Math.max(limits.tiltMin, Math.min(limits.tiltMax, tt));
@@ -1113,13 +1128,20 @@ async function aimTo(tp, tt, fast) {
 // A travel move: one long step at full speed (re-center, saved shots). The
 // camera can't stop it once sent, so nothing else moves until it should have
 // arrived (the bridge's estimate of the trip).
+// Resolves true once the camera is known to have arrived, false when it did not
+// go (refused, failed, or stopped by a newer owner before it was accepted).
 async function travel(dx, dy, me, quiet, current = () => me === aimRun) {
-  if (!connected || finding) return;
-  if (!dx && !dy) return; // already there (the bridge refuses an empty move)
+  if (!connected || finding) return false;
+  if (!dx && !dy) return false; // already there (the bridge refuses an empty move)
   while (current() && Date.now() - lastMove < 1100)
     await new Promise((r) => setTimeout(r, 100));
-  if (!current()) return;
-  aim = { p: pan + dx, t: tilt + dy };
+  if (!current()) return false;
+  // The bridge that took the trip owns its displacement even if the run that
+  // asked for it is cancelled (a survey whose grid was closed): a trip the
+  // bridge accepted still happens (Q757).
+  const request = bridgeRequest,
+    mine = () => connected && request === bridgeRequest;
+  const trip = (aim = { p: pan + dx, t: tilt + dy });
   scene?.setMoving(true);
   showPose();
   if (!quiet) setStatus(glass.line('moveStart'));
@@ -1128,41 +1150,56 @@ async function travel(dx, dy, me, quiet, current = () => me === aimRun) {
       method: 'POST',
       body: JSON.stringify({ dx, dy }),
     });
-    if (!current()) return;
-    if (!r.ok) throw new Error((await r.json()).error);
+    if (!r.ok) {
+      const { error } = await r.json();
+      throw new Error(error);
+    }
     const { ms } = await r.json();
-    if (!current()) return;
+    if (!current() && !mine()) return false;
     const sentAt = Date.now();
     lastMove = Date.now() + ms - 1100;
+    pan += dx;
+    tilt += dy;
+    blocked.l = blocked.r = blocked.u = blocked.d = false;
+    if (!current()) {
+      // Cancelled while the bridge was answering: settle the estimate and let
+      // go of the moving state, but resume nothing the run would have done.
+      if (aim === trip) {
+        aim = null;
+        scene?.arrive();
+        scene?.setMoving(false);
+      }
+      showPose();
+      return false;
+    }
     const k = degPer(),
       kt = degPerTilt(),
       units = tripUnits(dx, dy);
     scene?.travel(
-      Math.max(-175, Math.min(175, (pan + dx) * k)),
-      Math.max(-60, Math.min(60, (tilt + dy) * kt)),
+      Math.max(-175, Math.min(175, pan * k)),
+      Math.max(-60, Math.min(60, tilt * kt)),
       units * msPerUnit + 250,
     );
     foley.servo(Math.min(4, ms / 1000));
-    pan += dx;
-    tilt += dy;
-    blocked.l = blocked.r = blocked.u = blocked.d = false;
     showPose();
     const settledAt = await waitArrival(ms, me, current);
-    if (!current()) return; // a newer trip owns the model now
+    if (!current()) return false; // a newer trip owns the model now
     scene?.arrive();
     learnSpeed(units, settledAt ? settledAt - sentAt : 0);
     lastMove = Date.now();
     api('/api/travel/done', { method: 'POST' }).catch(() => {});
-    if (quiet) return;
+    if (quiet) return true;
     if (!liveOn) await snapshot(true);
     setStatus(glass.line('moveDone'));
+    return true;
   } catch (e) {
     if (current()) {
       scene?.arrive();
       setStatus(`Lost the angle. Move failed: ${e.message}`, true);
     }
+    return false;
   } finally {
-    if (current()) {
+    if (current() || aim === trip) {
       aim = null;
       scene?.setMoving(false);
       showPose();
@@ -1354,15 +1391,65 @@ function closeGrid() {
     b.classList.remove('now', 'fresh', 'ir');
   }
 }
+// One survey owns the camera at a time. Anything that moves the camera or
+// switches bridges invalidates it, and its pending reads are aborted (Q757).
+let surveyGeneration = 0,
+  surveyController = null;
+function stopSurvey() {
+  surveyGeneration++;
+  surveyController?.abort();
+  surveyController = null;
+}
+// Headers and body together get this long; a camera that stalls is not waited on.
+const SURVEY_SHOT_MS = 20000;
+async function surveyPicture(path, survey) {
+  const own = new AbortController(),
+    stop = () => own.abort();
+  survey.addEventListener('abort', stop);
+  let timer;
+  const gone = new Promise((_, reject) => {
+    own.signal.addEventListener('abort', () =>
+      reject(new Error(own.timedOut ? 'the camera took too long' : 'stopped')),
+    );
+    timer = setTimeout(() => {
+      own.timedOut = true;
+      own.abort();
+    }, SURVEY_SHOT_MS);
+  });
+  try {
+    return await Promise.race([
+      (async () => {
+        const r = await api(path, { signal: own.signal });
+        if (!r.ok) {
+          const body = await r.json().catch(() => null);
+          throw new Error(body?.error ?? `HTTP ${r.status}`);
+        }
+        const blob = await r.blob();
+        if (!blob.size) throw new Error('empty picture');
+        // Only a picture the browser can read counts as taken.
+        (await createImageBitmap(blob)).close();
+        return blob;
+      })(),
+      gone,
+    ]);
+  } finally {
+    clearTimeout(timer);
+    survey.removeEventListener('abort', stop);
+  }
+}
 async function survey() {
   if (!connected || finding) return;
   const me = ++aimRun;
+  stopSurvey();
+  const mySurvey = surveyGeneration,
+    ctl = (surveyController = new AbortController());
   holdStop();
   scanTakesCamera();
   const request = bridgeRequest,
     scanAt = scanGeneration,
     current = () =>
       me === aimRun &&
+      mySurvey === surveyGeneration &&
       connected &&
       request === bridgeRequest &&
       scanAt === scanGeneration;
@@ -1400,47 +1487,74 @@ async function survey() {
   $('grid').hidden = false;
   const route = shortestRoute({ pan, tilt }, stops);
   setStatus(`All shots: ${route.length} stops on the shortest route.`);
+  // What really happened at each stop: only a stop the camera reached and
+  // answered with a readable picture counts as taken.
+  const taken = [],
+    failed = [];
+  let lastWhy = '',
+    lastTaken = null;
   for (const [k, st] of route.entries()) {
     if (!current()) return;
     for (const n of st.slots) gridCell(n).classList.add('now');
     const dx = Math.round(st.pan - pan),
       dy = Math.round(st.tilt - tilt);
+    let why = '';
     if (Math.abs(dx) >= 2 || Math.abs(dy) >= 2) {
-      await travel(dx, dy, me, true, current);
+      const reached = await travel(dx, dy, me, true, current);
       if (!current()) return;
+      if (!reached) why = 'the camera did not get there';
     }
-    try {
-      const q = st.crop
-        ? `&crop=${st.crop.map((v) => v.toFixed(4)).join(',')}`
-        : '';
-      const r = await api(`/api/snapshot.jpg?profile=p1${q}`);
-      if (!current()) return;
-      if (!r.ok) throw new Error((await r.json()).error);
-      const blob = await r.blob();
-      if (!current()) return;
-      for (const n of st.slots) {
-        const b = gridCell(n),
-          img = b.querySelector('img');
-        if (img.src.startsWith('blob:')) URL.revokeObjectURL(img.src);
-        img.src = URL.createObjectURL(blob);
-        img.hidden = false;
-        b.classList.add('fresh');
-        b.classList.toggle('ir', ir);
+    if (!why) {
+      const cap = captureStamp();
+      try {
+        const q = st.crop
+          ? `&crop=${st.crop.map((v) => v.toFixed(4)).join(',')}`
+          : '';
+        const blob = await surveyPicture(
+          `/api/snapshot.jpg?profile=p1${q}`,
+          ctl.signal,
+        );
+        if (!current()) return;
+        for (const n of st.slots) {
+          const b = gridCell(n),
+            img = b.querySelector('img');
+          if (img.src.startsWith('blob:')) URL.revokeObjectURL(img.src);
+          img.src = URL.createObjectURL(blob);
+          img.hidden = false;
+          b.classList.add('fresh');
+          b.classList.toggle('ir', ir);
+        }
+        rememberShotPic(st.slots, blob, scanAt, request, current, cap);
+        if (!st.crop) paintBlob(blob, scanAt, request, current, cap);
+      } catch (e) {
+        if (!current()) return;
+        why = e.message;
       }
-      rememberShotPic(st.slots, blob, scanAt, request, current);
-      if (!st.crop) paintBlob(blob, scanAt, request, current);
-    } catch (e) {
-      if (!current()) return;
-      setStatus(`Lost the angle. Picture failed: ${e.message}`, true);
     }
     if (!current()) return;
     for (const n of st.slots) gridCell(n).classList.remove('now');
-    setStatus(`All shots: ${k + 1} of ${route.length}.`);
+    if (why) {
+      failed.push(...st.slots);
+      lastWhy = why;
+      setStatus(
+        `Lost the angle. Shot${st.slots.length > 1 ? 's' : ''} ${st.slots.join(', ')} failed: ${why}.`,
+        true,
+      );
+    } else {
+      taken.push(...st.slots);
+      lastTaken = st;
+      setStatus(`All shots: ${k + 1} of ${route.length}.`);
+    }
   }
   if (current()) {
-    atSlot = route.at(-1)?.slots[0] ?? 0;
+    atSlot = lastTaken?.slots[0] ?? 0;
     renderKeys();
-    setStatus('All shots taken. Press one to go there.');
+    if (!failed.length) setStatus('All shots taken. Press one to go there.');
+    else
+      setStatus(
+        `${taken.length ? `Only ${taken.length} of 9 shots taken` : 'No shots taken'}. ${failed.length} failed (shot${failed.length > 1 ? 's' : ''} ${failed.sort((x, y) => x - y).join(', ')}): ${lastWhy}.`,
+        true,
+      );
   }
 }
 $('keyAll').onclick = () => survey();
@@ -1452,6 +1566,7 @@ for (const b of document.querySelectorAll('#grid [data-cell]'))
   };
 $('gridClose').onclick = () => {
   aimRun++; // stop a survey still running
+  stopSurvey();
   closeGrid();
   setStatus('Grid closed.');
 };
@@ -1486,27 +1601,53 @@ async function thumbOf(blob) {
   bmp.close();
   return c.toDataURL('image/jpeg', 0.7);
 }
+// Slots are committed one at a time, each read, merged and written under a
+// lock shared by every tab of this origin: two tabs capturing different slots
+// of one bridge keep both, and for a slot both touched the newer capture wins.
+const PICS_LOCK = 'gm-shotpics';
+function mergeShotPics(key, slots, pic) {
+  let stored;
+  try {
+    stored = JSON.parse(localStorage.getItem(key) || '{}') || {};
+  } catch {
+    /* unreadable: start from this tab's copy of it */
+    stored = { ...shotPics };
+  }
+  for (const n of slots) if (!(stored[n]?.cap > pic.cap)) stored[n] = pic;
+  try {
+    localStorage.setItem(key, JSON.stringify(stored));
+  } catch {
+    /* full or blocked: they stay in memory */
+  }
+  return stored;
+}
 async function rememberShotPic(
   slots,
   blob,
   scanAt = scanGeneration,
   request = bridgeRequest,
   current = () => true,
+  cap = captureStamp(),
 ) {
   // shotPics belongs to the bridge selected now; a switch or reconnect while
   // the thumbnail decodes reloads it for another bridge, so drop the late one.
+  const owned = () =>
+    request &&
+    request === bridgeRequest &&
+    scanAt === scanGeneration &&
+    current();
   try {
     const u = await thumbOf(blob);
-    if (
-      !request ||
-      request !== bridgeRequest ||
-      scanAt !== scanGeneration ||
-      !current()
-    )
-      return;
-    for (const n of slots) shotPics[n] = { u, at: Date.now(), ir };
-    saveShotPics();
-    renderKeys();
+    if (!owned()) return;
+    const key = picsKey();
+    const pic = { u, at: Date.now(), cap, ir };
+    const commit = () => {
+      if (!owned()) return; // the lock wait can outlast the connection
+      shotPics = mergeShotPics(key, slots, pic);
+      renderKeys();
+    };
+    if (navigator.locks) await navigator.locks.request(PICS_LOCK, commit);
+    else commit();
   } catch {
     /* not a picture the browser can read */
   }
@@ -1514,7 +1655,7 @@ async function rememberShotPic(
 const sameCrop = (a, b) =>
   (!a && !b) || (a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.002));
 // After a snapshot: if the camera is at one or more shots, refresh them.
-function rememberPose(blob, scanAt) {
+function rememberPose(blob, scanAt, cap) {
   if (aim) return; // still on its way
   const slots = [];
   for (let n = 1; n <= 9; n++) {
@@ -1526,7 +1667,8 @@ function rememberPose(blob, scanAt) {
     )
       slots.push(n);
   }
-  if (slots.length) rememberShotPic(slots, blob, scanAt);
+  if (slots.length)
+    rememberShotPic(slots, blob, scanAt, bridgeRequest, undefined, cap);
 }
 // What the shot keys show: numbers (compact), names, or pictures.
 var keyLabel = store.get('gm-keylabel', 'numbers');
@@ -2116,6 +2258,7 @@ function paintBlob(
   scanAt = scanGeneration,
   request = bridgeRequest,
   current = () => true,
+  cap = captureStamp(),
 ) {
   if (!request?.ready || aim || finding || !lens || !limits) return;
   // Only into the sphere this bridge selected (Q737).
@@ -2133,7 +2276,15 @@ function paintBlob(
       }
       const sp = sphereNow();
       sp.calib = calibNow();
-      sp.paint(bmp, at.p * degPer(), at.t * degPerTilt(), lens.fovH, lens.fovV);
+      sp.paint(
+        bmp,
+        at.p * degPer(),
+        at.t * degPerTilt(),
+        lens.fovH,
+        lens.fovV,
+        cap,
+        true,
+      );
       bmp.close();
     })
     .catch(() => {});
