@@ -171,6 +171,11 @@ const net = netpath($('radar'), reduced);
 
 async function connect(e) {
   e?.preventDefault();
+  // Discard the previous connection's debounce and estimates before selecting
+  // another bridge: an empty aim response must not inherit its calibration.
+  clearTimeout(aimSaveTimer);
+  pan = tilt = 0;
+  limits = lens = null;
   // Reconnecting to the same address also supersedes its previous reload.
   const request = { ready: false };
   bridgeRequest = request;
@@ -766,6 +771,7 @@ async function loadAim(request, current) {
     const sp = sphereNow();
     sp.clear();
     const key = `gm-sphere:${base}`;
+    sp.calib = null;
     await sphereKeep.use(key, current);
     if (!current()) return;
     request.sphereKey = key;

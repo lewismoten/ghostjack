@@ -59,3 +59,6 @@ Q739 Forget-the-ICE undelete fix and browser regression check: OpenAI Codex
 
 Q737 bridge-switch calibration/overwrite fix and browser regression check:
 Claude (Anthropic: Opus 5.5, `claude-opus-5-5`).
+
+Q740 bridge-switch aim-limits inheritance fix and browser regression checks:
+OpenAI Codex (exact model ID unavailable in session).
