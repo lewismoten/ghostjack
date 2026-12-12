@@ -87,6 +87,7 @@ async function openApp(page, prepareReload = true, seedSpheres = true) {
           state.posts.push([bridge, body.fovH]);
           state.aimPosts.push([bridge, body]);
         } else {
+          if (state.nativeAim === bridge) return nativeFetch(url, options);
           if (state.holdAim === bridge) {
             await new Promise((resolve) => (state.resumeAim = resolve));
           }
@@ -194,6 +195,101 @@ async function redSnapshots(page) {
 }
 
 export const reloadCases = [
+  ...[false, true].map((cached) => [
+    `Q744: a stalled aim GET times out and Snapshot recovers ${cached ? 'with' : 'without'} cached aim`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate((cached) => {
+        globalThis.probe.nativeAim = 'A';
+        if (cached)
+          localStorage.setItem(
+            'gm-aim:' + location.origin + '/A',
+            JSON.stringify({
+              pan: 12,
+              tilt: 3,
+              limits: {
+                panMin: -100,
+                panMax: 100,
+                tiltMin: -20,
+                tiltMax: 20,
+              },
+              lens: { fovH: 65, fovV: 40, tiltDegPerUnit: 1 },
+            }),
+          );
+      }, cached);
+      // Leave a real Chromium fetch pending, with no response headers or body.
+      await page.route('**/A/api/aim', () => {});
+      const pending = page.waitForRequest('**/A/api/aim');
+      await connect('A');
+      const request = await pending;
+      const aborted = page.waitForEvent('requestfailed', {
+        predicate: (r) => r === request,
+      });
+      await page.clock.fastForward(4999);
+      assert.equal(await page.locator('#shot').isDisabled(), true);
+      await page.clock.fastForward(1);
+      await aborted;
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      assert.match(request.failure().errorText, /ERR_ABORTED/);
+      assert.match(
+        await page.locator('#pose').textContent(),
+        cached ? /Pan \+12.*Tilt \+3/ : /Pan 0.*Tilt 0/,
+      );
+      await page.clock.runFor(1000);
+      await page.waitForFunction(() => globalThis.probe.snapshots === 1);
+      await page.locator('#shot').evaluate((b) => b.click());
+      await page.waitForFunction(() => globalThis.probe.snapshots === 2);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+    },
+  ]),
+  ...['A', 'B'].map((successor) => [
+    `Q744: connecting to ${successor} aborts A's stalled aim GET immediately`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        globalThis.probe.nativeAim = 'A';
+        globalThis.probe.aimLens = {
+          A: { fovH: 50, fovV: 40, tiltDegPerUnit: 1 },
+          B: { fovH: 80, fovV: 40, tiltDegPerUnit: 1 },
+        };
+      });
+      await page.route('**/A/api/aim', () => {});
+      const pending = page.waitForRequest('**/A/api/aim');
+      await connect('A');
+      const request = await pending;
+      assert.equal(await page.locator('#shot').isDisabled(), true);
+      const aborted = page.waitForEvent('requestfailed', {
+        predicate: (r) => r === request,
+      });
+      await page.evaluate(() => (globalThis.probe.nativeAim = null));
+      await connect(successor);
+      await aborted;
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      assert.match(request.failure().errorText, /ERR_ABORTED/);
+      assert.match(
+        await page.locator('#limitsInfo').textContent(),
+        successor === 'A' ? /50°/ : /80°/,
+      );
+      await page.clock.runFor(1000);
+      await page.waitForFunction(() => globalThis.probe.snapshots === 1);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        [successor],
+      );
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.posts), [
+        [successor, successor === 'A' ? 50 : 80],
+      ]);
+    },
+  ]),
   ...[false, true].map((loading) => [
     `Q742: an early nudge ${loading ? 'during aim reload' : 'after aim reload'} shares the initial capture debounce`,
     async (page) => {

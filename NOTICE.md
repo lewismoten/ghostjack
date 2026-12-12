@@ -71,3 +71,6 @@ Codex (`gpt-6.2-astra`).
 
 Q742 double-capture-on-early-nudge fix and browser regression checks: OpenAI
 Codex (`gpt-6.1-sol`).
+
+Q744 stalled-aim-request-recovery fix and browser regression checks: OpenAI
+Codex (exact model ID unavailable in session).
