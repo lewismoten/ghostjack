@@ -365,9 +365,9 @@ async function snapshot(auto = false) {
     // known frame and the status line (Q750).
     if (scanAt !== scanGeneration) return false;
     if (!blob.size) throw new Error('empty snapshot response');
-    rememberFrame(blob);
-    rememberPose(blob);
-    if (!crop) paintBlob(blob);
+    rememberFrame(blob, scanAt);
+    rememberPose(blob, scanAt);
+    if (!crop) paintBlob(blob, scanAt);
     if (!isCurrent()) return false;
     showImage(blob);
     setStatus(
@@ -1467,13 +1467,14 @@ async function thumbOf(blob) {
   bmp.close();
   return c.toDataURL('image/jpeg', 0.7);
 }
-async function rememberShotPic(slots, blob) {
+async function rememberShotPic(slots, blob, scanAt = scanGeneration) {
   // shotPics belongs to the bridge selected now; a switch or reconnect while
   // the thumbnail decodes reloads it for another bridge, so drop the late one.
   const request = bridgeRequest;
   try {
     const u = await thumbOf(blob);
-    if (!request || request !== bridgeRequest) return;
+    if (!request || request !== bridgeRequest || scanAt !== scanGeneration)
+      return;
     for (const n of slots) shotPics[n] = { u, at: Date.now(), ir };
     saveShotPics();
     renderKeys();
@@ -1484,7 +1485,7 @@ async function rememberShotPic(slots, blob) {
 const sameCrop = (a, b) =>
   (!a && !b) || (a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.002));
 // After a snapshot: if the camera is at one or more shots, refresh them.
-function rememberPose(blob) {
+function rememberPose(blob, scanAt) {
   if (aim) return; // still on its way
   const slots = [];
   for (let n = 1; n <= 9; n++) {
@@ -1496,7 +1497,7 @@ function rememberPose(blob) {
     )
       slots.push(n);
   }
-  if (slots.length) rememberShotPic(slots, blob);
+  if (slots.length) rememberShotPic(slots, blob, scanAt);
 }
 // What the shot keys show: numbers (compact), names, or pictures.
 var keyLabel = store.get('gm-keylabel', 'numbers');
@@ -2081,7 +2082,7 @@ function sphereNow() {
 const calibNow = () =>
   lens && limits ? { ...lens, panDegPerUnit: degPer() } : null;
 // Paint a picture the camera just took at the estimated pose (not while it is moving, and not zoomed).
-function paintBlob(blob) {
+function paintBlob(blob, scanAt = scanGeneration) {
   const request = bridgeRequest;
   if (!request?.ready || aim || finding || !lens || !limits) return;
   // Only into the sphere this bridge selected (Q737).
@@ -2089,7 +2090,7 @@ function paintBlob(blob) {
   const at = { p: pan, t: tilt };
   createImageBitmap(blob)
     .then((bmp) => {
-      if (request !== bridgeRequest) {
+      if (request !== bridgeRequest || scanAt !== scanGeneration) {
         bmp.close();
         return;
       }
@@ -2666,7 +2667,7 @@ $('forgetIce').onclick = () => {
 // flatlined. Forget the ICE removes it too.
 
 let lastFrameGeneration = 0; // Forget invalidates every pending frame write.
-async function rememberFrame(blob) {
+async function rememberFrame(blob, scanAt) {
   const generation = lastFrameGeneration;
   try {
     const bmp = await createImageBitmap(blob);
@@ -2677,7 +2678,7 @@ async function rememberFrame(blob) {
     c.height = h;
     c.getContext('2d').drawImage(bmp, 0, 0, w, h);
     const data = c.toDataURL('image/jpeg', 0.7);
-    if (generation !== lastFrameGeneration) return;
+    if (generation !== lastFrameGeneration || scanAt !== scanGeneration) return;
     localStorage.setItem('lastFrame', JSON.stringify({ at: Date.now(), data }));
   } catch {
     /* storage full or private window: just don't remember */
