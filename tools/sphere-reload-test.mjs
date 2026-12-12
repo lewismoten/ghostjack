@@ -4,8 +4,42 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
-async function openApp(page, prepareReload = true, seedSpheres = true) {
+async function openApp(
+  page,
+  prepareReload = true,
+  seedSpheres = true,
+  isolate = '',
+) {
   const origin = new URL(page.url()).origin;
+  let appSource;
+  if (isolate) {
+    appSource = await readFile(
+      new URL('../web/app.js', import.meta.url),
+      'utf8',
+    );
+    if (isolate === 'survey') {
+      // Model a response that wins the race with cancellation, so the
+      // post-response ownership check must reject it.
+      const original = '      gone,\n';
+      assert.ok(appSource.includes(original));
+      appSource = appSource.replace(original, '      new Promise(() => {}),\n');
+      appSource = appSource.replace(
+        '    return await Promise.race([',
+        '    gone.catch(() => {});\n    return await Promise.race([',
+      );
+    } else if (isolate === 'frame') {
+      // Isolate bridge ownership from the independent frame-order safeguards.
+      assert.equal(
+        (appSource.match(/order < lastFrameWritten/g) || []).length,
+        2,
+      );
+      appSource = appSource.replaceAll('order < lastFrameWritten', 'false');
+      const original =
+        'frameOrder !== Number(localStorage.getItem(frameOrderKey))';
+      assert.ok(appSource.includes(original));
+      appSource = appSource.replace(original, 'false');
+    }
+  }
   await page.clock.install();
   await page.route('**/*', (route) => {
     const url = new URL(route.request().url());
@@ -16,6 +50,8 @@ async function openApp(page, prepareReload = true, seedSpheres = true) {
       return route.abort();
     // The optional 3D scene also saves aim when it starts.
     if (url.pathname === '/scene.js') return route.abort();
+    if (url.pathname === '/app.js' && appSource)
+      return route.fulfill({ body: appSource, contentType: 'text/javascript' });
     return route.fulfill({
       path: fileURLToPath(new URL('../web' + url.pathname, import.meta.url)),
     });
@@ -266,8 +302,8 @@ async function lastFrameColor(page) {
 
 // Q753: hold the first (dark) snapshot's decode, store a newer red frame,
 // then release the old decode. `newer` drives the newer frame.
-async function lastFrameRace(page, newer) {
-  const connect = await openApp(page, false, false);
+async function lastFrameRace(page, newer, isolate = '') {
+  const connect = await openApp(page, false, false, isolate);
   await connect('A');
   await page.waitForFunction(() => !document.getElementById('shot').disabled);
   await holdDecodes(page);
@@ -489,10 +525,12 @@ export const reloadCases = [
       }
     },
   ]),
+  // The later survey finishes first; the held earlier response arrives last.
+  // Cancellation is bypassed here to exercise the post-response check itself.
   ...[false, true].map((switchBridge) => [
     `Q752: a held survey response cannot overwrite ${switchBridge ? 'a new bridge' : 'a newer survey'}`,
     async (page) => {
-      const connect = await openApp(page, false, false);
+      const connect = await openApp(page, false, false, 'survey');
       await connect('A');
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
@@ -1332,16 +1370,22 @@ export const reloadCases = [
       );
     },
   ],
+  // Bridge B stores red before bridge A's held dark decode finishes. Disable
+  // frame-order checks for this case so bridge identity alone must reject A.
   [
     'Q753: a decode from a previous bridge cannot overwrite the last frame',
     (page) =>
-      lastFrameRace(page, async (p, connect) => {
-        await connect('B');
-        await p.waitForFunction(
-          () => !document.getElementById('shot').disabled,
-        );
-        await p.evaluate(() => document.getElementById('shot').click());
-      }),
+      lastFrameRace(
+        page,
+        async (p, connect) => {
+          await connect('B');
+          await p.waitForFunction(
+            () => !document.getElementById('shot').disabled,
+          );
+          await p.evaluate(() => document.getElementById('shot').click());
+        },
+        'frame',
+      ),
   ],
   [
     'Q753: a decode from before a same-address reconnect cannot overwrite the last frame',
