@@ -217,6 +217,58 @@ const crossTabCases = [
       );
     },
   ],
+  ...['null', 'zero-byte'].map((result) => [
+    `a ${result} JPEG encode keeps the last readable sphere`,
+    async (page) => {
+      await openPainter(page);
+      await page.evaluate(() => {
+        globalThis.painter.paint('red', 0, 11);
+        return globalThis.painter.storage.save();
+      });
+      const good = { sequence: 1, samples: [['red', 11]] };
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        good,
+      );
+      const warnings = await page.evaluate(async (result) => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 22);
+        const toBlob = HTMLCanvasElement.prototype.toBlob;
+        const warn = console.warn;
+        const warnings = [];
+        console.warn = (...args) => warnings.push(args.join(' '));
+        HTMLCanvasElement.prototype.toBlob = function (callback) {
+          HTMLCanvasElement.prototype.toBlob = toBlob;
+          callback(
+            result === 'null' ? null : new Blob([], { type: 'image/jpeg' }),
+          );
+        };
+        try {
+          await painter.storage.save();
+        } finally {
+          HTMLCanvasElement.prototype.toBlob = toBlob;
+          console.warn = warn;
+        }
+        return warnings;
+      }, result);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /encode failed/);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        good,
+      );
+      // A fresh load restores the previous picture and its age map.
+      assert.deepEqual(
+        await page.evaluate(async () => {
+          const { sphere, storage } = globalThis.painter;
+          sphere.clear();
+          await storage.use('A');
+          return [sphere.painted, sphere.ages[128 * 512 + 256]];
+        }),
+        [1, 11],
+      );
+    },
+  ]),
   ...[false, true].map((reverse) => [
     `two tabs preserve distinct painted regions when saves finish ${reverse ? 'in reverse order' : 'in order'}`,
     async (page) => {
