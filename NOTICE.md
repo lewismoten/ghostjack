@@ -62,3 +62,6 @@ Claude (Anthropic: Opus 5.5, `claude-opus-5-5`).
 
 Q740 bridge-switch aim-limits inheritance fix and browser regression checks:
 OpenAI Codex (exact model ID unavailable in session).
+
+Q741 bridge-switch pending-capture fix and browser regression check: OpenAI
+Codex (`gpt-6.2-astra`).
