@@ -183,6 +183,72 @@ const autosaveCases = [
 ];
 const crossTabCases = [
   [
+    'Q749: a stalled rebase expires and its late callback cannot commit',
+    async (page) => {
+      await openPainter(page);
+      const other = await secondPainter(page);
+      await other.clock.install();
+      await page.evaluate(() => {
+        globalThis.painter.paint('red', -90, 11);
+        return globalThis.painter.storage.save();
+      });
+      await other.evaluate(async () => {
+        const { testPendingSaves } = await import('/sphere.js');
+        const native = HTMLCanvasElement.prototype.toBlob;
+        let calls = 0;
+        let started;
+        const rebasing = new Promise((resolve) => (started = resolve));
+        const test = (globalThis.rebaseTest = { testPendingSaves });
+        HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+          if (++calls === 2) {
+            native.call(
+              this,
+              (blob) => {
+                test.release = () => callback(blob);
+                started();
+              },
+              ...args,
+            );
+          } else native.call(this, callback, ...args);
+        };
+        const painter = globalThis.painter;
+        painter.paint('blue', 90, 22);
+        test.saving = painter.storage.save();
+        try {
+          await rebasing;
+        } finally {
+          HTMLCanvasElement.prototype.toBlob = native;
+        }
+      });
+      assert.equal(
+        await other.evaluate(() => globalThis.rebaseTest.testPendingSaves.size),
+        1,
+      );
+      await other.clock.runFor(30001);
+      assert.equal(
+        await other.evaluate(async () => {
+          const test = globalThis.rebaseTest;
+          await test.saving;
+          return test.testPendingSaves.size;
+        }),
+        0,
+      );
+      await other.evaluate(() => globalThis.rebaseTest.release());
+      // Allow any incorrectly resumed commit to finish before inspecting storage.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1536])),
+        {
+          sequence: 1,
+          samples: [
+            ['red', 11],
+            [[0, 0, 0], 0],
+          ],
+        },
+      );
+    },
+  ],
+  [
     'Q747: stalled encoders expire across keys and ignore late callbacks',
     async (page) => {
       await page.clock.install();

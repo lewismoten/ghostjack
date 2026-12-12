@@ -89,3 +89,6 @@ Q747 stalled encoder cleanup fix and browser regression checks: OpenAI Codex
 
 Q748 scan-start initial-snapshot fix and browser regression check: Claude
 (Anthropic: Opus 5.5, `claude-opus-5-5`).
+
+Q749 rebase encode timeout fix and browser regression check: OpenAI Codex
+(gpt-6.1-terra).

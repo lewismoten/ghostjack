@@ -336,13 +336,29 @@ async function rebase(record, snapshot, order, sequence) {
   ctx.putImageData(image, 0, 0);
   merged.ages.set(order.ages);
   if (sequence > (record?.sequence ?? 0)) merged.calib = snapshot.calib;
-  return merged.pack();
+  return encodeWithDeadline(merged.pack());
 }
 
 // Reloads in this page wait for its pending encodes and writes.
 const saves = new Map();
 const SAVE_WAIT_MS = 3000;
 const ENCODE_WAIT_MS = 30000;
+async function encodeWithDeadline(encoding) {
+  let timer;
+  try {
+    return await Promise.race([
+      encoding,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('Sphere JPEG encode timed out.')),
+          ENCODE_WAIT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 // Keep at most one timed-out snapshot per bridge until a newer write commits.
 const fallbacks = new Map();
 async function waitForSaves(key) {
@@ -439,19 +455,12 @@ export function keep(sphere) {
       },
     };
     pending.add(entry);
-    let encodeTimer;
     try {
       const [sequence, packed] = await Promise.all([
         reserveSequence(savedKey).then((n) => (snapshot.sequence = n)),
-        Promise.race([
+        encodeWithDeadline(
           sphere.pack((data) => Object.assign(snapshot, data)),
-          new Promise((_, reject) => {
-            encodeTimer = setTimeout(
-              () => reject(new Error('Sphere JPEG encode timed out.')),
-              ENCODE_WAIT_MS,
-            );
-          }),
-        ]),
+        ),
       ]);
       const revision = await commitSnapshot(
         savedKey,
@@ -471,7 +480,6 @@ export function keep(sphere) {
       // unchanged and the next paint retries the unsaved edits.
       console.warn('Sphere save skipped:', error?.message ?? error);
     } finally {
-      clearTimeout(encodeTimer);
       entry.finish();
     }
   };
