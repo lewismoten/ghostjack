@@ -89,3 +89,6 @@ Q747 stalled encoder cleanup fix and browser regression checks: OpenAI Codex
 
 Q748 scan-start initial-snapshot fix and browser regression check: Claude
 (Anthropic: Opus 5.5, `claude-opus-5-5`).
+
+Q750 in-flight snapshot invalidation on scan start and browser regression
+checks: Claude (Anthropic: Opus 5.5, `claude-opus-5-5`).
