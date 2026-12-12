@@ -320,6 +320,8 @@ function showImage(blob) {
   $('shotSave').disabled = $('shotDl').disabled = false;
 }
 let displayGeneration = 0; // snapshot and live actions supersede older display updates
+// A scan taking the camera voids every snapshot already in flight (Q750).
+let scanGeneration = 0;
 // Keep the obligation across superseded reloads and while live owns the camera.
 // A snapshot attempt satisfies it once it settles on the same connection,
 // even if it fails. A switch during the attempt leaves the successor owing one.
@@ -345,6 +347,7 @@ async function snapshot(auto = false) {
   autoSnapTimer = 0;
   stopLive();
   const generation = ++displayGeneration;
+  const scanAt = scanGeneration;
   const isCurrent = () =>
     request === bridgeRequest && generation === displayGeneration;
   if (!auto) {
@@ -357,6 +360,10 @@ async function snapshot(auto = false) {
     if (!r.ok) throw new Error((await r.json()).error);
     const blob = await r.blob();
     if (request !== bridgeRequest) return;
+    // A scan took the camera while this was in flight: it may have moved
+    // since, so keep the frame out of shot slots, the sphere, the last
+    // known frame and the status line (Q750).
+    if (scanAt !== scanGeneration) return false;
     if (!blob.size) throw new Error('empty snapshot response');
     rememberFrame(blob);
     rememberPose(blob);
@@ -372,7 +379,7 @@ async function snapshot(auto = false) {
     );
     return true;
   } catch (e) {
-    if (!isCurrent()) return false;
+    if (!isCurrent() || scanAt !== scanGeneration) return false;
     setStatus(`Lost the angle. Snapshot failed: ${e.message}`, true);
     foley.staticBurst();
     return true;
@@ -420,8 +427,11 @@ function stopLive() {
 // A scan (Survey, Sweep, Strip scan, Find limits) takes the camera and
 // delivers its own frames, which satisfies the initial-snapshot obligation.
 // Drop it and any pending quiet refresh before stopping live, so stopLive()
-// can't re-arm a full snapshot that lands mid-scan (Q748).
+// can't re-arm a full snapshot that lands mid-scan (Q748). A snapshot already
+// in flight is voided too: its late answer can't touch the status, the shown
+// frame or the shot thumbnails (Q750).
 function scanTakesCamera() {
+  scanGeneration++;
   initialSnapshotPending = false;
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;

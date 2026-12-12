@@ -1035,6 +1035,77 @@ export const reloadCases = [
       );
     },
   ],
+  ...[false, true].map((fail) => [
+    `Q750: an in-flight initial snapshot ${fail ? 'failure' : 'success'} cannot overwrite a scan`,
+    async (page) => {
+      const connect = await openApp(page, false);
+      // Hold the initial full snapshot after it has been sent.
+      await page.evaluate(() => (globalThis.probe.holdSnapshot = true));
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.fastForward(300);
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      const shownBefore = await page.evaluate(
+        () => document.getElementById('snap').src,
+      );
+      // The held response keeps the default dark frame; the scan's own small
+      // grab is red, and is held too so the scan is still running.
+      await redSnapshots(page);
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.holdSnapshot = false;
+        probe.holdProfiled = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      const scanStatus = await page.evaluate(
+        () => document.getElementById('status').textContent,
+      );
+      assert.match(scanStatus, /^All shots: 1 stops/);
+      // Release only the pre-scan response.
+      await page.evaluate((failure) => {
+        const probe = globalThis.probe;
+        probe.failSnapshot = failure;
+        probe.resumeSnapshot();
+      }, fail);
+      await page.waitForFunction(() => globalThis.probe.snapshotResponded);
+      await page.evaluate(() => (globalThis.probe.failSnapshot = false));
+      await page.clock.fastForward(2000);
+      const mid = await page.evaluate(() => ({
+        urls: globalThis.probe.snapshotUrls,
+        status: document.getElementById('status').textContent,
+        shown: document.getElementById('snap').src,
+        lastFrame: localStorage.getItem('lastFrame'),
+      }));
+      assert.deepEqual(mid.urls, ['full', 'profiled']);
+      assert.equal(mid.status, scanStatus);
+      assert.equal(mid.shown, shownBefore);
+      assert.equal(mid.lastFrame, null);
+      assert.deepEqual(await shotPicRecords(page), { A: null, B: null });
+      // The scan's own picture still fills every slot when it arrives.
+      await page.evaluate(() => globalThis.probe.resumeProfiled());
+      await page.waitForFunction(() =>
+        document
+          .getElementById('status')
+          .textContent.startsWith('All shots taken.'),
+      );
+      // The thumbnails are written after an async downscale.
+      await page.waitForFunction(() => {
+        const raw = localStorage.getItem(
+          'gm-shotpics:' + location.origin + '/A',
+        );
+        return raw && Object.keys(JSON.parse(raw)).length === 9;
+      });
+      const after = await shotPicRecords(page);
+      assert.equal(after.B, null);
+      assert.deepEqual(
+        after.A,
+        Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [n, 'red'])),
+      );
+    },
+  ]),
   [
     'disconnect cancels the pending initial snapshot',
     async (page) => {
