@@ -71,3 +71,6 @@ Codex (`gpt-6.2-astra`).
 
 Q742 double-capture-on-early-nudge fix and browser regression checks: OpenAI
 Codex (`gpt-6.1-sol`).
+
+Q745 continuous-stills-autosave-ceiling fix and browser regression checks:
+Claude (Anthropic: Opus 5.5, `claude-opus-5-5`).

@@ -87,6 +87,100 @@ async function secondPainter(page) {
   await openPainter(other);
   return other;
 }
+// Q745: Stills every second keep restarting the four-second quiet timer.
+async function storedSequence(page) {
+  return page.evaluate(async () => {
+    const db = await new Promise((resolve, reject) => {
+      const r = indexedDB.open('ghostjack-sphere', 1);
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    const record = await new Promise((resolve, reject) => {
+      const r = db.transaction('spheres').objectStore('spheres').get('A');
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    db.close();
+    return record?.sequence ?? 0;
+  });
+}
+async function clockPainter(page) {
+  await page.clock.install();
+  await page.reload();
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+  await openPainter(page);
+  // Count saves as they start; pack runs synchronously inside save().
+  await page.evaluate(() => {
+    const painter = globalThis.painter;
+    const pack = painter.sphere.pack;
+    painter.saves = [];
+    painter.sphere.pack = (...args) => {
+      const packing = pack(...args);
+      painter.saves.push(packing);
+      return packing;
+    };
+  });
+}
+// A save commits after its JPEG; poll in real time until the record lands.
+async function waitForSequence(page, expected) {
+  let sequence;
+  for (let tries = 0; tries < 60; tries++) {
+    sequence = await storedSequence(page);
+    if (sequence >= expected) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(sequence, expected);
+}
+const settledSaves = (page) =>
+  page.evaluate(async () => {
+    await Promise.all(globalThis.painter.saves);
+    return globalThis.painter.saves.length;
+  });
+const autosaveCases = [
+  [
+    'Q745: one-second stills reach a durable checkpoint before they stop',
+    async (page) => {
+      await clockPainter(page);
+      let firstSave = 0;
+      for (let second = 1; second <= 25; second++) {
+        await page.evaluate(
+          (age) => globalThis.painter.paint('red', 0, age),
+          second,
+        );
+        await page.clock.runFor(1000);
+        const saves = await settledSaves(page);
+        if (saves && !firstSave) firstSave = second;
+      }
+      // The ten-second ceiling fires during the tenth second of painting.
+      assert.equal(firstSave, 10);
+      // Ceilings keep repeating while the stream runs: about every ten seconds.
+      assert.equal(await settledSaves(page), 2);
+      await waitForSequence(page, 2);
+    },
+  ],
+  [
+    'Q745: a short burst of stills still waits for four quiet seconds',
+    async (page) => {
+      await clockPainter(page);
+      for (let second = 1; second <= 3; second++) {
+        await page.evaluate(
+          (age) => globalThis.painter.paint('red', 0, age),
+          second,
+        );
+        await page.clock.runFor(1000);
+      }
+      // The last paint was one second ago; the quiet timer has 3 s left.
+      await page.clock.runFor(2999);
+      assert.equal(await settledSaves(page), 0);
+      await page.clock.runFor(1);
+      assert.equal(await settledSaves(page), 1);
+      await waitForSequence(page, 1);
+      // The ceiling was cancelled by that save, so nothing else fires.
+      await page.clock.runFor(20000);
+      assert.equal(await settledSaves(page), 1);
+    },
+  ],
+];
 const crossTabCases = [
   [
     'restoring an older sphere leaves the newer JPEG and sequence intact after four seconds',
@@ -622,6 +716,7 @@ try {
     ...crossTabCases,
     ...storageCases,
     ...reloadCases,
+    ...autosaveCases,
   ]) {
     const context = await browser.newContext();
     let timeout;

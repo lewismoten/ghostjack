@@ -228,7 +228,10 @@ export function createSphere() {
   return me;
 }
 
-// Keeping it: one record per bridge address, saved a moment after the last change.
+// Keeping it: one record per bridge address, saved a moment after the last change,
+// or at most MAX_DIRTY after the first unsaved change when paints never pause.
+const QUIET = 4000,
+  MAX_DIRTY = 10000;
 const DB = 'ghostjack-sphere',
   STORE = 'spheres';
 let dbp = null,
@@ -397,10 +400,16 @@ async function commitSnapshot(key, snapshot, packed, earlier) {
 }
 export function keep(sphere) {
   let room,
-    timer = 0;
-  const save = async () => {
-    if (!room?.key || !sphere.painted) return;
+    timer = 0,
+    deadline = 0;
+  const cancel = () => {
     clearTimeout(timer);
+    clearTimeout(deadline);
+    deadline = 0;
+  };
+  const save = async () => {
+    cancel();
+    if (!room?.key || !sphere.painted) return;
     const selected = room;
     const { key: savedKey, revision: base, savedEdit, fallback } = selected;
     const edit = sphere.edit;
@@ -451,12 +460,16 @@ export function keep(sphere) {
     }
   };
   sphere.onChange((reason) => {
+    if (reason !== 'paint') return cancel();
+    // Each paint restarts the quiet timer; continuous Stills (every second)
+    // would postpone it forever, so the first unsaved paint also sets a ceiling.
     clearTimeout(timer);
-    if (reason === 'paint') timer = setTimeout(save, 4000);
+    timer = setTimeout(save, QUIET);
+    deadline ||= setTimeout(save, MAX_DIRTY);
   });
   return {
     async use(k, selected = () => true) {
-      clearTimeout(timer);
+      cancel();
       const selectedRoom = {
         key: k,
         revision: 0,
