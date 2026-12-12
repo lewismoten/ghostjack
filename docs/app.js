@@ -355,6 +355,7 @@ async function snapshot(auto = false) {
     if (!r.ok) throw new Error((await r.json()).error);
     const blob = await r.blob();
     if (request !== bridgeRequest) return;
+    if (!blob.size) throw new Error('empty snapshot response');
     rememberFrame(blob);
     rememberPose(blob);
     if (!crop) paintBlob(blob);
