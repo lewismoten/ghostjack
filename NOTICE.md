@@ -74,3 +74,6 @@ Codex (`gpt-6.1-sol`).
 
 Q743 empty-snapshot fix and browser regression checks: OpenAI Codex (exact model
 ID unavailable in session).
+
+Q744 stalled-aim-request-recovery fix and browser regression checks: OpenAI
+Codex (exact model ID unavailable in session).

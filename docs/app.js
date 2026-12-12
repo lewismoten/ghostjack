@@ -133,6 +133,7 @@ function setConnected(on) {
   $('light').classList.toggle('on', on);
   $('hConn').textContent = on ? 'JACKED IN' : 'FLATLINE';
   if (!on) {
+    bridgeRequest?.aimController?.abort();
     bridgeRequest = null;
     initialSnapshotPending = false;
     clearTimeout(autoSnapTimer);
@@ -179,6 +180,7 @@ async function connect(e) {
   limits = lens = null;
   // Reconnecting to the same address also supersedes its previous reload.
   if (bridgeRequest?.initialSnapshotInFlight) initialSnapshotPending = true;
+  bridgeRequest?.aimController?.abort();
   const request = { ready: false, initialSnapshotInFlight: false };
   bridgeRequest = request;
   clearTimeout(autoSnapTimer);
@@ -737,12 +739,19 @@ async function loadAim(request, current) {
   } catch {
     /* no usable copy in this browser */
   }
+  // Keep the whole read bounded, including a body that stalls after headers.
+  // The connection token owns cancellation on reconnect, switch or jack out.
+  const controller = (request.aimController = new AbortController());
+  const timeout = setTimeout(() => controller.abort(), 5000);
   try {
-    const r = await api('/api/aim');
+    const r = await api('/api/aim', { signal: controller.signal });
     theirs = r.ok ? await r.json() : null;
   } catch {
     // Unknown, not empty: never post a guess over the bridge's own copy.
     request.aimUnknown = true;
+  } finally {
+    clearTimeout(timeout);
+    request.aimController = null;
   }
   if (!current()) return;
   // The bridge's copy wins when it has a range (shared), else this browser's.
