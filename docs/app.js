@@ -1433,8 +1433,12 @@ async function thumbOf(blob) {
   return c.toDataURL('image/jpeg', 0.7);
 }
 async function rememberShotPic(slots, blob) {
+  // shotPics belongs to the bridge selected now; a switch or reconnect while
+  // the thumbnail decodes reloads it for another bridge, so drop the late one.
+  const request = bridgeRequest;
   try {
     const u = await thumbOf(blob);
+    if (!request || request !== bridgeRequest) return;
     for (const n of slots) shotPics[n] = { u, at: Date.now(), ir };
     saveShotPics();
     renderKeys();
