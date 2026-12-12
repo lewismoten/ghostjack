@@ -95,3 +95,6 @@ Q749 rebase encode timeout fix and browser regression check: OpenAI Codex
 
 Q750 in-flight snapshot invalidation on scan start and browser regression
 checks: Claude (Anthropic: Opus 5.5, `claude-opus-5-5`).
+
+Q751 scan-generation continuation fix and browser regression check: OpenAI Codex
+(gpt-6.1-terra).

@@ -143,6 +143,7 @@ async function holdDecodes(page) {
   await page.evaluate(() => {
     const probe = globalThis.probe;
     const decode = window.createImageBitmap;
+    probe.restoreDecodes = () => (window.createImageBitmap = decode);
     const gate = new Promise((resolve) => (probe.releaseDecodes = resolve));
     probe.heldDecodes = 0;
     probe.decodes = [];
@@ -936,6 +937,48 @@ export const reloadCases = [
       );
     },
   ]),
+  [
+    'Q751: a pre-scan decode cannot overwrite scan thumbnails',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await holdDecodes(page);
+      await page.clock.fastForward(305);
+      await page.waitForFunction(() => globalThis.probe.heldDecodes >= 2);
+      await page.evaluate(() => globalThis.probe.restoreDecodes());
+      await redSnapshots(page);
+      await page.evaluate(() => document.getElementById('keyAll').click());
+      await page.waitForFunction(() =>
+        document
+          .getElementById('status')
+          .textContent.startsWith('All shots taken.'),
+      );
+      await page.waitForFunction(() => {
+        const raw = localStorage.getItem(
+          'gm-shotpics:' + location.origin + '/A',
+        );
+        return raw && Object.keys(JSON.parse(raw)).length === 9;
+      });
+      const newer = await shotPicRecords(page);
+      assert.deepEqual(
+        newer.A,
+        Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [n, 'red'])),
+      );
+      await page.evaluate(async () => {
+        globalThis.probe.releaseDecodes();
+        await Promise.all(globalThis.probe.decodes);
+      });
+      await page.clock.runFor(10);
+      assert.deepEqual(await shotPicRecords(page), newer);
+      assert.equal(
+        await page.evaluate(() => localStorage.getItem('lastFrame')),
+        null,
+      );
+    },
+  ],
   ...[false, true].map((fail) => [
     `manual snapshot ${fail ? 'failure' : 'success'} consumes the initial obligation`,
     async (page) => {
