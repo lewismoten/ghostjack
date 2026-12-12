@@ -46,6 +46,7 @@ async function openApp(page, prepareReload = true, seedSpheres = true) {
       snapshotResponses: 0,
       snapshotBridges: [],
       moves: 0,
+      travelRequests: [],
       posts: [],
       aimPosts: [],
       holdSave() {
@@ -58,6 +59,36 @@ async function openApp(page, prepareReload = true, seedSpheres = true) {
         };
         state.saving = storage.save();
         sphere.pack = pack;
+      },
+      // A bridge's saved sphere, read fresh from storage: null, or how many
+      // cells it remembers and its center pixel.
+      async sphereStored(bridge) {
+        const db = await new Promise((resolve, reject) => {
+          const r = indexedDB.open('ghostjack-sphere', 1);
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        const record = await new Promise((resolve, reject) => {
+          const r = db
+            .transaction('spheres')
+            .objectStore('spheres')
+            .get(key(bridge));
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        db.close();
+        if (!record) return null;
+        const bmp = await createImageBitmap(record.blob);
+        const c = document.createElement('canvas');
+        c.width = bmp.width;
+        c.height = bmp.height;
+        const g = c.getContext('2d');
+        g.drawImage(bmp, 0, 0);
+        const [r, gr, b] = g.getImageData(c.width / 2, c.height / 2, 1, 1).data;
+        return {
+          cells: record.ages.filter(Boolean).length,
+          center: r > 200 && gr < 60 && b < 60 ? 'red' : `${r},${gr},${b}`,
+        };
       },
       async storedCorner() {
         const restored = createSphere();
@@ -108,20 +139,31 @@ async function openApp(page, prepareReload = true, seedSpheres = true) {
           );
         }
       }
-      if (resource === 'shots' && !options.method) {
+      if (resource === 'shots' && !options?.method) {
         if (state.holdShots === bridge)
           await new Promise((resolve) => (state.resumeShots = resolve));
-        return Response.json(state.shots?.[bridge] ?? []);
+        return Response.json(
+          Array.isArray(state.shots)
+            ? state.shots
+            : (state.shots?.[bridge] ?? []),
+        );
       }
       if (url.endsWith('/travel/done')) {
         (state.done ??= []).push(bridge);
         return Response.json({ ok: true });
       }
       if (resource === 'travel') {
-        (state.travels ??= []).push([bridge, JSON.parse(options.body)]);
+        const body = JSON.parse(options.body);
+        (state.travels ??= []).push([bridge, body]);
+        state.travelRequests.push(body);
         if (state.holdTravel)
           await new Promise((resolve) => (state.resumeTravel = resolve));
-        return Response.json({ ms: 0 });
+        if (state.travelStatus)
+          return Response.json(
+            { error: 'too many moves' },
+            { status: state.travelStatus },
+          );
+        return Response.json({ ms: 800 });
       }
       if (resource === 'move') state.moves++;
       return Response.json(resource === 'voices' ? [] : { ok: true });
@@ -1834,6 +1876,383 @@ export const reloadCases = [
       assert.notEqual(result.centers.B, 'red');
       // Nothing is posted over B's unread aim copy.
       assert.equal(result.posts.includes('B'), false);
+    },
+  ],
+];
+
+// ---- Q757: survey and thumbnail races ----
+
+const nineShots = (pan, name = 's') =>
+  [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => ({
+    name: `${name}${n}`,
+    pan: typeof pan === 'function' ? pan(n) : pan,
+    tilt: 0,
+    crop: null,
+  }));
+
+// A bridge whose nine shots are loaded and whose first snapshot has settled.
+async function surveyApp(page, { shots, calibrated, aimPan, paused } = {}) {
+  const connect = await openApp(page, false, false);
+  // Paused: no timer fires until the test advances the clock.
+  if (paused)
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+  await page.evaluate(
+    ({ shots, calibrated, aimPan }) => {
+      const probe = globalThis.probe;
+      probe.shots = shots ?? null;
+      if (calibrated)
+        probe.aimLens = { A: { fovH: 60, fovV: 40, tiltDegPerUnit: 1 } };
+      if (aimPan !== undefined)
+        probe.aimResponses = {
+          A: {
+            panMin: -100,
+            panMax: 100,
+            tiltMin: -20,
+            tiltMax: 20,
+            pan: aimPan,
+            tilt: 0,
+          },
+        };
+    },
+    { shots, calibrated, aimPan },
+  );
+  await connect('A');
+  await page.waitForFunction(() => !document.getElementById('shot').disabled);
+  if (shots)
+    await page.waitForFunction(() =>
+      document
+        .querySelector('#keys [data-slot="9"]')
+        .getAttribute('aria-label')
+        .includes('s9'),
+    );
+  return connect;
+}
+async function settleFirstSnapshot(page) {
+  await page.clock.fastForward(305);
+  await page.waitForFunction(() => globalThis.probe.snapshotResponses >= 1);
+  await page.clock.runFor(50);
+}
+const statusIs = (page, pattern) =>
+  page.waitForFunction(
+    ([source]) =>
+      new RegExp(source).test(document.getElementById('status').textContent),
+    [pattern.source],
+  );
+// A bridge's saved sphere once it reaches storage (real time: the save is an
+// encode and a transaction, which the paused page clock does not drive).
+async function savedSphere(page, bridge) {
+  for (let i = 0; i < 40; i++) {
+    const stored = await page.evaluate(
+      (name) => globalThis.probe.sphereStored(name),
+      bridge,
+    );
+    if (stored) return stored;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`no saved sphere for ${bridge}`);
+}
+const rawPics = (page) =>
+  page.evaluate(() =>
+    localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+  );
+const cellState = (page) =>
+  page.evaluate(() => ({
+    now: document.querySelectorAll('#grid .now').length,
+    fresh: document.querySelectorAll('#grid .fresh').length,
+    status: document.getElementById('status').textContent,
+    pics: Object.keys(
+      JSON.parse(
+        localStorage.getItem('gm-shotpics:' + location.origin + '/A') || '{}',
+      ),
+    ),
+    pose: document.getElementById('pose').textContent,
+  }));
+
+export const surveyRaceCases = [
+  [
+    'Q757: closing the grid on an accepted survey trip keeps the pan estimate',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(30) });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdTravel = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      await page.evaluate(() => document.getElementById('gridClose').click());
+      await page.evaluate(() => globalThis.probe.resumeTravel());
+      await page.waitForFunction(() =>
+        /^Pan \+30 /.test(document.getElementById('pose').textContent),
+      );
+      await page.clock.fastForward(1000);
+      const after = await page.evaluate(() => ({
+        pose: document.getElementById('pose').textContent,
+        posted: globalThis.probe.aimPosts.at(-1)?.[1].pan,
+        grid: document.getElementById('grid').hidden,
+        status: document.getElementById('status').textContent,
+        snapshots: globalThis.probe.snapshots,
+      }));
+      assert.doesNotMatch(after.pose, /moving/);
+      assert.equal(after.posted, 30);
+      assert.equal(after.grid, true);
+      assert.equal(after.status, 'Grid closed.');
+      // Nothing resumed for the cancelled survey: no picture was asked for.
+      assert.equal(after.snapshots, 1);
+    },
+  ],
+  ...['ArrowRight key', 'arrow button'].map((how) => [
+    `Q757: a manual nudge (${how}) leaves a pending survey capture stale`,
+    async (page) => {
+      await surveyApp(page);
+      await settleFirstSnapshot(page);
+      const before = await rawPics(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      await page.evaluate((how) => {
+        globalThis.probe.holdProfiled = false;
+        if (how === 'arrow button')
+          document.querySelector('.pad button[data-dx="10"]').click();
+        else {
+          document.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }),
+          );
+          document.dispatchEvent(
+            new KeyboardEvent('keyup', { key: 'ArrowRight', bubbles: true }),
+          );
+        }
+      }, how);
+      await page.waitForFunction(() => globalThis.probe.moves >= 1);
+      await page.clock.runFor(50);
+      const responses = await page.evaluate(
+        () => globalThis.probe.snapshotResponses,
+      );
+      await page.evaluate(() => globalThis.probe.resumeProfiled());
+      await page.waitForFunction(
+        (n) => globalThis.probe.snapshotResponses > n,
+        responses,
+      );
+      await page.clock.runFor(50);
+      const state = await cellState(page);
+      assert.equal(state.fresh, 0);
+      assert.equal(await rawPics(page), before);
+      assert.doesNotMatch(state.status, /All shots taken/);
+    },
+  ]),
+  [
+    'Q757: an older snapshot decoded late cannot overwrite newer thumbnails or sphere pixels',
+    async (page) => {
+      await surveyApp(page, { calibrated: true, paused: true });
+      await holdDecodes(page);
+      await page.clock.fastForward(305);
+      // frame, thumbnail and sphere decodes of the first (black) snapshot
+      await page.waitForFunction(() => globalThis.probe.heldDecodes >= 3);
+      await page.evaluate(() => globalThis.probe.restoreDecodes());
+      await redSnapshots(page);
+      await page.clock.fastForward(2000);
+      await page.evaluate(() => document.getElementById('shot').click());
+      await page.waitForFunction(() => globalThis.gjSpherePainted() >= 1);
+      await page.waitForFunction(() => {
+        const raw = localStorage.getItem(
+          'gm-shotpics:' + location.origin + '/A',
+        );
+        return raw && Object.keys(JSON.parse(raw)).length === 9;
+      });
+      const red = Object.fromEntries(
+        [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [n, 'red']),
+      );
+      assert.deepEqual((await shotPicRecords(page)).A, red);
+      await page.evaluate(async () => {
+        globalThis.probe.releaseDecodes();
+        await Promise.all(globalThis.probe.decodes);
+      });
+      await page.clock.runFor(100);
+      assert.deepEqual((await shotPicRecords(page)).A, red);
+      assert.equal(await lastFrameColor(page), 'red');
+      await page.clock.fastForward(4100);
+      assert.equal((await savedSphere(page, 'A')).center, 'red');
+    },
+  ],
+  ...[
+    ['a zero-byte picture', 'empty'],
+    ['an HTTP 500', 'error'],
+    ['a refused trip (429)', 'travel'],
+  ].map(([what, kind]) => [
+    `Q757: a survey reports ${what} instead of "All shots taken"`,
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(kind === 'travel' ? 30 : 0),
+      });
+      await settleFirstSnapshot(page);
+      const before = await rawPics(page);
+      await page.evaluate((kind) => {
+        const probe = globalThis.probe;
+        if (kind === 'empty')
+          probe.snapshotFrame = new Blob([], { type: 'image/jpeg' });
+        if (kind === 'error') probe.failSnapshot = true;
+        if (kind === 'travel') probe.travelStatus = 429;
+        document.getElementById('keyAll').click();
+      }, kind);
+      await statusIs(page, /^No shots taken/);
+      await page.clock.runFor(50);
+      const state = await cellState(page);
+      assert.equal(state.fresh, 0);
+      assert.equal(state.now, 0);
+      assert.equal(await rawPics(page), before);
+      assert.match(state.status, /9 failed/);
+      if (kind === 'travel') assert.match(state.pose, /^Pan 0 /);
+    },
+  ]),
+  [
+    'Q757: a survey where one stop fails reports the real count',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : 30)),
+      });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.travelStatus = 429;
+        document.getElementById('keyAll').click();
+      });
+      await statusIs(page, /^Only 1 of 9 shots taken/);
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A') ||
+              '{}',
+          )[1],
+      );
+      const state = await cellState(page);
+      assert.equal(state.fresh, 1);
+      assert.deepEqual(state.pics, ['1']);
+      assert.match(state.status, /8 failed \(shots 2, 3, 4, 5, 6, 7, 8, 9\)/);
+    },
+  ],
+  [
+    'Q757: a survey capture that never answers times out and is reported',
+    async (page) => {
+      await surveyApp(page);
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      assert.equal((await cellState(page)).now, 9);
+      await page.clock.fastForward(120000);
+      await statusIs(page, /^No shots taken/);
+      const state = await cellState(page);
+      assert.equal(state.now, 0);
+      assert.equal(state.fresh, 0);
+      assert.match(state.status, /took too long/);
+    },
+  ],
+  [
+    'Q757: a superseded survey capture timing out does not touch the page',
+    async (page) => {
+      await surveyApp(page);
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      await page.evaluate(() => document.getElementById('gridClose').click());
+      await page.clock.fastForward(120000);
+      const state = await cellState(page);
+      assert.equal(state.status, 'Grid closed.');
+      assert.equal(state.now, 0);
+    },
+  ],
+  [
+    'Q757: two tabs capturing different slots of one bridge keep both',
+    async (page) => {
+      const shots = nineShots((n) => n * 10);
+      const second = await page.context().newPage();
+      second.setDefaultTimeout(10000);
+      await second.goto(page.url());
+      const pose = (pan) => ({
+        panMin: -100,
+        panMax: 100,
+        tiltMin: -20,
+        tiltMax: 20,
+        pan,
+        tilt: 0,
+      });
+      const connectFirst = await openApp(page, false, false);
+      const connectSecond = await openApp(second, false, false);
+      for (const tab of [page, second])
+        await tab.clock.pauseAt(await tab.evaluate(() => Date.now() + 10000));
+      for (const [tab, pan, connect] of [
+        [page, 10, connectFirst],
+        [second, 20, connectSecond],
+      ]) {
+        await tab.evaluate(
+          ([shots, aim]) => {
+            globalThis.probe.shots = shots;
+            globalThis.probe.aimResponses = { A: aim };
+          },
+          [shots, pose(pan)],
+        );
+        await connect('A');
+        await tab.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+        await tab.waitForFunction(() =>
+          document
+            .querySelector('#keys [data-slot="9"]')
+            .getAttribute('aria-label')
+            .includes('s9'),
+        );
+      }
+      // Both tabs loaded an empty slot map before either captured. (The two
+      // pages share one fake clock, so it stays paused: pictures are taken
+      // with the Snapshot button.)
+      await page.evaluate(() => document.getElementById('shot').click());
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A') ||
+              '{}',
+          )[1],
+      );
+      await redSnapshots(second);
+      await second.evaluate(() => document.getElementById('shot').click());
+      await second.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A') ||
+              '{}',
+          )[2],
+      );
+      const stored = (await shotPicRecords(page)).A;
+      assert.deepEqual(Object.keys(stored), ['1', '2']);
+      assert.equal(stored[2], 'red');
+      assert.notEqual(stored[1], 'red');
+    },
+  ],
+  [
+    'Q757: switching bridges right after a survey keeps its sphere paint',
+    async (page) => {
+      const connect = await surveyApp(page, { calibrated: true, paused: true });
+      await settleFirstSnapshot(page);
+      await page.clock.fastForward(100);
+      await page.evaluate(() => document.getElementById('keyAll').click());
+      await statusIs(page, /^All shots taken/);
+      await page.waitForFunction(() => globalThis.gjSpherePainted() >= 1);
+      // before the four-second autosave timer: nothing stored yet
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.sphereStored('A')),
+        null,
+      );
+      await connect('B');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.fastForward(5000);
+      assert.ok((await savedSphere(page, 'A')).cells > 0);
     },
   ],
 ];
