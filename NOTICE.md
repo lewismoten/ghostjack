@@ -56,3 +56,6 @@ regression checks: OpenAI Codex (`gpt-6.2-astra`).
 
 Q739 Forget-the-ICE undelete fix and browser regression check: OpenAI Codex
 (exact model ID unavailable in session).
+
+Q740 bridge-switch aim-limits inheritance fix and browser regression checks:
+OpenAI Codex (exact model ID unavailable in session).

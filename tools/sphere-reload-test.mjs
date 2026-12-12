@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
-async function openApp(page, prepareReload = true) {
+async function openApp(page, prepareReload = true, seedSpheres = true) {
   const origin = new URL(page.url()).origin;
   await page.clock.install();
   await page.route('**/*', (route) => {
@@ -21,15 +21,17 @@ async function openApp(page, prepareReload = true) {
     });
   });
   await page.goto(origin + '/index.html');
-  await page.evaluate(async () => {
+  await page.evaluate(async (seed) => {
     const { createSphere, keep } = await import('/sphere.js');
     const key = (bridge) => 'gm-sphere:' + location.origin + '/' + bridge;
     const sphere = createSphere();
     const storage = keep(sphere);
-    for (const [bridge, fovH] of [
-      ['B', 80],
-      ['A', 50],
-    ]) {
+    for (const [bridge, fovH] of seed
+      ? [
+          ['B', 80],
+          ['A', 50],
+        ]
+      : []) {
       await storage.use(key(bridge));
       sphere.painted = 1;
       sphere.ages.fill(17);
@@ -43,6 +45,7 @@ async function openApp(page, prepareReload = true) {
       snapshots: 0,
       snapshotBridges: [],
       posts: [],
+      aimPosts: [],
       holdSave() {
         const pack = sphere.pack;
         const gate = new Promise((resolve) => (state.release = resolve));
@@ -76,23 +79,27 @@ async function openApp(page, prepareReload = true) {
         return new Response(responseFrame);
       }
       if (resource === 'aim') {
-        if (options.method === 'POST')
-          state.posts.push([bridge, JSON.parse(options.body).fovH]);
-        else {
+        if (options.method === 'POST') {
+          const body = JSON.parse(options.body);
+          state.posts.push([bridge, body.fovH]);
+          state.aimPosts.push([bridge, body]);
+        } else {
           if (state.holdAim === bridge) {
             await new Promise((resolve) => (state.resumeAim = resolve));
           }
-          return Response.json({
-            panMin: -100,
-            panMax: 100,
-            tiltMin: -20,
-            tiltMax: 20,
-          });
+          return Response.json(
+            state.aimResponses?.[bridge] ?? {
+              panMin: -100,
+              panMax: 100,
+              tiltMin: -20,
+              tiltMax: 20,
+            },
+          );
         }
       }
       return Response.json(resource === 'voices' ? [] : { ok: true });
     };
-  });
+  }, seedSpheres);
   const connect = (bridge) =>
     page.evaluate((name) => {
       document.getElementById('addr').value = location.origin + '/' + name;
@@ -120,6 +127,150 @@ async function releaseSave(page) {
 }
 
 export const reloadCases = [
+  ...['measured', 'defaults', 'range only'].map((response) => [
+    `Q740: a fresh bridge with ${response} never inherits the preceding bridge's aim`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      const a = {
+        pan: 12,
+        tilt: 3,
+        panMin: -90,
+        panMax: 90,
+        tiltMin: -20,
+        tiltMax: 20,
+        fovH: 50,
+        fovV: 30,
+        tiltDegPerUnit: 0.5,
+      };
+      const b = {
+        pan: -7,
+        tilt: -2,
+        panMin: -45,
+        panMax: 45,
+        tiltMin: -10,
+        tiltMax: 10,
+        fovH: 80,
+        fovV: 45,
+        tiltDegPerUnit: 0.8,
+      };
+      const { fovH, fovV, tiltDegPerUnit, ...range } = b;
+      // Keep all of B's aim/lens/cache absent while A's debounce is pending.
+      await page.evaluate(
+        ({ a, b }) => {
+          globalThis.probe.aimResponses = { A: a, B: b };
+          globalThis.probe.holdAim = 'B';
+        },
+        {
+          a,
+          b:
+            response === 'measured'
+              ? b
+              : response === 'defaults'
+                ? { updated: 0 }
+                : range,
+        },
+      );
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      // Paint A once so its sphere also holds calibration, while its 800 ms
+      // aim-save debounce is still pending.
+      await page.clock.runFor(300);
+      await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+      await connect('B');
+      await page.waitForFunction(() => globalThis.probe.resumeAim);
+      await page.clock.runFor(1000);
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          posts: globalThis.probe.aimPosts,
+          cache: localStorage.getItem('gm-aim:' + location.origin + '/B'),
+        })),
+        { posts: [], cache: null },
+      );
+      await page.evaluate(() => globalThis.probe.resumeAim());
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.runFor(1000);
+      const expected =
+        response === 'measured'
+          ? b
+          : response === 'defaults'
+            ? { pan: 0, tilt: 0 }
+            : range;
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.aimPosts), [
+        ['B', expected],
+      ]);
+      const { pan, tilt, panMin, panMax, tiltMin, tiltMax } = expected;
+      assert.deepEqual(
+        await page.evaluate(() =>
+          JSON.parse(localStorage.getItem('gm-aim:' + location.origin + '/B')),
+        ),
+        {
+          pan,
+          tilt,
+          limits:
+            response === 'defaults'
+              ? null
+              : { panMin, panMax, tiltMin, tiltMax },
+          lens: response === 'measured' ? { fovH, fovV, tiltDegPerUnit } : null,
+        },
+      );
+      // A later reload can still learn and persist B's measured calibration.
+      await page.evaluate((b) => {
+        globalThis.probe.holdAim = null;
+        globalThis.probe.aimResponses.B = b;
+      }, b);
+      await connect('B');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.runFor(1000);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.aimPosts), [
+        ['B', expected],
+        ['B', b],
+      ]);
+    },
+  ]),
+  [
+    'Q740: aim debounce still saves normally when the bridge stays selected',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      const aim = {
+        pan: 12,
+        tilt: 3,
+        panMin: -90,
+        panMax: 90,
+        tiltMin: -20,
+        tiltMax: 20,
+        fovH: 50,
+        fovV: 30,
+        tiltDegPerUnit: 0.5,
+      };
+      await page.evaluate((a) => {
+        globalThis.probe.aimResponses = { A: a };
+      }, aim);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+      await page.clock.runFor(1000);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.aimPosts), [
+        ['A', aim],
+      ]);
+    },
+  ],
   [
     'Forget the ICE prevents a pending frame decode from restoring lastFrame after reload',
     async (page) => {
