@@ -120,6 +120,104 @@ async function releaseSave(page) {
 }
 
 export const reloadCases = [
+  [
+    'Forget the ICE prevents a pending frame decode from restoring lastFrame after reload',
+    async (page) => {
+      const connect = await openApp(page, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.evaluate(() => {
+        // Seed an older synthetic frame to check synchronous removal too.
+        const canvas = document.createElement('canvas');
+        localStorage.setItem(
+          'lastFrame',
+          JSON.stringify({ at: Date.now(), data: canvas.toDataURL() }),
+        );
+        const decode = window.createImageBitmap;
+        window.createImageBitmap = (...args) => {
+          window.createImageBitmap = decode;
+          const probe = globalThis.probe;
+          probe.decoding = new Promise(
+            (resolve) => (probe.resumeDecode = resolve),
+          ).then(() => decode(...args));
+          return probe.decoding;
+        };
+      });
+      await page.clock.fastForward(300);
+      await page.waitForFunction(() => globalThis.probe.resumeDecode);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A'],
+      );
+      assert.equal(
+        await page.evaluate(() => {
+          document.getElementById('forgetIce').click();
+          return localStorage.getItem('lastFrame');
+        }),
+        null,
+      );
+      await page.evaluate(async () => {
+        globalThis.probe.resumeDecode();
+        // rememberFrame's earlier await resumes before this one, so its
+        // synchronous storage write (if any) has finished when we return.
+        await globalThis.probe.decoding;
+      });
+      const absentAfterDecode = await page.evaluate(
+        () => localStorage.getItem('lastFrame') === null,
+      );
+      await page.reload();
+      await page.waitForFunction(
+        () => document.getElementById('hConn').textContent === 'FLATLINE',
+      );
+      assert.deepEqual(
+        {
+          absentAfterDecode,
+          absentAfterReload: await page.evaluate(
+            () => localStorage.getItem('lastFrame') === null,
+          ),
+          frameVisible: await page.locator('#snap').isVisible(),
+          signalLostVisible: await page.locator('#lastBar').isVisible(),
+        },
+        {
+          absentAfterDecode: true,
+          absentAfterReload: true,
+          frameVisible: false,
+          signalLostVisible: false,
+        },
+      );
+    },
+  ],
+  [
+    'frames captured after Forget the ICE can still be remembered',
+    async (page) => {
+      const connect = await openApp(page, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.fastForward(300);
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      await page.evaluate(() => document.getElementById('forgetIce').click());
+      assert.equal(
+        await page.evaluate(() => localStorage.getItem('lastFrame')),
+        null,
+      );
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.fastForward(300);
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      assert.match(
+        await page.evaluate(
+          () => JSON.parse(localStorage.getItem('lastFrame')).data,
+        ),
+        /^data:image\/jpeg;base64,/,
+      );
+    },
+  ],
   ...['Tape View', 'a newer snapshot'].map((source) => [
     `Save and Download keep the image shown by ${source} after a late snapshot`,
     async (page) => {
