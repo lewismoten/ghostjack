@@ -189,6 +189,46 @@ async function shotPicRecords(page) {
   });
 }
 
+// The stored last frame's center pixel: 'red', 'none' or 'r,g,b'.
+async function lastFrameColor(page) {
+  return page.evaluate(async () => {
+    const raw = localStorage.getItem('lastFrame');
+    if (!raw) return 'none';
+    const img = new Image();
+    img.src = JSON.parse(raw).data;
+    await img.decode();
+    const c = document.createElement('canvas');
+    c.width = img.naturalWidth;
+    c.height = img.naturalHeight;
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0);
+    const [r, gr, b] = g.getImageData(c.width / 2, c.height / 2, 1, 1).data;
+    return r > 200 && gr < 60 && b < 60 ? 'red' : `${r},${gr},${b}`;
+  });
+}
+
+// Q753: hold the first (dark) snapshot's decode, store a newer red frame,
+// then release the old decode. `newer` drives the newer frame.
+async function lastFrameRace(page, newer) {
+  const connect = await openApp(page, false, false);
+  await connect('A');
+  await page.waitForFunction(() => !document.getElementById('shot').disabled);
+  await holdDecodes(page);
+  await page.clock.fastForward(305);
+  await page.waitForFunction(() => globalThis.probe.heldDecodes >= 1);
+  await page.evaluate(() => globalThis.probe.restoreDecodes());
+  await redSnapshots(page);
+  await newer(page, connect);
+  await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+  assert.equal(await lastFrameColor(page), 'red');
+  await page.evaluate(async () => {
+    globalThis.probe.releaseDecodes();
+    await Promise.all(globalThis.probe.decodes);
+  });
+  await page.clock.runFor(10);
+  assert.equal(await lastFrameColor(page), 'red');
+}
+
 async function redSnapshots(page) {
   await page.evaluate(async () => {
     const canvas = document.createElement('canvas');
@@ -978,6 +1018,35 @@ export const reloadCases = [
         null,
       );
     },
+  ],
+  [
+    'Q753: a decode from a previous bridge cannot overwrite the last frame',
+    (page) =>
+      lastFrameRace(page, async (p, connect) => {
+        await connect('B');
+        await p.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+        await p.evaluate(() => document.getElementById('shot').click());
+      }),
+  ],
+  [
+    'Q753: a decode from before a same-address reconnect cannot overwrite the last frame',
+    (page) =>
+      lastFrameRace(page, async (p, connect) => {
+        await connect('A');
+        await p.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+        await p.evaluate(() => document.getElementById('shot').click());
+      }),
+  ],
+  [
+    'Q753: a late decode of an older snapshot on the same bridge is dropped',
+    (page) =>
+      lastFrameRace(page, async (p) => {
+        await p.evaluate(() => document.getElementById('shot').click());
+      }),
   ],
   ...[false, true].map((fail) => [
     `manual snapshot ${fail ? 'failure' : 'success'} consumes the initial obligation`,
