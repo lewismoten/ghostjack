@@ -367,7 +367,7 @@ async function snapshot(auto = false) {
     // known frame and the status line (Q750).
     if (scanAt !== scanGeneration) return false;
     if (!blob.size) throw new Error('empty snapshot response');
-    rememberFrame(blob, scanAt);
+    rememberFrame(blob, scanAt, request, generation);
     rememberPose(blob, scanAt);
     if (!crop) paintBlob(blob, scanAt);
     if (!isCurrent()) return false;
@@ -2704,7 +2704,11 @@ $('forgetIce').onclick = () => {
 // flatlined. Forget the ICE removes it too.
 
 let lastFrameGeneration = 0; // Forget invalidates every pending frame write.
-async function rememberFrame(blob, scanAt) {
+let lastFrameWritten = 0; // display generation of the newest frame stored
+// A frame is stored only while its bridge request is still current (a switch
+// or reconnect supersedes it) and no newer snapshot has already stored one
+// (Q753).
+async function rememberFrame(blob, scanAt, request, order) {
   const generation = lastFrameGeneration;
   try {
     const bmp = await createImageBitmap(blob);
@@ -2715,8 +2719,15 @@ async function rememberFrame(blob, scanAt) {
     c.height = h;
     c.getContext('2d').drawImage(bmp, 0, 0, w, h);
     const data = c.toDataURL('image/jpeg', 0.7);
-    if (generation !== lastFrameGeneration || scanAt !== scanGeneration) return;
+    if (
+      generation !== lastFrameGeneration ||
+      scanAt !== scanGeneration ||
+      request !== bridgeRequest ||
+      order < lastFrameWritten
+    )
+      return;
     localStorage.setItem('lastFrame', JSON.stringify({ at: Date.now(), data }));
+    lastFrameWritten = order;
   } catch {
     /* storage full or private window: just don't remember */
   }

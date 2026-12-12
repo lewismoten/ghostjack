@@ -99,5 +99,8 @@ checks: Claude (Anthropic: Opus 5.5, `claude-opus-5-5`).
 Q751 scan-generation continuation fix and browser regression check: OpenAI Codex
 (gpt-6.1-terra).
 
-Q752 survey ownership fix and browser regression checks: OpenAI Codex (GPT-6;
-exact model ID unavailable in session).
+Q752 survey ownership fix and browser regression checks: OpenAI Codex
+(`gpt-6.1-terra`).
+
+Q753 last-frame bridge and snapshot-order guard and browser regression checks:
+Claude (Anthropic: Sonnet 5.5, `claude-sonnet-5-5`), via the CLI.
