@@ -177,6 +177,8 @@ async function connect(e) {
   // another bridge: an empty aim response must not inherit its calibration.
   clearTimeout(aimSaveTimer);
   pan = tilt = 0;
+  aim = null;
+  scene?.setMoving(false);
   limits = lens = null;
   // Reconnecting to the same address also supersedes its previous reload.
   if (bridgeRequest?.initialSnapshotInFlight) initialSnapshotPending = true;
@@ -1111,12 +1113,12 @@ async function aimTo(tp, tt, fast) {
 // A travel move: one long step at full speed (re-center, saved shots). The
 // camera can't stop it once sent, so nothing else moves until it should have
 // arrived (the bridge's estimate of the trip).
-async function travel(dx, dy, me, quiet) {
+async function travel(dx, dy, me, quiet, current = () => me === aimRun) {
   if (!connected || finding) return;
   if (!dx && !dy) return; // already there (the bridge refuses an empty move)
-  while (Date.now() - lastMove < 1100)
+  while (current() && Date.now() - lastMove < 1100)
     await new Promise((r) => setTimeout(r, 100));
-  if (me !== aimRun) return;
+  if (!current()) return;
   aim = { p: pan + dx, t: tilt + dy };
   scene?.setMoving(true);
   showPose();
@@ -1126,8 +1128,10 @@ async function travel(dx, dy, me, quiet) {
       method: 'POST',
       body: JSON.stringify({ dx, dy }),
     });
+    if (!current()) return;
     if (!r.ok) throw new Error((await r.json()).error);
     const { ms } = await r.json();
+    if (!current()) return;
     const sentAt = Date.now();
     lastMove = Date.now() + ms - 1100;
     const k = degPer(),
@@ -1143,8 +1147,8 @@ async function travel(dx, dy, me, quiet) {
     tilt += dy;
     blocked.l = blocked.r = blocked.u = blocked.d = false;
     showPose();
-    const settledAt = await waitArrival(ms, me);
-    if (me !== aimRun) return; // a newer trip owns the model now
+    const settledAt = await waitArrival(ms, me, current);
+    if (!current()) return; // a newer trip owns the model now
     scene?.arrive();
     learnSpeed(units, settledAt ? settledAt - sentAt : 0);
     lastMove = Date.now();
@@ -1153,14 +1157,16 @@ async function travel(dx, dy, me, quiet) {
     if (!liveOn) await snapshot(true);
     setStatus(glass.line('moveDone'));
   } catch (e) {
-    if (me === aimRun) scene?.arrive();
-    setStatus(`Lost the angle. Move failed: ${e.message}`, true);
+    if (current()) {
+      scene?.arrive();
+      setStatus(`Lost the angle. Move failed: ${e.message}`, true);
+    }
   } finally {
-    if (me === aimRun) {
+    if (current()) {
       aim = null;
       scene?.setMoving(false);
+      showPose();
     }
-    showPose();
   }
 }
 
@@ -1180,14 +1186,16 @@ async function probeFrame() {
     return null;
   }
 }
-async function waitArrival(ms, me) {
+async function waitArrival(ms, me, current = () => me === aimRun) {
   const end = Date.now() + ms;
   const nap = (t) => new Promise((r) => setTimeout(r, t));
   await nap(500);
+  if (!current()) return 0;
   let prevAt = Date.now(),
     prev = await probeFrame();
-  while (Date.now() < end && me === aimRun) {
+  while (Date.now() < end && current()) {
     await nap(liveOn ? 300 : 150);
+    if (!current()) return 0;
     const at = Date.now(),
       cur = await probeFrame();
     if (prev && cur && lim.same(lim.diff(prev, cur), liveNoise)) return prevAt;
@@ -1351,6 +1359,13 @@ async function survey() {
   const me = ++aimRun;
   holdStop();
   scanTakesCamera();
+  const request = bridgeRequest,
+    scanAt = scanGeneration,
+    current = () =>
+      me === aimRun &&
+      connected &&
+      request === bridgeRequest &&
+      scanAt === scanGeneration;
   closeGrid();
   // distinct stops, each with the slots that share it
   const stops = [];
@@ -1386,21 +1401,23 @@ async function survey() {
   const route = shortestRoute({ pan, tilt }, stops);
   setStatus(`All shots: ${route.length} stops on the shortest route.`);
   for (const [k, st] of route.entries()) {
-    if (me !== aimRun || !connected) return;
+    if (!current()) return;
     for (const n of st.slots) gridCell(n).classList.add('now');
     const dx = Math.round(st.pan - pan),
       dy = Math.round(st.tilt - tilt);
     if (Math.abs(dx) >= 2 || Math.abs(dy) >= 2) {
-      await travel(dx, dy, me, true);
-      if (me !== aimRun) return;
+      await travel(dx, dy, me, true, current);
+      if (!current()) return;
     }
     try {
       const q = st.crop
         ? `&crop=${st.crop.map((v) => v.toFixed(4)).join(',')}`
         : '';
       const r = await api(`/api/snapshot.jpg?profile=p1${q}`);
+      if (!current()) return;
       if (!r.ok) throw new Error((await r.json()).error);
       const blob = await r.blob();
+      if (!current()) return;
       for (const n of st.slots) {
         const b = gridCell(n),
           img = b.querySelector('img');
@@ -1410,15 +1427,17 @@ async function survey() {
         b.classList.add('fresh');
         b.classList.toggle('ir', ir);
       }
-      rememberShotPic(st.slots, blob);
-      if (!st.crop) paintBlob(blob);
+      rememberShotPic(st.slots, blob, scanAt, request, current);
+      if (!st.crop) paintBlob(blob, scanAt, request, current);
     } catch (e) {
+      if (!current()) return;
       setStatus(`Lost the angle. Picture failed: ${e.message}`, true);
     }
+    if (!current()) return;
     for (const n of st.slots) gridCell(n).classList.remove('now');
     setStatus(`All shots: ${k + 1} of ${route.length}.`);
   }
-  if (me === aimRun) {
+  if (current()) {
     atSlot = route.at(-1)?.slots[0] ?? 0;
     renderKeys();
     setStatus('All shots taken. Press one to go there.');
@@ -1467,13 +1486,23 @@ async function thumbOf(blob) {
   bmp.close();
   return c.toDataURL('image/jpeg', 0.7);
 }
-async function rememberShotPic(slots, blob, scanAt = scanGeneration) {
+async function rememberShotPic(
+  slots,
+  blob,
+  scanAt = scanGeneration,
+  request = bridgeRequest,
+  current = () => true,
+) {
   // shotPics belongs to the bridge selected now; a switch or reconnect while
   // the thumbnail decodes reloads it for another bridge, so drop the late one.
-  const request = bridgeRequest;
   try {
     const u = await thumbOf(blob);
-    if (!request || request !== bridgeRequest || scanAt !== scanGeneration)
+    if (
+      !request ||
+      request !== bridgeRequest ||
+      scanAt !== scanGeneration ||
+      !current()
+    )
       return;
     for (const n of slots) shotPics[n] = { u, at: Date.now(), ir };
     saveShotPics();
@@ -2082,15 +2111,23 @@ function sphereNow() {
 const calibNow = () =>
   lens && limits ? { ...lens, panDegPerUnit: degPer() } : null;
 // Paint a picture the camera just took at the estimated pose (not while it is moving, and not zoomed).
-function paintBlob(blob, scanAt = scanGeneration) {
-  const request = bridgeRequest;
+function paintBlob(
+  blob,
+  scanAt = scanGeneration,
+  request = bridgeRequest,
+  current = () => true,
+) {
   if (!request?.ready || aim || finding || !lens || !limits) return;
   // Only into the sphere this bridge selected (Q737).
   if (request.sphereKey !== `gm-sphere:${base}`) return;
   const at = { p: pan, t: tilt };
   createImageBitmap(blob)
     .then((bmp) => {
-      if (request !== bridgeRequest || scanAt !== scanGeneration) {
+      if (
+        request !== bridgeRequest ||
+        scanAt !== scanGeneration ||
+        !current()
+      ) {
         bmp.close();
         return;
       }
