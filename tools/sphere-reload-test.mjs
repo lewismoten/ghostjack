@@ -82,11 +82,14 @@ async function openApp(page, prepareReload = true) {
           if (state.holdAim === bridge) {
             await new Promise((resolve) => (state.resumeAim = resolve));
           }
+          if (state.rejectAim === bridge)
+            throw new TypeError('Failed to fetch');
           return Response.json({
             panMin: -100,
             panMax: 100,
             tiltMin: -20,
             tiltMax: 20,
+            ...state.aimLens?.[bridge],
           });
         }
       }
@@ -543,6 +546,112 @@ export const reloadCases = [
       );
       assert.match(await page.locator('#limitsInfo').textContent(), /80°/);
       assert.equal(await page.locator('#shot').isEnabled(), true);
+    },
+  ],
+  [
+    "a failed aim read cannot save the new bridge's frame over the previous panorama",
+    async (page) => {
+      const connect = await openApp(page, false);
+      // A: a saved all-red panorama with a measured 65-degree lens. B: blue frames.
+      await page.evaluate(async () => {
+        const { createSphere, keep } = await import('/sphere.js');
+        const key = (bridge) => 'gm-sphere:' + location.origin + '/' + bridge;
+        const sphere = createSphere();
+        const storage = keep(sphere);
+        await storage.use(key('A'));
+        const cx = sphere.canvas.getContext('2d');
+        cx.fillStyle = '#f00';
+        cx.fillRect(0, 0, sphere.canvas.width, sphere.canvas.height);
+        sphere.ages.fill(17);
+        sphere.painted = 1;
+        sphere.calib = { fovH: 65, fovV: 40, tiltDegPerUnit: 1 };
+        await storage.save();
+        const canvas = document.createElement('canvas');
+        const g = canvas.getContext('2d');
+        g.fillStyle = '#00f';
+        g.fillRect(0, 0, canvas.width, canvas.height);
+        const probe = globalThis.probe;
+        probe.snapshotFrame = await new Promise((r) => canvas.toBlob(r));
+        probe.aimLens = { A: { fovH: 65, fovV: 40, tiltDegPerUnit: 1 } };
+        probe.centers = async () => {
+          // Let any autosave already started for either key finish first.
+          for (const bridge of ['A', 'B'])
+            await keep(createSphere()).use(key(bridge));
+          const db = await new Promise((resolve, reject) => {
+            const r = indexedDB.open('ghostjack-sphere', 1);
+            r.onsuccess = () => resolve(r.result);
+            r.onerror = () => reject(r.error);
+          });
+          const center = async (bridge) => {
+            const record = await new Promise((resolve, reject) => {
+              const r = db
+                .transaction('spheres')
+                .objectStore('spheres')
+                .get(key(bridge));
+              r.onsuccess = () => resolve(r.result);
+              r.onerror = () => reject(r.error);
+            });
+            if (!record) return null;
+            const bmp = await createImageBitmap(record.blob);
+            const c = document.createElement('canvas');
+            c.width = bmp.width;
+            c.height = bmp.height;
+            const ctx = c.getContext('2d');
+            ctx.drawImage(bmp, 0, 0);
+            const [r, gr, b] = ctx.getImageData(
+              c.width / 2,
+              c.height / 2,
+              1,
+              1,
+            ).data;
+            return r > 200 && gr < 60 && b < 60
+              ? 'red'
+              : b > 200 && r < 60
+                ? 'blue'
+                : `${r},${gr},${b}`;
+          };
+          const result = { A: await center('A'), B: await center('B') };
+          db.close();
+          return result;
+        };
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () =>
+          !document.getElementById('shot').disabled &&
+          globalThis.gjSpherePainted() > 0,
+      );
+      await page.evaluate(() => {
+        globalThis.probe.holdAim = 'B';
+        globalThis.probe.rejectAim = 'B';
+      });
+      await connect('B');
+      await page.waitForFunction(() => globalThis.probe.resumeAim);
+      await page.clock.fastForward(500);
+      await page.evaluate(() => globalThis.probe.resumeAim());
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.fastForward(305);
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      // Give a paint of B's frame its decode and the full 4-second autosave window.
+      await page.evaluate(async () => {
+        await createImageBitmap(globalThis.probe.snapshotFrame);
+      });
+      await page.clock.fastForward(4100);
+      const result = await page.evaluate(async () => ({
+        snapshots: globalThis.probe.snapshotBridges,
+        snapShown: !document.getElementById('snap').hidden,
+        posts: globalThis.probe.posts.map(([bridge]) => bridge),
+        centers: await globalThis.probe.centers(),
+      }));
+      assert.deepEqual(result.snapshots, ['B']);
+      assert.equal(result.snapShown, true);
+      // A keeps its own picture; B's unmeasured frame is shown but never saved under A.
+      assert.equal(result.centers.A, 'red');
+      assert.notEqual(result.centers.B, 'red');
+      // Nothing is posted over B's unread aim copy.
+      assert.equal(result.posts.includes('B'), false);
     },
   ],
 ];

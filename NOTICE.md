@@ -53,3 +53,6 @@ Q714 snapshot Save and Download fix and browser regression checks: OpenAI Codex
 
 Q735/Q736 restore-overwrite and cross-tab paint-merge fixes and browser
 regression checks: OpenAI Codex (`gpt-6.2-astra`).
+
+Q737 bridge-switch calibration/overwrite fix and browser regression check:
+Claude (Anthropic: Opus 5.5, `claude-opus-5-5`).
