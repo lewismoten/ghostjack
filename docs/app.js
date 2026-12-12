@@ -2576,6 +2576,7 @@ $('jackOut').onclick = async () => {
   setStatus('Jacked out. Line closed.');
 };
 $('forgetIce').onclick = () => {
+  lastFrameGeneration++;
   try {
     localStorage.removeItem('token');
   } catch {
@@ -2596,7 +2597,9 @@ $('forgetIce').onclick = () => {
 // browser, shown in grayscale under a SIGNAL LOST bar when the deck opens
 // flatlined. Forget the ICE removes it too.
 
+let lastFrameGeneration = 0; // Forget invalidates every pending frame write.
 async function rememberFrame(blob) {
+  const generation = lastFrameGeneration;
   try {
     const bmp = await createImageBitmap(blob);
     const w = 640;
@@ -2606,6 +2609,7 @@ async function rememberFrame(blob) {
     c.height = h;
     c.getContext('2d').drawImage(bmp, 0, 0, w, h);
     const data = c.toDataURL('image/jpeg', 0.7);
+    if (generation !== lastFrameGeneration) return;
     localStorage.setItem('lastFrame', JSON.stringify({ at: Date.now(), data }));
   } catch {
     /* storage full or private window: just don't remember */
