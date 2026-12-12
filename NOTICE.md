@@ -68,3 +68,6 @@ Q738 cross-bridge thumbnail fix and browser regression checks: Claude
 
 Q741 bridge-switch pending-capture fix and browser regression check: OpenAI
 Codex (`gpt-6.2-astra`).
+
+Q742 double-capture-on-early-nudge fix and browser regression checks: OpenAI
+Codex (`gpt-6.1-sol`).

@@ -76,7 +76,7 @@ let lost = false,
   token = '',
   connected = false,
   initialSnapshotPending = false,
-  initialSnapshotTimer = null,
+  autoSnapTimer = 0,
   crop = null,
   lastMove = 0;
 const updateArrowsSoon = () => queueMicrotask(() => updateArrows());
@@ -135,7 +135,8 @@ function setConnected(on) {
   if (!on) {
     bridgeRequest = null;
     initialSnapshotPending = false;
-    clearTimeout(initialSnapshotTimer);
+    clearTimeout(autoSnapTimer);
+    autoSnapTimer = 0;
     $('shot').disabled = true;
     stopLive();
     setEye('Nobody');
@@ -180,6 +181,8 @@ async function connect(e) {
   if (bridgeRequest?.initialSnapshotInFlight) initialSnapshotPending = true;
   const request = { ready: false, initialSnapshotInFlight: false };
   bridgeRequest = request;
+  clearTimeout(autoSnapTimer);
+  autoSnapTimer = 0;
   const current = () => request === bridgeRequest;
   $('shot').disabled = true;
   base = $('addr').value.trim().replace(/\/+$/, '');
@@ -319,20 +322,12 @@ let displayGeneration = 0; // snapshot and live actions supersede older display 
 // A snapshot attempt satisfies it once it settles on the same connection,
 // even if it fails. A switch during the attempt leaves the successor owing one.
 function scheduleInitialSnapshot() {
-  clearTimeout(initialSnapshotTimer);
   const request = bridgeRequest;
   if (!connected || !request?.ready || !initialSnapshotPending || liveOn)
     return;
-  initialSnapshotTimer = setTimeout(() => {
-    if (
-      request !== bridgeRequest ||
-      !connected ||
-      !initialSnapshotPending ||
-      liveOn
-    )
-      return;
-    snapshot(true);
-  }, 300);
+  // An early nudge's settled refresh also satisfies the initial obligation.
+  // Keep its later deadline when aim loading or live view finishes (Q742).
+  if (!autoSnapTimer) autoSnapSoon(300);
 }
 // auto: a quiet refresh (after jacking in or a move while not live): no voice
 // line or shutter sound, just a fresh frame.
@@ -344,7 +339,8 @@ async function snapshot(auto = false) {
     request.initialSnapshotInFlight = true;
     initialSnapshotPending = false;
   }
-  clearTimeout(initialSnapshotTimer);
+  clearTimeout(autoSnapTimer);
+  autoSnapTimer = 0;
   stopLive();
   const generation = ++displayGeneration;
   const isCurrent = () =>
@@ -839,11 +835,12 @@ const TRAVEL_MS = 700; // a guess at how long one queued step takes to run
 
 // When not live, show where the camera ended up: one quiet snapshot after the
 // last move settles (held arrows reset the timer, so only the final position).
-let autoSnapTimer = 0;
 function autoSnapSoon(ms) {
   clearTimeout(autoSnapTimer);
+  const request = bridgeRequest;
   autoSnapTimer = setTimeout(() => {
-    if (connected && !liveOn) snapshot(true);
+    autoSnapTimer = 0;
+    if (request === bridgeRequest && connected && !liveOn) snapshot(true);
   }, ms);
 }
 async function move(dx, dy, quiet) {

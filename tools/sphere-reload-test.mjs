@@ -43,7 +43,9 @@ async function openApp(page, prepareReload = true, seedSpheres = true) {
     const frame = await new Promise((resolve) => canvas.toBlob(resolve));
     const state = (globalThis.probe = {
       snapshots: 0,
+      snapshotResponses: 0,
       snapshotBridges: [],
+      moves: 0,
       posts: [],
       aimPosts: [],
       holdSave() {
@@ -74,6 +76,7 @@ async function openApp(page, prepareReload = true, seedSpheres = true) {
         if (state.holdSnapshot)
           await new Promise((resolve) => (state.resumeSnapshot = resolve));
         state.snapshotResponded = true;
+        state.snapshotResponses++;
         if (state.failSnapshot)
           return Response.json({ error: 'failed' }, { status: 500 });
         return new Response(responseFrame);
@@ -100,6 +103,7 @@ async function openApp(page, prepareReload = true, seedSpheres = true) {
           );
         }
       }
+      if (resource === 'move') state.moves++;
       return Response.json(resource === 'voices' ? [] : { ok: true });
     };
   }, seedSpheres);
@@ -190,6 +194,56 @@ async function redSnapshots(page) {
 }
 
 export const reloadCases = [
+  ...[false, true].map((loading) => [
+    `Q742: an early nudge ${loading ? 'during aim reload' : 'after aim reload'} shares the initial capture debounce`,
+    async (page) => {
+      const connect = await openApp(page, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      if (loading) await page.evaluate(() => (globalThis.probe.holdAim = 'A'));
+      await connect('A');
+      await page.waitForFunction(
+        (held) =>
+          held
+            ? globalThis.probe.resumeAim
+            : !document.getElementById('shot').disabled,
+        loading,
+      );
+      await page.clock.runFor(100);
+      await page.focus('.pad button[data-dx="10"][data-dy="0"]');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(
+        () =>
+          document.getElementById('status').textContent ===
+          'Nudged one small step.',
+      );
+      if (loading) {
+        await page.evaluate(() => globalThis.probe.resumeAim());
+        await page.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+      }
+      // Cross the original 300 ms initial timer, but stop just before the
+      // post-move deadline: the camera must settle before either can capture.
+      await page.clock.runFor(999);
+      assert.equal(await page.evaluate(() => globalThis.probe.snapshots), 0);
+      await page.clock.runFor(1);
+      await page.waitForFunction(() => {
+        const image = document.getElementById('snap');
+        return !image.hidden && image.complete && image.naturalWidth > 0;
+      });
+      // A completed response consumes the initial obligation too.
+      await page.clock.runFor(1000);
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          moves: globalThis.probe.moves,
+          requests: globalThis.probe.snapshots,
+          responses: globalThis.probe.snapshotResponses,
+          bridges: globalThis.probe.snapshotBridges,
+        })),
+        { moves: 1, requests: 1, responses: 1, bridges: ['A'] },
+      );
+    },
+  ]),
   [
     "a thumbnail decoded after a bridge switch stays out of the new bridge's shots",
     async (page) => {
