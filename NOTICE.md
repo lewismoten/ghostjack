@@ -83,3 +83,6 @@ Claude (Anthropic: Opus 5.5, `claude-opus-5-5`).
 
 Q746 null JPEG encode fix and browser regression checks: Claude (Anthropic: Opus
 5.5, `claude-opus-5-5`).
+
+Q747 stalled encoder cleanup fix and browser regression checks: OpenAI Codex
+(GPT-6; exact model ID unavailable in session).

@@ -342,6 +342,7 @@ async function rebase(record, snapshot, order, sequence) {
 // Reloads in this page wait for its pending encodes and writes.
 const saves = new Map();
 const SAVE_WAIT_MS = 3000;
+const ENCODE_WAIT_MS = 30000;
 // Keep at most one timed-out snapshot per bridge until a newer write commits.
 const fallbacks = new Map();
 async function waitForSaves(key) {
@@ -438,10 +439,19 @@ export function keep(sphere) {
       },
     };
     pending.add(entry);
+    let encodeTimer;
     try {
       const [sequence, packed] = await Promise.all([
         reserveSequence(savedKey).then((n) => (snapshot.sequence = n)),
-        sphere.pack((data) => Object.assign(snapshot, data)),
+        Promise.race([
+          sphere.pack((data) => Object.assign(snapshot, data)),
+          new Promise((_, reject) => {
+            encodeTimer = setTimeout(
+              () => reject(new Error('Sphere JPEG encode timed out.')),
+              ENCODE_WAIT_MS,
+            );
+          }),
+        ]),
       ]);
       const revision = await commitSnapshot(
         savedKey,
@@ -461,6 +471,7 @@ export function keep(sphere) {
       // unchanged and the next paint retries the unsaved edits.
       console.warn('Sphere save skipped:', error?.message ?? error);
     } finally {
+      clearTimeout(encodeTimer);
       entry.finish();
     }
   };
