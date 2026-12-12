@@ -417,6 +417,16 @@ function stopLive() {
   setEye('Nobody');
   scheduleInitialSnapshot();
 }
+// A scan (Survey, Sweep, Strip scan, Find limits) takes the camera and
+// delivers its own frames, which satisfies the initial-snapshot obligation.
+// Drop it and any pending quiet refresh before stopping live, so stopLive()
+// can't re-arm a full snapshot that lands mid-scan (Q748).
+function scanTakesCamera() {
+  initialSnapshotPending = false;
+  clearTimeout(autoSnapTimer);
+  autoSnapTimer = 0;
+  stopLive();
+}
 // The picture is really playing: settle the loop sound, then Glassmouth says so.
 function liveStarted() {
   if (!liveOn) return;
@@ -1330,7 +1340,7 @@ async function survey() {
   if (!connected || finding) return;
   const me = ++aimRun;
   holdStop();
-  stopLive();
+  scanTakesCamera();
   closeGrid();
   // distinct stops, each with the slots that share it
   const stops = [];
@@ -2183,7 +2193,7 @@ async function sweep() {
   sweeping = true;
   sphereView?.setSweeping(true);
   holdStop();
-  stopLive();
+  scanTakesCamera();
   const axis = (min, max, fov, k) => {
     const n = Math.max(1, Math.ceil((max - min) / ((0.8 * fov) / k)) + 1),
       out = [];
@@ -2300,7 +2310,7 @@ async function stripScan(st, o) {
   stripping = true;
   stripView.setRunning(true);
   holdStop();
-  stopLive();
+  scanTakesCamera();
   const profile = o.hd ? 'p0' : 'p1';
   const painted = new Map(); // row -> strips already on the sphere
   let lastRows = [];
@@ -2509,7 +2519,7 @@ $('limitsGo').onclick = async () => {
   sphereNow().clear();
   openSphere().catch(() => {}); // watch the room come together
   holdStop();
-  stopLive(); // the picture comes from small snapshots; the live view would only get in the way
+  scanTakesCamera(); // the picture comes from small snapshots; the live view would only get in the way
   $('limitsGo').disabled = true;
   $('limitsStop').hidden = false;
   $('limitsBar').hidden = false;

@@ -71,8 +71,12 @@ async function openApp(page, prepareReload = true, seedSpheres = true) {
       const [, bridge, , resource] = new URL(url).pathname.split('/');
       if (resource === 'snapshot.jpg') {
         const responseFrame = state.snapshotFrame ?? frame;
+        const profiled = new URL(url).searchParams.has('profile');
         state.snapshots++;
         state.snapshotBridges.push(bridge);
+        (state.snapshotUrls ??= []).push(profiled ? 'profiled' : 'full');
+        if (profiled && state.holdProfiled)
+          await new Promise((resolve) => (state.resumeProfiled = resolve));
         if (state.holdSnapshot)
           await new Promise((resolve) => (state.resumeSnapshot = resolve));
         state.snapshotResponded = true;
@@ -968,6 +972,66 @@ export const reloadCases = [
       assert.deepEqual(
         await page.evaluate(() => globalThis.probe.snapshotBridges),
         ['A'],
+      );
+    },
+  ],
+  [
+    'Q748: live inside the initial window cannot fire a snapshot mid-scan',
+    async (page) => {
+      const connect = await openApp(page, false);
+      await page.evaluate(() => {
+        HTMLMediaElement.prototype.play = () => new Promise(() => {});
+        HTMLMediaElement.prototype.load = () => {};
+        Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+          set() {},
+          get() {
+            return '';
+          },
+          configurable: true,
+        });
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      // Go live before the 300 ms initial capture fires.
+      await page.evaluate(() => document.getElementById('live').click());
+      await page.clock.fastForward(60_000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotUrls ?? []),
+        [],
+      );
+      // A red frame stands in for whatever the camera sees mid-scan; hold the
+      // scan's own small grab so the scan is still running.
+      await redSnapshots(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      await page.clock.fastForward(2000);
+      const mid = await page.evaluate(() => ({
+        urls: globalThis.probe.snapshotUrls,
+        status: document.getElementById('status').textContent,
+        live: document.getElementById('live').getAttribute('aria-pressed'),
+      }));
+      assert.deepEqual(mid.urls, ['profiled']);
+      assert.equal(mid.live, 'false');
+      assert.notEqual(mid.status, 'Fresh frame.');
+      assert.match(mid.status, /^All shots: 1 stops/);
+      assert.deepEqual(await shotPicRecords(page), { A: null, B: null });
+      // The scan's own picture still fills every slot when it arrives, and
+      // no full snapshot follows it.
+      await page.evaluate(() => globalThis.probe.resumeProfiled());
+      await page.waitForFunction(() =>
+        document
+          .getElementById('status')
+          .textContent.startsWith('All shots taken.'),
+      );
+      await page.clock.fastForward(2000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotUrls),
+        ['profiled'],
       );
     },
   ],

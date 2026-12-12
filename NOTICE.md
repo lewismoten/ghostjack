@@ -83,3 +83,6 @@ Claude (Anthropic: Opus 5.5, `claude-opus-5-5`).
 
 Q746 null JPEG encode fix and browser regression checks: Claude (Anthropic: Opus
 5.5, `claude-opus-5-5`).
+
+Q748 scan-start initial-snapshot fix and browser regression check: Claude
+(Anthropic: Opus 5.5, `claude-opus-5-5`).
