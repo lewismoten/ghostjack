@@ -194,6 +194,97 @@ async function redSnapshots(page) {
 }
 
 export const reloadCases = [
+  ...[true, false].map((auto) => [
+    `Q743: a zero-byte 200 JPEG fails the ${auto ? 'initial' : 'manual'} snapshot`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(async () => {
+        const { foley } = await import('/foley.js');
+        globalThis.probe.staticBursts = 0;
+        foley.staticBurst = () => globalThis.probe.staticBursts++;
+        globalThis.probe.snapshotFrame = new Blob([], {
+          type: 'image/jpeg',
+        });
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      if (auto) await page.clock.runFor(300);
+      else await page.evaluate(() => document.getElementById('shot').click());
+      await page.waitForFunction(() => globalThis.probe.snapshotResponded);
+      await page.waitForFunction(() => {
+        const status = document.getElementById('status').textContent;
+        return /Snapshot failed:|Fresh frame\.|Snapshot taken\./.test(status);
+      });
+      assert.match(
+        await page.locator('#status').textContent(),
+        /^Lost the angle\. Snapshot failed:/,
+      );
+      // A failed attempt consumes the initial capture without retrying, and
+      // cannot expose Save/Download or persist a frame that never existed.
+      await page.clock.runFor(1000);
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          bridges: globalThis.probe.snapshotBridges,
+          responses: globalThis.probe.snapshotResponses,
+          staticBursts: globalThis.probe.staticBursts,
+          snapHidden: document.getElementById('snap').hidden,
+          saveDisabled: document.getElementById('shotSave').disabled,
+          downloadDisabled: document.getElementById('shotDl').disabled,
+          lastFrame: localStorage.getItem('lastFrame'),
+          painted: globalThis.gjSpherePainted(),
+        })),
+        {
+          bridges: ['A'],
+          responses: 1,
+          staticBursts: 1,
+          snapHidden: true,
+          saveDisabled: true,
+          downloadDisabled: true,
+          lastFrame: null,
+          painted: 0,
+        },
+      );
+    },
+  ]),
+  [
+    'Q743: an empty snapshot preserves the last valid frame and Save state',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await page.waitForFunction(() => {
+        const img = document.getElementById('snap');
+        return !img.hidden && img.complete && img.naturalWidth > 0;
+      });
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      const frameState = () =>
+        page.evaluate(() => ({
+          src: document.getElementById('snap').src,
+          width: document.getElementById('snap').naturalWidth,
+          height: document.getElementById('snap').naturalHeight,
+          saveDisabled: document.getElementById('shotSave').disabled,
+          downloadDisabled: document.getElementById('shotDl').disabled,
+          lastFrame: localStorage.getItem('lastFrame'),
+        }));
+      const before = await frameState();
+      await page.evaluate(() => {
+        globalThis.probe.snapshotFrame = new Blob([], { type: 'image/jpeg' });
+        document.getElementById('shot').click();
+      });
+      await page.waitForFunction(() =>
+        /Snapshot failed:|Fresh frame\.|Snapshot taken\./.test(
+          document.getElementById('status').textContent,
+        ),
+      );
+      assert.match(
+        await page.locator('#status').textContent(),
+        /^Lost the angle\. Snapshot failed:/,
+      );
+      assert.deepEqual(await frameState(), before);
+    },
+  ],
   ...[false, true].map((loading) => [
     `Q742: an early nudge ${loading ? 'during aim reload' : 'after aim reload'} shares the initial capture debounce`,
     async (page) => {
