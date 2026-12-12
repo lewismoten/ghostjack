@@ -220,7 +220,7 @@ async function connect(e) {
       );
       lost = false;
       loadDevice();
-      loadAim(current).then(() => {
+      loadAim(request, current).then(() => {
         if (!current()) return;
         request.ready = true;
         $('shot').disabled = false;
@@ -707,7 +707,7 @@ function saveAim(now) {
     () => {
       if (request !== bridgeRequest || (request && !request.ready)) return;
       store.set(aimKey(), JSON.stringify({ pan, tilt, limits, lens }));
-      if (connected)
+      if (connected && !request?.aimUnknown)
         api('/api/aim', {
           method: 'POST',
           body: JSON.stringify({ pan, tilt, ...limits, ...lens }),
@@ -716,40 +716,59 @@ function saveAim(now) {
     now ? 0 : 800,
   );
 }
-async function loadAim(current) {
+// The selected bridge's sphere key and calibration are settled before it can paint (Q737): if its aim
+// read fails, the sphere still switches to its own key and only this browser's copy for that bridge is
+// used, so its frames can never be painted with, or saved under, the previous bridge's state.
+async function loadAim(request, current) {
+  let mine = null,
+    theirs = null;
   try {
-    const mine = JSON.parse(store.get(aimKey(), 'null'));
+    mine = JSON.parse(store.get(aimKey(), 'null'));
+  } catch {
+    /* no usable copy in this browser */
+  }
+  try {
     const r = await api('/api/aim');
-    const theirs = r.ok ? await r.json() : null;
-    if (!current()) return;
-    // The bridge's copy wins when it has a range (shared), else this browser's.
-    if (theirs && theirs.panMax !== undefined) {
-      limits = {
-        panMin: theirs.panMin,
-        panMax: theirs.panMax,
-        tiltMin: theirs.tiltMin,
-        tiltMax: theirs.tiltMax,
-      };
-      lens =
-        theirs.fovH > 0
-          ? {
-              fovH: theirs.fovH,
-              fovV: theirs.fovV,
-              tiltDegPerUnit: theirs.tiltDegPerUnit,
-            }
-          : (mine?.lens ?? null);
-      pan = theirs.pan ?? 0;
-      tilt = theirs.tilt ?? 0;
-    } else if (mine) {
-      limits = mine.limits;
-      lens = mine.lens ?? null;
-      pan = mine.pan ?? pan;
-      tilt = mine.tilt ?? tilt;
-    }
+    theirs = r.ok ? await r.json() : null;
+  } catch {
+    // Unknown, not empty: never post a guess over the bridge's own copy.
+    request.aimUnknown = true;
+  }
+  if (!current()) return;
+  // The bridge's copy wins when it has a range (shared), else this browser's.
+  if (theirs && theirs.panMax !== undefined) {
+    limits = {
+      panMin: theirs.panMin,
+      panMax: theirs.panMax,
+      tiltMin: theirs.tiltMin,
+      tiltMax: theirs.tiltMax,
+    };
+    lens =
+      theirs.fovH > 0
+        ? {
+            fovH: theirs.fovH,
+            fovV: theirs.fovV,
+            tiltDegPerUnit: theirs.tiltDegPerUnit,
+          }
+        : (mine?.lens ?? null);
+    pan = theirs.pan ?? 0;
+    tilt = theirs.tilt ?? 0;
+  } else if (mine) {
+    limits = mine.limits;
+    lens = mine.lens ?? null;
+    pan = mine.pan ?? pan;
+    tilt = mine.tilt ?? tilt;
+  } else {
+    // Nothing known for this bridge: show its pictures, but paint nothing until it is measured.
+    limits = lens = null;
+  }
+  try {
     const sp = sphereNow();
     sp.clear();
-    await sphereKeep.use(`gm-sphere:${base}`, current);
+    const key = `gm-sphere:${base}`;
+    await sphereKeep.use(key, current);
     if (!current()) return;
+    request.sphereKey = key;
     if (sp.calib && !lens && limits)
       lens = {
         fovH: sp.calib.fovH,
@@ -2020,6 +2039,8 @@ const calibNow = () =>
 function paintBlob(blob) {
   const request = bridgeRequest;
   if (!request?.ready || aim || finding || !lens || !limits) return;
+  // Only into the sphere this bridge selected (Q737).
+  if (request.sphereKey !== `gm-sphere:${base}`) return;
   const at = { p: pan, t: tilt };
   createImageBitmap(blob)
     .then((bmp) => {
@@ -2505,6 +2526,8 @@ $('limitsGo').onclick = async () => {
       tiltMax: res.tilt.max,
     };
     pan = tilt = 0;
+    // A fresh measurement is worth sharing even if the bridge's copy could not be read.
+    if (bridgeRequest) bridgeRequest.aimUnknown = false;
     blocked.l = blocked.r = blocked.u = blocked.d = false;
     if (res.lens) {
       lens = {
