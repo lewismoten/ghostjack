@@ -65,3 +65,6 @@ OpenAI Codex (exact model ID unavailable in session).
 
 Q738 cross-bridge thumbnail fix and browser regression checks: Claude
 (Anthropic: Opus 5.5, `claude-opus-5-5`).
+
+Q741 bridge-switch pending-capture fix and browser regression check: OpenAI
+Codex (`gpt-6.2-astra`).

@@ -825,6 +825,53 @@ export const reloadCases = [
     },
   ],
   [
+    "Q741: B displays its own initial frame after superseding A's in-flight capture",
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => (globalThis.probe.holdSnapshot = true));
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.fastForward(300);
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      await connect('B');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.evaluate(async () => {
+        const probe = globalThis.probe;
+        // A's held response already has the default 300px-wide frame.
+        const canvas = document.createElement('canvas');
+        canvas.width = 17;
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = 'blue';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        probe.snapshotFrame = await new Promise((resolve) =>
+          canvas.toBlob(resolve),
+        );
+        probe.holdSnapshot = false;
+        probe.resumeSnapshot();
+      });
+      await page.clock.fastForward(5000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A', 'B'],
+      );
+      const snap = page.locator('#snap');
+      await snap.waitFor({ state: 'visible' });
+      assert.equal(
+        await snap.evaluate(async (img) => {
+          await img.decode();
+          return img.naturalWidth;
+        }),
+        17,
+      );
+      assert.equal(await page.locator('#shotSave').isEnabled(), true);
+    },
+  ],
+  [
     'a pending initial timer waits for the newly selected bridge to finish reload',
     async (page) => {
       const connect = await openApp(page, false);

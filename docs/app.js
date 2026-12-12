@@ -177,7 +177,8 @@ async function connect(e) {
   pan = tilt = 0;
   limits = lens = null;
   // Reconnecting to the same address also supersedes its previous reload.
-  const request = { ready: false };
+  if (bridgeRequest?.initialSnapshotInFlight) initialSnapshotPending = true;
+  const request = { ready: false, initialSnapshotInFlight: false };
   bridgeRequest = request;
   const current = () => request === bridgeRequest;
   $('shot').disabled = true;
@@ -315,7 +316,8 @@ function showImage(blob) {
 }
 let displayGeneration = 0; // snapshot and live actions supersede older display updates
 // Keep the obligation across superseded reloads and while live owns the camera.
-// Any snapshot attempt on the ready connection satisfies it, even if it fails.
+// A snapshot attempt satisfies it once it settles on the same connection,
+// even if it fails. A switch during the attempt leaves the successor owing one.
 function scheduleInitialSnapshot() {
   clearTimeout(initialSnapshotTimer);
   const request = bridgeRequest;
@@ -337,7 +339,11 @@ function scheduleInitialSnapshot() {
 async function snapshot(auto = false) {
   const request = bridgeRequest;
   if (!request?.ready) return;
-  initialSnapshotPending = false;
+  const initial = initialSnapshotPending;
+  if (initial) {
+    request.initialSnapshotInFlight = true;
+    initialSnapshotPending = false;
+  }
   clearTimeout(initialSnapshotTimer);
   stopLive();
   const generation = ++displayGeneration;
@@ -371,6 +377,8 @@ async function snapshot(auto = false) {
     setStatus(`Lost the angle. Snapshot failed: ${e.message}`, true);
     foley.staticBurst();
     return true;
+  } finally {
+    if (initial) request.initialSnapshotInFlight = false;
   }
 }
 
