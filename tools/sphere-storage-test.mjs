@@ -896,6 +896,11 @@ try {
     ...reloadCases,
     ...autosaveCases,
   ]) {
+    if (
+      process.env.SPHERE_TEST_FILTER &&
+      !name.includes(process.env.SPHERE_TEST_FILTER)
+    )
+      continue;
     const context = await browser.newContext();
     let timeout;
     try {

@@ -173,6 +173,11 @@ const net = netpath($('radar'), reduced);
 
 async function connect(e) {
   e?.preventDefault();
+  closeGrid();
+  shots = Array(9).fill(null);
+  shotPics = {};
+  setting = false;
+  atSlot = 0;
   // Discard the previous connection's debounce and estimates before selecting
   // another bridge: an empty aim response must not inherit its calibration.
   clearTimeout(aimSaveTimer);
@@ -183,8 +188,13 @@ async function connect(e) {
   // Reconnecting to the same address also supersedes its previous reload.
   if (bridgeRequest?.initialSnapshotInFlight) initialSnapshotPending = true;
   bridgeRequest?.aimController?.abort();
-  const request = { ready: false, initialSnapshotInFlight: false };
+  const request = {
+    ready: false,
+    shotsReady: false,
+    initialSnapshotInFlight: false,
+  };
   bridgeRequest = request;
+  renderKeys();
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;
   const current = () => request === bridgeRequest;
@@ -237,11 +247,12 @@ async function connect(e) {
         if (!current()) return;
         request.ready = true;
         $('shot').disabled = false;
+        renderKeys();
         showLimitsInfo();
         scheduleInitialSnapshot();
       });
       loadShotPics();
-      loadShots();
+      loadShots(request);
     } catch (err) {
       if (!current()) return;
       setConnected(false);
@@ -357,6 +368,7 @@ async function snapshot(auto = false) {
     setTimeout(foley.shutter, 450);
   }
   const q = crop ? `?crop=${crop.map((n) => n.toFixed(4)).join(',')}` : '';
+  const frameOrderPromise = reserveFrameOrder();
   try {
     const r = await api('/api/snapshot.jpg' + q);
     if (!r.ok) throw new Error((await r.json()).error);
@@ -367,7 +379,7 @@ async function snapshot(auto = false) {
     // known frame and the status line (Q750).
     if (scanAt !== scanGeneration) return false;
     if (!blob.size) throw new Error('empty snapshot response');
-    rememberFrame(blob, scanAt, request, generation);
+    rememberFrame(blob, scanAt, request, generation, frameOrderPromise);
     rememberPose(blob, scanAt);
     if (!crop) paintBlob(blob, scanAt);
     if (!isCurrent()) return false;
@@ -876,6 +888,7 @@ function autoSnapSoon(ms) {
   }, ms);
 }
 async function move(dx, dy, quiet) {
+  const request = bridgeRequest;
   closeGrid();
   if (!connected || finding || Date.now() - lastMove < 1100) return false;
   [dx, dy] = room(dx, dy);
@@ -891,6 +904,7 @@ async function move(dx, dy, quiet) {
       method: 'POST',
       body: JSON.stringify({ dx, dy, speed: 100 }),
     });
+    if (request !== bridgeRequest) return false;
     if (!r.ok) throw new Error((await r.json()).error);
     foley.servo(TRAVEL_MS / 1000);
     pan += dx;
@@ -914,6 +928,7 @@ async function move(dx, dy, quiet) {
     if (!quiet) setStatus('Nudged one small step.');
     return true;
   } catch (e) {
+    if (request !== bridgeRequest) return false;
     setStatus(`Lost the angle. Move failed: ${e.message}`, true);
     return false;
   }
@@ -1071,6 +1086,8 @@ addEventListener('blur', () => {
 let aimRun = 0; // a new drag cancels the steps still waiting to be sent
 async function aimTo(tp, tt, fast) {
   const me = ++aimRun;
+  const request = bridgeRequest;
+  const current = () => request === bridgeRequest && connected && me === aimRun;
   if (limits) {
     tp = Math.max(limits.panMin, Math.min(limits.panMax, tp));
     tt = Math.max(limits.tiltMin, Math.min(limits.tiltMax, tt));
@@ -1079,7 +1096,7 @@ async function aimTo(tp, tt, fast) {
     ry = tt - tilt;
   const st = stepSize();
   if (fast && Math.max(Math.abs(rx), Math.abs(ry)) > st)
-    return travel(Math.round(rx), Math.round(ry), me);
+    return travel(Math.round(rx), Math.round(ry), me, false, current);
   const cl = (n) => Math.max(-st, Math.min(st, n));
   if (Math.abs(rx) < st / 2 && Math.abs(ry) < st / 2) {
     aim = null;
@@ -1090,21 +1107,22 @@ async function aimTo(tp, tt, fast) {
   scene?.setMoving(true);
   showPose();
   setStatus(glass.line('moveStart'));
-  while ((Math.abs(rx) >= st / 2 || Math.abs(ry) >= st / 2) && me === aimRun) {
+  while ((Math.abs(rx) >= st / 2 || Math.abs(ry) >= st / 2) && current()) {
     const sx = Math.abs(rx) >= st / 2 ? cl(rx) : 0,
       sy = Math.abs(ry) >= st / 2 ? cl(ry) : 0;
-    while (Date.now() - lastMove < 1100)
+    while (current() && Date.now() - lastMove < 1100)
       await new Promise((r) => setTimeout(r, 100));
-    if (me !== aimRun) return;
+    if (!current()) return;
     if (!(await move(sx, sy, true))) break;
+    if (!current()) return;
     rx -= sx;
     ry -= sy;
     if (Math.abs(rx) >= st / 2 || Math.abs(ry) >= st / 2)
       await new Promise((r) => setTimeout(r, 50));
   }
-  if (me !== aimRun) return;
+  if (!current()) return;
   await new Promise((r) => setTimeout(r, TRAVEL_MS)); // the last queued step arrives
-  if (me !== aimRun) return;
+  if (!current()) return;
   aim = null;
   scene?.setMoving(false);
   showPose();
@@ -1114,6 +1132,9 @@ async function aimTo(tp, tt, fast) {
 // camera can't stop it once sent, so nothing else moves until it should have
 // arrived (the bridge's estimate of the trip).
 async function travel(dx, dy, me, quiet, current = () => me === aimRun) {
+  const request = bridgeRequest;
+  const belongs = current;
+  current = () => request === bridgeRequest && connected && belongs();
   if (!connected || finding) return;
   if (!dx && !dy) return; // already there (the bridge refuses an empty move)
   while (current() && Date.now() - lastMove < 1100)
@@ -1155,6 +1176,7 @@ async function travel(dx, dy, me, quiet, current = () => me === aimRun) {
     api('/api/travel/done', { method: 'POST' }).catch(() => {});
     if (quiet) return;
     if (!liveOn) await snapshot(true);
+    if (!current()) return;
     setStatus(glass.line('moveDone'));
   } catch (e) {
     if (current()) {
@@ -1232,12 +1254,13 @@ function renderKeys() {
   box.classList.toggle('names', keyLabel === 'names');
   box.classList.toggle('pics', keyLabel === 'pics');
   $('keySet').setAttribute('aria-pressed', String(setting));
-  $('keySet').disabled = !connected;
-  $('keyAll').disabled = !connected;
+  const ready = connected && bridgeRequest?.ready && bridgeRequest?.shotsReady;
+  $('keySet').disabled = !ready;
+  $('keyAll').disabled = !ready;
   for (const b of box.querySelectorAll('[data-slot]')) {
     const n = +b.dataset.slot,
       s = shots?.[n - 1];
-    b.disabled = !connected;
+    b.disabled = !ready;
     b.classList.toggle('has', !!s);
     b.style.backgroundImage =
       keyLabel === 'pics' && shotPics?.[n] ? `url(${shotPics[n].u})` : '';
@@ -1257,12 +1280,15 @@ function renderKeys() {
     );
   }
 }
-async function loadShots() {
+async function loadShots(request) {
   try {
     const r = await api('/api/shots');
+    if (request !== bridgeRequest) return;
     if (!r.ok) return;
     const list = await r.json();
+    if (request !== bridgeRequest) return;
     shots = Array.from({ length: 9 }, (_, i) => list[i] ?? null);
+    request.shotsReady = true;
   } catch {
     /* keep what we have */
   }
@@ -1276,12 +1302,13 @@ async function saveShots() {
   if (!r.ok) throw new Error((await r.json()).error);
 }
 function setMode(on) {
+  if (on && (!bridgeRequest?.ready || !bridgeRequest?.shotsReady)) return;
   setting = on;
   renderKeys();
   if (on) setStatus('SET: press a number to save this view there.');
 }
 async function pressSlot(n) {
-  if (!connected) return;
+  if (!connected || !bridgeRequest?.ready || !bridgeRequest?.shotsReady) return;
   if (setting) {
     setMode(false);
     return askName(n);
@@ -1355,7 +1382,13 @@ function closeGrid() {
   }
 }
 async function survey() {
-  if (!connected || finding) return;
+  if (
+    !connected ||
+    finding ||
+    !bridgeRequest?.ready ||
+    !bridgeRequest?.shotsReady
+  )
+    return;
   const me = ++aimRun;
   holdStop();
   scanTakesCamera();
@@ -2511,8 +2544,9 @@ async function grabSmall(keep) {
   } else bmp.close();
   return g;
 }
-async function sendStep(axis, dir) {
+async function sendStep(axis, dir, current = () => true) {
   for (let tries = 0; tries < 5; tries++) {
+    if (!current()) throw new Error('connection changed');
     const r = await api('/api/move', {
       method: 'POST',
       body: JSON.stringify({
@@ -2521,6 +2555,7 @@ async function sendStep(axis, dir) {
         speed: 100,
       }),
     });
+    if (!current()) throw new Error('connection changed');
     if (r.status !== 429) {
       if (!r.ok) throw new Error((await r.json()).error);
       return;
@@ -2531,21 +2566,34 @@ async function sendStep(axis, dir) {
 }
 // One fast trip for Find limits (back over ground it already covered, and to
 // the middle at the end); resolves once two small pictures in a row match.
-async function travelFind(axis, units) {
+async function travelFind(axis, units, current = () => true) {
+  const check = () => {
+    if (!current()) throw new Error('connection changed');
+  };
   if (!units) return;
-  while (Date.now() - lastMove < 1100) await sleep(100);
+  while (Date.now() - lastMove < 1100) {
+    check();
+    await sleep(100);
+  }
+  check();
   const r = await api('/api/travel', {
     method: 'POST',
     body: JSON.stringify(axis === 'pan' ? { dx: units } : { dy: units }),
   });
+  check();
   if (!r.ok) throw new Error((await r.json()).error);
   const { ms } = await r.json();
+  check();
   const end = Date.now() + ms;
   await sleep(500);
+  check();
   let prev = await grabSmall();
+  check();
   while (Date.now() < end) {
     await sleep(150);
+    check();
     const cur = await grabSmall();
+    check();
     if (lim.same(lim.diff(prev, cur), 1)) break;
     prev = cur;
   }
@@ -2561,6 +2609,14 @@ $('limitsStop').onclick = () => {
 };
 $('limitsGo').onclick = async () => {
   if (!connected || finding) return;
+  const request = bridgeRequest;
+  const current = () => connected && request === bridgeRequest;
+  const owned = async (operation) => {
+    if (!current()) throw new Error('connection changed');
+    const result = await operation();
+    if (!current()) throw new Error('connection changed');
+    return result;
+  };
   finding = true;
   cancelFind = false;
   liveLens = null;
@@ -2576,20 +2632,24 @@ $('limitsGo').onclick = async () => {
   let res = null;
   try {
     res = await lim.findLimits({
-      grab: () => grabSmall(true),
-      frame: runFrame,
-      send: sendStep,
-      travel: travelFind,
-      cancelled: () => cancelFind,
+      grab: () => owned(() => grabSmall(true)),
+      frame: (frame, calibration) => {
+        if (current()) runFrame(frame, calibration);
+      },
+      send: (axis, dir) => owned(() => sendStep(axis, dir, current)),
+      travel: (axis, units) => travelFind(axis, units, current),
+      cancelled: () => cancelFind || !current(),
       wait: sleep,
       line: (e) => glass.line(e),
       progress: (t, f) => {
+        if (!current()) return;
         $('limitsInfo').textContent = t;
         $('limitsBar').value = f;
       },
     });
   } catch (e) {
-    setStatus(`Lost the angle. Mapping failed: ${e.message}`, true);
+    if (current())
+      setStatus(`Lost the angle. Mapping failed: ${e.message}`, true);
   }
   finding = false;
   liveLens = null;
@@ -2601,6 +2661,7 @@ $('limitsGo').onclick = async () => {
   $('limitsGo').disabled = !connected;
   $('limitsStop').hidden = true;
   $('limitsBar').hidden = true;
+  if (!current()) return;
   if (res) {
     limits = {
       panMin: res.pan.min,
@@ -2681,8 +2742,9 @@ $('jackOut').onclick = async () => {
   setConnected(false);
   setStatus('Jacked out. Line closed.');
 };
-$('forgetIce').onclick = () => {
+$('forgetIce').onclick = async () => {
   lastFrameGeneration++;
+  const forgotten = forgetFrame();
   try {
     localStorage.removeItem('token');
   } catch {
@@ -2690,12 +2752,8 @@ $('forgetIce').onclick = () => {
   }
   token = '';
   $('token').value = '';
-  try {
-    localStorage.removeItem('lastFrame');
-  } catch {
-    /* private window */
-  }
   if (connected) setConnected(false);
+  await forgotten;
   setStatus('ICE forgotten. This browser no longer holds the token.');
 };
 
@@ -2705,11 +2763,44 @@ $('forgetIce').onclick = () => {
 
 let lastFrameGeneration = 0; // Forget invalidates every pending frame write.
 let lastFrameWritten = 0; // display generation of the newest frame stored
+// Web Locks serialize allocation and commits across tabs sharing this origin.
+// The durable counter also invalidates captures when Forget removes the image.
+const frameLock = 'ghostjack-last-frame';
+const frameOrderKey = 'ghostjack-last-frame-order';
+async function reserveFrameOrder() {
+  if (!navigator.locks) return null;
+  try {
+    return await navigator.locks.request(frameLock, () => {
+      const next = Number(localStorage.getItem(frameOrderKey) || 0) + 1;
+      localStorage.setItem(frameOrderKey, String(next));
+      return next;
+    });
+  } catch {
+    return null;
+  }
+}
+function forgetFrame() {
+  try {
+    localStorage.removeItem('lastFrame');
+  } catch {
+    /* private window */
+  }
+  if (!navigator.locks) return Promise.resolve();
+  return navigator.locks
+    .request(frameLock, () => {
+      const next = Number(localStorage.getItem(frameOrderKey) || 0) + 1;
+      localStorage.setItem(frameOrderKey, String(next));
+      localStorage.removeItem('lastFrame');
+    })
+    .catch(() => {});
+}
 // A frame is stored only while its bridge request is still current (a switch
 // or reconnect supersedes it) and no newer snapshot has already stored one
 // (Q753).
-async function rememberFrame(blob, scanAt, request, order) {
+async function rememberFrame(blob, scanAt, request, order, frameOrderPromise) {
   const generation = lastFrameGeneration;
+  const frameOrder = await frameOrderPromise;
+  if (frameOrder === null) return;
   try {
     const bmp = await createImageBitmap(blob);
     const w = 640;
@@ -2726,8 +2817,21 @@ async function rememberFrame(blob, scanAt, request, order) {
       order < lastFrameWritten
     )
       return;
-    localStorage.setItem('lastFrame', JSON.stringify({ at: Date.now(), data }));
-    lastFrameWritten = order;
+    await navigator.locks.request(frameLock, () => {
+      if (
+        frameOrder !== Number(localStorage.getItem(frameOrderKey)) ||
+        generation !== lastFrameGeneration ||
+        scanAt !== scanGeneration ||
+        request !== bridgeRequest ||
+        order < lastFrameWritten
+      )
+        return;
+      localStorage.setItem(
+        'lastFrame',
+        JSON.stringify({ at: Date.now(), data }),
+      );
+      lastFrameWritten = order;
+    });
   } catch {
     /* storage full or private window: just don't remember */
   }

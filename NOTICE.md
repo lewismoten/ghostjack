@@ -104,3 +104,6 @@ Q752 survey ownership fix and browser regression checks: OpenAI Codex
 
 Q753 last-frame bridge and snapshot-order guard and browser regression checks:
 Claude (Anthropic: Sonnet 5.5, `claude-sonnet-5-5`), via the CLI.
+
+Q754–Q756 bridge ownership and shared frame ordering fixes and browser
+regression checks: OpenAI Codex (GPT-6; exact model ID unavailable in session).

@@ -108,6 +108,21 @@ async function openApp(page, prepareReload = true, seedSpheres = true) {
           );
         }
       }
+      if (resource === 'shots' && !options.method) {
+        if (state.holdShots === bridge)
+          await new Promise((resolve) => (state.resumeShots = resolve));
+        return Response.json(state.shots?.[bridge] ?? []);
+      }
+      if (url.endsWith('/travel/done')) {
+        (state.done ??= []).push(bridge);
+        return Response.json({ ok: true });
+      }
+      if (resource === 'travel') {
+        (state.travels ??= []).push([bridge, JSON.parse(options.body)]);
+        if (state.holdTravel)
+          await new Promise((resolve) => (state.resumeTravel = resolve));
+        return Response.json({ ms: 0 });
+      }
       if (resource === 'move') state.moves++;
       return Response.json(resource === 'voices' ? [] : { ok: true });
     };
@@ -240,6 +255,198 @@ async function redSnapshots(page) {
 }
 
 export const reloadCases = [
+  ...[false, true].map((holdAck) => [
+    `Q754: saved-shot travel stays on its connection (${holdAck ? 'held acknowledgement' : 'cooldown'})`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        globalThis.probe.shots = { A: [{ name: 'A', pan: 40, tilt: 0 }] };
+        globalThis.probe.holdTravel = false;
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () =>
+          !document.getElementById('keyAll').disabled &&
+          document
+            .querySelector('[data-slot="1"]')
+            .getAttribute('aria-label')
+            .includes('A'),
+      );
+      await page.evaluate(() =>
+        document.querySelector('.pad [data-dx="10"]').click(),
+      );
+      await page.waitForFunction(() => globalThis.probe.moves === 1);
+      if (holdAck)
+        await page.evaluate(() => (globalThis.probe.holdTravel = true));
+      await page.evaluate(() =>
+        document.querySelector('[data-slot="1"]').click(),
+      );
+      if (holdAck) {
+        await page.clock.fastForward(1200);
+        await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      }
+      await connect('B');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      if (holdAck) await page.evaluate(() => globalThis.probe.resumeTravel());
+      await page.clock.fastForward(3000);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          (globalThis.probe.travels ?? []).map(([bridge]) => bridge),
+        ),
+        holdAck ? ['A'] : [],
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.done ?? []),
+        [],
+      );
+      assert.equal(
+        await page.evaluate(() =>
+          globalThis.probe.aimPosts.some(
+            ([bridge, aim]) => bridge === 'B' && aim.pan !== 0,
+          ),
+        ),
+        false,
+      );
+    },
+  ]),
+  [
+    'Q755: a delayed shot list cannot replace the selected bridge survey',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        globalThis.probe.holdShots = 'A';
+        globalThis.probe.shots = {
+          A: Array.from({ length: 9 }, () => ({
+            name: 'A-only',
+            pan: 10,
+            tilt: 0,
+          })),
+          B: Array.from({ length: 9 }, () => ({
+            name: 'B-only',
+            pan: 0,
+            tilt: 0,
+          })),
+        };
+      });
+      await connect('A');
+      await page.waitForFunction(() => globalThis.probe.resumeShots);
+      await connect('B');
+      await page.waitForFunction(
+        () =>
+          !document.getElementById('keyAll').disabled &&
+          document
+            .querySelector('[data-slot="1"]')
+            .getAttribute('aria-label')
+            .includes('B-only'),
+      );
+      await page.evaluate(() => globalThis.probe.resumeShots());
+      await page.clock.runFor(10);
+      assert.match(
+        await page
+          .locator('[data-slot="1"]')
+          .first()
+          .getAttribute('aria-label'),
+        /B-only/,
+      );
+      await page.evaluate(() => document.getElementById('keyAll').click());
+      await page.clock.fastForward(1200);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travels ?? []),
+        [],
+      );
+    },
+  ],
+  [
+    'Q755: switching clears the old grid and gates presets while shots load',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        globalThis.probe.shots = {
+          A: Array.from({ length: 9 }, () => ({
+            name: 'A-only',
+            pan: 0,
+            tilt: 0,
+          })),
+        };
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keyAll').disabled,
+      );
+      await page.evaluate(() => document.getElementById('keyAll').click());
+      await page.waitForFunction(
+        () => document.querySelectorAll('#grid .fresh').length === 9,
+      );
+      await page.evaluate(() => (globalThis.probe.holdShots = 'B'));
+      await connect('B');
+      await page.waitForFunction(() => globalThis.probe.resumeShots);
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          hidden: document.getElementById('grid').hidden,
+          fresh: document.querySelectorAll('#grid .fresh').length,
+          images: document.querySelectorAll('#grid img:not([hidden])').length,
+          disabled: document.getElementById('keyAll').disabled,
+          label: document
+            .querySelector('[data-slot="1"]')
+            .getAttribute('aria-label'),
+        })),
+        {
+          hidden: true,
+          fresh: 0,
+          images: 0,
+          disabled: true,
+          label: 'Go to shot 1: center (empty)',
+        },
+      );
+      await page.evaluate(() => globalThis.probe.resumeShots());
+      await page.waitForFunction(
+        () => !document.getElementById('keyAll').disabled,
+      );
+    },
+  ],
+  ...[false, true].map((forget) => [
+    `Q756: older tab cannot ${forget ? 'restore a forgotten frame' : 'replace a newer frame'}`,
+    async (page) => {
+      const connectA = await openApp(page, false, false);
+      await connectA('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await holdDecodes(page);
+      await page.clock.fastForward(305);
+      await page.waitForFunction(() => globalThis.probe.heldDecodes > 0);
+      const other = await page.context().newPage();
+      await other.goto(page.url());
+      const connectB = await openApp(other, false, false);
+      await redSnapshots(other);
+      await connectB('B');
+      await other.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await other.clock.fastForward(305);
+      await other.waitForFunction(() => localStorage.getItem('lastFrame'));
+      assert.equal(await lastFrameColor(other), 'red');
+      if (forget)
+        await other.evaluate(() =>
+          document.getElementById('forgetIce').click(),
+        );
+      await page.evaluate(async () => {
+        globalThis.probe.releaseDecodes();
+        await Promise.all(globalThis.probe.decodes);
+      });
+      await page.clock.runFor(10);
+      assert.equal(await lastFrameColor(other), forget ? 'none' : 'red');
+      if (forget) {
+        await other.reload();
+        await other.waitForFunction(
+          () => document.getElementById('hConn').textContent === 'FLATLINE',
+        );
+        assert.equal(await other.locator('#snap').isVisible(), false);
+      }
+    },
+  ]),
   ...[false, true].map((switchBridge) => [
     `Q752: a held survey response cannot overwrite ${switchBridge ? 'a new bridge' : 'a newer survey'}`,
     async (page) => {
