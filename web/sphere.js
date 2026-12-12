@@ -21,6 +21,9 @@ export function createSphere() {
   canvas.height = H;
   const cx = canvas.getContext('2d', { willReadFrequently: true });
   const ages = new Uint32Array(AW * AH);
+  // Capture time (ms) of what each cell shows, for pictures painted with
+  // newestOnly. Not saved: a restored sphere only has the age map to go by.
+  const takenMs = new Float64Array(AW * AH);
   const src = document.createElement('canvas');
   src.width = SRC_W;
   src.height = SRC_H;
@@ -64,11 +67,23 @@ export function createSphere() {
       }
       cx.clearRect(0, 0, W, H);
       ages.fill(0);
+      takenMs.fill(0);
       me.painted = 0;
       changed('clear');
     },
     // Paint one picture (anything drawImage takes). Returns false if it could not be read.
-    paint(bitmap, panDeg, tiltDeg, fovH, fovV, takenAt = Date.now()) {
+    // newestOnly: a picture taken before what a place already shows leaves that
+    // place alone (a slow decode of an older snapshot can finish late), and still
+    // fills the places nothing newer has covered.
+    paint(
+      bitmap,
+      panDeg,
+      tiltDeg,
+      fovH,
+      fovV,
+      takenAt = Date.now(),
+      newestOnly = false,
+    ) {
       let img;
       try {
         sx.drawImage(bitmap, 0, 0, SRC_W, SRC_H);
@@ -133,6 +148,7 @@ export function createSphere() {
       edits ??= new Uint32Array(W * H);
       ++edit;
       const stamp = Math.max(1, Math.round(takenAt / 1000) - EPOCH);
+      let wrote = 0;
       for (let y = y0; y < y1; y++) {
         const lat = (0.5 - (y + 0.5) / H) * Math.PI,
           cl = Math.cos(lat),
@@ -147,6 +163,9 @@ export function createSphere() {
           const nx = (dx * rx + dz * rz) / cz / th,
             ny = (dx * ux + dy * uy + dz * uz) / cz / tv;
           if (nx < -1 || nx > 1 || ny < -1 || ny > 1) continue;
+          const cell = (y >> 2) * AW + (x >> 2);
+          if (newestOnly && (takenMs[cell] > takenAt || ages[cell] > stamp))
+            continue;
           const u = Math.min(SRC_W - 1, Math.floor(((nx + 1) / 2) * SRC_W)),
             v = Math.min(SRC_H - 1, Math.floor(((1 - ny) / 2) * SRC_H));
           const s = (v * SRC_W + u) * 4,
@@ -163,9 +182,12 @@ export function createSphere() {
             out[o + 2] += (img[s + 2] - out[o + 2]) * a;
           }
           edits[y * W + x] = edit;
-          ages[(y >> 2) * AW + (x >> 2)] = stamp;
+          ages[cell] = stamp;
+          takenMs[cell] = takenAt;
+          wrote++;
         }
       }
+      if (!wrote) return true; // everything it covers is already newer
       cx.putImageData(band, 0, y0);
       me.painted++;
       changed('paint');
@@ -530,6 +552,12 @@ export function keep(sphere) {
       }
     },
     save,
+    // Save unsaved paint now, before the sphere is cleared for another room.
+    // The snapshot is taken before this returns, so the clear can follow at once.
+    checkpoint() {
+      if (room?.key && sphere.painted && sphere.edit > room.savedEdit)
+        return save();
+    },
   };
 }
 
