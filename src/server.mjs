@@ -151,13 +151,45 @@ function setAim(b) {
 // keypad on a camera controller (null = an empty slot). Positions are in the same estimated units as the aim.
 const SHOTS_FILE = join(homedir(), '.config', 'ghostjack', 'shots.json');
 let shots = [];
-try {
-  shots = JSON.parse(readFileSync(SHOTS_FILE, 'utf8'));
-} catch {
-  /* none yet */
+// A missing file is a new, legitimately empty list. Any other failure (a
+// permission error, a half-written file) leaves the saved list unknown, so
+// the bridge neither serves it as empty nor lets a write replace it (Q861).
+let shotsError = null;
+let shotsRetry = null;
+let shotsDelay = 500;
+function loadShots() {
+  try {
+    const list = JSON.parse(readFileSync(SHOTS_FILE, 'utf8'));
+    if (!Array.isArray(list)) throw new Error('shots file is not a list');
+    shots = list;
+    shotsError = null;
+  } catch (e) {
+    if (e?.code === 'ENOENT') {
+      shots = [];
+      shotsError = null;
+    } else {
+      shotsError = e;
+    }
+  }
+  clearTimeout(shotsRetry);
+  shotsRetry = null;
+  if (shotsError) {
+    // keep trying with a growing pause (up to 30 s) until the file reads
+    shotsRetry = setTimeout(loadShots, shotsDelay);
+    shotsRetry.unref();
+    shotsDelay = Math.min(shotsDelay * 2, 30000);
+  } else shotsDelay = 500;
+  return !shotsError;
 }
+loadShots();
+const shotsUnreadable = () =>
+  Object.assign(
+    new Error('saved shots exist but cannot be read yet; try again soon'),
+    { code: 503 },
+  );
 const MAX_SHOTS = 9;
 function setShots(list) {
+  if (shotsError && !loadShots()) throw shotsUnreadable();
   if (!Array.isArray(list) || list.length > MAX_SHOTS)
     throw Object.assign(new Error(`up to ${MAX_SHOTS} shots`), { code: 400 });
   const num = (v, lim) => {
@@ -168,7 +200,7 @@ function setShots(list) {
       });
     return n;
   };
-  shots = list.map((s) => {
+  const next = list.map((s) => {
     if (s === null) return null; // an empty slot
     const name = String(s?.name ?? '')
       .replace(/[^\p{L}\p{N} .,'&()-]/gu, '')
@@ -188,8 +220,22 @@ function setShots(list) {
     };
   });
   mkdirSync(dirname(SHOTS_FILE), { recursive: true, mode: 0o700 });
-  writeFileSync(SHOTS_FILE, JSON.stringify(shots), { mode: 0o600 });
+  writeFileSync(SHOTS_FILE, JSON.stringify(next), { mode: 0o600 });
+  shots = next;
   return shots;
+}
+function setShot(slot, shot) {
+  if (!Number.isInteger(slot) || slot < 1 || slot > MAX_SHOTS)
+    throw Object.assign(new Error(`slot must be between 1 and ${MAX_SHOTS}`), {
+      code: 400,
+    });
+  // Read the current list only after the body is complete. This copy, edit,
+  // validation and synchronous file write never yield, so every shots writer
+  // in this bridge observes the preceding write, including whole-list writes.
+  const list = Array.from({ length: Math.max(shots.length, slot) }, (_, i) =>
+    i === slot - 1 ? shot : (shots[i] ?? null),
+  );
+  return setShots(list);
 }
 // A travel move (going to a saved shot or re-centering) is one long step at
 // full speed instead of many small ones. The camera can't cancel it, so the
@@ -576,14 +622,24 @@ const server = createServer(async (req, res) => {
       lastMove = Math.min(lastMove, Date.now());
       return json(res, 200, { ok: true });
     }
-    if (route === 'GET /api/shots') return json(res, 200, shots);
+    if (route === 'GET /api/shots') {
+      if (shotsError && !loadShots())
+        return json(res, 503, { error: shotsUnreadable().message });
+      return json(res, 200, shots);
+    }
     if (route === 'POST /api/shots') {
       try {
         return json(res, 200, setShots(await readBody(req)));
       } catch (e) {
-        if (e.code === 400) return json(res, 400, { error: e.message });
+        if (e.code === 400 || e.code === 503)
+          return json(res, e.code, { error: e.message });
         throw e;
       }
+    }
+    const shotSlot = /^POST \/api\/shots\/([^/]+)$/.exec(route);
+    if (shotSlot) {
+      const shot = await readBody(req);
+      return json(res, 200, setShot(Number(shotSlot[1]), shot));
     }
     if (route === 'POST /api/night') {
       const b = await readBody(req);
