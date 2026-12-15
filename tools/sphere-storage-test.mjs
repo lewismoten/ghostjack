@@ -182,6 +182,61 @@ const autosaveCases = [
   ],
 ];
 const crossTabCases = [
+  ...[false, true].map((reverse) => [
+    `Q816: newer overlapping capture wins when two tabs write ${reverse ? 'in reverse capture order' : 'in capture order'}`,
+    async (page) => {
+      await openPainter(page);
+      const other = await secondPainter(page);
+      // Each page has its own sphere module, but shares the IndexedDB record.
+      // Hold both snapshots after capture so their writes can finish either way.
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        painter.holdSave();
+        const put = IDBObjectStore.prototype.put;
+        painter.recordWrites = 0;
+        IDBObjectStore.prototype.put = function (record, key) {
+          if (key === 'A') painter.recordWrites++;
+          return put.call(this, record, key);
+        };
+      });
+      await other.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 22);
+        painter.holdSave();
+      });
+      const finish = (tab) =>
+        tab.evaluate(() => {
+          globalThis.painter.release();
+          return globalThis.painter.saving;
+        });
+      const newer = { sequence: 2, samples: [['blue', 22]] };
+      if (reverse) {
+        await finish(other);
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.painter.stored([1024])),
+          newer,
+        );
+        await finish(page);
+      } else {
+        await finish(page);
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.painter.stored([1024])),
+          { sequence: 1, samples: [['red', 11]] },
+        );
+        await finish(other);
+      }
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        newer,
+      );
+      // A stale overlapping save must skip the put, not rewrite a newer JPEG.
+      assert.equal(
+        await page.evaluate(() => globalThis.painter.recordWrites),
+        reverse ? 0 : 1,
+      );
+    },
+  ]),
   [
     'Q789: clearing and repainting a stale sphere removes old paint from both tabs',
     async (page) => {
