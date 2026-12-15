@@ -140,9 +140,10 @@ function setConnected(on) {
     $('shotsLoadStatus').hidden = true;
     // Accepted moves cannot be stopped by dropping the line. Keep their
     // displacement, but release the target ring and moving label immediately.
+    // The scene's own trip animation outlives the aim state: end it always.
+    scene?.arrive();
     if (aim) {
       aim = null;
-      scene?.arrive();
       scene?.setMoving(false);
       showPose();
     }
@@ -199,6 +200,8 @@ async function connect(e) {
   leaveAimSession();
   pan = tilt = 0;
   aim = null;
+  // End the previous bridge's trip ring and tether, whatever the aim state.
+  scene?.arrive();
   scene?.setMoving(false);
   // Reconnecting to the same address also supersedes its previous reload.
   bridgeRequest?.aimController?.abort();
