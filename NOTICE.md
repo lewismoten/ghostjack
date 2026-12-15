@@ -141,3 +141,6 @@ regression checks: OpenAI Codex (`gpt-6.1-sol`).
 
 OpenAI Codex (`gpt-6.2-astra`) corrected the Q819 thumbnail regression test to
 use the saved slot's pixels independently of the frame's capture timestamp.
+
+OpenAI Codex (`gpt-6.2-astra`) contributed the Q826–Q829 aim persistence fixes
+and browser regression tests.

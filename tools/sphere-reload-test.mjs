@@ -236,7 +236,12 @@ async function openApp(
           );
         return Response.json({ ms: 800 });
       }
-      if (resource === 'move') state.moves++;
+      if (resource === 'move') {
+        state.moves++;
+        (state.moveRequests ??= []).push([bridge, JSON.parse(options.body)]);
+        if (state.holdMove)
+          await new Promise((resolve) => (state.resumeMove = resolve));
+      }
       return Response.json(resource === 'voices' ? [] : { ok: true });
     };
   }, seedSpheres);
@@ -379,7 +384,211 @@ async function setSlot(page, slot, name) {
   );
 }
 
+const aimReady = (page) =>
+  page.waitForFunction(() => !document.getElementById('shot').disabled);
+const nudgeRight = (page) =>
+  page.locator('.pad [data-dx="10"][data-dy="0"]').evaluate((b) => b.click());
+const cachedAim = (page, bridge) =>
+  page.evaluate(
+    (b) =>
+      JSON.parse(localStorage.getItem('gm-aim:' + location.origin + '/' + b)),
+    bridge,
+  );
+const measuredAim = {
+  pan: -7,
+  tilt: -2,
+  panMin: -45,
+  panMax: 45,
+  tiltMin: -10,
+  tiltMax: 10,
+  fovH: 80,
+  fovV: 45,
+  tiltDegPerUnit: 0.8,
+};
+
 export const reloadCases = [
+  ...['page reload', 'form reconnect', 'stale shared pose'].map((scenario) => [
+    `Q826: ${scenario} before the remote write restores the acknowledged nudge`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        document.getElementById('token').value = 'test';
+        globalThis.probe.aimResponses = { A: { updated: 0 } };
+      });
+      await connect('A');
+      await aimReady(page);
+      await nudgeRight(page);
+      assert.match(
+        await page.locator('#pose').textContent(),
+        /^Pan \+10 · Tilt 0 /,
+      );
+      assert.equal((await cachedAim(page, 'A'))?.pan, 10);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+      const posts = [];
+      if (scenario === 'page reload') {
+        // Navigation drops the in-page fetch double along with the old timer.
+        await page.route('**/A/api/**', async (route) => {
+          const req = route.request();
+          if (req.url().endsWith('/aim') && req.method() === 'POST')
+            posts.push(['A', req.postDataJSON()]);
+          const resource = new URL(req.url()).pathname.split('/').pop();
+          const json = { aim: { updated: 0 }, shots: [], voices: [] }[
+            resource
+          ] ?? { ok: true };
+          await route.fulfill({ json });
+        });
+        await page.reload();
+      } else {
+        if (scenario === 'stale shared pose')
+          await page.evaluate(
+            () => (globalThis.probe.aimResponses.A = { pan: 0, tilt: 0 }),
+          );
+        await connect('A');
+      }
+      await aimReady(page);
+      assert.match(
+        await page.locator('#pose').textContent(),
+        /^Pan \+10 · Tilt 0 /,
+      );
+      const posted =
+        scenario === 'page reload'
+          ? page.waitForResponse(
+              (r) =>
+                r.url().endsWith('/A/api/aim') &&
+                r.request().method() === 'POST',
+            )
+          : null;
+      await page.clock.runFor(1200);
+      if (posted) await posted;
+      assert.deepEqual(
+        posted ? posts : await page.evaluate(() => globalThis.probe.aimPosts),
+        [['A', { pan: 10, tilt: 0 }]],
+      );
+      assert.equal((await cachedAim(page, 'A')).pan, 10);
+      if (scenario === 'stale shared pose') {
+        // Once the write succeeds, another browser can supply a newer pose.
+        await page.evaluate(() => {
+          globalThis.probe.aimResponses.A = { pan: 23, tilt: 4 };
+        });
+        await connect('A');
+        await aimReady(page);
+        assert.match(
+          await page.locator('#pose').textContent(),
+          /^Pan \+23 · Tilt \+4 /,
+        );
+      }
+    },
+  ]),
+  [
+    'Q828: a late nudge belongs to A while B displays and saves its own pose',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate((b) => {
+        globalThis.probe.aimResponses = { A: { updated: 0 }, B: b };
+        globalThis.probe.holdMove = true;
+      }, measuredAim);
+      await connect('A');
+      await aimReady(page);
+      await nudgeRight(page);
+      await page.waitForFunction(() => globalThis.probe.resumeMove);
+      await connect('B');
+      await aimReady(page);
+      // Consume B's initial snapshot so an extra refresh from A is observable.
+      await page.clock.runFor(300);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['B'],
+      );
+      await page.evaluate(() => globalThis.probe.resumeMove());
+      await page.clock.runFor(2400);
+      assert.match(
+        await page.locator('#pose').textContent(),
+        /^Pan -7 · Tilt -2 /,
+      );
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          moves: globalThis.probe.moveRequests,
+          posts: globalThis.probe.aimPosts,
+          snapshots: globalThis.probe.snapshotBridges,
+        })),
+        {
+          moves: [['A', { dx: 10, dy: 0, speed: 100 }]],
+          posts: [['B', measuredAim]],
+          snapshots: ['B'],
+        },
+      );
+      assert.equal((await cachedAim(page, 'A')).pan, 10);
+      await connect('A');
+      await aimReady(page);
+      assert.match(
+        await page.locator('#pose').textContent(),
+        /^Pan \+10 · Tilt 0 /,
+      );
+    },
+  ],
+  [
+    "Q828: A's delayed wall check never samples B's live frame",
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate(() => {
+        const video = document.getElementById('video');
+        Object.defineProperties(video, {
+          readyState: { value: 2 },
+          src: { set() {} },
+        });
+        video.play = () => new Promise(() => {});
+        video.load = () => {};
+        const draw = CanvasRenderingContext2D.prototype.drawImage;
+        globalThis.probe.liveReads = 0;
+        CanvasRenderingContext2D.prototype.drawImage = function (src, ...args) {
+          if (src !== video) return draw.call(this, src, ...args);
+          globalThis.probe.liveReads++;
+          this.fillStyle = 'white';
+          this.fillRect(0, 0, this.canvas.width / 2, this.canvas.height);
+        };
+        document.getElementById('live').click();
+      });
+      await nudgeRight(page);
+      assert.equal(await page.evaluate(() => globalThis.probe.liveReads), 1);
+      await connect('B');
+      await aimReady(page);
+      await page.locator('#live').evaluate((b) => b.click());
+      await page.clock.runFor(2300);
+      assert.equal(await page.evaluate(() => globalThis.probe.liveReads), 1);
+    },
+  ],
+  [
+    'Q829: an empty browser opens and saves a pose-only bridge record',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        globalThis.probe.aimResponses = {
+          B: { pan: 31, tilt: -8, updated: 123 },
+        };
+      });
+      await connect('B');
+      await aimReady(page);
+      assert.match(
+        await page.locator('#pose').textContent(),
+        /^Pan \+31 · Tilt -8 /,
+      );
+      assert.equal(await page.locator('#range').isHidden(), true);
+      await page.clock.runFor(1000);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.aimPosts), [
+        ['B', { pan: 31, tilt: -8 }],
+      ]);
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+    },
+  ],
   ...['network', 'http', 'json'].map((failure) => [
     `Q797: saved shots recover after a ${failure} load failure`,
     async (page) => {
@@ -2337,13 +2546,17 @@ export const reloadCases = [
     },
   ],
   ...[500, 502, 503, 404].map((status) => [
-    `Q821: HTTP ${status} reading aim cannot post default calibration over the bridge's saved copy`,
+    `Q821: HTTP ${status} protects the saved aim until a successful reread (Q827)`,
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
-      await page.evaluate((code) => {
-        globalThis.probe.aimStatus = { B: code };
-      }, status);
+      await page.evaluate(
+        ([code, aim]) => {
+          globalThis.probe.aimStatus = { B: code };
+          globalThis.probe.aimResponses = { B: aim };
+        },
+        [status, measuredAim],
+      );
       await connect('B');
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
@@ -2357,6 +2570,14 @@ export const reloadCases = [
         await page.evaluate(() => globalThis.probe.aimPosts),
         [],
       );
+      // Q827: a successful reread unlocks writeback with B's complete record.
+      await page.evaluate(() => (globalThis.probe.aimStatus = {}));
+      await connect('B');
+      await aimReady(page);
+      await page.clock.runFor(1000);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.aimPosts), [
+        ['B', measuredAim],
+      ]);
     },
   ]),
   [
