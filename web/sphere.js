@@ -583,6 +583,7 @@ export function keep(sphere) {
           if (current()) {
             selectedRoom.revision =
               p === snapshot ? snapshot.base : revisionOf(stored);
+            selectedRoom.savedEdit = sphere.edit;
             if (p === snapshot && (snapshot.footprint || snapshot.cleared)) {
               sphere.markFootprint(snapshot.footprint, snapshot.cleared);
               selectedRoom.fallback = {
