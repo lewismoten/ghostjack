@@ -144,6 +144,41 @@ const settledSaves = (page) =>
     await Promise.all(globalThis.painter.saves);
     return globalThis.painter.saves.length;
   });
+async function paintSeconds(page, color, firstAge, lastAge) {
+  for (let age = firstAge; age <= lastAge; age++) {
+    await page.evaluate(
+      ([color, age]) => globalThis.painter.paint(color, 0, age),
+      [color, age],
+    );
+    await page.clock.runFor(1000);
+  }
+}
+async function assertCheckpoint(page, sequence, color, age) {
+  await waitForSequence(page, sequence);
+  assert.deepEqual(
+    await page.evaluate(() => globalThis.painter.stored([1024])),
+    { sequence, samples: [[color, age]] },
+  );
+}
+async function seedCheckpoint(page) {
+  await clockPainter(page);
+  await page.evaluate(async () => {
+    const { painter } = globalThis;
+    painter.paint('blue', 0, 1);
+    await painter.storage.save();
+    painter.saves = [];
+  });
+}
+async function waitForAttempt(page) {
+  await page.evaluate(async () => {
+    const { testPendingSaves } = await import('/sphere.js');
+    await Promise.all(
+      Array.from(testPendingSaves.get('A') ?? [], (entry) => entry.done),
+    );
+  });
+}
+const attemptCount = (page) =>
+  page.evaluate(() => globalThis.painter.saves.length);
 async function restoreOverPaintThenSaveFromOtherTab(page) {
   await clockPainter(page);
   await page.evaluate(async () => {
@@ -254,45 +289,145 @@ const autosaveCases = [
     'Q745: one-second stills reach a durable checkpoint before they stop',
     async (page) => {
       await clockPainter(page);
-      let firstSave = 0;
-      for (let second = 1; second <= 25; second++) {
-        await page.evaluate(
-          (age) => globalThis.painter.paint('red', 0, age),
-          second,
-        );
-        await page.clock.runFor(1000);
-        const saves = await settledSaves(page);
-        if (saves && !firstSave) firstSave = second;
-      }
-      // The ten-second ceiling fires during the tenth second of painting.
-      assert.equal(firstSave, 10);
-      // Ceilings keep repeating while the stream runs: about every ten seconds.
-      assert.equal(await settledSaves(page), 2);
-      await waitForSequence(page, 2);
+      await paintSeconds(page, 'red', 1, 9);
+      assert.equal(await attemptCount(page), 0);
+      await paintSeconds(page, 'red', 10, 10);
+      await assertCheckpoint(page, 1, 'red', 10);
+
+      await paintSeconds(page, 'blue', 11, 19);
+      assert.equal(await attemptCount(page), 1);
+      await paintSeconds(page, 'blue', 20, 20);
+      await assertCheckpoint(page, 2, 'blue', 20);
+      await paintSeconds(page, 'blue', 21, 25);
+      assert.equal(await attemptCount(page), 2);
     },
   ],
   [
     'Q745: a short burst of stills still waits for four quiet seconds',
     async (page) => {
       await clockPainter(page);
-      for (let second = 1; second <= 3; second++) {
-        await page.evaluate(
-          (age) => globalThis.painter.paint('red', 0, age),
-          second,
-        );
-        await page.clock.runFor(1000);
-      }
+      await paintSeconds(page, 'red', 1, 3);
       // The last paint was one second ago; the quiet timer has 3 s left.
       await page.clock.runFor(2999);
       assert.equal(await settledSaves(page), 0);
       await page.clock.runFor(1);
       assert.equal(await settledSaves(page), 1);
-      await waitForSequence(page, 1);
+      await assertCheckpoint(page, 1, 'red', 3);
       // The ceiling was cancelled by that save, so nothing else fires.
       await page.clock.runFor(20000);
       assert.equal(await settledSaves(page), 1);
     },
   ],
+  ...['released', 'expired'].map((outcome) => [
+    `Q841: paints coalesce across deadlines until the held JPEG is ${outcome}`,
+    async (page) => {
+      await seedCheckpoint(page);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        const native = HTMLCanvasElement.prototype.toBlob;
+        painter.held = new Promise((ready) => {
+          HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+            HTMLCanvasElement.prototype.toBlob = native;
+            native.call(
+              this,
+              (blob) => {
+                painter.release = () => callback(blob);
+                ready();
+              },
+              ...args,
+            );
+          };
+        });
+      });
+      await paintSeconds(page, 'red', 2, 11);
+      await page.evaluate(() => globalThis.painter.held);
+      await paintSeconds(page, 'blue', 12, 31);
+      assert.equal(await attemptCount(page), 1);
+      await assertCheckpoint(page, 1, 'blue', 1);
+
+      // Both the last quiet period and two ceilings passed during the stall.
+      // Expiry must drain the waiting paint even if the encoder never calls back.
+      await page.clock.runFor(4000);
+      if (outcome === 'released')
+        await page.evaluate(() => globalThis.painter.release());
+      else await page.clock.runFor(6000);
+      await assertCheckpoint(page, 3, 'blue', 31);
+      if (outcome === 'expired')
+        await page.evaluate(() => globalThis.painter.release());
+      await page.clock.runFor(30000);
+      assert.equal(await attemptCount(page), 2);
+      await assertCheckpoint(page, 3, 'blue', 31);
+    },
+  ]),
+  ...['null', 'zero-byte'].map((result) => [
+    `Q842: a ${result} deadline JPEG preserves the previous checkpoint on reload`,
+    async (page) => {
+      await seedCheckpoint(page);
+      await page.evaluate((result) => {
+        const native = HTMLCanvasElement.prototype.toBlob;
+        HTMLCanvasElement.prototype.toBlob = function (callback) {
+          HTMLCanvasElement.prototype.toBlob = native;
+          callback(
+            result === 'null' ? null : new Blob([], { type: 'image/jpeg' }),
+          );
+        };
+      }, result);
+      await paintSeconds(page, 'red', 2, 11);
+      assert.equal(await attemptCount(page), 1);
+      await waitForAttempt(page);
+      await assertCheckpoint(page, 1, 'blue', 1);
+
+      const fresh = await secondPainter(page);
+      assert.deepEqual(
+        await fresh.evaluate(() => {
+          const { sphere } = globalThis.painter;
+          const [r, g, b, a] = sphere.canvas
+            .getContext('2d')
+            .getImageData(1024, 512, 1, 1).data;
+          return [
+            sphere.painted,
+            sphere.ages[128 * 512 + 256],
+            r < 10 && g < 10 && b > 240,
+            a,
+          ];
+        }),
+        [1, 1, true, 255],
+      );
+
+      await page.clock.runFor(4000);
+      await assertCheckpoint(page, 3, 'red', 11);
+    },
+  ]),
+  ...[1, 2].map((failures) => [
+    `Q843: aborting ${failures} deadline write(s) permits one quiet retry`,
+    async (page) => {
+      await seedCheckpoint(page);
+      await page.evaluate((failures) => {
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function (record, key) {
+          const request = put.call(this, record, key);
+          if (key === 'A' && --failures >= 0) this.transaction.abort();
+          return request;
+        };
+      }, failures);
+      await paintSeconds(page, 'red', 2, 11);
+      assert.equal(await attemptCount(page), 1);
+      await waitForAttempt(page);
+      await assertCheckpoint(page, 1, 'blue', 1);
+      await page.clock.runFor(4000);
+      await waitForAttempt(page);
+      assert.equal(await attemptCount(page), 2);
+      await page.clock.runFor(60000);
+      assert.equal(await attemptCount(page), 2);
+      if (failures === 1) await assertCheckpoint(page, 3, 'red', 11);
+      else {
+        await assertCheckpoint(page, 1, 'blue', 1);
+        // The retry budget is exhausted, but the edit is still dirty.
+        await page.evaluate(() => globalThis.painter.storage.checkpoint());
+        await assertCheckpoint(page, 4, 'red', 11);
+      }
+    },
+  ]),
 ];
 const crossTabCases = [
   ...[false, true].map((reverse) => [
