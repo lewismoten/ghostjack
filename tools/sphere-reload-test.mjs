@@ -1467,11 +1467,18 @@ export const reloadCases = [
   ...['Tape View', 'a newer snapshot'].map((source) => [
     `Q819: Save, Download and shot thumbnails keep the image shown by ${source} after a late snapshot`,
     async (page) => {
-      const connect = await openApp(page, false);
+      const connect = await openApp(page, false, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      if (source === 'a newer snapshot') {
+        // Automatic snapshots refresh matching poses. Keep slot 1 off center
+        // so only the explicit save below can give it a thumbnail.
+        await page.evaluate(() => {
+          globalThis.probe.shots = [{ name: 'Side view', pan: 30, tilt: 0 }];
+        });
+      }
       await connect('A');
       await page.waitForFunction(
-        () => !document.getElementById('shot').disabled,
+        () => !document.getElementById('keySet').disabled,
       );
       const expected = await page.evaluate(async () => {
         const canvas = document.createElement('canvas');
@@ -1544,23 +1551,18 @@ export const reloadCases = [
         },
         { saved: true, downloaded: true },
       );
-      await page.clock.fastForward(100);
-      const savedAt = await page.evaluate(() => Date.now());
       await setSlot(page, 1, 'Shown view');
       await page.waitForFunction(
         () =>
           document.getElementById('status').textContent ===
           'Shot 1 saved: Shown view.',
       );
-      if (source !== 'Tape View')
-        // storeShot starts the thumbnail asynchronously. Wait for this save's
-        // capture stamp so an earlier automatic thumbnail cannot pass the test.
+      if (source === 'a newer snapshot')
         await page.waitForFunction(
-          (at) =>
+          () =>
             JSON.parse(
               localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
-            )?.[1]?.cap >= at,
-          savedAt,
+            )?.[1],
         );
       const pics = await shotPicRecords(page);
       // Tape images have no camera pose/bridge owner, so saving a position

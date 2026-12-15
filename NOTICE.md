@@ -128,3 +128,6 @@ Q817 restore-autosave fix verification and regression tests: OpenAI Codex
 Q819 displayed-frame Save, Download and thumbnail regression checks, Q820
 pending snapshot after Live fix, and Q821 failed aim-read protection and browser
 regression checks: OpenAI Codex (`gpt-6.1-sol`).
+
+OpenAI Codex (`gpt-6.2-astra`) corrected the Q819 thumbnail regression test to
+use the saved slot's pixels independently of the frame's capture timestamp.
