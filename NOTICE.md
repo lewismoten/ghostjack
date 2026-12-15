@@ -115,3 +115,6 @@ switch) and browser regression checks: Claude (Anthropic: Sonnet 5.5,
 
 OpenAI Codex (GPT-6) contributed the Q785 and Q786 saved-shot and frame
 ownership fixes and their browser regression tests.
+
+OpenAI Codex (GPT-6.1 "sol") contributed the Q797 saved-shot loading recovery and
+Q798 disconnected trip pose fixes and their browser regression tests.
