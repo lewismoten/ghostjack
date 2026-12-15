@@ -124,3 +124,6 @@ checks: OpenAI Codex (`gpt-6.1-sol`).
 
 Q817 restore-autosave fix verification and regression tests: OpenAI Codex
 (`gpt-6.1-sol`).
+
+Q791 shot-save timeout and Q792 thumbnail capture-time fixes and browser
+regression tests: Claude (Anthropic: Sonnet 5.5, `claude-sonnet-5-5`).

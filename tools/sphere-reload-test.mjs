@@ -178,6 +178,15 @@ async function openApp(
       }
       if (resource === 'shots' && options?.method === 'POST') {
         state.shotPosts.push([bridge, JSON.parse(options.body)]);
+        if (state.hangShotPost === bridge) {
+          state.hangShotPost = null;
+          // Never answers; only the page's own timeout can end it.
+          await new Promise((resolve, reject) =>
+            options.signal?.addEventListener('abort', () =>
+              reject(new DOMException('aborted', 'AbortError')),
+            ),
+          );
+        }
         if (state.holdShotPost === bridge) {
           state.holdShotPost = null;
           const status = await new Promise((r) => (state.finishShotPost = r));
@@ -563,6 +572,74 @@ export const reloadCases = [
           post: ['B', [b, original('B second', 0), ...Array(7).fill(null)]],
         },
       );
+    },
+  ],
+  [
+    'Q791: a shot save the bridge never answers times out and frees later saves',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await page.evaluate(() => (globalThis.probe.hangShotPost = 'A'));
+      await setSlot(page, 1, 'stalled');
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 1);
+      await setSlot(page, 2, 'after');
+      await page.clock.runFor(4000);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.shotPosts.length),
+        1,
+      );
+      await page.clock.runFor(1500);
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 2);
+      const state = await page.evaluate(() => ({
+        post: globalThis.probe.shotPosts[1],
+        title: document.querySelector('#keys [data-slot="1"]').title,
+      }));
+      // The stalled edit rolled back; the next save carries only its own edit.
+      assert.deepEqual(state.post, [
+        'A',
+        [
+          null,
+          { name: 'after', pan: 0, tilt: 0, crop: null },
+          ...Array(7).fill(null),
+        ],
+      ]);
+      assert.notEqual(state.title, '1: stalled');
+      await page.waitForFunction(() =>
+        /^Shot 2 saved/.test(document.getElementById('status').textContent),
+      );
+    },
+  ],
+  [
+    'Q792: saving while a snapshot loads lets the newer frame replace the thumbnail',
+    async (page) => {
+      await surveyApp(page, { calibrated: true, paused: true });
+      await settleFirstSnapshot(page);
+      await redSnapshots(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdSnapshot = true;
+        document.getElementById('shot').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      await setSlot(page, 1, 'mid');
+      await page.waitForFunction(() => {
+        const raw = localStorage.getItem(
+          'gm-shotpics:' + location.origin + '/A',
+        );
+        return raw && JSON.parse(raw)[1];
+      });
+      assert.notEqual((await shotPicRecords(page)).A[1], 'red');
+      await page.evaluate(() => globalThis.probe.resumeSnapshot());
+      await page.clock.runFor(100);
+      // Real time: the thumbnail decode is outside the paused page clock.
+      let color;
+      for (let i = 0; i < 30 && color !== 'red'; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        color = (await shotPicRecords(page)).A[1];
+      }
+      assert.equal(color, 'red');
     },
   ],
   [

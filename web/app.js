@@ -351,7 +351,7 @@ function clearDisplayedShot() {
   $('lastBar').hidden = true;
   $('placeholder').removeAttribute('hidden');
 }
-function showImage(blob, owner = null) {
+function showImage(blob, owner = null, cap = null) {
   const src = URL.createObjectURL(blob);
   const old = $('snap').dataset.url;
   if (old) URL.revokeObjectURL(old);
@@ -360,7 +360,7 @@ function showImage(blob, owner = null) {
   $('snap').hidden = false;
   $('placeholder').setAttribute('hidden', '');
   $('video').hidden = true;
-  displayedShot = { blob, owner };
+  displayedShot = { blob, owner, cap };
   $('shotSave').disabled = $('shotDl').disabled = false;
 }
 let displayGeneration = 0; // snapshot and live actions supersede older display updates
@@ -421,7 +421,7 @@ async function snapshot(auto = false) {
     rememberPose(blob, scanAt, cap);
     if (!crop) paintBlob(blob, scanAt, request, undefined, cap);
     if (!isCurrent()) return false;
-    showImage(blob, request);
+    showImage(blob, request, cap);
     setStatus(
       auto
         ? 'Fresh frame.'
@@ -1372,12 +1372,26 @@ async function loadShots(request, retryDelay = 1000) {
   }
   renderKeys();
 }
+// A save the bridge never answers must not hold the ordered save queue forever
+// (Q791): give up after this long so later saves can go.
+const SHOT_SAVE_TIMEOUT_MS = 5000;
 async function saveShots(list) {
-  const r = await api('/api/shots', {
-    method: 'POST',
-    body: JSON.stringify(list),
-  });
-  if (!r.ok) throw new Error((await r.json()).error);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), SHOT_SAVE_TIMEOUT_MS);
+  try {
+    const r = await api('/api/shots', {
+      method: 'POST',
+      body: JSON.stringify(list),
+      signal: controller.signal,
+    });
+    if (!r.ok) throw new Error((await r.json()).error);
+  } catch (e) {
+    if (controller.signal.aborted)
+      throw new Error('the bridge did not answer in time', { cause: e });
+    throw e;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 function setMode(on) {
   if (on && (!bridgeRequest?.ready || !bridgeRequest?.shotsReady)) return;
@@ -1878,8 +1892,11 @@ function storeShot(n, shot) {
   request.slotEdits[index] = edit;
   const current = () =>
     request === bridgeRequest && request.slotEdits[index] === edit;
-  const frame = displayedShot?.owner === request ? displayedShot.blob : null;
-  const cap = captureStamp();
+  // The thumbnail is stamped with its own frame's capture time, not the time
+  // Save was pressed, so a newer frame still loading is not shut out (Q792).
+  const shown = displayedShot?.owner === request ? displayedShot : null;
+  const frame = shown?.blob ?? null;
+  const cap = shown?.cap ?? captureStamp();
   shots[index] = shot;
   renderKeys();
 
