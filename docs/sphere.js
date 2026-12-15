@@ -536,6 +536,7 @@ export function keep(sphere) {
   };
   sphere.onChange((reason) => {
     if (reason === 'merge') return;
+    // Restore refreshes the view, but must not queue a write of old data (Q817).
     if (reason !== 'paint') return cancel();
     // Each paint restarts the quiet timer; continuous Stills (every second)
     // would postpone it forever, so the first unsaved paint also sets a ceiling.

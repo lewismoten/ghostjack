@@ -138,6 +138,86 @@ const settledSaves = (page) =>
   });
 const autosaveCases = [
   [
+    "Q817: restoring an old sphere never autosaves over another tab's newer capture",
+    async (page) => {
+      await clockPainter(page);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        await painter.storage.save();
+        painter.saves = [];
+        painter.changes = [];
+        painter.sphere.onChange((reason) => painter.changes.push(reason));
+        await painter.storage.use('A');
+      });
+      assert.deepEqual(await page.evaluate(() => globalThis.painter.changes), [
+        'restore',
+      ]);
+      const other = await secondPainter(page);
+      await other.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 22);
+        return painter.storage.save();
+      });
+      const newer = { sequence: 2, samples: [['blue', 22]] };
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        newer,
+      );
+      // The restoring tab still holds the old data. Neither its quiet timer
+      // nor its dirty ceiling may encode it after the newer commit.
+      assert.equal(
+        await page.evaluate(
+          () => globalThis.painter.sphere.ages[128 * 512 + 256],
+        ),
+        11,
+      );
+      await page.clock.runFor(4000);
+      assert.equal(await settledSaves(page), 0);
+      await page.clock.runFor(10000);
+      assert.equal(await settledSaves(page), 0);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        newer,
+      );
+    },
+  ],
+  [
+    'Q817: a fresh capture immediately after restore still autosaves the newer pixels',
+    async (page) => {
+      await clockPainter(page);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        await painter.storage.save();
+        painter.saves = [];
+        painter.changes = [];
+        painter.sphere.onChange((reason) => painter.changes.push(reason));
+        await painter.storage.use('A');
+        painter.paint('blue', 0, 22);
+      });
+      assert.deepEqual(await page.evaluate(() => globalThis.painter.changes), [
+        'restore',
+        'paint',
+      ]);
+      await page.clock.runFor(3999);
+      assert.equal(await settledSaves(page), 0);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        { sequence: 1, samples: [['red', 11]] },
+      );
+      await page.clock.runFor(1);
+      assert.equal(await settledSaves(page), 1);
+      await waitForSequence(page, 2);
+      await page.clock.runFor(10000);
+      assert.equal(await settledSaves(page), 1);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        { sequence: 2, samples: [['blue', 22]] },
+      );
+    },
+  ],
+  [
     'Q745: one-second stills reach a durable checkpoint before they stop',
     async (page) => {
       await clockPainter(page);

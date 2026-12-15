@@ -121,3 +121,6 @@ and Q798 disconnected trip pose fixes and their browser regression tests.
 
 Q816 persistent cross-tab sphere ordering verification and browser regression
 checks: OpenAI Codex (`gpt-6.1-sol`).
+
+Q817 restore-autosave fix verification and regression tests: OpenAI Codex
+(`gpt-6.1-sol`).
