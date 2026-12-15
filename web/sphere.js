@@ -86,7 +86,7 @@ export function createSphere() {
       const mergedAges = packed.ages;
       for (let i = 0; i < pixels.length; i++) {
         // Paint can continue while a save encodes or waits on IndexedDB.
-        if (edits[i] > snapshot.edit) {
+        if (edits?.[i] > snapshot.edit) {
           const cell = ageCell(i);
           mergedAges[cell] = ages[cell];
         } else if (!apply[i]) pixels[i] = merged[i];
@@ -350,36 +350,37 @@ function orderFootprint(record, snapshot, stale) {
       ?.sequence ?? sequence;
   const reset = cleared && sequenceFor(cleared);
   const storedSequence = record?.sequence ?? 0;
-  const replace = reset > storedSequence;
-  // A fresh clear replaces the entire JPEG, including other tabs' paint.
-  if (reset === sequence || !footprint) {
-    if (replace || (!reset && !stale && sequence > storedSequence))
-      return { writers: Float64Array.of(W * H, reset || sequence) };
+  // If this reservation cleared and repainted over every stored writer, the
+  // packed JPEG already holds the result and every pixel has the same writer.
+  if (reset === sequence && reset > storedSequence)
+    return { writers: Float64Array.of(W * H, reset) };
+  if (!footprint && !reset) {
+    if (!stale && sequence > storedSequence)
+      return { writers: Float64Array.of(W * H, sequence) };
     return null;
   }
-  const previous = replace
-    ? [W * H, reset]
-    : (record?.writers ?? [W * H, storedSequence]);
+  const previous = record?.writers ?? [W * H, storedSequence];
   const writers = [];
-  const apply = stale && !replace ? new Uint8Array(W * H) : null;
+  const apply = stale && reset <= storedSequence ? new Uint8Array(W * H) : null;
   const ages = apply ? new Uint32Array(record?.ages ?? AW * AH) : null;
   const ageWriters = apply ? new Float64Array(AW * AH) : null;
-  let any = replace,
+  let any = false,
     run = 0,
     lastEdit = -1,
-    paintSequence;
-  for (let i = 0; i < footprint.length; i++) {
+    localWriter;
+  for (let i = 0; i < W * H; i++) {
     if (i === previous[run]) run += 2;
     let writer = previous[run + 1];
-    const edit = footprint[i];
+    const edit = footprint?.[i] ?? 0;
     if (edit !== lastEdit) {
-      paintSequence = edit && sequenceFor(edit);
+      // The clear wrote every pixel. Its repaint can share that reservation,
+      // and paint captured by a later save keeps its own reservation.
+      localWriter = edit ? sequenceFor(edit) : reset;
       lastEdit = edit;
     }
-    // If another save already superseded the clear, only later paints can win.
-    const take = paintSequence > writer && paintSequence > reset;
+    const take = localWriter > writer;
     if (take) {
-      writer = paintSequence;
+      writer = localWriter;
       any = true;
       if (apply) apply[i] = 1;
     }
