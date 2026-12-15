@@ -223,7 +223,9 @@ async function openApp(
         }
       }
       if (resource === 'shots' && options?.method === 'POST') {
-        state.shotPosts.push([bridge, JSON.parse(options.body)]);
+        const slot = Number(new URL(url).pathname.split('/')[4]);
+        const shot = JSON.parse(options.body);
+        state.shotPosts.push([bridge, shot, slot]);
         if (state.hangShotPost === bridge) {
           state.hangShotPost = null;
           // Never answers; only the page's own timeout can end it.
@@ -238,7 +240,16 @@ async function openApp(
           const status = await new Promise((r) => (state.finishShotPost = r));
           return Response.json({ error: 'save failed' }, { status });
         }
-        return Response.json({ ok: true });
+        const lists = (state.shotLists ??= {});
+        const list = (lists[bridge] ??= Array.from(
+          { length: 9 },
+          (_, i) =>
+            (Array.isArray(state.shots)
+              ? state.shots
+              : state.shots?.[bridge])?.[i] ?? null,
+        ));
+        list[slot - 1] = shot;
+        return Response.json(list);
       }
       if (resource === 'shots' && !options?.method) {
         (state.shotReads ??= []).push(bridge);
@@ -919,12 +930,16 @@ export const reloadCases = [
         await page.locator('#keys [data-slot="1"]').getAttribute('aria-label'),
         /Existing shot/,
       );
-      // Saving another slot must preserve the list recovered from the bridge.
+      // Saving another slot sends only that slot, preserving the recovered list.
       await setSlot(page, 2, 'New shot');
       await page.waitForFunction(() => globalThis.probe.shotPosts.length === 1);
       assert.equal(
-        await page.evaluate(() => globalThis.probe.shotPosts[0][1][0].name),
+        await page.evaluate(() => globalThis.probe.shotLists.A[0].name),
         'Existing shot',
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.shotPosts[0][2]),
+        2,
       );
       await page.evaluate(() => document.getElementById('keyAll').click());
       assert.equal(await page.locator('#grid').isVisible(), true);
@@ -1044,7 +1059,7 @@ export const reloadCases = [
     ]),
   ),
   [
-    "Q785: A's late save rejection leaves B's keys and whole-list POST intact",
+    "Q785: A's late save rejection leaves B's keys and single-slot POST intact",
     async (page) => {
       const connect = await openApp(page, false, false);
       const original = (name, pan) => ({ name, pan, tilt: 0, crop: null });
@@ -1079,7 +1094,7 @@ export const reloadCases = [
         },
         {
           title: '1: B original',
-          post: ['B', [b, original('B second', 0), ...Array(7).fill(null)]],
+          post: ['B', original('B second', 0), 2],
         },
       );
     },
@@ -1110,11 +1125,8 @@ export const reloadCases = [
       // The stalled edit rolled back; the next save carries only its own edit.
       assert.deepEqual(state.post, [
         'A',
-        [
-          null,
-          { name: 'after', pan: 0, tilt: 0, crop: null },
-          ...Array(7).fill(null),
-        ],
+        { name: 'after', pan: 0, tilt: 0, crop: null },
+        2,
       ]);
       assert.notEqual(state.title, '1: stalled');
       await page.waitForFunction(() =>
@@ -1173,7 +1185,7 @@ export const reloadCases = [
       await setSlot(page, 2, 'third');
       await page.waitForFunction(() => globalThis.probe.shotPosts.length === 3);
       assert.equal(
-        await page.evaluate(() => globalThis.probe.shotPosts[2][1][0].name),
+        await page.evaluate(() => globalThis.probe.shotLists.A[0].name),
         'second',
       );
     },
@@ -2339,9 +2351,9 @@ export const reloadCases = [
       assert.deepEqual(records.B ?? {}, {});
       assert.deepEqual(
         await page.evaluate(() =>
-          globalThis.probe.shotPosts.map(([bridge, shots]) => [
+          globalThis.probe.shotPosts.map(([bridge, shot]) => [
             bridge,
-            shots[0].name,
+            shot.name,
           ]),
         ),
         [['B', 'Shot 1']],

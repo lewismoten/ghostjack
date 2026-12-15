@@ -137,6 +137,9 @@ OpenAI Codex (`gpt-6.1-sol`).
 Q791 shot-save timeout and Q792 thumbnail capture-time fixes and browser
 regression tests: Claude (Anthropic: Sonnet 5.5, `claude-sonnet-5-5`).
 
+Q804 thumbnail-clear fix preserving another tab's pictures and browser
+regression test: OpenAI Codex (`gpt-6.1-sol`).
+
 Q805 shot-press survey stop, Q806 late-picture sphere seam and Q807 survey
 you-are-here key fixes and browser regression tests: Claude (Anthropic: Sonnet
 5.5, `claude-sonnet-5-5`).
@@ -192,3 +195,7 @@ model ID unavailable in session).
 Q854–Q857 accepted-trip cancellation guards, sphere coverage ordering,
 quota-failure thumbnail preservation, bounded arrival probes and browser
 regression tests: OpenAI Codex (gpt-6.1-sol).
+
+Q860/Q868 atomic saved-shot slot edits and real-bridge browser regression tests,
+and Q873 missing Q804 credit: OpenAI Codex (GPT-6; exact model ID unavailable in
+session).

@@ -247,6 +247,15 @@ export function startFakeRoom({
     if (!url.pathname.startsWith('/api/')) return stat(req, res, url.pathname);
     if (url.pathname === '/api/hello')
       return json(res, 200, { name: 'ghostjack-bridge', ok: true });
+    const slot = /^POST \/api\/shots\/([1-9])$/.exec(route);
+    if (slot) {
+      const shot = await body(req);
+      shots = Array.from(
+        { length: Math.max(shots.length, Number(slot[1])) },
+        (_, i) => (i === Number(slot[1]) - 1 ? shot : (shots[i] ?? null)),
+      );
+      return json(res, 200, shots);
+    }
     switch (route) {
       case 'GET /api/status':
         return json(res, 200, {

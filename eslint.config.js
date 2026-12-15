@@ -22,6 +22,7 @@ export default [
       'tools/strip-scan-test.mjs',
       'tools/sphere-storage-test.mjs',
       'tools/sphere-reload-test.mjs',
+      'tools/shots-test.mjs',
       'hardware/bench-stands/build.mjs',
     ],
     languageOptions: { globals: { ...globals.node, ...globals.browser } },
