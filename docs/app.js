@@ -393,6 +393,8 @@ function scheduleInitialSnapshot() {
 }
 // auto: a quiet refresh (after jacking in or a move while not live): no voice
 // line or shutter sound, just a fresh frame.
+// Results distinguish a current failed attempt (which Stills should retry)
+// from a usable capture and from an attempt superseded by another display.
 async function snapshot(auto = false) {
   const request = bridgeRequest;
   if (!request?.ready) return;
@@ -421,9 +423,16 @@ async function snapshot(auto = false) {
     // known frame and the status line (Q750).
     if (scanAt !== scanGeneration) return false;
     if (!blob.size) throw new Error('empty snapshot response');
+    // A nonempty response can still be corrupt. Validate before changing the
+    // display, Save/Download target, thumbnails, sphere or last known frame.
+    const bitmap = await createImageBitmap(blob);
+    bitmap.close();
+    if (request !== bridgeRequest || scanAt !== scanGeneration) return false;
     rememberFrame(blob, scanAt, request, generation, frameOrderPromise, cap);
     rememberPose(blob, scanAt, cap);
     if (!crop) paintBlob(blob, scanAt, request, undefined, cap);
+    // A valid background frame can update its caches while Live or Tape owns
+    // the display. Only the current display owner may show it or report success.
     if (!isCurrent()) return false;
     showImage(blob, request, cap);
     setStatus(
@@ -433,12 +442,12 @@ async function snapshot(auto = false) {
           ? 'Hold that frame. Zoomed snapshot taken.'
           : 'Hold that frame. Snapshot taken.',
     );
-    return true;
+    return { current: true, captured: true };
   } catch (e) {
     if (!isCurrent() || scanAt !== scanGeneration) return false;
     setStatus(`Lost the angle. Snapshot failed: ${e.message}`, true);
     foley.staticBurst();
-    return true;
+    return { current: true, captured: false };
   }
 }
 
@@ -3203,12 +3212,13 @@ function stillsTick() {
     return;
   }
   const started = Date.now();
-  snapshot(true).then((current) => {
-    stillsCount++;
-    if (current)
+  snapshot(true).then((result) => {
+    if (result?.current && result.captured) {
+      stillsCount++;
       setStatus(
         `Stills every ${$('stills').selectedOptions[0].text}. Frame ${stillsCount}.`,
       );
+    }
     stillsTimer = setTimeout(
       stillsTick,
       Math.max(250, every - (Date.now() - started)),

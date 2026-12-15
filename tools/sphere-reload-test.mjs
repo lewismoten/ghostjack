@@ -276,9 +276,10 @@ async function releaseSave(page) {
   });
 }
 
-// Hold every image decode from now on until probe.releaseDecodes() runs.
-async function holdDecodes(page) {
-  await page.evaluate(() => {
+// Hold image decodes until probe.releaseDecodes() runs. Existing persistence
+// races allow snapshot validation through so their downstream guards are tested.
+async function holdDecodes(page, afterValidation = false) {
+  await page.evaluate((afterValidation) => {
     const probe = globalThis.probe;
     const decode = window.createImageBitmap;
     probe.restoreDecodes = () => (window.createImageBitmap = decode);
@@ -286,12 +287,16 @@ async function holdDecodes(page) {
     probe.heldDecodes = 0;
     probe.decodes = [];
     window.createImageBitmap = (...args) => {
+      if (afterValidation) {
+        afterValidation = false;
+        return decode(...args);
+      }
       probe.heldDecodes++;
       const p = gate.then(() => decode(...args));
       probe.decodes.push(p.catch(() => {}));
       return p;
     };
-  });
+  }, afterValidation);
 }
 
 // Each bridge's stored shot-thumbnail record, summarized as slot -> color.
@@ -352,7 +357,7 @@ async function lastFrameRace(page, newer, isolate = '') {
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
   await connect('A');
   await page.waitForFunction(() => !document.getElementById('shot').disabled);
-  await holdDecodes(page);
+  await holdDecodes(page, true);
   await page.clock.fastForward(305);
   // The thumbnail starts decoding before the last-frame Web Lock settles.
   // Hold both consumers so the old frame cannot slip through the restored hook.
@@ -1120,7 +1125,7 @@ export const reloadCases = [
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
       );
-      await holdDecodes(page);
+      await holdDecodes(page, true);
       await page.clock.fastForward(305);
       await page.waitForFunction(() => globalThis.probe.heldDecodes > 0);
       const other = await page.context().newPage();
@@ -1308,6 +1313,289 @@ export const reloadCases = [
         /^Lost the angle\. Snapshot failed:/,
       );
       assert.deepEqual(await frameState(), before);
+    },
+  ],
+  ...[false, true].map((replacement) => [
+    `Q836: an undecodable 1100-byte snapshot ${replacement ? 'preserves the valid frame and Save/Download targets' : 'cannot become an initial usable frame'}`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      const frameState = () =>
+        page.evaluate(() => ({
+          src: document.getElementById('snap').getAttribute('src'),
+          hidden: document.getElementById('snap').hidden,
+          width: document.getElementById('snap').naturalWidth,
+          saveDisabled: document.getElementById('shotSave').disabled,
+          downloadDisabled: document.getElementById('shotDl').disabled,
+          lastFrame: localStorage.getItem('lastFrame'),
+          shotPics: localStorage.getItem(
+            'gm-shotpics:' + location.origin + '/A',
+          ),
+          painted: globalThis.gjSpherePainted(),
+        }));
+      await connect('A');
+      await aimReady(page);
+      let expected;
+      if (replacement) {
+        await colorSnapshots(page, 'red');
+        await page.locator('#shot').evaluate((button) => button.onclick());
+        await page.waitForFunction(() => {
+          const img = document.getElementById('snap');
+          return (
+            img.complete &&
+            img.naturalWidth > 0 &&
+            localStorage.getItem('lastFrame') &&
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A')
+          );
+        });
+        expected = await page.evaluate(async () =>
+          Array.from(
+            new Uint8Array(await globalThis.probe.snapshotFrame.arrayBuffer()),
+          ),
+        );
+      }
+      const before = await frameState();
+      await page.evaluate(async () => {
+        const blob = new Blob([new Uint8Array(1100)], { type: 'image/jpeg' });
+        globalThis.probe.snapshotFrame = blob;
+        // Verify the fixture itself cannot decode, beyond the adapter's size floor.
+        try {
+          const bitmap = await createImageBitmap(blob);
+          bitmap.close();
+          throw new Error('corrupt fixture unexpectedly decoded');
+        } catch (error) {
+          if (error.name !== 'InvalidStateError') throw error;
+        }
+      });
+      if (replacement)
+        await page.locator('#shot').evaluate((button) => button.onclick());
+      else {
+        await page.clock.runFor(300);
+        await page.waitForFunction(() =>
+          /Snapshot failed:|Fresh frame\./.test(
+            document.getElementById('status').textContent,
+          ),
+        );
+      }
+      assert.match(
+        await page.locator('#status').textContent(),
+        /^Lost the angle\. Snapshot failed:/,
+      );
+      assert.deepEqual(await frameState(), before);
+      // Exercise the actual Save target, including a forced handler call when disabled.
+      await page.locator('#shotSave').evaluate((button) => button.onclick());
+      const saved = await page.evaluate(async () => {
+        const items = await (await import('/tape.js')).list();
+        return Promise.all(
+          items.map(async ({ blob }) =>
+            Array.from(new Uint8Array(await blob.arrayBuffer())),
+          ),
+        );
+      });
+      assert.deepEqual(saved, replacement ? [expected] : []);
+      if (replacement) {
+        const downloading = page.waitForEvent('download');
+        await page.locator('#shotDl').evaluate((button) => button.click());
+        const downloaded = await readFile(await (await downloading).path());
+        assert.deepEqual(downloaded, Buffer.from(expected));
+      }
+    },
+  ]),
+  ...['bridge switch', 'reconnect', 'newer snapshot', 'Live', 'disconnect'].map(
+    (change) => [
+      `Q836: validation finishing after ${change} cannot publish the superseded frame and closes its bitmap`,
+      async (page) => {
+        const connect = await openApp(page, false, false);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+        await connect('A');
+        await aimReady(page);
+        await holdDecodes(page);
+        await page.evaluate(() => {
+          globalThis.probe.pendingSnapshot = document
+            .getElementById('shot')
+            .onclick();
+        });
+        await page.waitForFunction(() => globalThis.probe.heldDecodes === 1);
+        assert.deepEqual(
+          await page.evaluate(() => ({
+            hidden: document.getElementById('snap').hidden,
+            saveDisabled: document.getElementById('shotSave').disabled,
+            downloadDisabled: document.getElementById('shotDl').disabled,
+            lastFrame: localStorage.getItem('lastFrame'),
+          })),
+          {
+            hidden: true,
+            saveDisabled: true,
+            downloadDisabled: true,
+            lastFrame: null,
+          },
+        );
+        await page.evaluate(() => globalThis.probe.restoreDecodes());
+        if (change === 'disconnect')
+          await page.locator('#jackOut').evaluate((button) => button.click());
+        else if (change === 'Live') {
+          await page.evaluate(() => {
+            HTMLMediaElement.prototype.play = () => Promise.resolve();
+            HTMLMediaElement.prototype.load = () => {};
+            Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+              set() {},
+              get() {
+                return '';
+              },
+              configurable: true,
+            });
+            document.getElementById('live').click();
+          });
+          await page.waitForFunction(
+            () =>
+              document.getElementById('live').getAttribute('aria-pressed') ===
+              'true',
+          );
+        } else {
+          if (change !== 'newer snapshot') {
+            await connect(change === 'bridge switch' ? 'B' : 'A');
+            await aimReady(page);
+          }
+          await colorSnapshots(page, 'red');
+          await page.locator('#shot').evaluate((button) => button.onclick());
+          await page.waitForFunction(() => {
+            const bridge = new URL(document.getElementById('addr').value)
+              .pathname;
+            return (
+              localStorage.getItem('lastFrame') &&
+              localStorage.getItem('gm-shotpics:' + location.origin + bridge)
+            );
+          });
+          assert.equal(await lastFrameColor(page), 'red');
+        }
+        const state = () =>
+          page.evaluate(
+            (change) => ({
+              src: document.getElementById('snap').getAttribute('src'),
+              hidden: document.getElementById('snap').hidden,
+              saveDisabled: document.getElementById('shotSave').disabled,
+              downloadDisabled: document.getElementById('shotDl').disabled,
+              status: document.getElementById('status').textContent,
+              // Valid background caching remains intentional during Live.
+              ...(change === 'Live'
+                ? {}
+                : {
+                    lastFrame: localStorage.getItem('lastFrame'),
+                    shotPics: ['A', 'B'].map((bridge) =>
+                      localStorage.getItem(
+                        'gm-shotpics:' + location.origin + '/' + bridge,
+                      ),
+                    ),
+                  }),
+            }),
+            change,
+          );
+        const before = await state();
+        await page.evaluate(async () => {
+          globalThis.probe.releaseDecodes();
+          await globalThis.probe.pendingSnapshot;
+        });
+        if (change === 'Live')
+          await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+        assert.deepEqual(await state(), before);
+        assert.equal(
+          await page.evaluate(
+            async () => (await globalThis.probe.decodes[0]).width,
+          ),
+          0,
+        );
+      },
+    ],
+  ),
+  [
+    'Q837: consecutive empty, HTTP 500 and undecodable Stills failures retain errors until recovery',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(async () => {
+        const probe = globalThis.probe;
+        const { foley } = await import('/foley.js');
+        probe.staticBursts = 0;
+        foley.staticBurst = () => probe.staticBursts++;
+        probe.snapshotFrame = new Blob([], { type: 'image/jpeg' });
+        probe.statuses = [];
+        new MutationObserver((records) => {
+          for (const record of records)
+            for (const node of record.addedNodes)
+              probe.statuses.push(node.textContent);
+        }).observe(document.getElementById('status'), { childList: true });
+      });
+      await connect('A');
+      await aimReady(page);
+      await page.clock.runFor(300);
+      await page.waitForFunction(() => globalThis.probe.staticBursts === 1);
+      await page.selectOption('#stills', '1');
+      const failures = [
+        /empty snapshot response/,
+        /failed/,
+        /Snapshot failed:/,
+      ];
+      for (let i = 0; i < failures.length; i++) {
+        await page.waitForFunction(
+          (n) => globalThis.probe.staticBursts === n,
+          i + 2,
+        );
+        assert.match(await page.locator('#status').textContent(), failures[i]);
+        assert.deepEqual(
+          await page.evaluate(() => ({
+            hidden: document.getElementById('snap').hidden,
+            saveDisabled: document.getElementById('shotSave').disabled,
+            downloadDisabled: document.getElementById('shotDl').disabled,
+            lastFrame: localStorage.getItem('lastFrame'),
+            counts: globalThis.probe.statuses.filter((s) =>
+              /^Stills every/.test(s),
+            ),
+          })),
+          {
+            hidden: true,
+            saveDisabled: true,
+            downloadDisabled: true,
+            lastFrame: null,
+            counts: [],
+          },
+        );
+        if (i === 0)
+          await page.evaluate(() => (globalThis.probe.failSnapshot = true));
+        if (i === 1)
+          await page.evaluate(() => {
+            globalThis.probe.failSnapshot = false;
+            globalThis.probe.snapshotFrame = new Blob([new Uint8Array(1100)], {
+              type: 'image/jpeg',
+            });
+          });
+        if (i < failures.length - 1) await page.clock.runFor(1000);
+      }
+      await colorSnapshots(page, 'red');
+      await page.clock.runFor(1000);
+      await page.waitForFunction(
+        () =>
+          document.getElementById('status').textContent ===
+          'Stills every 1 s. Frame 1.',
+      );
+      await page.waitForFunction(
+        () =>
+          document.getElementById('snap').naturalWidth > 0 &&
+          localStorage.getItem('lastFrame'),
+      );
+      assert.equal(await lastFrameColor(page), 'red');
+      assert.equal(await page.locator('#shotSave').isEnabled(), true);
+      assert.equal(await page.locator('#shotDl').isEnabled(), true);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshotResponses),
+        5,
+      );
+      await page.clock.runFor(1000);
+      await page.waitForFunction(
+        () =>
+          document.getElementById('status').textContent ===
+          'Stills every 1 s. Frame 2.',
+      );
+      await page.selectOption('#stills', '0');
     },
   ],
   ...[false, true].map((cached) => [
@@ -1600,7 +1888,7 @@ export const reloadCases = [
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
       );
-      await holdDecodes(page);
+      await holdDecodes(page, true);
       await page.clock.fastForward(305);
       // A's frame arrived and its shot thumbnail is waiting on its decode.
       await page.waitForFunction(() => globalThis.probe.heldDecodes >= 2);
@@ -1758,7 +2046,7 @@ export const reloadCases = [
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
       );
-      await holdDecodes(page);
+      await holdDecodes(page, true);
       await page.clock.fastForward(305);
       await page.waitForFunction(() => globalThis.probe.heldDecodes >= 2);
       await page.evaluate(async () => {
@@ -2327,7 +2615,7 @@ export const reloadCases = [
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
       );
-      await holdDecodes(page);
+      await holdDecodes(page, true);
       await page.clock.fastForward(305);
       await page.waitForFunction(() => globalThis.probe.heldDecodes >= 2);
       await page.evaluate(() => globalThis.probe.restoreDecodes());
@@ -3254,7 +3542,7 @@ export const surveyRaceCases = [
     'Q757: an older snapshot decoded late cannot overwrite newer thumbnails or sphere pixels',
     async (page) => {
       await surveyApp(page, { calibrated: true, paused: true });
-      await holdDecodes(page);
+      await holdDecodes(page, true);
       await page.clock.fastForward(305);
       // frame, thumbnail and sphere decodes of the first (black) snapshot
       await page.waitForFunction(() => globalThis.probe.heldDecodes >= 3);
