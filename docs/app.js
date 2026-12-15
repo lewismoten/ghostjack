@@ -135,6 +135,7 @@ function setConnected(on) {
     if (bridgeRequest && !bridgeRequest.ready)
       $('pose').textContent = 'Aim unavailable';
     bridgeRequest?.aimController?.abort();
+    bridgeRequest?.shotsController?.abort();
     clearTimeout(bridgeRequest?.shotsRetryTimer);
     bridgeRequest = null;
     $('shotsLoadStatus').hidden = true;
@@ -202,6 +203,7 @@ async function connect(e) {
   scene?.setMoving(false);
   // Reconnecting to the same address also supersedes its previous reload.
   bridgeRequest?.aimController?.abort();
+  bridgeRequest?.shotsController?.abort();
   clearTimeout(bridgeRequest?.shotsRetryTimer);
   $('shotsLoadStatus').hidden = true;
   const request = {
@@ -1480,11 +1482,18 @@ function renderKeys() {
     );
   }
 }
+const SHOT_READ_TIMEOUT_MS = 5000;
 async function loadShots(request, retryDelay = 1000) {
   if (request !== bridgeRequest || !connected) return;
+  // The connection owns the whole read, including JSON that stalls after
+  // headers. Expiry aborts the HTTP request and follows the usual backoff.
+  const controller = (request.shotsController = new AbortController());
+  const timeout = setTimeout(() => controller.abort(), SHOT_READ_TIMEOUT_MS);
+  let unauthorized = false;
   try {
-    const r = await api('/api/shots');
+    const r = await api('/api/shots', { signal: controller.signal });
     if (request !== bridgeRequest) return;
+    unauthorized = r.status === 401;
     if (!r.ok) throw new Error('saved shots unavailable');
     const list = await r.json();
     if (request !== bridgeRequest) return;
@@ -1496,15 +1505,22 @@ async function loadShots(request, retryDelay = 1000) {
   } catch {
     if (request !== bridgeRequest) return;
     // Keep edits gated until the shared list is known: saving an empty
-    // fallback would overwrite other slots. Retry failures without requiring
-    // a reconnect, with a persistent explanation beside the disabled keys.
-    $('shotsLoadStatus').textContent =
-      `Saved shots could not be loaded. Retrying in ${retryDelay / 1000} second${retryDelay === 1000 ? '' : 's'}.`;
+    // fallback would overwrite other slots. Retry transient failures without
+    // requiring a reconnect; explain failures beside the disabled keys.
+    $('shotsLoadStatus').textContent = unauthorized
+      ? 'Saved shots need authentication. Reauthenticate in Uplink, then Jack in again.'
+      : `Saved shots could not be loaded. Retrying in ${retryDelay / 1000} second${retryDelay === 1000 ? '' : 's'}.`;
     $('shotsLoadStatus').hidden = false;
-    request.shotsRetryTimer = setTimeout(
-      () => loadShots(request, Math.min(retryDelay * 2, 30000)),
-      retryDelay,
-    );
+    if (!unauthorized)
+      request.shotsRetryTimer = setTimeout(
+        () => loadShots(request, Math.min(retryDelay * 2, 30000)),
+        retryDelay,
+      );
+  } finally {
+    clearTimeout(timeout);
+    // Release unread error bodies too, including an unauthorized response.
+    controller.abort();
+    request.shotsController = null;
   }
   renderKeys();
 }

@@ -192,3 +192,7 @@ model ID unavailable in session).
 Q854–Q857 accepted-trip cancellation guards, sphere coverage ordering,
 quota-failure thumbnail preservation, bounded arrival probes and browser
 regression tests: OpenAI Codex (gpt-6.1-sol).
+
+Q863 saved-shot read deadlines and connection cancellation, Q866 authentication
+recovery messaging, and native HTTP/browser regression tests: OpenAI Codex
+(GPT-6; exact model ID unavailable in session).
