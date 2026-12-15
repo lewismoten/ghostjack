@@ -35,7 +35,8 @@ export function createSphere() {
   // Local edit numbers let a save freeze its exact footprint while painting continues.
   // Allocate the map only for canvases that are actually painted.
   let edits,
-    edit = 0;
+    edit = 0,
+    cleared = 0;
   const me = {
     canvas,
     ages,
@@ -45,31 +46,52 @@ export function createSphere() {
     get edit() {
       return edit;
     },
+    get cleared() {
+      return cleared;
+    },
     footprint(since) {
+      since = Math.max(since, cleared);
       if (!edits || since === edit) return null;
       const footprint = edits.slice();
       for (let i = 0; i < footprint.length; i++)
         if (footprint[i] <= since) footprint[i] = 0;
       return footprint;
     },
-    markFootprint(footprint) {
-      edits ??= new Uint32Array(W * H);
+    markFootprint(footprint, reset) {
       ++edit;
+      if (reset) cleared = edit;
+      if (!footprint) return;
+      edits ??= new Uint32Array(W * H);
       for (let i = 0; i < footprint.length; i++)
         if (footprint[i]) edits[i] = edit;
     },
     clear() {
-      if (me.painted) {
-        edits ??= new Uint32Array(W * H);
-        ++edit;
-        for (let i = 0; i < edits.length; i++)
-          if (ages[ageCell(i)]) edits[i] = edit;
-      }
+      cleared = ++edit;
       cx.clearRect(0, 0, W, H);
       ages.fill(0);
       takenMs.fill(0);
       me.painted = 0;
       changed('clear');
+    },
+    adoptMerge({ image, apply, packed }, snapshot) {
+      if (cleared > snapshot.edit) return;
+      const live = cx.getImageData(0, 0, W, H);
+      const pixels = new Uint32Array(live.data.buffer);
+      const merged = new Uint32Array(image.data.buffer);
+      const mergedAges = packed.ages;
+      for (let i = 0; i < pixels.length; i++) {
+        // Paint can continue while a save encodes or waits on IndexedDB.
+        if (edits[i] > snapshot.edit) {
+          const cell = ageCell(i);
+          mergedAges[cell] = ages[cell];
+        } else if (!apply[i]) pixels[i] = merged[i];
+      }
+      cx.putImageData(live, 0, 0);
+      for (let i = 0; i < ages.length; i++)
+        if (ages[i] !== mergedAges[i]) takenMs[i] = 0;
+      ages.set(mergedAges);
+      if (me.calib === snapshot.calib) me.calib = packed.calib;
+      changed('merge');
     },
     // Paint one picture (anything drawImage takes). Returns false if it could not be read.
     // newestOnly: a picture taken before what a place already shows leaves that
@@ -302,14 +324,28 @@ const ageCell = (pixel) =>
 // Keep the last writer of each pixel as runs of [exclusive end, sequence].
 // A late encode can then fill its own footprint without undoing newer overlaps.
 function orderFootprint(record, snapshot, earlier, stale) {
-  const { footprint, sequence } = snapshot;
-  if (!footprint) return { writers: Float64Array.of(W * H, sequence) };
-  const previous = record?.writers ?? [W * H, record?.sequence ?? 0];
+  const { footprint, sequence, cleared } = snapshot;
+  // Overlapping snapshots retain each edit's first reservation.
+  const sequenceFor = (edit) =>
+    earlier.find((save) => save.edit >= edit && save.sequence)?.sequence ??
+    sequence;
+  const reset = cleared && sequenceFor(cleared);
+  const storedSequence = record?.sequence ?? 0;
+  const replace = reset > storedSequence;
+  // A fresh clear replaces the entire JPEG, including other tabs' paint.
+  if (reset === sequence || !footprint) {
+    if (replace || (!reset && !stale && sequence > storedSequence))
+      return { writers: Float64Array.of(W * H, reset || sequence) };
+    return null;
+  }
+  const previous = replace
+    ? [W * H, reset]
+    : (record?.writers ?? [W * H, storedSequence]);
   const writers = [];
-  const apply = stale ? new Uint8Array(W * H) : null;
-  const ages = stale ? new Uint32Array(record?.ages ?? AW * AH) : null;
-  const ageWriters = stale ? new Float64Array(AW * AH) : null;
-  let any = false,
+  const apply = stale && !replace ? new Uint8Array(W * H) : null;
+  const ages = apply ? new Uint32Array(record?.ages ?? AW * AH) : null;
+  const ageWriters = apply ? new Float64Array(AW * AH) : null;
+  let any = replace,
     run = 0,
     lastEdit = -1,
     paintSequence;
@@ -318,15 +354,11 @@ function orderFootprint(record, snapshot, earlier, stale) {
     let writer = previous[run + 1];
     const edit = footprint[i];
     if (edit !== lastEdit) {
-      // Overlapping saves from this keeper can contain the same local paint.
-      // It retains its first reservation even if the later JPEG finishes first.
-      paintSequence =
-        edit &&
-        (earlier.find((save) => save.edit >= edit && save.sequence)?.sequence ??
-          sequence);
+      paintSequence = edit && sequenceFor(edit);
       lastEdit = edit;
     }
-    const take = paintSequence > writer;
+    // If another save already superseded the clear, only later paints can win.
+    const take = paintSequence > writer && paintSequence > reset;
     if (take) {
       writer = paintSequence;
       any = true;
@@ -358,7 +390,8 @@ async function rebase(record, snapshot, order, sequence) {
   ctx.putImageData(image, 0, 0);
   merged.ages.set(order.ages);
   if (sequence > (record?.sequence ?? 0)) merged.calib = snapshot.calib;
-  return encodeWithDeadline(merged.pack());
+  const packed = await encodeWithDeadline(merged.pack());
+  return { packed, image, apply: order.apply };
 }
 
 // Reloads in this page wait for its pending encodes and writes.
@@ -406,19 +439,16 @@ async function waitForSaves(key) {
 // The revision advances on every commit, including a late save that contributes
 // only disjoint pixels and therefore leaves the highest reservation unchanged.
 async function commitSnapshot(key, snapshot, packed, earlier) {
-  const { sequence, footprint, base } = snapshot;
+  const { sequence, base } = snapshot;
   for (;;) {
     const stored = await run('readonly', (store) => store.get(key));
     const revision = revisionOf(stored);
     const stale = revision !== base;
-    // Explicit full snapshots have no paint delta to replay on a stale base.
-    if (!footprint && (stale || sequence <= (stored?.sequence ?? 0)))
-      return null;
     const order = orderFootprint(stored, snapshot, earlier, stale);
     if (!order) return null; // All captured pixels already have equal or newer writers.
-    const data = stale
+    const merged = order.apply
       ? await rebase(stored, snapshot, order, sequence)
-      : packed;
+      : null;
     let committed = false;
     await run('readwrite', (store) => {
       const get = store.get(key);
@@ -426,7 +456,7 @@ async function commitSnapshot(key, snapshot, packed, earlier) {
         if (revisionOf(get.result) !== revision) return;
         store.put(
           {
-            ...data,
+            ...(merged?.packed ?? packed),
             sequence: Math.max(sequence, stored?.sequence ?? 0),
             revision: revision + 1,
             writers: order.writers,
@@ -436,8 +466,7 @@ async function commitSnapshot(key, snapshot, packed, earlier) {
         committed = true;
       };
     });
-    // The live canvas still shows its local paint after a rebase.
-    if (committed) return stale ? null : revision + 1;
+    if (committed) return { revision: revision + 1, merged };
   }
 }
 export function keep(sphere) {
@@ -462,7 +491,8 @@ export function keep(sphere) {
       saves.set(savedKey, pending);
     }
     let resolveDone;
-    const snapshot = { base, footprint, edit };
+    const cleared = sphere.cleared > savedEdit ? sphere.cleared : 0;
+    const snapshot = { base, footprint, edit, cleared };
     const earlier = [...pending]
       .filter((entry) => entry.room === selected)
       .map((entry) => entry.snapshot);
@@ -484,16 +514,15 @@ export function keep(sphere) {
           sphere.pack((data) => Object.assign(snapshot, data)),
         ),
       ]);
-      const revision = await commitSnapshot(
-        savedKey,
-        snapshot,
-        packed,
-        earlier,
-      );
+      const commit = await commitSnapshot(savedKey, snapshot, packed, earlier);
       if (edit >= selected.savedEdit) {
         selected.savedEdit = edit;
         selected.fallback = null;
-        selected.revision = revision;
+        if (commit) {
+          if (commit.merged && room === selected)
+            sphere.adoptMerge(commit.merged, snapshot);
+          selected.revision = commit.revision;
+        }
       }
       if (sequence >= fallbacks.get(savedKey)?.sequence)
         fallbacks.delete(savedKey);
@@ -506,6 +535,7 @@ export function keep(sphere) {
     }
   };
   sphere.onChange((reason) => {
+    if (reason === 'merge') return;
     if (reason !== 'paint') return cancel();
     // Each paint restarts the quiet timer; continuous Stills (every second)
     // would postpone it forever, so the first unsaved paint also sets a ceiling.
@@ -538,8 +568,8 @@ export function keep(sphere) {
           if (current()) {
             selectedRoom.revision =
               p === snapshot ? snapshot.base : revisionOf(stored);
-            if (p === snapshot && snapshot.footprint) {
-              sphere.markFootprint(snapshot.footprint);
+            if (p === snapshot && (snapshot.footprint || snapshot.cleared)) {
+              sphere.markFootprint(snapshot.footprint, snapshot.cleared);
               selectedRoom.fallback = {
                 edit: sphere.edit,
                 sequence: snapshot.sequence,
