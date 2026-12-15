@@ -10,6 +10,7 @@ async function openApp(
   prepareReload = true,
   seedSpheres = true,
   isolate = '',
+  withScene = false,
 ) {
   const origin = new URL(page.url()).origin;
   let appSource;
@@ -42,7 +43,7 @@ async function openApp(
     }
   }
   await page.clock.install();
-  await page.route('**/*', (route) => {
+  await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
     if (
       url.origin !== origin ||
@@ -51,7 +52,25 @@ async function openApp(
     )
       return route.abort();
     // The optional 3D scene also saves aim when it starts.
-    if (url.pathname === '/scene.js') return route.abort();
+    if (url.pathname === '/scene.js' && !withScene) return route.abort();
+    if (url.pathname === '/scene.js') {
+      // A read-only observer on the real scene's trip, ring and tether (Q864).
+      const marker = '  mS.add(tether);\n';
+      const source = await readFile(
+        new URL('../web/scene.js', import.meta.url),
+        'utf8',
+      );
+      assert.ok(source.includes(marker));
+      return route.fulfill({
+        contentType: 'text/javascript',
+        body: source.replace(
+          marker,
+          marker +
+            '  globalThis.gjSceneProbe = () => ({ trip: trip !== null,' +
+            ' ring: reticle.visible, tether: tether.visible });\n',
+        ),
+      });
+    }
     if (url.pathname === '/app.js' && appSource)
       return route.fulfill({ body: appSource, contentType: 'text/javascript' });
     return route.fulfill({
@@ -223,7 +242,9 @@ async function openApp(
         }
       }
       if (resource === 'shots' && options?.method === 'POST') {
-        state.shotPosts.push([bridge, JSON.parse(options.body)]);
+        const slot = Number(new URL(url).pathname.split('/')[4]);
+        const shot = JSON.parse(options.body);
+        state.shotPosts.push([bridge, shot, slot]);
         if (state.hangShotPost === bridge) {
           state.hangShotPost = null;
           // Never answers; only the page's own timeout can end it.
@@ -238,7 +259,16 @@ async function openApp(
           const status = await new Promise((r) => (state.finishShotPost = r));
           return Response.json({ error: 'save failed' }, { status });
         }
-        return Response.json({ ok: true });
+        const lists = (state.shotLists ??= {});
+        const list = (lists[bridge] ??= Array.from(
+          { length: 9 },
+          (_, i) =>
+            (Array.isArray(state.shots)
+              ? state.shots
+              : state.shots?.[bridge])?.[i] ?? null,
+        ));
+        list[slot - 1] = shot;
+        return Response.json(list);
       }
       if (resource === 'shots' && !options?.method) {
         (state.shotReads ??= []).push(bridge);
@@ -919,12 +949,16 @@ export const reloadCases = [
         await page.locator('#keys [data-slot="1"]').getAttribute('aria-label'),
         /Existing shot/,
       );
-      // Saving another slot must preserve the list recovered from the bridge.
+      // Saving another slot sends only that slot, preserving the recovered list.
       await setSlot(page, 2, 'New shot');
       await page.waitForFunction(() => globalThis.probe.shotPosts.length === 1);
       assert.equal(
-        await page.evaluate(() => globalThis.probe.shotPosts[0][1][0].name),
+        await page.evaluate(() => globalThis.probe.shotLists.A[0].name),
         'Existing shot',
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.shotPosts[0][2]),
+        2,
       );
       await page.evaluate(() => document.getElementById('keyAll').click());
       assert.equal(await page.locator('#grid').isVisible(), true);
@@ -1044,7 +1078,7 @@ export const reloadCases = [
     ]),
   ),
   [
-    "Q785: A's late save rejection leaves B's keys and whole-list POST intact",
+    "Q785: A's late save rejection leaves B's keys and single-slot POST intact",
     async (page) => {
       const connect = await openApp(page, false, false);
       const original = (name, pan) => ({ name, pan, tilt: 0, crop: null });
@@ -1079,7 +1113,7 @@ export const reloadCases = [
         },
         {
           title: '1: B original',
-          post: ['B', [b, original('B second', 0), ...Array(7).fill(null)]],
+          post: ['B', original('B second', 0), 2],
         },
       );
     },
@@ -1110,11 +1144,8 @@ export const reloadCases = [
       // The stalled edit rolled back; the next save carries only its own edit.
       assert.deepEqual(state.post, [
         'A',
-        [
-          null,
-          { name: 'after', pan: 0, tilt: 0, crop: null },
-          ...Array(7).fill(null),
-        ],
+        { name: 'after', pan: 0, tilt: 0, crop: null },
+        2,
       ]);
       assert.notEqual(state.title, '1: stalled');
       await page.waitForFunction(() =>
@@ -1173,7 +1204,7 @@ export const reloadCases = [
       await setSlot(page, 2, 'third');
       await page.waitForFunction(() => globalThis.probe.shotPosts.length === 3);
       assert.equal(
-        await page.evaluate(() => globalThis.probe.shotPosts[2][1][0].name),
+        await page.evaluate(() => globalThis.probe.shotLists.A[0].name),
         'second',
       );
     },
@@ -2339,9 +2370,9 @@ export const reloadCases = [
       assert.deepEqual(records.B ?? {}, {});
       assert.deepEqual(
         await page.evaluate(() =>
-          globalThis.probe.shotPosts.map(([bridge, shots]) => [
+          globalThis.probe.shotPosts.map(([bridge, shot]) => [
             bridge,
-            shots[0].name,
+            shot.name,
           ]),
         ),
         [['B', 'Shot 1']],
@@ -4484,6 +4515,55 @@ export const surveyRaceCases = [
       );
       await page.clock.fastForward(5000);
       assert.ok((await savedSphere(page, 'A')).cells > 0);
+    },
+  ],
+  [
+    "Q864: a direct switch ends the previous bridge's trip ring and tether",
+    async (page) => {
+      const connect = await openApp(page, false, false, '', true);
+      await page.evaluate(() => {
+        globalThis.probe.shots = [{ name: 's1', pan: 80, tilt: 0 }];
+        globalThis.probe.travelMs = 5000;
+        globalThis.probe.aimLens = {
+          A: { fovH: 60, fovV: 40, tiltDegPerUnit: 1 },
+        };
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () =>
+          !document.getElementById('shot').disabled &&
+          document
+            .querySelector('#keys [data-slot="1"]')
+            .getAttribute('aria-label')
+            .includes('s1'),
+      );
+      // the optional scene loads on an idle callback
+      for (let i = 0; i < 20; i++) {
+        if (await page.evaluate(() => !!globalThis.gjSceneProbe)) break;
+        await page.clock.fastForward(500);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const scene = () => page.evaluate(() => globalThis.gjSceneProbe());
+      await page.evaluate(() =>
+        document.querySelector('#keys [data-slot="1"]').click(),
+      );
+      await page.waitForFunction(() => globalThis.probe.travelRequests.length);
+      await page.clock.fastForward(300);
+      assert.equal((await scene()).trip, true, 'A trip is under way');
+      await connect('B'); // directly, without Forget or Jack out
+      await page.clock.fastForward(1500);
+      assert.deepEqual(await scene(), {
+        trip: false,
+        ring: false,
+        tether: false,
+      });
+      await page.evaluate(() => document.getElementById('jackOut')?.click());
+      await page.clock.fastForward(500);
+      assert.deepEqual(await scene(), {
+        trip: false,
+        ring: false,
+        tether: false,
+      });
     },
   ],
 ];

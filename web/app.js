@@ -140,9 +140,10 @@ function setConnected(on) {
     $('shotsLoadStatus').hidden = true;
     // Accepted moves cannot be stopped by dropping the line. Keep their
     // displacement, but release the target ring and moving label immediately.
+    // The scene's own trip animation outlives the aim state: end it always.
+    scene?.arrive();
     if (aim) {
       aim = null;
-      scene?.arrive();
       scene?.setMoving(false);
       showPose();
     }
@@ -199,6 +200,8 @@ async function connect(e) {
   leaveAimSession();
   pan = tilt = 0;
   aim = null;
+  // End the previous bridge's trip ring and tether, whatever the aim state.
+  scene?.arrive();
   scene?.setMoving(false);
   // Reconnecting to the same address also supersedes its previous reload.
   bridgeRequest?.aimController?.abort();
@@ -1495,9 +1498,9 @@ async function loadShots(request, retryDelay = 1000) {
     $('shotsLoadStatus').hidden = true;
   } catch {
     if (request !== bridgeRequest) return;
-    // Keep edits gated until the shared list is known: saving an empty
-    // fallback would overwrite other slots. Retry failures without requiring
-    // a reconnect, with a persistent explanation beside the disabled keys.
+    // Keep edits gated until the shared list is known so the keys and rollback
+    // values reflect saved shots. Retry failures without requiring a reconnect,
+    // with a persistent explanation beside the disabled keys.
     $('shotsLoadStatus').textContent =
       `Saved shots could not be loaded. Retrying in ${retryDelay / 1000} second${retryDelay === 1000 ? '' : 's'}.`;
     $('shotsLoadStatus').hidden = false;
@@ -1511,13 +1514,13 @@ async function loadShots(request, retryDelay = 1000) {
 // A save the bridge never answers must not hold the ordered save queue forever
 // (Q791): give up after this long so later saves can go.
 const SHOT_SAVE_TIMEOUT_MS = 5000;
-async function saveShots(list) {
+async function saveShot(n, shot) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), SHOT_SAVE_TIMEOUT_MS);
   try {
-    const r = await api('/api/shots', {
+    const r = await api(`/api/shots/${n}`, {
       method: 'POST',
-      body: JSON.stringify(list),
+      body: JSON.stringify(shot),
       signal: controller.signal,
     });
     if (!r.ok) throw new Error((await r.json()).error);
@@ -2153,14 +2156,12 @@ function storeShot(n, shot) {
   shots[index] = shot;
   renderKeys();
 
-  // The bridge replaces the full list. Send edits in order, based on what
-  // this connection last saved, so a rejected edit can't ride on a later POST.
+  // Send only this slot: another browser may have edited the shared list since
+  // we loaded it. Keep this connection's writes ordered for rollback and status.
   async function write() {
     if (!current()) return;
-    const list = request.savedShots.slice();
-    list[index] = shot;
     try {
-      await saveShots(list);
+      await saveShot(n, shot);
     } catch (e) {
       if (!current()) return;
       shots[index] = request.savedShots[index];
@@ -2168,7 +2169,7 @@ function storeShot(n, shot) {
       renderKeys();
       return;
     }
-    request.savedShots = list;
+    request.savedShots[index] = shot;
     if (!current()) return;
     // Tell other tabs which view this slot no longer means, before its
     // picture changes (Q869). Saving the pose a slot already had keeps it.
