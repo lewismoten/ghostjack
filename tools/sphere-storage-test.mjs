@@ -1,11 +1,13 @@
 // Offline browser regressions for photo-sphere persistence. Only synthetic canvas
-// images and a loopback module server are used; no bridge or camera is contacted.
+// images, a loopback module server and throwaway test bridges are used; no camera
+// or owner's bridge is contacted. This also runs sphere-reload-test.mjs cases.
 // Run: node tools/sphere-storage-test.mjs
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
 import { reloadCases, surveyRaceCases } from './sphere-reload-test.mjs';
+import { savedShotCases } from './shots-test.mjs';
 
 const moduleSource =
   (await readFile(new URL('../web/sphere.js', import.meta.url), 'utf8')) +
@@ -1919,6 +1921,7 @@ try {
     async (page) => assert.deepEqual(await page.evaluate(test), expected),
   ]);
   for (const [name, test] of [
+    ...savedShotCases,
     ...crossTabCases,
     ...storageCases,
     ...reloadCases,

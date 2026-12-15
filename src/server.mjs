@@ -168,7 +168,7 @@ function setShots(list) {
       });
     return n;
   };
-  shots = list.map((s) => {
+  const next = list.map((s) => {
     if (s === null) return null; // an empty slot
     const name = String(s?.name ?? '')
       .replace(/[^\p{L}\p{N} .,'&()-]/gu, '')
@@ -188,8 +188,22 @@ function setShots(list) {
     };
   });
   mkdirSync(dirname(SHOTS_FILE), { recursive: true, mode: 0o700 });
-  writeFileSync(SHOTS_FILE, JSON.stringify(shots), { mode: 0o600 });
+  writeFileSync(SHOTS_FILE, JSON.stringify(next), { mode: 0o600 });
+  shots = next;
   return shots;
+}
+function setShot(slot, shot) {
+  if (!Number.isInteger(slot) || slot < 1 || slot > MAX_SHOTS)
+    throw Object.assign(new Error(`slot must be between 1 and ${MAX_SHOTS}`), {
+      code: 400,
+    });
+  // Read the current list only after the body is complete. This copy, edit,
+  // validation and synchronous file write never yield, so every shots writer
+  // in this bridge observes the preceding write, including whole-list writes.
+  const list = Array.from({ length: Math.max(shots.length, slot) }, (_, i) =>
+    i === slot - 1 ? shot : (shots[i] ?? null),
+  );
+  return setShots(list);
 }
 // A travel move (going to a saved shot or re-centering) is one long step at
 // full speed instead of many small ones. The camera can't cancel it, so the
@@ -584,6 +598,11 @@ const server = createServer(async (req, res) => {
         if (e.code === 400) return json(res, 400, { error: e.message });
         throw e;
       }
+    }
+    const shotSlot = /^POST \/api\/shots\/([^/]+)$/.exec(route);
+    if (shotSlot) {
+      const shot = await readBody(req);
+      return json(res, 200, setShot(Number(shotSlot[1]), shot));
     }
     if (route === 'POST /api/night') {
       const b = await readBody(req);
