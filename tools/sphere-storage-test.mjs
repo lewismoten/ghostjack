@@ -528,6 +528,68 @@ const crossTabCases = [
     },
   ],
   [
+    'Q747: an expired real JPEG callback cannot replace a newer same-key save',
+    async (page) => {
+      await page.clock.install();
+      await openPainter(page);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        const toBlob = HTMLCanvasElement.prototype.toBlob;
+        let ready;
+        const encoded = new Promise((resolve) => (ready = resolve));
+        HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+          toBlob.call(
+            this,
+            (blob) => {
+              painter.releaseExpired = () => callback(blob);
+              ready();
+            },
+            ...args,
+          );
+        };
+        try {
+          painter.expiring = painter.storage.save();
+          await encoded;
+        } finally {
+          HTMLCanvasElement.prototype.toBlob = toBlob;
+        }
+      });
+      await page.clock.runFor(30001);
+      assert.equal(
+        await page.evaluate(async () => {
+          await globalThis.painter.expiring;
+          const { testPendingSaves } = await import('/sphere.js');
+          return testPendingSaves.size;
+        }),
+        0,
+      );
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 22);
+        return painter.storage.save();
+      });
+      const newer = { sequence: 2, samples: [['blue', 22]] };
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        newer,
+      );
+      // Deliver the old, valid red JPEG only after blue is durable.
+      await page.evaluate(() => globalThis.painter.releaseExpired());
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        newer,
+      );
+      assert.equal(
+        await page.evaluate(async () => {
+          const { testPendingSaves } = await import('/sphere.js');
+          return testPendingSaves.size;
+        }),
+        0,
+      );
+    },
+  ],
+  [
     'restoring an older sphere leaves the newer JPEG and sequence intact after four seconds',
     async (page) => {
       await openPainter(page);
@@ -563,7 +625,7 @@ const crossTabCases = [
     },
   ],
   ...['null', 'zero-byte'].map((result) => [
-    `a ${result} JPEG encode keeps the last readable sphere`,
+    `Q746: a ${result} JPEG encode keeps the last readable sphere`,
     async (page) => {
       await openPainter(page);
       await page.evaluate(() => {
@@ -575,11 +637,18 @@ const crossTabCases = [
         await page.evaluate(() => globalThis.painter.stored([1024])),
         good,
       );
-      const warnings = await page.evaluate(async (result) => {
+      const failed = await page.evaluate(async (result) => {
         const { painter } = globalThis;
+        painter.goodAges = new Uint32Array(painter.sphere.ages);
         painter.paint('blue', 0, 22);
         const toBlob = HTMLCanvasElement.prototype.toBlob;
         const warn = console.warn;
+        const put = IDBObjectStore.prototype.put;
+        let recordWrites = 0;
+        IDBObjectStore.prototype.put = function (record, key) {
+          if (key === 'A') recordWrites++;
+          return put.call(this, record, key);
+        };
         const warnings = [];
         console.warn = (...args) => warnings.push(args.join(' '));
         HTMLCanvasElement.prototype.toBlob = function (callback) {
@@ -593,11 +662,13 @@ const crossTabCases = [
         } finally {
           HTMLCanvasElement.prototype.toBlob = toBlob;
           console.warn = warn;
+          IDBObjectStore.prototype.put = put;
         }
-        return warnings;
+        return { warnings, recordWrites };
       }, result);
-      assert.equal(warnings.length, 1);
-      assert.match(warnings[0], /encode failed/);
+      assert.equal(failed.recordWrites, 0);
+      assert.equal(failed.warnings.length, 1);
+      assert.match(failed.warnings[0], /encode failed/);
       assert.deepEqual(
         await page.evaluate(() => globalThis.painter.stored([1024])),
         good,
@@ -608,9 +679,18 @@ const crossTabCases = [
           const { sphere, storage } = globalThis.painter;
           sphere.clear();
           await storage.use('A');
-          return [sphere.painted, sphere.ages[128 * 512 + 256]];
+          const [r, g, b] = sphere.canvas
+            .getContext('2d')
+            .getImageData(1024, 512, 1, 1).data;
+          return [
+            sphere.painted,
+            sphere.ages.every(
+              (age, i) => age === globalThis.painter.goodAges[i],
+            ),
+            r > 240 && g < 10 && b < 10,
+          ];
         }),
-        [1, 11],
+        [1, true, true],
       );
     },
   ]),
