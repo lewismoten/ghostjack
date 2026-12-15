@@ -247,7 +247,7 @@ export function createSphere() {
       return c;
     },
     // Saved form: a JPEG of the canvas plus the age map (so unpainted places stay empty).
-    async pack(onSnapshot) {
+    async pack(onSnapshot, expires) {
       const flat = document.createElement('canvas');
       flat.width = W;
       flat.height = H;
@@ -260,7 +260,7 @@ export function createSphere() {
       onSnapshot?.({ canvas: flat, ages: savedAges, calib });
       // Time out the callback itself so even a callback retained by the browser
       // can't keep this pack (and its snapshot) waiting after the deadline.
-      const blob = await encodeWithDeadline(encodeJpeg(flat, 0.85));
+      const blob = await withDeadline(encodeJpeg(flat, 0.85), expires);
       return { blob, ages: savedAges, calib };
     },
     async unpack(p, current = () => true) {
@@ -392,9 +392,14 @@ function orderFootprint(record, snapshot, stale) {
   return any ? { writers: Float64Array.from(writers), apply, ages } : null;
 }
 
-async function rebase(record, snapshot, order, sequence) {
+async function rebase(record, snapshot, order, sequence, expires) {
   const merged = createSphere();
-  if (record) await merged.unpack(record);
+  if (record)
+    await withDeadline(
+      merged.unpack(record, () => Date.now() < expires),
+      expires,
+    );
+  checkDeadline(expires);
   const ctx = merged.canvas.getContext('2d');
   const image = ctx.getImageData(0, 0, W, H);
   const pixels = new Uint32Array(image.data.buffer);
@@ -405,7 +410,7 @@ async function rebase(record, snapshot, order, sequence) {
   ctx.putImageData(image, 0, 0);
   merged.ages.set(order.ages);
   if (sequence > (record?.sequence ?? 0)) merged.calib = snapshot.calib;
-  const packed = await merged.pack();
+  const packed = await merged.pack(undefined, expires);
   return { packed, image, apply: order.apply };
 }
 
@@ -417,18 +422,27 @@ async function encodeJpeg(canvas, quality) {
   const blob = await new Promise((resolve) =>
     canvas.toBlob(resolve, 'image/jpeg', quality),
   );
-  if (!blob?.size) throw new Error('Sphere JPEG encode failed.');
+  if (!(blob instanceof Blob) || !blob.size || blob.type !== 'image/jpeg')
+    throw new Error('Sphere JPEG encode failed.');
   return blob;
 }
-async function encodeWithDeadline(encoding) {
+function checkDeadline(expires) {
+  if (Date.now() >= expires)
+    throw new Error('Sphere image operation timed out.');
+}
+// One absolute deadline covers reservation, JPEGs, decodes and revision retries.
+async function withDeadline(operation, expires = Date.now() + ENCODE_WAIT_MS) {
   let timer;
   try {
     return await Promise.race([
-      encoding,
+      operation.then((value) => {
+        checkDeadline(expires);
+        return value;
+      }),
       new Promise((_, reject) => {
         timer = setTimeout(
-          () => reject(new Error('Sphere JPEG encode timed out.')),
-          ENCODE_WAIT_MS,
+          () => reject(new Error('Sphere image operation timed out.')),
+          Math.max(0, expires - Date.now()),
         );
       }),
     ]);
@@ -460,34 +474,43 @@ async function waitForSaves(key) {
 }
 // The revision advances on every commit, including a late save that contributes
 // only disjoint pixels and therefore leaves the highest reservation unchanged.
-async function commitSnapshot(key, snapshot, packed) {
+async function commitSnapshot(key, snapshot, packed, expires) {
   const { sequence, base } = snapshot;
   for (;;) {
-    const stored = await run('readonly', (store) => store.get(key));
+    checkDeadline(expires);
+    const stored = await withDeadline(
+      run('readonly', (store) => store.get(key)),
+      expires,
+    );
     const revision = revisionOf(stored);
     const stale = revision !== base;
     const order = orderFootprint(stored, snapshot, stale);
     if (!order) return null; // All captured pixels already have equal or newer writers.
     const merged = order.apply
-      ? await rebase(stored, snapshot, order, sequence)
+      ? await rebase(stored, snapshot, order, sequence, expires)
       : null;
     let committed = false;
-    await run('readwrite', (store) => {
-      const get = store.get(key);
-      get.onsuccess = () => {
-        if (revisionOf(get.result) !== revision) return;
-        store.put(
-          {
-            ...(merged?.packed ?? packed),
-            sequence: Math.max(sequence, stored?.sequence ?? 0),
-            revision: revision + 1,
-            writers: order.writers,
-          },
-          key,
-        );
-        committed = true;
-      };
-    });
+    await withDeadline(
+      run('readwrite', (store) => {
+        const get = store.get(key);
+        get.onsuccess = () => {
+          // The transaction may have queued behind another tab past expiry.
+          if (Date.now() >= expires || revisionOf(get.result) !== revision)
+            return;
+          store.put(
+            {
+              ...(merged?.packed ?? packed),
+              sequence: Math.max(sequence, stored?.sequence ?? 0),
+              revision: revision + 1,
+              writers: order.writers,
+            },
+            key,
+          );
+          committed = true;
+        };
+      }),
+      expires,
+    );
     if (committed) return { revision: revision + 1, merged };
   }
 }
@@ -517,6 +540,7 @@ export function keep(sphere) {
     cancel();
     if (!room?.key || !sphere.painted) return;
     const selected = room;
+    const expires = Date.now() + ENCODE_WAIT_MS;
     const { key: savedKey, revision: base, savedEdit } = selected;
     const edit = sphere.edit;
     const footprint = sphere.footprint(savedEdit);
@@ -528,7 +552,7 @@ export function keep(sphere) {
     let releaseReload;
     const cleared = sphere.cleared > savedEdit ? sphere.cleared : 0;
     // An edit keeps its first reservation across pending saves and failed
-    // attempts. Retain just the edit boundaries, never the failed canvases.
+    // attempts, including an expired rebase. Keep boundaries, not failed canvases.
     let reservation = selected.reservations.at(-1);
     if (!reservation || reservation.edit !== edit) {
       reservation = { edit };
@@ -560,14 +584,17 @@ export function keep(sphere) {
     pending.add(entry);
     try {
       // Keep the room busy through the encode even if the reservation fails first.
-      const [reserved, encoding] = await Promise.allSettled([
-        reservation.ready.then((n) => (snapshot.sequence = n)),
-        sphere.pack((data) => Object.assign(snapshot, data)),
-      ]);
+      const [reserved, encoding] = await withDeadline(
+        Promise.allSettled([
+          reservation.ready.then((n) => (snapshot.sequence = n)),
+          sphere.pack((data) => Object.assign(snapshot, data), expires),
+        ]),
+        expires,
+      );
       if (reserved.status === 'rejected') throw reserved.reason;
       if (encoding.status === 'rejected') throw encoding.reason;
       const packed = encoding.value;
-      const commit = await commitSnapshot(savedKey, snapshot, packed);
+      const commit = await commitSnapshot(savedKey, snapshot, packed, expires);
       if (edit >= selected.savedEdit) {
         selected.savedEdit = edit;
         selected.reservations = selected.reservations.filter(
@@ -692,7 +719,7 @@ export async function exportPanorama(sphere, limits, full) {
     };
   }
   const cv = sphere.crop(box);
-  const blob = await encodeJpeg(cv, 0.92);
+  const blob = await withDeadline(encodeJpeg(cv, 0.92));
   return {
     blob,
     name: `ghostjack-panorama-${stamp()}${full ? '-360' : ''}.jpg`,

@@ -184,3 +184,7 @@ readable checkpoints.
 OpenAI Codex (`gpt-6.2-astra`) contributed the Q845–Q847 sphere retry ordering
 and panorama export fixes and browser tests for cross-tab saves, failed
 downloads and restored pixels.
+
+Q848–Q851 expired-rebase reservation verification, shared save deadline, bounded
+exports and deterministic browser regression checks: OpenAI Codex (GPT-6; exact
+model ID unavailable in session).

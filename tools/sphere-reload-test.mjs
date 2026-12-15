@@ -469,6 +469,107 @@ async function stalledAim(page, connect, partialBody) {
 }
 
 export const reloadCases = [
+  ...['Save sphere', 'Save 360°'].flatMap((label) =>
+    ['missing', 'null', 'zero-byte', 'throw', 'wrong-type'].map((result) => [
+      `Q850: ${label} recovers from a ${result} JPEG callback`,
+      async (page) => {
+        const connect = await openApp(page, false);
+        await connect('A');
+        await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
+        await page.locator('#keySphere').click();
+        // show() imports the view and then focuses its canvas. Wait until that
+        // completes before sending Enter to an export button.
+        await page.waitForFunction(
+          () =>
+            document
+              .getElementById('keySphere')
+              .getAttribute('aria-pressed') === 'true',
+        );
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+        const errors = [],
+          downloads = [];
+        page.on('pageerror', (error) => errors.push(error.message));
+        page.on('download', (download) =>
+          downloads.push(download.suggestedFilename()),
+        );
+        await page.evaluate((result) => {
+          const native = HTMLCanvasElement.prototype.toBlob;
+          HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+            HTMLCanvasElement.prototype.toBlob = native;
+            globalThis.probe.exportStarted = true;
+            if (result === 'throw')
+              throw new Error('synthetic encoder failure');
+            if (result === 'missing') {
+              native.call(
+                this,
+                (blob) =>
+                  (globalThis.probe.releaseExport = () => callback(blob)),
+                ...args,
+              );
+              return;
+            }
+            queueMicrotask(() =>
+              callback(
+                result === 'null'
+                  ? null
+                  : new Blob(result === 'zero-byte' ? [] : ['wrong format'], {
+                      type:
+                        result === 'wrong-type' ? 'image/png' : 'image/jpeg',
+                    }),
+              ),
+            );
+          };
+        }, result);
+        const button = page
+          .locator('.spherebar button')
+          .filter({ hasText: label });
+        await button.press('Enter');
+        await page.waitForFunction(() => globalThis.probe.exportStarted, null, {
+          polling: 10,
+        });
+        if (result === 'missing') {
+          await page.clock.fastForward(29999);
+          assert.equal(
+            await page
+              .locator('.spherenote')
+              .filter({ hasText: /could not save/i })
+              .count(),
+            0,
+          );
+          await page.clock.fastForward(2);
+        }
+        await page
+          .locator('.spherenote')
+          .filter({ hasText: /could not save.*try again/i })
+          .waitFor();
+        if (result === 'missing') {
+          await page.waitForFunction(
+            () => !!globalThis.probe.releaseExport,
+            null,
+            {
+              polling: 10,
+            },
+          );
+          await page.evaluate(() => globalThis.probe.releaseExport());
+        }
+        assert.deepEqual(downloads, []);
+        assert.deepEqual(errors, []);
+        const downloading = page.waitForEvent('download');
+        await button.press('Enter');
+        const download = await downloading;
+        const jpeg = await readFile(await download.path());
+        assert.deepEqual([...jpeg.subarray(0, 3)], [255, 216, 255]);
+        assert.match(
+          download.suggestedFilename(),
+          label === 'Save sphere'
+            ? /panorama-.*\.jpg$/
+            : /panorama-.*-360\.jpg$/,
+        );
+        assert.equal(downloads.length, 1);
+        assert.deepEqual(errors, []);
+      },
+    ]),
+  ),
   ...[
     ['Save sphere', 'null'],
     ['Save 360°', 'zero-byte'],

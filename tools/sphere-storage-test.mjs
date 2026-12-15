@@ -442,7 +442,320 @@ const autosaveCases = [
     },
   ]),
 ];
+// Gate real JPEGs/bitmaps, so late callbacks exercise the normal continuation.
+async function holdRebase(page, phase = 'encode') {
+  await page.evaluate(async (phase) => {
+    const { testPendingSaves } = await import('/sphere.js');
+    const native =
+      phase === 'decode'
+        ? globalThis.createImageBitmap
+        : HTMLCanvasElement.prototype.toBlob;
+    let ready;
+    const test = (globalThis.rebaseTest = {
+      testPendingSaves,
+      calls: 0,
+      ready: new Promise((resolve) => (ready = resolve)),
+    });
+    if (phase === 'decode') {
+      globalThis.createImageBitmap = async (...args) => {
+        globalThis.createImageBitmap = native;
+        const bitmap = await native(...args);
+        const close = bitmap.close.bind(bitmap);
+        bitmap.close = () => {
+          test.closed = true;
+          close();
+        };
+        return new Promise((resolve) => {
+          test.release = () => resolve(bitmap);
+          ready();
+        });
+      };
+    } else {
+      HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+        const call = ++test.calls;
+        native.call(
+          this,
+          (blob) => {
+            if (
+              (phase === 'retries' && call >= 2) ||
+              call === (phase === 'split' ? 1 : 2)
+            ) {
+              test.release = () => callback(blob);
+              test.readyRound = call;
+              ready();
+            } else if (phase === 'split' && call === 2) {
+              test.releaseSecond = () => callback(blob);
+              test.secondReady = true;
+            } else callback(blob);
+          },
+          ...args,
+        );
+      };
+      test.restore = () => (HTMLCanvasElement.prototype.toBlob = native);
+    }
+    globalThis.painter.paint('blue', 90, 22);
+    test.saving = globalThis.painter.storage
+      .save()
+      .then(() => (test.settled = true));
+    await test.ready;
+  }, phase);
+}
+const rebasePending = (page) =>
+  page.evaluate(
+    () => globalThis.rebaseTest.testPendingSaves.get('A')?.size ?? 0,
+  );
+async function rebasePair(page) {
+  await openPainter(page);
+  const other = await secondPainter(page);
+  await other.clock.install();
+  await other.clock.pauseAt(await other.evaluate(() => Date.now() + 1000));
+  await page.evaluate(() => {
+    globalThis.painter.paint('red', -90, 11);
+    return globalThis.painter.storage.save();
+  });
+  return other;
+}
 const crossTabCases = [
+  ...['manual', 'automatic', 'same-edit', 'fallback'].map((retry) => [
+    `Q848: expired rebase ${retry} retry retains dirty pixel reservations`,
+    async (page) => {
+      const other = await rebasePair(page);
+      await holdRebase(other);
+      if (retry === 'fallback') {
+        await other.evaluate(async () => {
+          const { painter, rebaseTest } = globalThis;
+          painter.sphere.clear();
+          await painter.storage.use('B');
+          painter.sphere.clear();
+          rebaseTest.loading = painter.storage.use('A');
+        });
+        await other.clock.runFor(3001);
+        await other.evaluate(() => globalThis.rebaseTest.loading);
+      }
+      await page.evaluate(() => {
+        globalThis.painter.paint('red', 90, 33);
+        return globalThis.painter.storage.save();
+      });
+      await other.clock.runFor(retry === 'fallback' ? 27000 : 30001);
+      assert.equal(await rebasePending(other), 0);
+      await other.evaluate(async () => {
+        const test = globalThis.rebaseTest;
+        await test.saving;
+        test.release();
+        test.restore();
+      });
+      if (retry !== 'same-edit')
+        await other.evaluate(() => globalThis.painter.paint('blue', 0, 44));
+      if (retry === 'automatic') await other.clock.runFor(4000);
+      else await other.evaluate(() => globalThis.painter.storage.save());
+      await waitForAttempt(other);
+      const expected = {
+        sequence: retry === 'same-edit' ? 3 : 4,
+        samples: [
+          ['red', 11],
+          retry === 'same-edit' ? [[0, 0, 0], 0] : ['blue', 44],
+          ['red', 33],
+        ],
+      };
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
+        expected,
+      );
+      await other.reload();
+      await openPainter(other);
+      assert.deepEqual(
+        await other.evaluate(() =>
+          globalThis.painter.stored([512, 1024, 1536]),
+        ),
+        expected,
+      );
+      assert.equal(
+        await other.evaluate(
+          () => globalThis.painter.sphere.ages[128 * 512 + 384],
+        ),
+        33,
+      );
+    },
+  ]),
+  ...['split', 'decode'].map((phase) => [
+    `Q849: one save deadline bounds ${phase} and rejects late continuations`,
+    async (page) => {
+      const other = await rebasePair(page);
+      await holdRebase(other, phase);
+      if (phase === 'split') {
+        await other.clock.runFor(20000);
+        await other.evaluate(() => globalThis.rebaseTest.release());
+        // Poll on Node time while the browser clock stays paused.
+        await other.waitForFunction(
+          () => globalThis.rebaseTest.secondReady,
+          null,
+          { polling: 10 },
+        );
+        await other.clock.runFor(9999);
+        assert.equal(await rebasePending(other), 1);
+        await other.clock.runFor(2);
+      } else await other.clock.runFor(120000);
+      assert.equal(await rebasePending(other), 0);
+      await other.evaluate(async (phase) => {
+        const test = globalThis.rebaseTest;
+        await test.saving;
+        if (phase === 'split') {
+          test.restore();
+          test.releaseSecond();
+        } else test.release();
+      }, phase);
+      // A fresh transaction queues behind any incorrectly resumed late write.
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1536])),
+        {
+          sequence: 1,
+          samples: [
+            ['red', 11],
+            [[0, 0, 0], 0],
+          ],
+        },
+      );
+      if (phase === 'decode')
+        assert.equal(
+          await other.evaluate(() => globalThis.rebaseTest.closed),
+          true,
+        );
+    },
+  ]),
+  [
+    'Q849: revision retries share the first save deadline',
+    async (page) => {
+      const other = await rebasePair(page);
+      await holdRebase(other, 'retries');
+      await other.clock.runFor(15000);
+      await page.evaluate(() => {
+        globalThis.painter.paint('red', 0, 33);
+        return globalThis.painter.storage.save();
+      });
+      await other.evaluate(() => globalThis.rebaseTest.release());
+      await other.waitForFunction(
+        () => globalThis.rebaseTest.readyRound === 3,
+        null,
+        { polling: 10 },
+      );
+      await other.clock.runFor(14999);
+      assert.equal(await rebasePending(other), 1);
+      await other.clock.runFor(2);
+      assert.equal(await rebasePending(other), 0);
+      await other.evaluate(async () => {
+        const test = globalThis.rebaseTest;
+        await test.saving;
+        test.restore();
+        test.release();
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
+        {
+          sequence: 3,
+          samples: [
+            ['red', 11],
+            ['red', 33],
+            [[0, 0, 0], 0],
+          ],
+        },
+      );
+    },
+  ],
+  ...['reservation', 'commit'].map((phase) => [
+    `Q849: a queued ${phase} expires without a late write`,
+    async (page) => {
+      const other = await rebasePair(page);
+      if (phase === 'commit') await holdRebase(other);
+      await other.evaluate(async (phase) => {
+        const { testPendingSaves } = await import('/sphere.js');
+        const test = (globalThis.rebaseTest ??= { testPendingSaves });
+        const db = await new Promise((resolve) => {
+          const r = indexedDB.open('ghostjack-sphere', 1);
+          r.onsuccess = () => resolve(r.result);
+        });
+        const tx = db.transaction('spheres', 'readwrite');
+        test.blocked = true;
+        test.unblock = () => (test.blocked = false);
+        test.drained = new Promise(
+          (resolve) =>
+            (tx.oncomplete = () => {
+              db.close();
+              resolve();
+            }),
+        );
+        const store = tx.objectStore('spheres');
+        const hold = () => {
+          if (test.blocked) store.get('A').onsuccess = hold;
+        };
+        hold();
+        if (phase === 'reservation') {
+          globalThis.painter.paint('blue', 90, 22);
+          test.saving = globalThis.painter.storage.save();
+        } else {
+          // Queue the final write behind the held transaction.
+          const native = IDBDatabase.prototype.transaction;
+          test.queued = new Promise((resolve) => {
+            IDBDatabase.prototype.transaction = function (...args) {
+              const result = native.apply(this, args);
+              if (args[1] === 'readwrite') {
+                IDBDatabase.prototype.transaction = native;
+                resolve();
+              }
+              return result;
+            };
+          });
+          test.restore();
+          test.release();
+          await test.queued;
+        }
+      }, phase);
+      await other.clock.runFor(30001);
+      assert.equal(await rebasePending(other), 0);
+      await other.evaluate(async () => {
+        const test = globalThis.rebaseTest;
+        await test.saving;
+        test.unblock();
+        await test.drained;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1536])),
+        {
+          sequence: 1,
+          samples: [
+            ['red', 11],
+            [[0, 0, 0], 0],
+          ],
+        },
+      );
+    },
+  ]),
+  [
+    'Q851: rebase JPEG released just before the deadline still commits',
+    async (page) => {
+      const other = await rebasePair(page);
+      await holdRebase(other);
+      await other.clock.runFor(29999);
+      assert.equal(await rebasePending(other), 1);
+      await other.evaluate(async () => {
+        const test = globalThis.rebaseTest;
+        test.restore();
+        test.release();
+        await test.saving;
+      });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1536])),
+        {
+          sequence: 2,
+          samples: [
+            ['red', 11],
+            ['blue', 22],
+          ],
+        },
+      );
+    },
+  ],
   ...['null', 'zero-byte'].map((result) => [
     `Q845: retry after a ${result} encode keeps the newer tab's overlapping paint`,
     async (page) => {
@@ -641,6 +954,7 @@ const crossTabCases = [
       await openPainter(page);
       const other = await secondPainter(page);
       await other.clock.install();
+      await other.clock.pauseAt(await other.evaluate(() => Date.now() + 1000));
       await page.evaluate(() => {
         globalThis.painter.paint('red', -90, 11);
         return globalThis.painter.storage.save();
@@ -677,7 +991,9 @@ const crossTabCases = [
         await other.evaluate(() => globalThis.rebaseTest.testPendingSaves.size),
         1,
       );
-      await other.clock.runFor(30001);
+      await other.clock.runFor(29999);
+      assert.equal(await rebasePending(other), 1);
+      await other.clock.runFor(2);
       assert.equal(
         await other.evaluate(async () => {
           const test = globalThis.rebaseTest;
