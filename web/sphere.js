@@ -60,13 +60,14 @@ export function createSphere() {
         if (footprint[i] <= since) footprint[i] = 0;
       return footprint;
     },
-    markFootprint(footprint, reset) {
-      ++edit;
-      if (reset) cleared = edit;
+    markFootprint(snapshot, offset) {
+      const { footprint } = snapshot;
+      edit = snapshot.edit + offset;
+      if (snapshot.cleared) cleared = snapshot.cleared + offset;
       if (!footprint) return;
       edits ??= new Uint32Array(W * H);
       for (let i = 0; i < footprint.length; i++)
-        if (footprint[i]) edits[i] = edit;
+        if (footprint[i]) edits[i] = footprint[i] + offset;
     },
     clear() {
       cleared = ++edit;
@@ -176,7 +177,7 @@ export function createSphere() {
         half = Math.min(W / 2, Math.ceil(((reach + 1) / 360) * W));
       edits ??= new Uint32Array(W * H);
       pixelMs ??= new Float64Array(W * H);
-      ++edit;
+      const nextEdit = edit + 1;
       const stamp = Math.max(1, Math.round(takenAt / 1000) - EPOCH);
       let wrote = 0;
       for (let y = y0; y < y1; y++) {
@@ -216,7 +217,7 @@ export function createSphere() {
             out[o + 1] += (img[s + 1] - out[o + 1]) * a;
             out[o + 2] += (img[s + 2] - out[o + 2]) * a;
           }
-          edits[px] = edit;
+          edits[px] = nextEdit;
           pixelMs[px] = takenAt;
           ages[cell] = stamp;
           takenMs[cell] = takenAt;
@@ -224,6 +225,7 @@ export function createSphere() {
         }
       }
       if (!wrote) return true; // everything it covers is already newer
+      edit = nextEdit;
       cx.putImageData(band, 0, y0);
       me.painted++;
       changed('paint');
@@ -258,12 +260,7 @@ export function createSphere() {
       onSnapshot?.({ canvas: flat, ages: savedAges, calib });
       // Time out the callback itself so even a callback retained by the browser
       // can't keep this pack (and its snapshot) waiting after the deadline.
-      const blob = await encodeWithDeadline(
-        new Promise((r) => flat.toBlob(r, 'image/jpeg', 0.85)),
-      );
-      // toBlob reports an encoder failure as null. Reject it here, before any
-      // write, so the last readable record stays in place.
-      if (!blob?.size) throw new Error('Sphere JPEG encode failed.');
+      const blob = await encodeWithDeadline(encodeJpeg(flat, 0.85));
       return { blob, ages: savedAges, calib };
     },
     async unpack(p, current = () => true) {
@@ -341,12 +338,12 @@ const ageCell = (pixel) =>
 
 // Keep the last writer of each pixel as runs of [exclusive end, sequence].
 // A late encode can then fill its own footprint without undoing newer overlaps.
-function orderFootprint(record, snapshot, earlier, stale) {
+function orderFootprint(record, snapshot, stale) {
   const { footprint, sequence, cleared } = snapshot;
   // Overlapping snapshots retain each edit's first reservation.
   const sequenceFor = (edit) =>
-    earlier.find((save) => save.edit >= edit && save.sequence)?.sequence ??
-    sequence;
+    snapshot.reservations.find((save) => save.edit >= edit && save.sequence)
+      ?.sequence ?? sequence;
   const reset = cleared && sequenceFor(cleared);
   const storedSequence = record?.sequence ?? 0;
   const replace = reset > storedSequence;
@@ -416,6 +413,13 @@ async function rebase(record, snapshot, order, sequence) {
 const saves = new Map();
 const SAVE_WAIT_MS = 3000;
 const ENCODE_WAIT_MS = 30000;
+async function encodeJpeg(canvas, quality) {
+  const blob = await new Promise((resolve) =>
+    canvas.toBlob(resolve, 'image/jpeg', quality),
+  );
+  if (!blob?.size) throw new Error('Sphere JPEG encode failed.');
+  return blob;
+}
 async function encodeWithDeadline(encoding) {
   let timer;
   try {
@@ -456,13 +460,13 @@ async function waitForSaves(key) {
 }
 // The revision advances on every commit, including a late save that contributes
 // only disjoint pixels and therefore leaves the highest reservation unchanged.
-async function commitSnapshot(key, snapshot, packed, earlier) {
+async function commitSnapshot(key, snapshot, packed) {
   const { sequence, base } = snapshot;
   for (;;) {
     const stored = await run('readonly', (store) => store.get(key));
     const revision = revisionOf(stored);
     const stale = revision !== base;
-    const order = orderFootprint(stored, snapshot, earlier, stale);
+    const order = orderFootprint(stored, snapshot, stale);
     if (!order) return null; // All captured pixels already have equal or newer writers.
     const merged = order.apply
       ? await rebase(stored, snapshot, order, sequence)
@@ -513,7 +517,7 @@ export function keep(sphere) {
     cancel();
     if (!room?.key || !sphere.painted) return;
     const selected = room;
-    const { key: savedKey, revision: base, savedEdit, fallback } = selected;
+    const { key: savedKey, revision: base, savedEdit } = selected;
     const edit = sphere.edit;
     const footprint = sphere.footprint(savedEdit);
     let pending = saves.get(savedKey);
@@ -523,14 +527,32 @@ export function keep(sphere) {
     }
     let releaseReload;
     const cleared = sphere.cleared > savedEdit ? sphere.cleared : 0;
-    const snapshot = { base, footprint, edit, cleared };
-    const earlier = [...pending]
-      .filter((entry) => entry.room === selected)
-      .map((entry) => entry.snapshot);
-    if (fallback) earlier.unshift(fallback);
+    // An edit keeps its first reservation across pending saves and failed
+    // attempts. Retain just the edit boundaries, never the failed canvases.
+    let reservation = selected.reservations.at(-1);
+    if (!reservation || reservation.edit !== edit) {
+      reservation = { edit };
+      reservation.ready = reserveSequence(savedKey).then(
+        (sequence) => (reservation.sequence = sequence),
+        (error) => {
+          selected.reservations = selected.reservations.filter(
+            (r) => r !== reservation,
+          );
+          throw error;
+        },
+      );
+      if (edit > savedEdit) selected.reservations.push(reservation);
+    }
+    const snapshot = {
+      base,
+      savedEdit,
+      footprint,
+      edit,
+      cleared,
+      reservations: selected.reservations.slice(),
+    };
     const entry = {
       snapshot,
-      room: selected,
       done: new Promise((resolve) => (releaseReload = resolve)),
       releaseReload,
       afterSave: new Set(),
@@ -538,17 +560,19 @@ export function keep(sphere) {
     pending.add(entry);
     try {
       // Keep the room busy through the encode even if the reservation fails first.
-      const [reservation, encoding] = await Promise.allSettled([
-        reserveSequence(savedKey).then((n) => (snapshot.sequence = n)),
+      const [reserved, encoding] = await Promise.allSettled([
+        reservation.ready.then((n) => (snapshot.sequence = n)),
         sphere.pack((data) => Object.assign(snapshot, data)),
       ]);
-      if (reservation.status === 'rejected') throw reservation.reason;
+      if (reserved.status === 'rejected') throw reserved.reason;
       if (encoding.status === 'rejected') throw encoding.reason;
       const packed = encoding.value;
-      const commit = await commitSnapshot(savedKey, snapshot, packed, earlier);
+      const commit = await commitSnapshot(savedKey, snapshot, packed);
       if (edit >= selected.savedEdit) {
         selected.savedEdit = edit;
-        selected.fallback = null;
+        selected.reservations = selected.reservations.filter(
+          (r) => r.edit > edit,
+        );
         if (commit) {
           if (commit.merged && room === selected)
             sphere.adoptMerge(commit.merged, snapshot);
@@ -601,7 +625,7 @@ export function keep(sphere) {
         key: k,
         revision: 0,
         savedEdit: sphere.edit,
-        fallback: null,
+        reservations: [],
       };
       room = selectedRoom;
       const current = () => room === selectedRoom && selected();
@@ -621,11 +645,16 @@ export function keep(sphere) {
               p === snapshot ? snapshot.base : revisionOf(stored);
             selectedRoom.savedEdit = sphere.edit;
             if (p === snapshot && (snapshot.footprint || snapshot.cleared)) {
-              sphere.markFootprint(snapshot.footprint, snapshot.cleared);
-              selectedRoom.fallback = {
-                edit: sphere.edit,
-                sequence: snapshot.sequence,
-              };
+              // The reused canvas has its own edit counter. Translate the
+              // fallback's pixels and reservation boundaries by the same offset.
+              const offset = sphere.edit - snapshot.savedEdit;
+              sphere.markFootprint(snapshot, offset);
+              selectedRoom.reservations = snapshot.reservations
+                .filter((r) => r.sequence)
+                .map((r) => ({
+                  ...r,
+                  edit: r.edit + offset,
+                }));
             }
           }
         }
@@ -663,7 +692,7 @@ export async function exportPanorama(sphere, limits, full) {
     };
   }
   const cv = sphere.crop(box);
-  const blob = await new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.92));
+  const blob = await encodeJpeg(cv, 0.92);
   return {
     blob,
     name: `ghostjack-panorama-${stamp()}${full ? '-360' : ''}.jpg`,

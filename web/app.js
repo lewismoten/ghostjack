@@ -2571,13 +2571,17 @@ async function downloadPanorama(full) {
   const sp = sphereNow();
   if (!sp.painted) return sphereView?.note('Nothing painted yet.');
   sp.calib ??= calibNow();
-  const { blob, name } = await sph.exportPanorama(sp, limits, full);
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = name;
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-  sphereView?.note(`Saved ${name}.`);
+  try {
+    const { blob, name } = await sph.exportPanorama(sp, limits, full);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    sphereView?.note(`Saved ${name}.`);
+  } catch {
+    sphereView?.note('Could not save the sphere picture. Try again.');
+  }
 }
 // Sweep: visit a grid of angles over the measured range, spaced 0.8 lens widths (and heights), serpentine,
 // from the corner nearest the camera; one fast trip and one small picture each.

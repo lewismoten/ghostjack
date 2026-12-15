@@ -180,3 +180,7 @@ Q840 partial-body aim timeout and cancellation regression coverage: OpenAI Codex
 OpenAI Codex contributed the Q841–Q844 sphere autosave scheduling fixes and
 browser regression tests for stalled encodes, invalid JPEGs, failed writes and
 readable checkpoints.
+
+OpenAI Codex (`gpt-6.2-astra`) contributed the Q845–Q847 sphere retry ordering
+and panorama export fixes and browser tests for cross-tab saves, failed
+downloads and restored pixels.
