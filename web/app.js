@@ -194,14 +194,12 @@ async function connect(e) {
   shotPics = {};
   setting = false;
   atSlot = 0;
-  // Discard the previous connection's debounce and estimates before selecting
-  // another bridge: an empty aim response must not inherit its calibration.
+  // Only the remote write is debounced. The previous bridge keeps its cache.
   clearTimeout(aimSaveTimer);
   leaveAimSession();
   pan = tilt = 0;
   aim = null;
   scene?.setMoving(false);
-  limits = lens = null;
   // Reconnecting to the same address also supersedes its previous reload.
   bridgeRequest?.aimController?.abort();
   clearTimeout(bridgeRequest?.shotsRetryTimer);
@@ -223,6 +221,7 @@ async function connect(e) {
   const current = () => request === bridgeRequest;
   $('shot').disabled = true;
   base = $('addr').value.trim().replace(/\/+$/, '');
+  restoreLocalAim(request);
   token = $('token').value.trim();
   store.set('bridge', base);
   store.set('token', token);
@@ -791,20 +790,53 @@ function showRange() {
   );
 }
 // The state is kept per bridge address in this browser, and on the bridge for agents and other browsers.
-const aimKey = () => `gm-aim:${base}`;
+function restoreLocalAim(request) {
+  request.aimKey = `gm-aim:${base}`;
+  let mine;
+  try {
+    mine = JSON.parse(store.get(request.aimKey, 'null'));
+  } catch {
+    /* no usable copy in this browser */
+  }
+  pan = mine?.pan ?? 0;
+  tilt = mine?.tilt ?? 0;
+  limits = mine?.limits ?? null;
+  lens = mine?.lens ?? null;
+  request.pendingPose = mine?.pendingPose === true;
+}
 let aimSaveTimer = 0;
 function saveAim(now) {
-  const request = bridgeRequest;
+  const request = poseRequest;
+  if (!request || (!request.ready && !request.pendingPose)) return;
+  const record = { pan, tilt, limits, lens };
+  const cached = JSON.stringify(
+    request.pendingPose ? { ...record, pendingPose: true } : record,
+  );
+  store.set(request.aimKey, cached);
+  request.cachedAim = cached;
   clearTimeout(aimSaveTimer);
+  if (request !== bridgeRequest || !request.ready || request.aimUnknown) return;
+  const body = JSON.stringify({ pan, tilt, ...limits, ...lens });
   aimSaveTimer = setTimeout(
-    () => {
-      if (request !== bridgeRequest || (request && !request.ready)) return;
-      store.set(aimKey(), JSON.stringify({ pan, tilt, limits, lens }));
-      if (connected && !request?.aimUnknown)
-        api('/api/aim', {
-          method: 'POST',
-          body: JSON.stringify({ pan, tilt, ...limits, ...lens }),
-        }).catch(() => {});
+    async () => {
+      if (request !== bridgeRequest || !connected) return;
+      try {
+        const r = await api('/api/aim', { method: 'POST', body });
+        if (
+          r.ok &&
+          (request === poseRequest || request.aimKey !== poseRequest?.aimKey) &&
+          request.pendingPose &&
+          store.get(request.aimKey) === cached
+        ) {
+          request.pendingPose = false;
+          const settled = JSON.parse(cached);
+          delete settled.pendingPose;
+          request.cachedAim = JSON.stringify(settled);
+          store.set(request.aimKey, request.cachedAim);
+        }
+      } catch {
+        /* keep the pending estimate for reconnect */
+      }
     },
     now ? 0 : 800,
   );
@@ -813,13 +845,7 @@ function saveAim(now) {
 // read fails, the sphere still switches to its own key and only this browser's copy for that bridge is
 // used, so its frames can never be painted with, or saved under, the previous bridge's state.
 async function loadAim(request, current) {
-  let mine = null,
-    theirs = null;
-  try {
-    mine = JSON.parse(store.get(aimKey(), 'null'));
-  } catch {
-    /* no usable copy in this browser */
-  }
+  let theirs = null;
   // Keep the whole read bounded, including a body that stalls after headers.
   // The connection token owns cancellation on reconnect, switch or jack out.
   const controller = (request.aimController = new AbortController());
@@ -836,7 +862,11 @@ async function loadAim(request, current) {
     request.aimController = null;
   }
   if (!current()) return;
-  // The bridge's copy wins when it has a range (shared), else this browser's.
+  // Shared pose, range and lens can each exist independently.
+  if (!request.pendingPose) {
+    pan = theirs?.pan ?? pan;
+    tilt = theirs?.tilt ?? tilt;
+  }
   if (theirs && theirs.panMax !== undefined) {
     limits = {
       panMin: theirs.panMin,
@@ -844,25 +874,13 @@ async function loadAim(request, current) {
       tiltMin: theirs.tiltMin,
       tiltMax: theirs.tiltMax,
     };
-    lens =
-      theirs.fovH > 0
-        ? {
-            fovH: theirs.fovH,
-            fovV: theirs.fovV,
-            tiltDegPerUnit: theirs.tiltDegPerUnit,
-          }
-        : (mine?.lens ?? null);
-    pan = theirs.pan ?? 0;
-    tilt = theirs.tilt ?? 0;
-  } else if (mine) {
-    limits = mine.limits;
-    lens = mine.lens ?? null;
-    pan = mine.pan ?? pan;
-    tilt = mine.tilt ?? tilt;
-  } else {
-    // Nothing known for this bridge: show its pictures, but paint nothing until it is measured.
-    limits = lens = null;
   }
+  if (theirs?.fovH > 0)
+    lens = {
+      fovH: theirs.fovH,
+      fovV: theirs.fovV,
+      tiltDegPerUnit: theirs.tiltDegPerUnit,
+    };
   try {
     const sp = sphereNow();
     // Paint the previous bridge's keeper has not saved yet (its autosave timer
@@ -912,6 +930,7 @@ $('recenter').onclick = () => {
   if (bridgeRequest && !bridgeRequest.ready) return;
   if (limits && connected) return aimTo(0, 0, true);
   pan = tilt = 0;
+  if (poseRequest) poseRequest.pendingPose = true;
   showPose();
 };
 showPose(true);
@@ -962,11 +981,28 @@ async function move(dx, dy, quiet) {
       method: 'POST',
       body: JSON.stringify({ dx, dy, speed: 100 }),
     });
-    if (request !== bridgeRequest) return false;
+    if (request !== bridgeRequest) {
+      // The old bridge still moved. Update only its unsuperseded cache.
+      if (
+        r.ok &&
+        request.aimKey !== poseRequest?.aimKey &&
+        request.cachedAim &&
+        store.get(request.aimKey) === request.cachedAim
+      ) {
+        const cached = JSON.parse(request.cachedAim);
+        cached.pan += dx;
+        cached.tilt += dy;
+        cached.pendingPose = true;
+        request.cachedAim = JSON.stringify(cached);
+        store.set(request.aimKey, request.cachedAim);
+      }
+      return false;
+    }
     if (!r.ok) throw new Error((await r.json()).error);
     foley.servo(TRAVEL_MS / 1000);
     pan += dx;
     tilt += dy;
+    request.pendingPose = true;
     if (dx) {
       blocked.l = blocked.l && dx > 0 ? false : blocked.l;
       blocked.r = blocked.r && dx < 0 ? false : blocked.r;
@@ -981,7 +1017,7 @@ async function move(dx, dy, quiet) {
     }
     shiftRangeToFit();
     showPose();
-    wallCheck(dx, dy, before);
+    wallCheck(request, dx, dy, before);
     if (!liveOn) autoSnapSoon(TRAVEL_MS + 300);
     if (!quiet) setStatus('Nudged one small step.');
     return true;
@@ -1013,11 +1049,12 @@ function plain(frame) {
   const mean = sum / frame.length;
   return Math.sqrt(sq / frame.length - mean * mean) < 12;
 }
-function wallCheck(dx, dy, before) {
+function wallCheck(request, dx, dy, before) {
   const k = dirOf(dx, dy);
   if (!k || !before || Math.max(Math.abs(dx), Math.abs(dy)) < 4) return;
   if (plain(before)) return;
   setTimeout(() => {
+    if (request !== bridgeRequest) return;
     const after = liveFrame();
     if (!after) return;
     if (!lim.same(lim.diff(before, after), liveNoise)) {
@@ -1239,6 +1276,7 @@ async function travel(dx, dy, me, quiet, current = () => me === aimRun) {
     lastMove = Date.now() + ms - 1100;
     pan += dx;
     tilt += dy;
+    request.pendingPose = true;
     blocked.l = blocked.r = blocked.u = blocked.d = false;
     if (!current()) {
       // Cancelled while the bridge was answering: settle the estimate and let
