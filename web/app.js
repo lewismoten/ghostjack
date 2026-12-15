@@ -75,7 +75,6 @@ let lost = false,
   bridgeRequest = null,
   token = '',
   connected = false,
-  initialSnapshotPending = false,
   autoSnapTimer = 0,
   crop = null,
   lastMove = 0;
@@ -136,7 +135,10 @@ function setConnected(on) {
     stopSurvey();
     bridgeRequest?.aimController?.abort();
     bridgeRequest = null;
-    initialSnapshotPending = false;
+    closeName();
+    displayedShot = null;
+    $('shotSave').disabled = $('shotDl').disabled = true;
+    showLastFrame();
     clearTimeout(autoSnapTimer);
     autoSnapTimer = 0;
     $('shot').disabled = true;
@@ -175,6 +177,7 @@ const net = netpath($('radar'), reduced);
 async function connect(e) {
   e?.preventDefault();
   closeGrid();
+  closeName();
   shots = Array(9).fill(null);
   shotPics = {};
   setting = false;
@@ -188,14 +191,16 @@ async function connect(e) {
   scene?.setMoving(false);
   limits = lens = null;
   // Reconnecting to the same address also supersedes its previous reload.
-  if (bridgeRequest?.initialSnapshotInFlight) initialSnapshotPending = true;
   bridgeRequest?.aimController?.abort();
   const request = {
     ready: false,
     shotsReady: false,
-    initialSnapshotInFlight: false,
+    initialSnapshotPending: true,
+    slotEdits: [],
   };
   bridgeRequest = request;
+  stopLive();
+  clearDisplayedShot();
   renderKeys();
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;
@@ -233,7 +238,6 @@ async function connect(e) {
       if (!current()) return;
       if (!r.ok) throw new Error(s.error);
       const first = !connected;
-      if (first) initialSnapshotPending = true;
       ok = true;
       setConnected(true);
       if (first && tabNow() === 'uplink') selectTab('rig');
@@ -322,7 +326,19 @@ setInterval(() => {
 }, 1000);
 
 let displayedShot = null;
-function showImage(blob) {
+function clearDisplayedShot() {
+  const snap = $('snap');
+  if (snap.dataset.url) URL.revokeObjectURL(snap.dataset.url);
+  delete snap.dataset.url;
+  snap.removeAttribute('src');
+  snap.alt = 'Latest camera snapshot';
+  snap.hidden = true;
+  displayedShot = null;
+  $('shotSave').disabled = $('shotDl').disabled = true;
+  $('lastBar').hidden = true;
+  $('placeholder').removeAttribute('hidden');
+}
+function showImage(blob, owner = null) {
   const src = URL.createObjectURL(blob);
   const old = $('snap').dataset.url;
   if (old) URL.revokeObjectURL(old);
@@ -331,7 +347,7 @@ function showImage(blob) {
   $('snap').hidden = false;
   $('placeholder').setAttribute('hidden', '');
   $('video').hidden = true;
-  displayedShot = blob;
+  displayedShot = { blob, owner };
   $('shotSave').disabled = $('shotDl').disabled = false;
 }
 let displayGeneration = 0; // snapshot and live actions supersede older display updates
@@ -344,12 +360,15 @@ const captureStamp = () =>
   (captureClock = Math.max(Date.now(), captureClock + 1));
 // A scan taking the camera voids every snapshot already in flight (Q750).
 let scanGeneration = 0;
-// Keep the obligation across superseded reloads and while live owns the camera.
-// A snapshot attempt satisfies it once it settles on the same connection,
-// even if it fails. A switch during the attempt leaves the successor owing one.
+// Each connection owes its own first frame once its aim is ready.
 function scheduleInitialSnapshot() {
   const request = bridgeRequest;
-  if (!connected || !request?.ready || !initialSnapshotPending || liveOn)
+  if (
+    !connected ||
+    !request?.ready ||
+    !request.initialSnapshotPending ||
+    liveOn
+  )
     return;
   // An early nudge's settled refresh also satisfies the initial obligation.
   // Keep its later deadline when aim loading or live view finishes (Q742).
@@ -360,11 +379,7 @@ function scheduleInitialSnapshot() {
 async function snapshot(auto = false) {
   const request = bridgeRequest;
   if (!request?.ready) return;
-  const initial = initialSnapshotPending;
-  if (initial) {
-    request.initialSnapshotInFlight = true;
-    initialSnapshotPending = false;
-  }
+  request.initialSnapshotPending = false;
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;
   stopLive();
@@ -393,7 +408,7 @@ async function snapshot(auto = false) {
     rememberPose(blob, scanAt, cap);
     if (!crop) paintBlob(blob, scanAt, request, undefined, cap);
     if (!isCurrent()) return false;
-    showImage(blob);
+    showImage(blob, request);
     setStatus(
       auto
         ? 'Fresh frame.'
@@ -407,8 +422,6 @@ async function snapshot(auto = false) {
     setStatus(`Lost the angle. Snapshot failed: ${e.message}`, true);
     foley.staticBurst();
     return true;
-  } finally {
-    if (initial) request.initialSnapshotInFlight = false;
   }
 }
 
@@ -456,7 +469,7 @@ function stopLive() {
 // frame or the shot thumbnails (Q750).
 function scanTakesCamera() {
   scanGeneration++;
-  initialSnapshotPending = false;
+  if (bridgeRequest) bridgeRequest.initialSnapshotPending = false;
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;
   stopLive();
@@ -545,10 +558,10 @@ $('sound').onclick = () => {
 };
 $('shot').onclick = snapshot;
 $('shotDl').onclick = () => {
-  if (displayedShot) tape.download(displayedShot, tape.stamp('jpg'));
+  if (displayedShot) tape.download(displayedShot.blob, tape.stamp('jpg'));
 };
 $('shotSave').onclick = async () => {
-  const blob = displayedShot;
+  const blob = displayedShot?.blob;
   if (!blob) return;
   try {
     await tape.add({ kind: 'image', blob, name: tape.stamp('jpg') });
@@ -1324,16 +1337,17 @@ async function loadShots(request) {
     const list = await r.json();
     if (request !== bridgeRequest) return;
     shots = Array.from({ length: 9 }, (_, i) => list[i] ?? null);
+    request.savedShots = shots.slice();
     request.shotsReady = true;
   } catch {
     /* keep what we have */
   }
   renderKeys();
 }
-async function saveShots() {
+async function saveShots(list) {
   const r = await api('/api/shots', {
     method: 'POST',
-    body: JSON.stringify(shots),
+    body: JSON.stringify(list),
   });
   if (!r.ok) throw new Error((await r.json()).error);
 }
@@ -1829,21 +1843,45 @@ function closeName() {
   $('shotForm').hidden = true;
   $('keys').hidden = false;
 }
-async function storeShot(n, shot) {
-  const old = shots[n - 1];
-  shots[n - 1] = shot;
-  try {
-    await saveShots();
+function storeShot(n, shot) {
+  const request = bridgeRequest;
+  if (!request?.shotsReady || !request.ready) return;
+  const index = n - 1;
+  const edit = Symbol();
+  request.slotEdits[index] = edit;
+  const current = () =>
+    request === bridgeRequest && request.slotEdits[index] === edit;
+  const frame = displayedShot?.owner === request ? displayedShot.blob : null;
+  const cap = captureStamp();
+  shots[index] = shot;
+  renderKeys();
+
+  // The bridge replaces the full list. Send edits in order, based on what
+  // this connection last saved, so a rejected edit can't ride on a later POST.
+  async function write() {
+    if (!current()) return;
+    const list = request.savedShots.slice();
+    list[index] = shot;
+    try {
+      await saveShots(list);
+    } catch (e) {
+      if (!current()) return;
+      shots[index] = request.savedShots[index];
+      setStatus(`Shot not saved: ${e.message}`, true);
+      renderKeys();
+      return;
+    }
+    request.savedShots = list;
+    if (!current()) return;
     delete shotPics[n];
-    if (shot && displayedShot) rememberShotPic([n], displayedShot);
+    if (shot && frame)
+      rememberShotPic([n], frame, undefined, request, current, cap);
     else saveShotPics();
     atSlot = shot ? n : 0;
     setStatus(shot ? `Shot ${n} saved: ${shot.name}.` : `Shot ${n} cleared.`);
-  } catch (e) {
-    shots[n - 1] = old;
-    setStatus(`Shot not saved: ${e.message}`, true);
+    renderKeys();
   }
-  renderKeys();
+  request.shotWrite = (request.shotWrite ?? Promise.resolve()).then(write);
 }
 $('shotForm').onsubmit = (e) => {
   e.preventDefault();
@@ -3018,7 +3056,6 @@ function showLastFrame() {
   showAge();
   $('lastBar').hidden = false;
 }
-showLastFrame();
 
 // Stills (bank-camera mode): one quiet snapshot every N seconds while not live.
 // Each still waits for the previous one, so slow cameras never pile up

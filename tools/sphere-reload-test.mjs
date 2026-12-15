@@ -85,6 +85,7 @@ async function openApp(
       travelRequests: [],
       posts: [],
       aimPosts: [],
+      shotPosts: [],
       holdSave() {
         const pack = sphere.pack;
         const gate = new Promise((resolve) => (state.release = resolve));
@@ -174,6 +175,15 @@ async function openApp(
             },
           );
         }
+      }
+      if (resource === 'shots' && options?.method === 'POST') {
+        state.shotPosts.push([bridge, JSON.parse(options.body)]);
+        if (state.holdShotPost === bridge) {
+          state.holdShotPost = null;
+          const status = await new Promise((r) => (state.finishShotPost = r));
+          return Response.json({ error: 'save failed' }, { status });
+        }
+        return Response.json({ ok: true });
       }
       if (resource === 'shots' && !options?.method) {
         if (state.holdShots === bridge)
@@ -332,7 +342,151 @@ async function redSnapshots(page) {
   });
 }
 
+async function setSlot(page, slot, name) {
+  await page.evaluate(
+    ([n, label]) => {
+      document.getElementById('keySet').click();
+      document.querySelector(`#keys [data-slot="${n}"]`).click();
+      document.getElementById('shotName').value = label;
+      document.getElementById('shotForm').requestSubmit();
+    },
+    [slot, name],
+  );
+}
+
 export const reloadCases = [
+  [
+    "Q785: A's late save rejection leaves B's keys and whole-list POST intact",
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      const original = (name, pan) => ({ name, pan, tilt: 0, crop: null });
+      const b = original('B original', 80);
+      await page.evaluate(
+        (shots) => {
+          globalThis.probe.shots = shots;
+          globalThis.probe.holdShotPost = 'A';
+        },
+        { A: [original('A original', 40)], B: [b] },
+      );
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await setSlot(page, 1, 'A edited');
+      await page.waitForFunction(() => globalThis.probe.finishShotPost);
+      await connect('B');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      const key = page.locator('#keys [data-slot="1"]');
+      assert.equal(await key.getAttribute('title'), '1: B original');
+      await page.evaluate(() => globalThis.probe.finishShotPost(500));
+      const title = await key.getAttribute('title');
+      await setSlot(page, 2, 'B second');
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 2);
+      assert.deepEqual(
+        {
+          title,
+          post: await page.evaluate(() => globalThis.probe.shotPosts[1]),
+        },
+        {
+          title: '1: B original',
+          post: ['B', [b, original('B second', 0), ...Array(7).fill(null)]],
+        },
+      );
+    },
+  ],
+  [
+    'Q785: rejecting the older edit preserves the newer edit to the same slot',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await page.evaluate(() => (globalThis.probe.holdShotPost = 'A'));
+      await setSlot(page, 1, 'first');
+      await page.waitForFunction(() => globalThis.probe.finishShotPost);
+      await setSlot(page, 1, 'second');
+      await page.evaluate(() => globalThis.probe.finishShotPost(500));
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 2);
+      assert.equal(
+        await page.locator('#keys [data-slot="1"]').getAttribute('title'),
+        '1: second',
+      );
+      await setSlot(page, 2, 'third');
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 3);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.shotPosts[2][1][0].name),
+        'second',
+      );
+    },
+  ],
+  [
+    "Q786: saving before B's first frame cannot use A's displayed photograph",
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shotSave').disabled,
+      );
+      const snap = page.locator('#snap');
+      const a = await snap.getAttribute('src');
+      assert.match(a, /^blob:/);
+      await page.locator('#shotSave').evaluate((button) => button.onclick());
+      await redSnapshots(page);
+      await page.evaluate(() => (globalThis.probe.holdSnapshot = true));
+      await connect('B');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      assert.equal(await snap.getAttribute('src'), null);
+      assert.equal(await snap.isHidden(), true);
+      assert.equal(await page.locator('#shotSave').isDisabled(), true);
+      assert.equal(await page.locator('#shotDl').isDisabled(), true);
+      await page.clock.fastForward(4000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A', 'B'],
+      );
+      await setSlot(page, 1, 'B position');
+      await page.waitForFunction(
+        () =>
+          document.getElementById('status').textContent ===
+          'Shot 1 saved: B position.',
+      );
+      assert.deepEqual((await shotPicRecords(page)).B, {});
+      // Reopening A's image from Tape while B is selected does not make it
+      // a camera frame from B. No thumbnail decode should even start.
+      await page
+        .locator('#tapeList button', { hasText: 'View' })
+        .evaluate((button) => button.click());
+      assert.equal(await snap.isVisible(), true);
+      await holdDecodes(page);
+      await setSlot(page, 2, 'B second');
+      await page.waitForFunction(
+        () =>
+          document.getElementById('status').textContent ===
+          'Shot 2 saved: B second.',
+      );
+      assert.equal(await page.evaluate(() => globalThis.probe.heldDecodes), 0);
+      await page.evaluate(() => {
+        globalThis.probe.restoreDecodes();
+        globalThis.probe.releaseDecodes();
+        globalThis.probe.resumeSnapshot();
+      });
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/B'),
+          )?.[1],
+      );
+      assert.equal((await shotPicRecords(page)).B[1], 'red');
+      assert.notEqual(await snap.getAttribute('src'), a);
+      assert.equal(await page.locator('#shotSave').isEnabled(), true);
+      assert.equal(await page.locator('#shotDl').isEnabled(), true);
+    },
+  ],
   ...[false, true].map((holdAck) => [
     `Q754: saved-shot travel stays on its connection (${holdAck ? 'held acknowledgement' : 'cooldown'})`,
     async (page) => {
@@ -1425,7 +1579,7 @@ export const reloadCases = [
     },
   ]),
   [
-    'a manual snapshot before supersession does not trigger a duplicate',
+    "a manual snapshot before supersession and the new bridge's initial frame each fire once",
     async (page) => {
       const connect = await openApp(page, false);
       await connect('A');
@@ -1440,7 +1594,7 @@ export const reloadCases = [
       await page.clock.fastForward(1000);
       assert.deepEqual(
         await page.evaluate(() => globalThis.probe.snapshotBridges),
-        ['A'],
+        ['A', 'B'],
       );
     },
   ],
@@ -1749,11 +1903,11 @@ export const reloadCases = [
     async (page) => {
       await openApp(page);
       const shot = page.locator('#shot');
-      const disabled = await shot.isDisabled();
+      assert.equal(await shot.isDisabled(), true);
       await shot.evaluate((button) => button.click());
-      // Give a frame painted on the empty canvas its full 4-second autosave window.
-      if (!disabled)
-        await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
+      assert.equal(await page.evaluate(() => globalThis.probe.snapshots), 1);
+      // Give an early paint its full autosave window. After the reload the
+      // new connection should capture once against the restored panorama.
       await page.clock.fastForward(4100);
       await releaseSave(page);
       await page.waitForFunction(
@@ -1761,13 +1915,11 @@ export const reloadCases = [
           globalThis.gjSpherePainted() &&
           !document.getElementById('shot').disabled,
       );
-      const result = await page.evaluate(async () => ({
-        snapshots: globalThis.probe.snapshots,
-        corner: await globalThis.probe.storedCorner(),
-      }));
-      assert.deepEqual(
-        { disabled, ...result },
-        { disabled: true, snapshots: 1, corner: 17 },
+      await page.clock.fastForward(350);
+      assert.equal(await page.evaluate(() => globalThis.probe.snapshots), 2);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.storedCorner()),
+        17,
       );
       await shot.evaluate((button) => button.click());
       await page.waitForFunction(() => globalThis.gjSpherePainted() > 1);
