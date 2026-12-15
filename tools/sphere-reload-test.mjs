@@ -186,8 +186,14 @@ async function openApp(
         return Response.json({ ok: true });
       }
       if (resource === 'shots' && !options?.method) {
+        (state.shotReads ??= []).push(bridge);
         if (state.holdShots === bridge)
           await new Promise((resolve) => (state.resumeShots = resolve));
+        if (state.shotFailure === 'network')
+          throw new TypeError('Failed to fetch');
+        if (state.shotFailure === 'http')
+          return Response.json({ error: 'unavailable' }, { status: 503 });
+        if (state.shotFailure === 'json') return new Response('{');
         return Response.json(
           Array.isArray(state.shots)
             ? state.shots
@@ -355,6 +361,169 @@ async function setSlot(page, slot, name) {
 }
 
 export const reloadCases = [
+  ...['network', 'http', 'json'].map((failure) => [
+    `Q797: saved shots recover after a ${failure} load failure`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate((failure) => {
+        globalThis.probe.shotFailure = failure;
+        globalThis.probe.shots = [{ name: 'Existing shot', pan: 30, tilt: 0 }];
+      }, failure);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.waitForFunction(
+        () => !document.getElementById('shotsLoadStatus')?.hidden,
+      );
+      assert.equal(await page.locator('#shotsLoadStatus').isVisible(), true);
+      assert.match(
+        await page.locator('#shotsLoadStatus').textContent(),
+        /Retrying in 1 second/,
+      );
+      await page.clock.runFor(900);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.shotReads), [
+        'A',
+      ]);
+      await page.evaluate(() => {
+        globalThis.probe.shotFailure = null;
+      });
+      await page.clock.runFor(200);
+      await page.waitForFunction(
+        () => !document.getElementById('keyAll').disabled,
+      );
+      assert.equal(await page.locator('#shotsLoadStatus').isHidden(), true);
+      assert.equal(await page.locator('#keySet').isEnabled(), true);
+      assert.equal(await page.locator('#keys [data-slot]:disabled').count(), 0);
+      assert.match(
+        await page.locator('#keys [data-slot="1"]').getAttribute('aria-label'),
+        /Existing shot/,
+      );
+      // Saving another slot must preserve the list recovered from the bridge.
+      await setSlot(page, 2, 'New shot');
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 1);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.shotPosts[0][1][0].name),
+        'Existing shot',
+      );
+      await page.evaluate(() => document.getElementById('keyAll').click());
+      assert.equal(await page.locator('#grid').isVisible(), true);
+    },
+  ]),
+  ...['jackOut', 'forgetIce', 'reconnect'].map((action) => [
+    `Q797: retries back off and stop on ${action}`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        globalThis.probe.shotFailure = 'http';
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.runFor(1100);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.shotReads), [
+        'A',
+        'A',
+      ]);
+      assert.match(
+        await page.locator('#shotsLoadStatus').textContent(),
+        /Retrying in 2 seconds/,
+      );
+      await page.clock.runFor(1800);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.shotReads.length),
+        2,
+      );
+      if (action === 'reconnect') {
+        await page.evaluate(() => {
+          globalThis.probe.shotFailure = null;
+        });
+        await connect('B');
+        await page.waitForFunction(
+          () => !document.getElementById('keyAll').disabled,
+        );
+      } else
+        await page.evaluate(
+          (id) => document.getElementById(id).click(),
+          action,
+        );
+      await page.clock.runFor(31000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.shotReads),
+        action === 'reconnect' ? ['A', 'A', 'B'] : ['A', 'A'],
+      );
+      assert.equal(await page.locator('#shotsLoadStatus').isHidden(), true);
+    },
+  ]),
+  ...['jackOut', 'forgetIce'].flatMap((action) =>
+    ['pending', 'accepted', 'refused'].map((phase) => [
+      `Q798: ${action} settles the saved-shot trip (${phase})`,
+      async (page) => {
+        await surveyApp(page, {
+          shots: nineShots(30).map((shot) => ({ ...shot, tilt: -10 })),
+          paused: true,
+        });
+        await settleFirstSnapshot(page);
+        await page.evaluate((phase) => {
+          globalThis.probe.holdTravel = phase !== 'accepted';
+          if (phase === 'refused') globalThis.probe.travelStatus = 429;
+          document.querySelector('#keys [data-slot="1"]').click();
+        }, phase);
+        await page.waitForFunction(
+          () => globalThis.probe.travelRequests.length === 1,
+        );
+        if (phase === 'accepted')
+          await page.waitForFunction(() =>
+            /^Pan \+30 /.test(document.getElementById('pose').textContent),
+          );
+        assert.match(await page.locator('#pose').textContent(), /moving/);
+        await page.evaluate(
+          (id) => document.getElementById(id).click(),
+          action,
+        );
+        await page.waitForFunction(
+          () => document.getElementById('jackOut').disabled,
+        );
+        assert.doesNotMatch(
+          await page.locator('#pose').textContent(),
+          /moving/,
+        );
+        if (phase !== 'accepted')
+          await page.evaluate(() => globalThis.probe.resumeTravel());
+        await page.clock.runFor(2000);
+        const state = await page.evaluate(() => ({
+          pose: document.getElementById('pose').textContent,
+          pan: localStorage.getItem('gm-pan'),
+          tilt: localStorage.getItem('gm-tilt'),
+          aim: JSON.parse(
+            localStorage.getItem('gm-aim:' + location.origin + '/A'),
+          ),
+          done: globalThis.probe.done ?? [],
+          aimPosts: globalThis.probe.aimPosts,
+          snapshots: globalThis.probe.snapshots,
+          status: document.getElementById('status').textContent,
+        }));
+        const pan = phase === 'refused' ? 0 : 30;
+        assert.match(state.pose, new RegExp(`^Pan ${pan ? '\\+30' : '0'} `));
+        assert.doesNotMatch(state.pose, /moving/);
+        assert.equal(Number(state.pan), pan);
+        assert.equal(state.aim.pan, pan);
+        const tilt = phase === 'refused' ? 0 : -10;
+        assert.equal(Number(state.tilt), tilt);
+        assert.equal(state.aim.tilt, tilt);
+        assert.deepEqual(state.done, []);
+        assert.deepEqual(state.aimPosts, []);
+        assert.equal(state.snapshots, 1);
+        assert.match(
+          state.status,
+          action === 'jackOut' ? /^Jacked out/ : /^ICE forgotten/,
+        );
+      },
+    ]),
+  ),
   [
     "Q785: A's late save rejection leaves B's keys and whole-list POST intact",
     async (page) => {

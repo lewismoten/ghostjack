@@ -73,6 +73,7 @@ if (snd.state.music)
 let lost = false,
   base = '',
   bridgeRequest = null,
+  poseRequest = null, // the last selected connection owns late trip acknowledgments
   token = '',
   connected = false,
   autoSnapTimer = 0,
@@ -134,7 +135,17 @@ function setConnected(on) {
   if (!on) {
     stopSurvey();
     bridgeRequest?.aimController?.abort();
+    clearTimeout(bridgeRequest?.shotsRetryTimer);
     bridgeRequest = null;
+    $('shotsLoadStatus').hidden = true;
+    // Accepted moves cannot be stopped by dropping the line. Keep their
+    // displacement, but release the target ring and moving label immediately.
+    if (aim) {
+      aim = null;
+      scene?.arrive();
+      scene?.setMoving(false);
+      showPose();
+    }
     closeName();
     displayedShot = null;
     $('shotSave').disabled = $('shotDl').disabled = true;
@@ -192,13 +203,15 @@ async function connect(e) {
   limits = lens = null;
   // Reconnecting to the same address also supersedes its previous reload.
   bridgeRequest?.aimController?.abort();
+  clearTimeout(bridgeRequest?.shotsRetryTimer);
+  $('shotsLoadStatus').hidden = true;
   const request = {
     ready: false,
     shotsReady: false,
     initialSnapshotPending: true,
     slotEdits: [],
   };
-  bridgeRequest = request;
+  bridgeRequest = poseRequest = request;
   stopLive();
   clearDisplayedShot();
   renderKeys();
@@ -1173,7 +1186,9 @@ async function travel(dx, dy, me, quiet, current = () => me === aimRun) {
   // The bridge that took the trip owns its displacement even if the run that
   // asked for it is cancelled (a survey whose grid was closed): a trip the
   // bridge accepted still happens (Q757).
-  const mine = () => connected && request === bridgeRequest;
+  // Jack out/Forget invalidate UI work, but a late acceptance still belongs
+  // to this pose until another connection selects its own estimate.
+  const mine = () => request === poseRequest;
   const trip = (aim = { p: pan + dx, t: tilt + dy });
   scene?.setMoving(true);
   showPose();
@@ -1329,18 +1344,31 @@ function renderKeys() {
     );
   }
 }
-async function loadShots(request) {
+async function loadShots(request, retryDelay = 1000) {
+  if (request !== bridgeRequest || !connected) return;
   try {
     const r = await api('/api/shots');
     if (request !== bridgeRequest) return;
-    if (!r.ok) return;
+    if (!r.ok) throw new Error('saved shots unavailable');
     const list = await r.json();
     if (request !== bridgeRequest) return;
+    if (!Array.isArray(list)) throw new Error('invalid saved shots');
     shots = Array.from({ length: 9 }, (_, i) => list[i] ?? null);
     request.savedShots = shots.slice();
     request.shotsReady = true;
+    $('shotsLoadStatus').hidden = true;
   } catch {
-    /* keep what we have */
+    if (request !== bridgeRequest) return;
+    // Keep edits gated until the shared list is known: saving an empty
+    // fallback would overwrite other slots. Retry failures without requiring
+    // a reconnect, with a persistent explanation beside the disabled keys.
+    $('shotsLoadStatus').textContent =
+      `Saved shots could not be loaded. Retrying in ${retryDelay / 1000} second${retryDelay === 1000 ? '' : 's'}.`;
+    $('shotsLoadStatus').hidden = false;
+    request.shotsRetryTimer = setTimeout(
+      () => loadShots(request, Math.min(retryDelay * 2, 30000)),
+      retryDelay,
+    );
   }
   renderKeys();
 }
