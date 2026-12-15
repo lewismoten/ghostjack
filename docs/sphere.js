@@ -24,6 +24,9 @@ export function createSphere() {
   // Capture time (ms) of what each cell shows, for pictures painted with
   // newestOnly. Not saved: a restored sphere only has the age map to go by.
   const takenMs = new Float64Array(AW * AH);
+  // The same per pixel (allocated on the first paint): a picture covers single
+  // pixels, so a 4x4 cell can be half newer and half unpainted (Q806).
+  let pixelMs;
   const src = document.createElement('canvas');
   src.width = SRC_W;
   src.height = SRC_H;
@@ -70,6 +73,7 @@ export function createSphere() {
       cx.clearRect(0, 0, W, H);
       ages.fill(0);
       takenMs.fill(0);
+      pixelMs?.fill(0);
       me.painted = 0;
       changed('clear');
     },
@@ -89,6 +93,9 @@ export function createSphere() {
       cx.putImageData(live, 0, 0);
       for (let i = 0; i < ages.length; i++)
         if (ages[i] !== mergedAges[i]) takenMs[i] = 0;
+      if (pixelMs)
+        for (let i = 0; i < pixelMs.length; i++)
+          if (ages[ageCell(i)] !== mergedAges[ageCell(i)]) pixelMs[i] = 0;
       ages.set(mergedAges);
       if (me.calib === snapshot.calib) me.calib = packed.calib;
       changed('merge');
@@ -168,6 +175,7 @@ export function createSphere() {
       const mid = Math.round(((((panDeg / 360 + 0.5) % 1) + 1) % 1) * W),
         half = Math.min(W / 2, Math.ceil(((reach + 1) / 360) * W));
       edits ??= new Uint32Array(W * H);
+      pixelMs ??= new Float64Array(W * H);
       ++edit;
       const stamp = Math.max(1, Math.round(takenAt / 1000) - EPOCH);
       let wrote = 0;
@@ -185,9 +193,14 @@ export function createSphere() {
           const nx = (dx * rx + dz * rz) / cz / th,
             ny = (dx * ux + dy * uy + dz * uz) / cz / tv;
           if (nx < -1 || nx > 1 || ny < -1 || ny > 1) continue;
-          const cell = (y >> 2) * AW + (x >> 2);
-          if (newestOnly && (takenMs[cell] > takenAt || ages[cell] > stamp))
-            continue;
+          const cell = (y >> 2) * AW + (x >> 2),
+            px = y * W + x;
+          // Judge each pixel by what it shows: its own capture time, or (a
+          // restored pixel has none) its cell's age. Unpainted pixels are free.
+          if (newestOnly && out[((y - y0) * W + x) * 4 + 3]) {
+            const shown = pixelMs[px];
+            if (shown ? shown > takenAt : ages[cell] > stamp) continue;
+          }
           const u = Math.min(SRC_W - 1, Math.floor(((nx + 1) / 2) * SRC_W)),
             v = Math.min(SRC_H - 1, Math.floor(((1 - ny) / 2) * SRC_H));
           const s = (v * SRC_W + u) * 4,
@@ -203,7 +216,8 @@ export function createSphere() {
             out[o + 1] += (img[s + 1] - out[o + 1]) * a;
             out[o + 2] += (img[s + 2] - out[o + 2]) * a;
           }
-          edits[y * W + x] = edit;
+          edits[px] = edit;
+          pixelMs[px] = takenAt;
           ages[cell] = stamp;
           takenMs[cell] = takenAt;
           wrote++;

@@ -351,7 +351,7 @@ function clearDisplayedShot() {
   $('lastBar').hidden = true;
   $('placeholder').removeAttribute('hidden');
 }
-function showImage(blob, owner = null) {
+function showImage(blob, owner = null, cap = null) {
   const src = URL.createObjectURL(blob);
   const old = $('snap').dataset.url;
   if (old) URL.revokeObjectURL(old);
@@ -360,7 +360,7 @@ function showImage(blob, owner = null) {
   $('snap').hidden = false;
   $('placeholder').setAttribute('hidden', '');
   $('video').hidden = true;
-  displayedShot = { blob, owner };
+  displayedShot = { blob, owner, cap };
   $('shotSave').disabled = $('shotDl').disabled = false;
 }
 let displayGeneration = 0; // a newer snapshot or Tape View supersedes older pictures
@@ -421,7 +421,7 @@ async function snapshot(auto = false) {
     rememberPose(blob, scanAt, cap);
     if (!crop) paintBlob(blob, scanAt, request, undefined, cap);
     if (!isCurrent()) return false;
-    showImage(blob, request);
+    showImage(blob, request, cap);
     setStatus(
       auto
         ? 'Fresh frame.'
@@ -1374,12 +1374,26 @@ async function loadShots(request, retryDelay = 1000) {
   }
   renderKeys();
 }
+// A save the bridge never answers must not hold the ordered save queue forever
+// (Q791): give up after this long so later saves can go.
+const SHOT_SAVE_TIMEOUT_MS = 5000;
 async function saveShots(list) {
-  const r = await api('/api/shots', {
-    method: 'POST',
-    body: JSON.stringify(list),
-  });
-  if (!r.ok) throw new Error((await r.json()).error);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), SHOT_SAVE_TIMEOUT_MS);
+  try {
+    const r = await api('/api/shots', {
+      method: 'POST',
+      body: JSON.stringify(list),
+      signal: controller.signal,
+    });
+    if (!r.ok) throw new Error((await r.json()).error);
+  } catch (e) {
+    if (controller.signal.aborted)
+      throw new Error('the bridge did not answer in time', { cause: e });
+    throw e;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 function setMode(on) {
   if (on && (!bridgeRequest?.ready || !bridgeRequest?.shotsReady)) return;
@@ -1393,6 +1407,8 @@ async function pressSlot(n) {
     setMode(false);
     return askName(n);
   }
+  aimRun++; // a shot press ends a survey or sweep still running (Q805)
+  stopSurvey();
   closeGrid();
   // an empty slot is the center: pan 0, tilt 0, no zoom
   const s = shots[n - 1] ?? { name: 'center', pan: 0, tilt: 0, crop: null };
@@ -1568,7 +1584,7 @@ async function survey() {
   const taken = [],
     failed = [];
   let lastWhy = '',
-    lastTaken = null;
+    lastReached = null;
   for (const [k, st] of route.entries()) {
     if (!current()) return;
     for (const n of st.slots) gridCell(n).classList.add('now');
@@ -1580,6 +1596,7 @@ async function survey() {
       if (!current()) return;
       if (!reached) why = 'the camera did not get there';
     }
+    if (!why) lastReached = st; // the camera is here, picture or not (Q807)
     if (!why) {
       const cap = captureStamp();
       try {
@@ -1618,12 +1635,11 @@ async function survey() {
       );
     } else {
       taken.push(...st.slots);
-      lastTaken = st;
       setStatus(`All shots: ${k + 1} of ${route.length}.`);
     }
   }
   if (current()) {
-    atSlot = lastTaken?.slots[0] ?? 0;
+    atSlot = lastReached?.slots[0] ?? 0;
     renderKeys();
     if (!failed.length) setStatus('All shots taken. Press one to go there.');
     else
@@ -1880,8 +1896,11 @@ function storeShot(n, shot) {
   request.slotEdits[index] = edit;
   const current = () =>
     request === bridgeRequest && request.slotEdits[index] === edit;
-  const frame = displayedShot?.owner === request ? displayedShot.blob : null;
-  const cap = captureStamp();
+  // The thumbnail is stamped with its own frame's capture time, not the time
+  // Save was pressed, so a newer frame still loading is not shut out (Q792).
+  const shown = displayedShot?.owner === request ? displayedShot : null;
+  const frame = shown?.blob ?? null;
+  const cap = shown?.cap ?? captureStamp();
   shots[index] = shot;
   renderKeys();
 

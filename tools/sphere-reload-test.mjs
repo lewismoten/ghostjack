@@ -149,6 +149,11 @@ async function openApp(
           await new Promise((resolve) => (state.resumeSnapshot = resolve));
         state.snapshotResponded = true;
         state.snapshotResponses++;
+        if (profiled && state.failProfiledFrom !== undefined) {
+          state.profiledSeen = (state.profiledSeen ?? 0) + 1;
+          if (state.profiledSeen > state.failProfiledFrom)
+            return Response.json({ error: 'failed' }, { status: 500 });
+        }
         if (state.failSnapshot)
           return Response.json({ error: 'failed' }, { status: 500 });
         return new Response(responseFrame);
@@ -183,6 +188,15 @@ async function openApp(
       }
       if (resource === 'shots' && options?.method === 'POST') {
         state.shotPosts.push([bridge, JSON.parse(options.body)]);
+        if (state.hangShotPost === bridge) {
+          state.hangShotPost = null;
+          // Never answers; only the page's own timeout can end it.
+          await new Promise((resolve, reject) =>
+            options.signal?.addEventListener('abort', () =>
+              reject(new DOMException('aborted', 'AbortError')),
+            ),
+          );
+        }
         if (state.holdShotPost === bridge) {
           state.holdShotPost = null;
           const status = await new Promise((r) => (state.finishShotPost = r));
@@ -568,6 +582,74 @@ export const reloadCases = [
           post: ['B', [b, original('B second', 0), ...Array(7).fill(null)]],
         },
       );
+    },
+  ],
+  [
+    'Q791: a shot save the bridge never answers times out and frees later saves',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await page.evaluate(() => (globalThis.probe.hangShotPost = 'A'));
+      await setSlot(page, 1, 'stalled');
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 1);
+      await setSlot(page, 2, 'after');
+      await page.clock.runFor(4000);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.shotPosts.length),
+        1,
+      );
+      await page.clock.runFor(1500);
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 2);
+      const state = await page.evaluate(() => ({
+        post: globalThis.probe.shotPosts[1],
+        title: document.querySelector('#keys [data-slot="1"]').title,
+      }));
+      // The stalled edit rolled back; the next save carries only its own edit.
+      assert.deepEqual(state.post, [
+        'A',
+        [
+          null,
+          { name: 'after', pan: 0, tilt: 0, crop: null },
+          ...Array(7).fill(null),
+        ],
+      ]);
+      assert.notEqual(state.title, '1: stalled');
+      await page.waitForFunction(() =>
+        /^Shot 2 saved/.test(document.getElementById('status').textContent),
+      );
+    },
+  ],
+  [
+    'Q792: saving while a snapshot loads lets the newer frame replace the thumbnail',
+    async (page) => {
+      await surveyApp(page, { calibrated: true, paused: true });
+      await settleFirstSnapshot(page);
+      await redSnapshots(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdSnapshot = true;
+        document.getElementById('shot').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      await setSlot(page, 1, 'mid');
+      await page.waitForFunction(() => {
+        const raw = localStorage.getItem(
+          'gm-shotpics:' + location.origin + '/A',
+        );
+        return raw && JSON.parse(raw)[1];
+      });
+      assert.notEqual((await shotPicRecords(page)).A[1], 'red');
+      await page.evaluate(() => globalThis.probe.resumeSnapshot());
+      await page.clock.runFor(100);
+      // Real time: the thumbnail decode is outside the paused page clock.
+      let color;
+      for (let i = 0; i < 30 && color !== 'red'; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        color = (await shotPicRecords(page)).A[1];
+      }
+      assert.equal(color, 'red');
     },
   ],
   [
@@ -1867,10 +1949,13 @@ export const reloadCases = [
       );
     },
   ],
-  [
-    'Q748: live inside the initial window cannot fire a snapshot mid-scan',
+  ...['Survey', 'Find limits'].map((scan) => [
+    `Q748: live inside the initial window cannot fire a snapshot during ${scan}`,
     async (page) => {
       const connect = await openApp(page, false);
+      // Hold the clock before connecting so real browser latency cannot use
+      // up the 300 ms window before the test starts live.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
       await page.evaluate(() => {
         HTMLMediaElement.prototype.play = () => new Promise(() => {});
         HTMLMediaElement.prototype.load = () => {};
@@ -1896,11 +1981,20 @@ export const reloadCases = [
       // A red frame stands in for whatever the camera sees mid-scan; hold the
       // scan's own small grab so the scan is still running.
       await redSnapshots(page);
-      await page.evaluate(() => {
+      await page.evaluate((scan) => {
         globalThis.probe.holdProfiled = true;
-        document.getElementById('keyAll').click();
-      });
+        document
+          .getElementById(scan === 'Survey' ? 'keyAll' : 'limitsGo')
+          .click();
+      }, scan);
       await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      const progress = await page.locator('#status').textContent();
+      assert.match(
+        progress,
+        scan === 'Survey'
+          ? /^All shots: 1 stops/
+          : /(?:Mapping|Walking) the walls/,
+      );
       await page.clock.fastForward(2000);
       const mid = await page.evaluate(() => ({
         urls: globalThis.probe.snapshotUrls,
@@ -1910,8 +2004,13 @@ export const reloadCases = [
       assert.deepEqual(mid.urls, ['profiled']);
       assert.equal(mid.live, 'false');
       assert.notEqual(mid.status, 'Fresh frame.');
-      assert.match(mid.status, /^All shots: 1 stops/);
+      assert.equal(mid.status, progress);
       assert.deepEqual(await shotPicRecords(page), { A: null, B: null });
+      if (scan === 'Find limits') {
+        // Keep the first grab held throughout the regression. The harness
+        // closes this case's browser context, ending the pending scan.
+        return;
+      }
       // The scan's own picture still fills every slot when it arrives, and
       // no full snapshot follows it.
       await page.evaluate(() => globalThis.probe.resumeProfiled());
@@ -1926,7 +2025,7 @@ export const reloadCases = [
         ['profiled'],
       );
     },
-  ],
+  ]),
   ...[false, true].map((fail) => [
     `Q750: an in-flight initial snapshot ${fail ? 'failure' : 'success'} cannot overwrite a scan`,
     async (page) => {
@@ -2457,6 +2556,64 @@ const cellState = (page) =>
   }));
 
 export const surveyRaceCases = [
+  [
+    'Q805: pressing the shot the camera is already at stops a running survey',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots((n) => (n === 1 ? 0 : 30)) });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      const travels = await page.evaluate(
+        () => globalThis.probe.travelRequests.length,
+      );
+      // Shot 1 is where the camera already is.
+      await page.evaluate(() =>
+        document.querySelector('#keys [data-slot="1"]').click(),
+      );
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = false;
+        globalThis.probe.resumeProfiled();
+      });
+      await page.clock.runFor(5000);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.travelRequests.length),
+        travels,
+        'the survey went on to its next stop',
+      );
+      assert.equal(
+        await page.evaluate(
+          () =>
+            globalThis.probe.snapshotUrls.filter((u) => u === 'profiled')
+              .length,
+        ),
+        1,
+      );
+    },
+  ],
+  [
+    'Q807: the you-are-here key follows the last stop reached, not the last picture',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots((n) => (n === 1 ? 0 : 30)) });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        // Stop one's picture arrives; the camera reaches stop two but its picture fails.
+        globalThis.probe.failProfiledFrom = 1;
+        document.getElementById('keyAll').click();
+      });
+      await statusIs(page, /^Only 1 of 9 shots taken/);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          [...document.querySelectorAll('#keys .at')].map(
+            (b) => b.dataset.slot,
+          ),
+        ),
+        ['2'],
+      );
+    },
+  ],
   [
     'Q757: closing the grid on an accepted survey trip keeps the pan estimate',
     async (page) => {
