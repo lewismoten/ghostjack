@@ -124,3 +124,7 @@ checks: OpenAI Codex (`gpt-6.1-sol`).
 
 Q817 restore-autosave fix verification and regression tests: OpenAI Codex
 (`gpt-6.1-sol`).
+
+Q819 displayed-frame Save, Download and thumbnail regression checks, Q820
+pending snapshot after Live fix, and Q821 failed aim-read protection and browser
+regression checks: OpenAI Codex (`gpt-6.1-sol`).

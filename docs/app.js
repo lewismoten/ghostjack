@@ -363,7 +363,7 @@ function showImage(blob, owner = null) {
   displayedShot = { blob, owner };
   $('shotSave').disabled = $('shotDl').disabled = false;
 }
-let displayGeneration = 0; // snapshot and live actions supersede older display updates
+let displayGeneration = 0; // a newer snapshot or Tape View supersedes older pictures
 // Capture order: a strictly rising millisecond stamp taken when a picture is
 // asked for. Writes to shot slots and the sphere carry it, so a slow decode of
 // an older picture cannot overwrite a newer one (Q757). Stamps are real times,
@@ -400,7 +400,7 @@ async function snapshot(auto = false) {
   const scanAt = scanGeneration;
   const cap = captureStamp();
   const isCurrent = () =>
-    request === bridgeRequest && generation === displayGeneration;
+    request === bridgeRequest && generation === displayGeneration && !liveOn;
   if (!auto) {
     setStatus(glass.line('snapshot'));
     setTimeout(foley.shutter, 450);
@@ -504,7 +504,8 @@ function liveStarted() {
   );
 }
 async function startLive() {
-  displayGeneration++;
+  // Live owns the stage only while it is on. Keep a pending snapshot eligible
+  // if Live stops or fails before that picture arrives (Q820).
   const v = $('video'),
     me = ++liveToken;
   liveOn = true;
@@ -815,7 +816,8 @@ async function loadAim(request, current) {
   const timeout = setTimeout(() => controller.abort(), 5000);
   try {
     const r = await api('/api/aim', { signal: controller.signal });
-    theirs = r.ok ? await r.json() : null;
+    if (!r.ok) throw new Error(`aim read failed: HTTP ${r.status}`);
+    theirs = await r.json();
   } catch {
     // Unknown, not empty: never post a guess over the bridge's own copy.
     request.aimUnknown = true;
