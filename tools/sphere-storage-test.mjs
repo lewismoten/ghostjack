@@ -183,6 +183,90 @@ const autosaveCases = [
 ];
 const crossTabCases = [
   [
+    'Q789: clearing and repainting a stale sphere removes old paint from both tabs',
+    async (page) => {
+      await openPainter(page);
+      const other = await secondPainter(page);
+      await other.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 11);
+        return painter.storage.save();
+      });
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', 90, 22);
+        return painter.storage.save();
+      });
+      await other.evaluate(() => {
+        const { painter } = globalThis;
+        painter.sphere.clear();
+        painter.paint('blue', -90, 33);
+        return painter.storage.save();
+      });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
+        {
+          sequence: 3,
+          samples: [
+            ['blue', 33],
+            [[0, 0, 0], 0],
+            [[0, 0, 0], 0],
+          ],
+        },
+      );
+    },
+  ],
+  [
+    'Q790: the next save after a merge preserves both tabs without another decode',
+    async (page) => {
+      await openPainter(page);
+      const other = await secondPainter(page);
+      // Reserve the first sequence but commit it second, at revision 2.
+      await other.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 22);
+        painter.holdSave();
+      });
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', 90, 11);
+        return painter.storage.save();
+      });
+      const decodes = await other.evaluate(async () => {
+        const { painter } = globalThis;
+        const decode = globalThis.createImageBitmap;
+        let calls = 0;
+        globalThis.createImageBitmap = (...args) => {
+          calls++;
+          return decode(...args);
+        };
+        try {
+          // This paint is newer than the held snapshot and must survive its merge.
+          painter.paint('blue', -90, 33);
+          painter.release();
+          await painter.saving;
+          const first = calls;
+          await painter.storage.save();
+          return [first, calls - first];
+        } finally {
+          globalThis.createImageBitmap = decode;
+        }
+      });
+      assert.deepEqual(decodes, [1, 0]);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
+        {
+          sequence: 3,
+          samples: [
+            ['blue', 33],
+            ['blue', 22],
+            ['red', 11],
+          ],
+        },
+      );
+    },
+  ],
+  [
     'Q749: a stalled rebase expires and its late callback cannot commit',
     async (page) => {
       await openPainter(page);
