@@ -147,3 +147,6 @@ regression test: OpenAI Codex (`gpt-6.2-astra`).
 
 Q824 reconnect aim controls and Q825 sweep ownership fixes and browser
 regression tests: OpenAI Codex (`gpt-6.2-astra`).
+
+Q830 ALL-response and Q831 displayed-frame thumbnail ownership fix verification
+and browser regression tests: OpenAI Codex (`gpt-6.1-sol`).
