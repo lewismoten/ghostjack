@@ -1767,10 +1767,13 @@ export const reloadCases = [
       );
     },
   ],
-  [
-    'Q748: live inside the initial window cannot fire a snapshot mid-scan',
+  ...['Survey', 'Find limits'].map((scan) => [
+    `Q748: live inside the initial window cannot fire a snapshot during ${scan}`,
     async (page) => {
       const connect = await openApp(page, false);
+      // Hold the clock before connecting so real browser latency cannot use
+      // up the 300 ms window before the test starts live.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
       await page.evaluate(() => {
         HTMLMediaElement.prototype.play = () => new Promise(() => {});
         HTMLMediaElement.prototype.load = () => {};
@@ -1796,11 +1799,20 @@ export const reloadCases = [
       // A red frame stands in for whatever the camera sees mid-scan; hold the
       // scan's own small grab so the scan is still running.
       await redSnapshots(page);
-      await page.evaluate(() => {
+      await page.evaluate((scan) => {
         globalThis.probe.holdProfiled = true;
-        document.getElementById('keyAll').click();
-      });
+        document
+          .getElementById(scan === 'Survey' ? 'keyAll' : 'limitsGo')
+          .click();
+      }, scan);
       await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      const progress = await page.locator('#status').textContent();
+      assert.match(
+        progress,
+        scan === 'Survey'
+          ? /^All shots: 1 stops/
+          : /(?:Mapping|Walking) the walls/,
+      );
       await page.clock.fastForward(2000);
       const mid = await page.evaluate(() => ({
         urls: globalThis.probe.snapshotUrls,
@@ -1810,8 +1822,13 @@ export const reloadCases = [
       assert.deepEqual(mid.urls, ['profiled']);
       assert.equal(mid.live, 'false');
       assert.notEqual(mid.status, 'Fresh frame.');
-      assert.match(mid.status, /^All shots: 1 stops/);
+      assert.equal(mid.status, progress);
       assert.deepEqual(await shotPicRecords(page), { A: null, B: null });
+      if (scan === 'Find limits') {
+        // Keep the first grab held throughout the regression. The harness
+        // closes this case's browser context, ending the pending scan.
+        return;
+      }
       // The scan's own picture still fills every slot when it arrives, and
       // no full snapshot follows it.
       await page.evaluate(() => globalThis.probe.resumeProfiled());
@@ -1826,7 +1843,7 @@ export const reloadCases = [
         ['profiled'],
       );
     },
-  ],
+  ]),
   ...[false, true].map((fail) => [
     `Q750: an in-flight initial snapshot ${fail ? 'failure' : 'success'} cannot overwrite a scan`,
     async (page) => {

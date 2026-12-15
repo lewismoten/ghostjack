@@ -124,3 +124,6 @@ checks: OpenAI Codex (`gpt-6.1-sol`).
 
 Q817 restore-autosave fix verification and regression tests: OpenAI Codex
 (`gpt-6.1-sol`).
+
+Q746–Q748 existing-fix verification and expanded browser regression checks:
+OpenAI Codex (`gpt-6.1-sol`).
