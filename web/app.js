@@ -79,7 +79,7 @@ let lost = false,
   autoSnapTimer = 0,
   crop = null,
   lastMove = 0;
-const updateArrowsSoon = () => queueMicrotask(() => updateArrows());
+const aimReady = () => connected && bridgeRequest?.ready;
 const controls = [
   'live',
   'sound',
@@ -101,7 +101,6 @@ function setConnected(on) {
   connected = on;
   $('device').hidden = !on; // the header shows the camera only when one is jacked in
   for (const id of controls) $(id).disabled = !on;
-  updateArrowsSoon();
   $('sayGo').disabled = !on;
   $('jackOut').disabled = !on;
   renderKeys();
@@ -111,7 +110,6 @@ function setConnected(on) {
   $('stage').classList.toggle('flat', !on);
   $('lastBar').hidden = on || $('snap').hidden;
   if (!on) showAge();
-  $('limitsGo').disabled = !on || finding;
   for (const id of [
     's-brightness',
     's-contrast',
@@ -133,7 +131,9 @@ function setConnected(on) {
   $('light').classList.toggle('on', on);
   $('hConn').textContent = on ? 'JACKED IN' : 'FLATLINE';
   if (!on) {
-    stopSurvey();
+    leaveAimSession();
+    if (bridgeRequest && !bridgeRequest.ready)
+      $('pose').textContent = 'Aim unavailable';
     bridgeRequest?.aimController?.abort();
     clearTimeout(bridgeRequest?.shotsRetryTimer);
     bridgeRequest = null;
@@ -156,6 +156,7 @@ function setConnected(on) {
     stopLive();
     setEye('Nobody');
   }
+  updateAimControls();
   if (on && !was) {
     snd.sfx.powerUp();
     if (!reduced) {
@@ -195,7 +196,8 @@ async function connect(e) {
   atSlot = 0;
   // Only the remote write is debounced. The previous bridge keeps its cache.
   clearTimeout(aimSaveTimer);
-  stopSurvey();
+  leaveAimSession();
+  pan = tilt = 0;
   aim = null;
   scene?.setMoving(false);
   // Reconnecting to the same address also supersedes its previous reload.
@@ -209,6 +211,8 @@ async function connect(e) {
     slotEdits: [],
   };
   bridgeRequest = poseRequest = request;
+  showPose(true);
+  updateAimControls();
   stopLive();
   clearDisplayedShot();
   renderKeys();
@@ -264,6 +268,7 @@ async function connect(e) {
         if (!current()) return;
         request.ready = true;
         showPose(true);
+        updateAimControls();
         $('shot').disabled = false;
         renderKeys();
         showLimitsInfo();
@@ -736,6 +741,11 @@ function room(dx, dy) {
     Math.abs(ry) < 2 ? 0 : Math.round(ry),
   ];
 }
+function updateAimControls() {
+  $('recenter').disabled = !!bridgeRequest && !bridgeRequest.ready;
+  $('limitsGo').disabled = !aimReady() || finding;
+  updateArrows();
+}
 function updateArrows() {
   for (const b of pads) {
     const [rx, ry] = room(
@@ -753,7 +763,7 @@ function updateArrows() {
         (sx < 0 && pan <= limits.panMin) ||
         (sy > 0 && tilt >= limits.tiltMax) ||
         (sy < 0 && tilt <= limits.tiltMin));
-    b.disabled = !connected || wall;
+    b.disabled = !aimReady() || wall;
     b.classList.toggle('near-wall', !!near);
     b.title = wall
       ? 'At the wall (the picture stopped changing twice)'
@@ -893,6 +903,11 @@ async function loadAim(request, current) {
   }
 }
 function showPose(instant) {
+  if (bridgeRequest && !bridgeRequest.ready) {
+    $('pose').textContent = 'Loading camera aim…';
+    $('range').hidden = true;
+    return;
+  }
   const t = `Pan ${sgn(pan)} \u00b7 Tilt ${sgn(tilt)} (estimated${aim ? ', moving' : ''})`;
   $('pose').textContent = t;
   store.set('gm-pan', pan);
@@ -912,6 +927,7 @@ function showPose(instant) {
 }
 // Re-center: with a known range, move to the middle of it; otherwise just zero the estimate.
 $('recenter').onclick = () => {
+  if (bridgeRequest && !bridgeRequest.ready) return;
   if (limits && connected) return aimTo(0, 0, true);
   pan = tilt = 0;
   if (poseRequest) poseRequest.pendingPose = true;
@@ -947,10 +963,11 @@ function autoSnapSoon(ms) {
   }, ms);
 }
 async function move(dx, dy, quiet) {
+  if (!aimReady()) return false;
   const request = bridgeRequest;
   stopSurvey(); // moving stops the survey, even a capture still on its way
   closeGrid();
-  if (!connected || finding || Date.now() - lastMove < 1100) return false;
+  if (finding || Date.now() - lastMove < 1100) return false;
   [dx, dy] = room(dx, dy);
   if (!dx && !dy) {
     if (!quiet) setStatus("That's the wall. The neck stops there (estimated).");
@@ -1138,7 +1155,7 @@ const keys = {
 let heldKey = null;
 document.addEventListener('keydown', (e) => {
   if (
-    !connected ||
+    !aimReady() ||
     !keys[e.key] ||
     ['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)
   )
@@ -1162,7 +1179,20 @@ addEventListener('blur', () => {
 // camera is sent toward that orientation as small queued steps, one a second; the model is amber from
 // then until the estimated arrival (the last step sent, plus a guess at its travel time).
 let aimRun = 0; // a new drag cancels the steps still waiting to be sent
+// A held key, pointer or Sweep may still have work queued when the line changes.
+function leaveAimSession() {
+  aimRun++;
+  holdStop();
+  heldKey = null;
+  stopSurvey();
+  if (sweeping) {
+    sweeping = false;
+    sphereView?.setSweeping(false);
+    sphereView?.note('Sweep stopped.');
+  }
+}
 async function aimTo(tp, tt, fast) {
+  if (!aimReady()) return;
   const me = ++aimRun;
   const request = bridgeRequest;
   const current = () => request === bridgeRequest && connected && me === aimRun;
@@ -1216,7 +1246,7 @@ async function travel(dx, dy, me, quiet, current = () => me === aimRun) {
   const request = bridgeRequest;
   const belongs = current;
   current = () => request === bridgeRequest && connected && belongs();
-  if (!connected || finding) return false;
+  if (!aimReady() || finding) return false;
   if (!dx && !dy) return false; // already there (the bridge refuses an empty move)
   while (current() && Date.now() - lastMove < 1100)
     await new Promise((r) => setTimeout(r, 100));
@@ -2027,9 +2057,10 @@ document.addEventListener('keydown', (e) => {
         );
   m.addEventListener('pointerdown', (e) => {
     e.stopPropagation();
-    if (!connected) return;
+    if (!aimReady()) return;
     aimRun++; // stop sending the steps of an earlier drag
     from = {
+      request: bridgeRequest,
       x: e.clientX,
       y: e.clientY,
       p: aim ? aim.p : pan,
@@ -2042,17 +2073,18 @@ document.addEventListener('keydown', (e) => {
     t: clampTo(Math.round(from.t - (e.clientY - from.y) / PX_PER_STEP), 'tilt'),
   });
   m.addEventListener('pointermove', (e) => {
-    if (!from) return;
+    if (!from || from.request !== bridgeRequest) return;
     const t = target(e);
     scene?.setPose(t.p * degPer(), t.t * degPerTilt(), true);
   });
   m.addEventListener('pointerup', (e) => {
-    if (!from) return;
+    if (!from || from.request !== bridgeRequest) return;
     const t = target(e);
     from = null;
     aimTo(t.p, t.t);
   });
   m.addEventListener('pointercancel', () => {
+    if (!from || from.request !== bridgeRequest) return;
     from = null;
     aim = null;
     showPose(true);
@@ -2520,7 +2552,7 @@ function closeSphere() {
 }
 function gotoSphere(yaw, pitch) {
   if (!connected) return setStatus('Jack in first to send the camera there.');
-  if (finding) return;
+  if (!aimReady() || finding) return;
   if (!lens || !limits)
     return setStatus('Run Find limits first, so the sphere knows its angles.');
   setStatus('Sending the camera to that spot in the sphere.');
@@ -2541,11 +2573,16 @@ async function downloadPanorama(full) {
 // Sweep: visit a grid of angles over the measured range, spaced 0.8 lens widths (and heights), serpentine,
 // from the corner nearest the camera; one fast trip and one small picture each.
 async function sweep() {
+  if (!aimReady() || finding || sweeping || stripping) return;
   if (!lens || !limits)
     return sphereView?.note('Sweep needs the lens: run Find limits first.');
-  if (!connected || finding || sweeping || stripping) return;
+  const request = bridgeRequest;
+  const key = `gm-sphere:${base}`;
+  if (request.sphereKey !== key) return;
   const me = ++aimRun;
-  sweeping = true;
+  const current = () =>
+    me === aimRun && bridgeRequest === request && request.sphereKey === key;
+  sweeping = me;
   sphereView?.setSweeping(true);
   holdStop();
   scanTakesCamera();
@@ -2568,28 +2605,34 @@ async function sweep() {
       const row = r % 2 ? [...cols].reverse() : cols;
       for (const p of row) {
         // anyone else moving the camera (a pad key, a drag) ends the sweep
-        if (me !== aimRun || !connected || pan !== at.p || tilt !== at.t)
-          return;
+        if (!current() || pan !== at.p || tilt !== at.t) return;
         const dx = Math.round(p - pan),
           dy = Math.round(t - tilt);
         if (Math.abs(dx) >= 2 || Math.abs(dy) >= 2) {
-          await travel(dx, dy, me, true);
-          if (me !== aimRun) return;
+          const reached = await travel(dx, dy, me, true, current);
+          if (!current() || !reached) return;
         }
         at = { p: pan, t: tilt };
         const r2 = await api('/api/snapshot.jpg?profile=p1');
+        if (!current()) return;
         if (!r2.ok) throw new Error((await r2.json()).error);
-        const bmp = await createImageBitmap(await r2.blob());
-        const sp = sphereNow();
-        sp.calib = calibNow();
-        sp.paint(
-          bmp,
-          pan * degPer(),
-          tilt * degPerTilt(),
-          lens.fovH,
-          lens.fovV,
-        );
-        bmp.close();
+        const blob = await r2.blob();
+        if (!current()) return;
+        const bmp = await createImageBitmap(blob);
+        try {
+          if (!current()) return;
+          const sp = sphereNow();
+          sp.calib = calibNow();
+          sp.paint(
+            bmp,
+            at.p * degPer(),
+            at.t * degPerTilt(),
+            lens.fovH,
+            lens.fovV,
+          );
+        } finally {
+          bmp.close();
+        }
         sphereView?.note(`Sweep: ${++n} of ${total}.`);
         setStatus(`Sweep: ${n} of ${total}.`);
       }
@@ -2597,11 +2640,14 @@ async function sweep() {
     sphereView?.note('Sweep done: the sphere is filled.');
     setStatus('Sweep done. The sphere is filled.');
   } catch (e) {
-    setStatus(`Lost the angle. Sweep failed: ${e.message}`, true);
+    if (current())
+      setStatus(`Lost the angle. Sweep failed: ${e.message}`, true);
   } finally {
-    sweeping = false;
-    sphereView?.setSweeping(false);
-    if (me !== aimRun) sphereView?.note('Sweep stopped.');
+    if (sweeping === me) {
+      sweeping = false;
+      sphereView?.setSweeping(false);
+      if (!current()) sphereView?.note('Sweep stopped.');
+    }
   }
 }
 // Strip scan (strips.js, stripView.js): a panorama from thin slices of small steps; positions come from the
@@ -2659,7 +2705,7 @@ async function sendMove(dx, dy) {
   throw new Error('the bridge kept refusing moves');
 }
 async function stripScan(st, o) {
-  if (!connected || finding || sweeping || stripping) return;
+  if (!aimReady() || finding || sweeping || stripping) return;
   const ready = lens && limits; // only for painting the sphere
   const me = ++aimRun;
   stripping = true;
@@ -2882,7 +2928,7 @@ $('limitsStop').onclick = () => {
   cancelFind = true;
 };
 $('limitsGo').onclick = async () => {
-  if (!connected || finding) return;
+  if (!aimReady() || finding) return;
   const request = bridgeRequest;
   const current = () => connected && request === bridgeRequest;
   const owned = async (operation) => {
@@ -2932,7 +2978,7 @@ $('limitsGo').onclick = async () => {
     for (const f of runFrames) f.bmp.close();
     runFrames = [];
   }
-  $('limitsGo').disabled = !connected;
+  $('limitsGo').disabled = !aimReady();
   $('limitsStop').hidden = true;
   $('limitsBar').hidden = true;
   if (!current()) return;

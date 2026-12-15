@@ -45,7 +45,8 @@ async function openApp(
     const url = new URL(route.request().url());
     if (
       url.origin !== origin ||
-      !/^\/[\w.-]+\.(?:html|css|js|ico)$/.test(url.pathname)
+      (!/^\/[\w.-]+\.(?:html|css|js|ico)$/.test(url.pathname) &&
+        url.pathname !== '/vendor/three.module.js')
     )
       return route.abort();
     // The optional 3D scene also saves aim when it starts.
@@ -344,13 +345,17 @@ async function lastFrameColor(page) {
 // then release the old decode. `newer` drives the newer frame.
 async function lastFrameRace(page, newer, isolate = '') {
   const connect = await openApp(page, false, false, isolate);
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
   await connect('A');
   await page.waitForFunction(() => !document.getElementById('shot').disabled);
   await holdDecodes(page);
   await page.clock.fastForward(305);
-  await page.waitForFunction(() => globalThis.probe.heldDecodes >= 1);
+  // The thumbnail starts decoding before the last-frame Web Lock settles.
+  // Hold both consumers so the old frame cannot slip through the restored hook.
+  await page.waitForFunction(() => globalThis.probe.heldDecodes >= 2);
+  assert.equal(await lastFrameColor(page), 'none');
   await page.evaluate(() => globalThis.probe.restoreDecodes());
-  await redSnapshots(page);
+  await colorSnapshots(page, 'red');
   await newer(page, connect);
   await page.waitForFunction(() => localStorage.getItem('lastFrame'));
   assert.equal(await lastFrameColor(page), 'red');
@@ -362,14 +367,14 @@ async function lastFrameRace(page, newer, isolate = '') {
   assert.equal(await lastFrameColor(page), 'red');
 }
 
-async function redSnapshots(page) {
-  await page.evaluate(async () => {
+async function colorSnapshots(page, color) {
+  await page.evaluate(async (color) => {
     const canvas = document.createElement('canvas');
     const g = canvas.getContext('2d');
-    g.fillStyle = '#f00';
+    g.fillStyle = color;
     g.fillRect(0, 0, canvas.width, canvas.height);
     globalThis.probe.snapshotFrame = await new Promise((r) => canvas.toBlob(r));
-  });
+  }, color);
 }
 
 async function setSlot(page, slot, name) {
@@ -836,7 +841,7 @@ export const reloadCases = [
     async (page) => {
       await surveyApp(page, { calibrated: true, paused: true });
       await settleFirstSnapshot(page);
-      await redSnapshots(page);
+      await colorSnapshots(page, 'red');
       await page.evaluate(() => {
         globalThis.probe.holdSnapshot = true;
         document.getElementById('shot').click();
@@ -899,7 +904,7 @@ export const reloadCases = [
       const a = await snap.getAttribute('src');
       assert.match(a, /^blob:/);
       await page.locator('#shotSave').evaluate((button) => button.onclick());
-      await redSnapshots(page);
+      await colorSnapshots(page, 'red');
       await page.evaluate(() => (globalThis.probe.holdSnapshot = true));
       await connect('B');
       await page.waitForFunction(
@@ -1117,7 +1122,7 @@ export const reloadCases = [
       const other = await page.context().newPage();
       await other.goto(page.url());
       const connectB = await openApp(other, false, false);
-      await redSnapshots(other);
+      await colorSnapshots(other, 'red');
       await connectB('B');
       await other.waitForFunction(
         () => !document.getElementById('shot').disabled,
@@ -1162,7 +1167,7 @@ export const reloadCases = [
       });
       await page.waitForFunction(() => globalThis.probe.resumeProfiled);
       await page.evaluate(() => (globalThis.probe.holdProfiled = false));
-      await redSnapshots(page);
+      await colorSnapshots(page, 'red');
       if (switchBridge) {
         await connect('B');
         await page.waitForFunction(
@@ -1396,8 +1401,140 @@ export const reloadCases = [
       ]);
     },
   ]),
+  [
+    'Q824: reconnect holds preset and keyboard movement until aim is restored',
+    async (page) => {
+      const connect = await surveyApp(page, {
+        shots: nineShots(12),
+        aimPan: 25,
+        paused: true,
+      });
+      const slot = page.locator('#keys [data-slot="1"]');
+      await page.evaluate(() => (globalThis.probe.holdAim = 'A'));
+      await connect('A');
+      await page.waitForFunction(() => globalThis.probe.resumeAim);
+      await slot.focus();
+      await page.keyboard.press('Enter');
+      await page.evaluate(() => document.activeElement.blur());
+      await page.keyboard.press('Digit1');
+      await page.keyboard.press('ArrowRight');
+      assert.deepEqual(
+        await page.evaluate(() => [
+          globalThis.probe.travelRequests,
+          globalThis.probe.moves,
+        ]),
+        [[], 0],
+      );
+      assert.equal(await slot.isDisabled(), true);
+      assert.equal(await page.locator('.pad button:enabled').count(), 0);
+      assert.match(await page.locator('#pose').textContent(), /loading/i);
+      await page.evaluate(() => globalThis.probe.resumeAim());
+      await page.waitForFunction(
+        () => !document.querySelector('#keys [data-slot="1"]').disabled,
+      );
+      assert.match(await page.locator('#pose').textContent(), /Pan \+25 /);
+      await slot.press('Enter');
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.travels), [
+        ['A', { dx: -13, dy: 0 }],
+      ]);
+    },
+  ],
+  ...['response', 'decode'].map((phase) => [
+    `Q825: switching bridges during a sweep frame ${phase} preserves B's sphere and sends no travel`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        const corner = {
+          pan: -90,
+          tilt: -20,
+          panMin: -90,
+          tiltMin: -20,
+          tiltMax: 20,
+          fovV: 40,
+          tiltDegPerUnit: 1,
+        };
+        globalThis.probe.aimResponses = {
+          A: { ...corner, panMax: 90, fovH: 50 },
+          B: { ...corner, panMax: 45, fovH: 80 },
+        };
+      });
+      await colorSnapshots(page, 'red');
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.evaluate(() => document.getElementById('keySphere').click());
+      const sweep = page.getByRole('button', { name: /^Sweep:/ });
+      await page.waitForFunction(
+        () =>
+          document.getElementById('keySphere').getAttribute('aria-pressed') ===
+          'true',
+      );
+      if (phase === 'response')
+        await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+      else await holdDecodes(page);
+      await sweep.evaluate((button) => {
+        button.onclick().then(() => (globalThis.probe.sweepEnded = true));
+      });
+      await page.waitForFunction(
+        () => globalThis.probe.resumeProfiled || globalThis.probe.heldDecodes,
+      );
+      if (phase === 'decode')
+        await page.evaluate(() => globalThis.probe.restoreDecodes());
+      await colorSnapshots(page, 'blue');
+      await connect('B');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      // Give B its own blue frame at the same corner before releasing A's red one.
+      await page.clock.fastForward(300);
+      await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
+      await page.evaluate((phase) => {
+        const probe = globalThis.probe;
+        probe.holdTravel = true;
+        if (phase === 'response') probe.resumeProfiled();
+        else probe.releaseDecodes();
+      }, phase);
+      await page.waitForFunction(
+        () => globalThis.probe.sweepEnded || globalThis.probe.travels?.length,
+      );
+      await page.evaluate(() => document.getElementById('keySphere').click());
+      await page.clock.fastForward(4100);
+      const pixels = await page.evaluate(async () => {
+        const { createSphere, keep } = await import('/sphere.js');
+        const sphere = createSphere();
+        await keep(sphere).use('gm-sphere:' + location.origin + '/B');
+        const c = sphere.canvas;
+        const { data } = c
+          .getContext('2d')
+          .getImageData(0, 0, c.width, c.height);
+        let red = 0,
+          blue = 0;
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i] > 200 && data[i + 2] < 60) red++;
+          if (data[i + 2] > 200 && data[i] < 60) blue++;
+        }
+        return { red, blue, fovH: sphere.calib?.fovH };
+      });
+      assert.equal(pixels.red, 0);
+      assert.ok(pixels.blue > 0);
+      assert.equal(pixels.fovH, 80);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travels ?? []),
+        [],
+      );
+      if (phase === 'decode')
+        assert.equal(
+          await page.evaluate(
+            async () => (await globalThis.probe.decodes[0]).width,
+          ),
+          0,
+        );
+    },
+  ]),
   ...[false, true].map((loading) => [
-    `Q742: an early nudge ${loading ? 'during aim reload' : 'after aim reload'} shares the initial capture debounce`,
+    `Q742: ${loading ? 'retrying a blocked nudge after reload' : 'nudging just after reload'} shares the initial capture debounce`,
     async (page) => {
       const connect = await openApp(page, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
@@ -1413,17 +1550,20 @@ export const reloadCases = [
       await page.clock.runFor(100);
       await page.focus('.pad button[data-dx="10"][data-dy="0"]');
       await page.keyboard.press('Enter');
+      if (loading) {
+        assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+        await page.evaluate(() => globalThis.probe.resumeAim());
+        await page.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+        await page.focus('.pad button[data-dx="10"][data-dy="0"]');
+        await page.keyboard.press('Enter');
+      }
       await page.waitForFunction(
         () =>
           document.getElementById('status').textContent ===
           'Nudged one small step.',
       );
-      if (loading) {
-        await page.evaluate(() => globalThis.probe.resumeAim());
-        await page.waitForFunction(
-          () => !document.getElementById('shot').disabled,
-        );
-      }
       // Cross the original 300 ms initial timer, but stop just before the
       // post-move deadline: the camera must settle before either can capture.
       await page.clock.runFor(999);
@@ -1451,7 +1591,7 @@ export const reloadCases = [
     async (page) => {
       // No seeded panoramas: restoring one would wait on the held decodes.
       const connect = await openApp(page, false, false);
-      await redSnapshots(page);
+      await colorSnapshots(page, 'red');
       await connect('A');
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
@@ -1488,7 +1628,7 @@ export const reloadCases = [
     async (page) => {
       // No seeded panoramas: restoring one would wait on the held decodes.
       const connect = await openApp(page, false, false);
-      await redSnapshots(page);
+      await colorSnapshots(page, 'red');
       await connect('A');
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
@@ -1866,7 +2006,7 @@ export const reloadCases = [
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
-      await redSnapshots(page);
+      await colorSnapshots(page, 'red');
       await page.evaluate(() => {
         HTMLMediaElement.prototype.play = () =>
           new Promise((resolve, reject) => {
@@ -2054,7 +2194,7 @@ export const reloadCases = [
       await page.clock.fastForward(305);
       await page.waitForFunction(() => globalThis.probe.heldDecodes >= 2);
       await page.evaluate(() => globalThis.probe.restoreDecodes());
-      await redSnapshots(page);
+      await colorSnapshots(page, 'red');
       await page.evaluate(() => document.getElementById('keyAll').click());
       await page.waitForFunction(() =>
         document
@@ -2189,7 +2329,7 @@ export const reloadCases = [
       );
       // A red frame stands in for whatever the camera sees mid-scan; hold the
       // scan's own small grab so the scan is still running.
-      await redSnapshots(page);
+      await colorSnapshots(page, 'red');
       await page.evaluate((scan) => {
         globalThis.probe.holdProfiled = true;
         document
@@ -2252,7 +2392,7 @@ export const reloadCases = [
       );
       // The held response keeps the default dark frame; the scan's own small
       // grab is red, and is held too so the scan is still running.
-      await redSnapshots(page);
+      await colorSnapshots(page, 'red');
       await page.evaluate(() => {
         const probe = globalThis.probe;
         probe.holdSnapshot = false;
@@ -2916,7 +3056,7 @@ export const surveyRaceCases = [
       // frame, thumbnail and sphere decodes of the first (black) snapshot
       await page.waitForFunction(() => globalThis.probe.heldDecodes >= 3);
       await page.evaluate(() => globalThis.probe.restoreDecodes());
-      await redSnapshots(page);
+      await colorSnapshots(page, 'red');
       await page.clock.fastForward(2000);
       await page.evaluate(() => document.getElementById('shot').click());
       await page.waitForFunction(() => globalThis.gjSpherePainted() >= 1);
@@ -3088,7 +3228,7 @@ export const surveyRaceCases = [
               '{}',
           )[1],
       );
-      await redSnapshots(second);
+      await colorSnapshots(second, 'red');
       await second.evaluate(() => document.getElementById('shot').click());
       await second.waitForFunction(
         () =>
