@@ -169,7 +169,25 @@ async function openApp(
           state.posts.push([bridge, body.fovH]);
           state.aimPosts.push([bridge, body]);
         } else {
-          if (state.nativeAim === bridge) return nativeFetch(url, options);
+          if (state.nativeAim === bridge) {
+            const response = await nativeFetch(url, options);
+            const read = (state.aimRead = {
+              status: response.status,
+              contentType: response.headers.get('content-type'),
+              bodyStarted: false,
+              bodySettled: false,
+            });
+            const json = response.json.bind(response);
+            response.json = async () => {
+              read.bodyStarted = true;
+              try {
+                return await json();
+              } finally {
+                read.bodySettled = true;
+              }
+            };
+            return response;
+          }
           if (state.holdAim === bridge) {
             await new Promise((resolve) => (state.resumeAim = resolve));
           }
@@ -419,6 +437,35 @@ const measuredAim = {
   fovV: 45,
   tiltDegPerUnit: 0.8,
 };
+
+async function stalledAim(page, connect, partialBody) {
+  // route.fulfill buffers the entire body, so partial responses must come from
+  // the loopback HTTP server via Chromium's real network stack.
+  await page.route('**/A/api/aim', (route) => {
+    if (partialBody) return route.continue();
+    // Preserve Q744's original pending-fetch (pre-header) coverage too.
+  });
+  const pending = page.waitForRequest('**/A/api/aim');
+  await connect('A');
+  const request = await pending;
+  if (partialBody) {
+    await page.waitForFunction(() => globalThis.probe.aimRead?.bodyStarted);
+    // Require fetch to have resolved and r.json() to be pending before any
+    // timeout clock advance or supersession. A held route cannot satisfy this.
+    assert.deepEqual(await page.evaluate(() => globalThis.probe.aimRead), {
+      status: 200,
+      contentType: 'application/json',
+      bodyStarted: true,
+      bodySettled: false,
+    });
+  } else {
+    assert.equal(
+      await page.evaluate(() => globalThis.probe.aimRead),
+      undefined,
+    );
+  }
+  return request;
+}
 
 export const reloadCases = [
   ...['page reload', 'form reconnect', 'stale shared pose'].map((scenario) => [
@@ -1598,101 +1645,133 @@ export const reloadCases = [
       await page.selectOption('#stills', '0');
     },
   ],
-  ...[false, true].map((cached) => [
-    `Q744: a stalled aim GET times out and Snapshot recovers ${cached ? 'with' : 'without'} cached aim`,
-    async (page) => {
-      const connect = await openApp(page, false, false);
-      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
-      await page.evaluate((cached) => {
-        globalThis.probe.nativeAim = 'A';
-        if (cached)
-          localStorage.setItem(
-            'gm-aim:' + location.origin + '/A',
-            JSON.stringify({
-              pan: 12,
-              tilt: 3,
-              limits: {
-                panMin: -100,
-                panMax: 100,
-                tiltMin: -20,
-                tiltMax: 20,
-              },
-              lens: { fovH: 65, fovV: 40, tiltDegPerUnit: 1 },
-            }),
+  ...[false, true].flatMap((partialBody) =>
+    [false, true].map((cached) => [
+      `Q744${partialBody ? '/Q840' : ''}: a stalled aim GET times out and Snapshot recovers ${cached ? 'with' : 'without'} cached aim${partialBody ? ' after headers' : ''}`,
+      async (page) => {
+        const connect = await openApp(page, false, false);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+        await page.evaluate((cached) => {
+          globalThis.probe.nativeAim = 'A';
+          if (cached)
+            localStorage.setItem(
+              'gm-aim:' + location.origin + '/A',
+              JSON.stringify({
+                pan: 12,
+                tilt: 3,
+                limits: {
+                  panMin: -100,
+                  panMax: 100,
+                  tiltMin: -20,
+                  tiltMax: 20,
+                },
+                lens: { fovH: 65, fovV: 40, tiltDegPerUnit: 1 },
+              }),
+            );
+        }, cached);
+        const request = await stalledAim(page, connect, partialBody);
+        const aborted = page.waitForEvent('requestfailed', {
+          predicate: (r) => r === request,
+        });
+        await page.clock.fastForward(4999);
+        assert.equal(await page.locator('#shot').isDisabled(), true);
+        if (partialBody)
+          assert.equal(
+            await page.evaluate(() => globalThis.probe.aimRead.bodySettled),
+            false,
           );
-      }, cached);
-      // Leave a real Chromium fetch pending, with no response headers or body.
-      await page.route('**/A/api/aim', () => {});
-      const pending = page.waitForRequest('**/A/api/aim');
-      await connect('A');
-      const request = await pending;
-      const aborted = page.waitForEvent('requestfailed', {
-        predicate: (r) => r === request,
-      });
-      await page.clock.fastForward(4999);
-      assert.equal(await page.locator('#shot').isDisabled(), true);
-      await page.clock.fastForward(1);
-      await aborted;
-      await page.waitForFunction(
-        () => !document.getElementById('shot').disabled,
-      );
-      assert.match(request.failure().errorText, /ERR_ABORTED/);
-      assert.match(
-        await page.locator('#pose').textContent(),
-        cached ? /Pan \+12.*Tilt \+3/ : /Pan 0.*Tilt 0/,
-      );
-      await page.clock.runFor(1000);
-      await page.waitForFunction(() => globalThis.probe.snapshots === 1);
-      await page.locator('#shot').evaluate((b) => b.click());
-      await page.waitForFunction(() => globalThis.probe.snapshots === 2);
-      assert.deepEqual(
-        await page.evaluate(() => globalThis.probe.aimPosts),
-        [],
-      );
-    },
-  ]),
-  ...['A', 'B'].map((successor) => [
-    `Q744: connecting to ${successor} aborts A's stalled aim GET immediately`,
-    async (page) => {
-      const connect = await openApp(page, false, false);
-      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
-      await page.evaluate(() => {
-        globalThis.probe.nativeAim = 'A';
-        globalThis.probe.aimLens = {
-          A: { fovH: 50, fovV: 40, tiltDegPerUnit: 1 },
-          B: { fovH: 80, fovV: 40, tiltDegPerUnit: 1 },
-        };
-      });
-      await page.route('**/A/api/aim', () => {});
-      const pending = page.waitForRequest('**/A/api/aim');
-      await connect('A');
-      const request = await pending;
-      assert.equal(await page.locator('#shot').isDisabled(), true);
-      const aborted = page.waitForEvent('requestfailed', {
-        predicate: (r) => r === request,
-      });
-      await page.evaluate(() => (globalThis.probe.nativeAim = null));
-      await connect(successor);
-      await aborted;
-      await page.waitForFunction(
-        () => !document.getElementById('shot').disabled,
-      );
-      assert.match(request.failure().errorText, /ERR_ABORTED/);
-      assert.match(
-        await page.locator('#limitsInfo').textContent(),
-        successor === 'A' ? /50°/ : /80°/,
-      );
-      await page.clock.runFor(1000);
-      await page.waitForFunction(() => globalThis.probe.snapshots === 1);
-      assert.deepEqual(
-        await page.evaluate(() => globalThis.probe.snapshotBridges),
-        [successor],
-      );
-      assert.deepEqual(await page.evaluate(() => globalThis.probe.posts), [
-        [successor, successor === 'A' ? 50 : 80],
-      ]);
-    },
-  ]),
+        await page.clock.fastForward(1);
+        await aborted;
+        await page.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+        if (partialBody)
+          assert.equal(
+            await page.evaluate(() => globalThis.probe.aimRead.bodySettled),
+            true,
+          );
+        assert.match(request.failure().errorText, /ERR_ABORTED/);
+        assert.match(
+          await page.locator('#pose').textContent(),
+          cached ? /Pan \+12.*Tilt \+3/ : /Pan 0.*Tilt 0/,
+        );
+        await page.clock.runFor(1000);
+        await page.waitForFunction(() => globalThis.probe.snapshots === 1);
+        await page.locator('#shot').evaluate((b) => b.click());
+        await page.waitForFunction(() => globalThis.probe.snapshots === 2);
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.aimPosts),
+          [],
+        );
+      },
+    ]),
+  ),
+  ...[false, true].flatMap((partialBody) =>
+    (partialBody ? ['A', 'B', 'jack-out'] : ['A', 'B']).map((successor) => [
+      `Q744${partialBody ? '/Q840' : ''}: ${successor === 'jack-out' ? 'jack-out' : `connecting to ${successor}`} aborts A's stalled aim GET immediately${partialBody ? ' after headers' : ''}`,
+      async (page) => {
+        const connect = await openApp(page, false, false);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+        await page.evaluate(() => {
+          globalThis.probe.nativeAim = 'A';
+          globalThis.probe.aimLens = {
+            A: { fovH: 50, fovV: 40, tiltDegPerUnit: 1 },
+            B: { fovH: 80, fovV: 40, tiltDegPerUnit: 1 },
+          };
+        });
+        const request = await stalledAim(page, connect, partialBody);
+        assert.equal(await page.locator('#shot').isDisabled(), true);
+        const aborted = page.waitForEvent('requestfailed', {
+          predicate: (r) => r === request,
+        });
+        await page.evaluate(() => (globalThis.probe.nativeAim = null));
+        const before = await page.evaluate(() => Date.now());
+        if (successor === 'jack-out')
+          await page.locator('#jackOut').evaluate((b) => b.click());
+        else await connect(successor);
+        await aborted;
+        assert.equal(await page.evaluate(() => Date.now()), before);
+        if (partialBody) {
+          await page.waitForFunction(
+            () => globalThis.probe.aimRead.bodySettled,
+          );
+        }
+        assert.match(request.failure().errorText, /ERR_ABORTED/);
+        if (successor === 'jack-out') {
+          await page.clock.runFor(6000);
+          assert.equal(await page.locator('#shot').isDisabled(), true);
+          assert.match(
+            await page.locator('#status').textContent(),
+            /^Jacked out/,
+          );
+          assert.deepEqual(
+            await page.evaluate(() => [
+              globalThis.probe.snapshotBridges,
+              globalThis.probe.aimPosts,
+            ]),
+            [[], []],
+          );
+          return;
+        }
+        await page.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+        assert.match(
+          await page.locator('#limitsInfo').textContent(),
+          successor === 'A' ? /50°/ : /80°/,
+        );
+        await page.clock.runFor(1000);
+        await page.waitForFunction(() => globalThis.probe.snapshots === 1);
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.snapshotBridges),
+          [successor],
+        );
+        assert.deepEqual(await page.evaluate(() => globalThis.probe.posts), [
+          [successor, successor === 'A' ? 50 : 80],
+        ]);
+      },
+    ]),
+  ),
   [
     'Q824: reconnect holds preset and keyboard movement until aim is restored',
     async (page) => {

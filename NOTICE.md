@@ -163,3 +163,6 @@ test synchronization: OpenAI Codex (`gpt-6.1-sol`).
 Q836 snapshot decode validation and Q837 Stills failure reporting fixes and
 browser regression tests: OpenAI Codex (GPT-6; exact model ID unavailable in
 session).
+
+Q840 partial-body aim timeout and cancellation regression coverage: OpenAI Codex
+(GPT-6; exact model ID unavailable in session).

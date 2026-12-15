@@ -11,6 +11,14 @@ const moduleSource =
   (await readFile(new URL('../web/sphere.js', import.meta.url), 'utf8')) +
   '\nexport { saves as testPendingSaves };\n';
 const server = createServer((req, res) => {
+  // Q840: native fetch resolves at headers, but JSON cannot finish. Only the
+  // partial-body cases let this request through the page's offline routes.
+  if (req.url === '/A/api/aim' && req.method === 'GET') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.flushHeaders();
+    res.write('{"pan":');
+    return; // Deliberately never end; the page must abort the body read.
+  }
   res.setHeader(
     'Content-Type',
     req.url === '/sphere.js' ? 'text/javascript' : 'text/html',
