@@ -469,6 +469,53 @@ async function stalledAim(page, connect, partialBody) {
 }
 
 export const reloadCases = [
+  ...[
+    ['Save sphere', 'null'],
+    ['Save 360°', 'zero-byte'],
+  ].map(([label, result]) => [
+    `Q846: ${label} reports a ${result} JPEG without starting a download`,
+    async (page) => {
+      await page.setViewportSize({ width: 320, height: 800 });
+      const connect = await openApp(page, false);
+      await connect('A');
+      await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
+      await page.locator('#keySphere').click();
+      await page.waitForFunction(
+        () =>
+          document.getElementById('keySphere').getAttribute('aria-pressed') ===
+          'true',
+      );
+      await page.context().setOffline(true);
+      const errors = [],
+        downloads = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      page.on('download', (download) =>
+        downloads.push(download.suggestedFilename()),
+      );
+      await page.evaluate((result) => {
+        const native = HTMLCanvasElement.prototype.toBlob;
+        HTMLCanvasElement.prototype.toBlob = function (callback) {
+          HTMLCanvasElement.prototype.toBlob = native;
+          queueMicrotask(() =>
+            callback(
+              result === 'null' ? null : new Blob([], { type: 'image/jpeg' }),
+            ),
+          );
+        };
+      }, result);
+      const button = page
+        .locator('.spherebar button')
+        .filter({ hasText: label });
+      if (label === 'Save sphere') await button.press('Enter');
+      else await button.click();
+      await page
+        .locator('.spherenote')
+        .filter({ hasText: /could not save/i })
+        .waitFor();
+      assert.deepEqual(downloads, []);
+      assert.deepEqual(errors, []);
+    },
+  ]),
   ...[1440, 390, 320].flatMap((width) =>
     ['dark', 'light'].map((theme) => [
       `Q832/Q839: Sphere accessible name includes its visible label at ${width}px in ${theme}`,

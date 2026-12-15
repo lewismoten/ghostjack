@@ -40,10 +40,10 @@ async function openPainter(page) {
     globalThis.painter = {
       sphere,
       storage,
-      paint(color, yaw, age) {
+      paint(color, yaw, age, newestOnly = false) {
         brush.fillStyle = color;
         brush.fillRect(0, 0, tile.width, tile.height);
-        sphere.paint(tile, yaw, 0, 60, 40, (EPOCH + age) * 1000);
+        sphere.paint(tile, yaw, 0, 60, 40, (EPOCH + age) * 1000, newestOnly);
       },
       holdSave() {
         const pack = sphere.pack;
@@ -55,6 +55,17 @@ async function openPainter(page) {
         };
         this.saving = storage.save();
         sphere.pack = pack;
+      },
+      center() {
+        const [r, g, b, alpha] = sphere.canvas
+          .getContext('2d')
+          .getImageData(1024, 512, 1, 1).data;
+        return {
+          painted: sphere.painted,
+          age: sphere.ages[128 * 512 + 256],
+          red: r > 240 && g < 10 && b < 10,
+          alpha,
+        };
       },
       async stored(xs) {
         const db = await new Promise((resolve, reject) => {
@@ -394,8 +405,10 @@ const autosaveCases = [
         [1, 1, true, 255],
       );
 
+      // An older capture that changes no pixels must not renew the reservation.
+      await page.evaluate(() => globalThis.painter.paint('blue', 0, 1, true));
       await page.clock.runFor(4000);
-      await assertCheckpoint(page, 3, 'red', 11);
+      await assertCheckpoint(page, 2, 'red', 11);
     },
   ]),
   ...[1, 2].map((failures) => [
@@ -419,17 +432,70 @@ const autosaveCases = [
       assert.equal(await attemptCount(page), 2);
       await page.clock.runFor(60000);
       assert.equal(await attemptCount(page), 2);
-      if (failures === 1) await assertCheckpoint(page, 3, 'red', 11);
+      if (failures === 1) await assertCheckpoint(page, 2, 'red', 11);
       else {
         await assertCheckpoint(page, 1, 'blue', 1);
         // The retry budget is exhausted, but the edit is still dirty.
         await page.evaluate(() => globalThis.painter.storage.checkpoint());
-        await assertCheckpoint(page, 4, 'red', 11);
+        await assertCheckpoint(page, 2, 'red', 11);
       }
     },
   ]),
 ];
 const crossTabCases = [
+  ...['null', 'zero-byte'].map((result) => [
+    `Q845: retry after a ${result} encode keeps the newer tab's overlapping paint`,
+    async (page) => {
+      await clockPainter(page);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 5);
+        return painter.storage.save();
+      });
+      const other = await secondPainter(page);
+      await page.evaluate((result) => {
+        const native = HTMLCanvasElement.prototype.toBlob;
+        HTMLCanvasElement.prototype.toBlob = function (callback) {
+          HTMLCanvasElement.prototype.toBlob = native;
+          queueMicrotask(() =>
+            callback(
+              result === 'null' ? null : new Blob([], { type: 'image/jpeg' }),
+            ),
+          );
+        };
+        globalThis.painter.paint('red', -90, 11);
+      }, result);
+      await page.clock.runFor(4000);
+      await waitForAttempt(page);
+      await assertCheckpoint(page, 1, 'red', 5);
+      await other.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('blue', -90, 22);
+        return painter.storage.save();
+      });
+      const durable = () =>
+        other.evaluate(() => globalThis.painter.stored([512, 1024, 1536]));
+      assert.deepEqual(await durable(), {
+        sequence: 3,
+        samples: [
+          ['blue', 22],
+          ['red', 5],
+          [[0, 0, 0], 0],
+        ],
+      });
+      await page.evaluate(() => globalThis.painter.paint('red', 90, 33));
+      await page.clock.runFor(4000);
+      await waitForAttempt(page);
+      assert.deepEqual(await durable(), {
+        sequence: 4,
+        samples: [
+          ['blue', 22],
+          ['red', 5],
+          ['red', 33],
+        ],
+      });
+    },
+  ]),
   ...[false, true].map((reverse) => [
     `Q816: newer overlapping capture wins when two tabs write ${reverse ? 'in reverse capture order' : 'in capture order'}`,
     async (page) => {
@@ -847,19 +913,23 @@ const crossTabCases = [
           const { sphere, storage } = globalThis.painter;
           sphere.clear();
           await storage.use('A');
-          const [r, g, b] = sphere.canvas
-            .getContext('2d')
-            .getImageData(1024, 512, 1, 1).data;
           return [
-            sphere.painted,
+            globalThis.painter.center(),
             sphere.ages.every(
               (age, i) => age === globalThis.painter.goodAges[i],
             ),
-            r > 240 && g < 10 && b < 10,
           ];
         }),
-        [1, true, true],
+        [{ painted: 1, age: 11, red: true, alpha: 255 }, true],
       );
+      await page.reload();
+      await openPainter(page);
+      assert.deepEqual(await page.evaluate(() => globalThis.painter.center()), {
+        painted: 1,
+        age: 11,
+        red: true,
+        alpha: 255,
+      });
     },
   ]),
   ...['null', 'zero-byte'].map((result) => [
@@ -916,9 +986,9 @@ const crossTabCases = [
           const { sphere, storage } = globalThis.painter;
           sphere.clear();
           await storage.use('A');
-          return [sphere.painted, sphere.ages[128 * 512 + 256]];
+          return globalThis.painter.center();
         }),
-        [1, 11],
+        { painted: 1, age: 11, red: true, alpha: 255 },
       );
     },
   ]),
