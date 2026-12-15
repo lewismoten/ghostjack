@@ -1624,6 +1624,127 @@ export const reloadCases = [
     },
   ],
   [
+    "Q830: an ALL response held across A to B cannot populate B's thumbnails",
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await colorSnapshots(page, 'red');
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.runFor(305);
+      await page.waitForFunction(() => {
+        const raw = localStorage.getItem(
+          'gm-shotpics:' + location.origin + '/A',
+        );
+        return raw && Object.keys(JSON.parse(raw)).length === 9;
+      });
+      const before = await shotPicRecords(page);
+      assert.deepEqual(
+        before.A,
+        Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [n, 'red'])),
+      );
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.holdSnapshot = true;
+        const button = document.getElementById('keyAll');
+        const run = button.onclick;
+        button.onclick = () => (probe.surveyDone = run());
+        button.click();
+      });
+      await page.waitForFunction(() => globalThis.probe.snapshots === 2);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshotResponses),
+        1,
+      );
+      await connect('B');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      // The response itself is still held, not merely its thumbnail decode.
+      // Drain any ensuing decodes before inspecting persistent records.
+      await holdDecodes(page);
+      await page.evaluate(() => globalThis.probe.resumeSnapshot());
+      await page.waitForFunction(() => globalThis.probe.heldDecodes > 0);
+      await page.evaluate(async () => {
+        const probe = globalThis.probe;
+        probe.releaseDecodes();
+        await probe.surveyDone;
+        await Promise.all(probe.decodes);
+      });
+      await page.clock.runFor(10);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A', 'A'],
+      );
+      assert.deepEqual(await shotPicRecords(page), before);
+      assert.equal(await page.locator('#grid .fresh').count(), 0);
+    },
+  ],
+  [
+    "Q831: keyboard SET 1 Enter on B cannot save A's displayed pixels",
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await colorSnapshots(page, 'red');
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.clock.runFor(305);
+      await page.waitForFunction(() => {
+        const image = document.getElementById('snap');
+        return (
+          !image.hidden &&
+          image.complete &&
+          image.naturalWidth > 0 &&
+          localStorage.getItem('gm-shotpics:' + location.origin + '/A')
+        );
+      });
+      const before = await shotPicRecords(page);
+      assert.equal(before.A[1], 'red');
+      await connect('B');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await holdDecodes(page);
+      await page.locator('body').evaluate((body) => {
+        body.tabIndex = -1;
+        body.focus();
+      });
+      await page.keyboard.press('s');
+      await page.keyboard.press('1');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() =>
+        document
+          .getElementById('status')
+          .textContent.startsWith('Shot 1 saved:'),
+      );
+      await page.evaluate(async () => {
+        globalThis.probe.releaseDecodes();
+        await Promise.all(globalThis.probe.decodes);
+      });
+      await page.clock.runFor(10);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A'],
+      );
+      const records = await shotPicRecords(page);
+      assert.deepEqual(records.A, before.A);
+      assert.deepEqual(records.B ?? {}, {});
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.shotPosts.map(([bridge, shots]) => [
+            bridge,
+            shots[0].name,
+          ]),
+        ),
+        [['B', 'Shot 1']],
+      );
+    },
+  ],
+  [
     'a thumbnail decoded on the same bridge still fills its shots',
     async (page) => {
       // No seeded panoramas: restoring one would wait on the held decodes.

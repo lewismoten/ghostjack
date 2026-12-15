@@ -145,8 +145,11 @@ use the saved slot's pixels independently of the frame's capture timestamp.
 Q822 restore timer regression coverage and Q823 restored-pixel autosave fix and
 regression test: OpenAI Codex (`gpt-6.2-astra`).
 
-OpenAI Codex (`gpt-6.2-astra`) contributed the Q824/Q825 reconnect aim controls
-and sweep ownership fixes and browser regression tests.
+Q824 reconnect aim controls and Q825 sweep ownership fixes and browser
+regression tests: OpenAI Codex (`gpt-6.2-astra`).
 
 OpenAI Codex (`gpt-6.2-astra`) contributed the Q826–Q829 aim persistence fixes
 and browser regression tests.
+
+Q830 ALL-response and Q831 displayed-frame thumbnail ownership fix verification
+and browser regression tests: OpenAI Codex (`gpt-6.1-sol`).
