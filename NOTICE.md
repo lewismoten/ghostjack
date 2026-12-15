@@ -153,3 +153,6 @@ and browser regression tests.
 
 Q830 ALL-response and Q831 displayed-frame thumbnail ownership fix verification
 and browser regression tests: OpenAI Codex (`gpt-6.1-sol`).
+
+Q832 existing sphere accessibility label fix verification and browser regression
+checks: OpenAI Codex (GPT-6; exact model ID unavailable in session).
