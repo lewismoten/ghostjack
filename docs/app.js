@@ -1391,6 +1391,8 @@ async function pressSlot(n) {
     setMode(false);
     return askName(n);
   }
+  aimRun++; // a shot press ends a survey or sweep still running (Q805)
+  stopSurvey();
   closeGrid();
   // an empty slot is the center: pan 0, tilt 0, no zoom
   const s = shots[n - 1] ?? { name: 'center', pan: 0, tilt: 0, crop: null };
@@ -1566,7 +1568,7 @@ async function survey() {
   const taken = [],
     failed = [];
   let lastWhy = '',
-    lastTaken = null;
+    lastReached = null;
   for (const [k, st] of route.entries()) {
     if (!current()) return;
     for (const n of st.slots) gridCell(n).classList.add('now');
@@ -1578,6 +1580,7 @@ async function survey() {
       if (!current()) return;
       if (!reached) why = 'the camera did not get there';
     }
+    if (!why) lastReached = st; // the camera is here, picture or not (Q807)
     if (!why) {
       const cap = captureStamp();
       try {
@@ -1616,12 +1619,11 @@ async function survey() {
       );
     } else {
       taken.push(...st.slots);
-      lastTaken = st;
       setStatus(`All shots: ${k + 1} of ${route.length}.`);
     }
   }
   if (current()) {
-    atSlot = lastTaken?.slots[0] ?? 0;
+    atSlot = lastReached?.slots[0] ?? 0;
     renderKeys();
     if (!failed.length) setStatus('All shots taken. Press one to go there.');
     else

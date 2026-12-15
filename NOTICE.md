@@ -124,3 +124,7 @@ checks: OpenAI Codex (`gpt-6.1-sol`).
 
 Q817 restore-autosave fix verification and regression tests: OpenAI Codex
 (`gpt-6.1-sol`).
+
+Q805 shot-press survey stop, Q806 late-picture sphere seam and Q807 survey
+you-are-here key fixes and browser regression tests: Claude (Anthropic: Sonnet
+5.5, `claude-sonnet-5-5`).
