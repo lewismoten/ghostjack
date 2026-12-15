@@ -148,6 +148,10 @@ async function openApp(
           await new Promise((resolve) => (state.resumeProfiled = resolve));
         if (state.holdSnapshot)
           await new Promise((resolve) => (state.resumeSnapshot = resolve));
+        if (state.holdSnapshots?.includes(bridge))
+          await new Promise(
+            (resolve) => ((state.resumeSnapshots ??= {})[bridge] = resolve),
+          );
         state.snapshotResponded = true;
         state.snapshotResponses++;
         if (profiled && state.failProfiledFrom !== undefined) {
@@ -2197,6 +2201,7 @@ export const reloadCases = [
       `${auto ? 'initial' : 'manual'} snapshot ${fail ? 'failure' : 'success'} cannot replace live`,
       async (page) => {
         const connect = await openApp(page, false);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
         await page.evaluate(() => {
           HTMLMediaElement.prototype.play = () => new Promise(() => {});
           HTMLMediaElement.prototype.load = () => {};
@@ -2216,6 +2221,11 @@ export const reloadCases = [
         await page.evaluate((failure) => {
           globalThis.probe.failSnapshot = failure;
         }, fail);
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.snapshotBridges),
+          [],
+          'no snapshot before the intended capture',
+        );
         if (auto) await page.clock.fastForward(300);
         else await page.evaluate(() => document.getElementById('shot').click());
         await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
@@ -2259,6 +2269,7 @@ export const reloadCases = [
     name,
     async (page) => {
       const connect = await openApp(page, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
       await page.evaluate(() => {
         HTMLMediaElement.prototype.play = () => new Promise(() => {});
         HTMLMediaElement.prototype.load = () => {};
@@ -2279,6 +2290,11 @@ export const reloadCases = [
         await page.waitForFunction(
           () => !document.getElementById('shot').disabled,
         );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        [],
+        'no snapshot before Live is clicked',
+      );
       await page.evaluate(() => document.getElementById('live').click());
       if (scenario === 'reload') {
         await page.evaluate(() => globalThis.probe.resumeAim());
@@ -2587,6 +2603,7 @@ export const reloadCases = [
     'a stopped live view cannot send a pending snapshot to a superseded connection',
     async (page) => {
       const connect = await openApp(page, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
       await page.evaluate(() => {
         HTMLMediaElement.prototype.play = () => new Promise(() => {});
         HTMLMediaElement.prototype.load = () => {};
@@ -2601,6 +2618,11 @@ export const reloadCases = [
       await connect('A');
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        [],
+        'no snapshot before Live is clicked',
       );
       await page.evaluate(() => document.getElementById('live').click());
       await page.clock.fastForward(400);
@@ -2704,6 +2726,66 @@ export const reloadCases = [
           return img.naturalWidth;
         }),
         17,
+      );
+      assert.equal(await page.locator('#shotSave').isEnabled(), true);
+    },
+  ],
+  [
+    "Q833: A's stale cleanup cannot consume C's initial snapshot while B is in flight",
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => (globalThis.probe.holdSnapshots = ['A', 'B']));
+      await connect('A');
+      await aimReady(page);
+      await page.clock.fastForward(300);
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshots?.A);
+      await connect('B');
+      await aimReady(page);
+      await page.clock.fastForward(300);
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshots?.B);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A', 'B'],
+      );
+      // B must already be in flight when A's stale finally settles. Otherwise
+      // clearing the selected bridge's marker would look like correct cleanup.
+      await page.evaluate(async () => {
+        globalThis.probe.resumeSnapshots.A();
+        for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+      });
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshotResponses),
+        1,
+      );
+      // Give C a distinguishable frame; both held responses captured the
+      // default 300px-wide frame before this change.
+      await page.evaluate(async () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 19;
+        globalThis.probe.snapshotFrame = await new Promise((resolve) =>
+          canvas.toBlob(resolve),
+        );
+      });
+      await connect('C');
+      await aimReady(page);
+      await page.evaluate(async () => {
+        globalThis.probe.resumeSnapshots.B();
+        for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+      });
+      await page.clock.fastForward(5000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A', 'B', 'C'],
+      );
+      const snap = page.locator('#snap');
+      await snap.waitFor({ state: 'visible' });
+      assert.equal(
+        await snap.evaluate(async (img) => {
+          await img.decode();
+          return img.naturalWidth;
+        }),
+        19,
       );
       assert.equal(await page.locator('#shotSave').isEnabled(), true);
     },
