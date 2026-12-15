@@ -1629,12 +1629,15 @@ function loadShotPics() {
     shotPics = {};
   }
 }
-function saveShotPics() {
-  try {
-    localStorage.setItem(picsKey(), JSON.stringify(shotPics));
-  } catch {
-    /* full or blocked: they stay in memory */
-  }
+async function saveShotPics(slots, pic, current) {
+  const key = picsKey();
+  const commit = () => {
+    if (!current()) return; // the lock wait can outlast the connection or edit
+    shotPics = mergeShotPics(key, slots, pic);
+    renderKeys();
+  };
+  if (navigator.locks) await navigator.locks.request(PICS_LOCK, commit);
+  else commit();
 }
 async function thumbOf(blob) {
   const bmp = await createImageBitmap(blob);
@@ -1647,9 +1650,9 @@ async function thumbOf(blob) {
   bmp.close();
   return c.toDataURL('image/jpeg', 0.7);
 }
-// Slots are committed one at a time, each read, merged and written under a
-// lock shared by every tab of this origin: two tabs capturing different slots
-// of one bridge keep both, and for a slot both touched the newer capture wins.
+// Slot edits are read, merged and written under a lock shared by every tab
+// of this origin: capturing or clearing a slot preserves the other slots,
+// and for a slot both tabs captured the newer capture wins.
 const PICS_LOCK = 'gm-shotpics';
 function mergeShotPics(key, slots, pic) {
   let stored;
@@ -1659,7 +1662,10 @@ function mergeShotPics(key, slots, pic) {
     /* unreadable: start from this tab's copy of it */
     stored = { ...shotPics };
   }
-  for (const n of slots) if (!(stored[n]?.cap > pic.cap)) stored[n] = pic;
+  for (const n of slots) {
+    if (!pic) delete stored[n];
+    else if (!(stored[n]?.cap > pic.cap)) stored[n] = pic;
+  }
   try {
     localStorage.setItem(key, JSON.stringify(stored));
   } catch {
@@ -1685,15 +1691,8 @@ async function rememberShotPic(
   try {
     const u = await thumbOf(blob);
     if (!owned()) return;
-    const key = picsKey();
     const pic = { u, at: Date.now(), cap, ir };
-    const commit = () => {
-      if (!owned()) return; // the lock wait can outlast the connection
-      shotPics = mergeShotPics(key, slots, pic);
-      renderKeys();
-    };
-    if (navigator.locks) await navigator.locks.request(PICS_LOCK, commit);
-    else commit();
+    await saveShotPics(slots, pic, owned);
   } catch {
     /* not a picture the browser can read */
   }
@@ -1873,10 +1872,11 @@ function storeShot(n, shot) {
     }
     request.savedShots = list;
     if (!current()) return;
-    delete shotPics[n];
-    if (shot && frame)
+    if (shot && frame) {
+      delete shotPics[n];
       rememberShotPic([n], frame, undefined, request, current, cap);
-    else saveShotPics();
+    } else await saveShotPics([n], null, current);
+    if (!current()) return;
     atSlot = shot ? n : 0;
     setStatus(shot ? `Shot ${n} saved: ${shot.name}.` : `Shot ${n} cleared.`);
     renderKeys();
