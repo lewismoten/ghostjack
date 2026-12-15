@@ -188,3 +188,7 @@ downloads and restored pixels.
 Q848–Q851 expired-rebase reservation verification, shared save deadline, bounded
 exports and deterministic browser regression checks: OpenAI Codex (GPT-6; exact
 model ID unavailable in session).
+
+Q854–Q857 accepted-trip cancellation guards, sphere coverage ordering,
+quota-failure thumbnail preservation, bounded arrival probes and browser
+regression tests: OpenAI Codex (gpt-6.1-sol).

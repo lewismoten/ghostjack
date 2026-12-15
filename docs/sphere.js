@@ -219,8 +219,12 @@ export function createSphere() {
           }
           edits[px] = nextEdit;
           pixelMs[px] = takenAt;
-          ages[cell] = stamp;
-          takenMs[cell] = takenAt;
+          // Filling a previously empty pixel must not lower its cell's newer
+          // ordering metadata (also used by restored pixels without pixelMs).
+          if (!newestOnly || takenAt >= takenMs[cell]) {
+            ages[cell] = newestOnly ? Math.max(ages[cell], stamp) : stamp;
+            takenMs[cell] = takenAt;
+          }
           wrote++;
         }
       }

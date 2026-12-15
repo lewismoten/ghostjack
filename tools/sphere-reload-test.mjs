@@ -142,9 +142,21 @@ async function openApp(
       if (resource === 'snapshot.jpg') {
         const responseFrame = state.snapshotFrame ?? frame;
         const profiled = new URL(url).searchParams.has('profile');
+        if (profiled) (state.profiledSignals ??= []).push(options.signal);
         state.snapshots++;
         state.snapshotBridges.push(bridge);
         (state.snapshotUrls ??= []).push(profiled ? 'profiled' : 'full');
+        if (profiled && state.stallProfiled) {
+          const stalled = new Promise((_, reject) => {
+            options.signal.addEventListener('abort', () => {
+              state.profiledAborted = true;
+              reject(new DOMException('aborted', 'AbortError'));
+            });
+          });
+          state.profiledPending = true;
+          if (state.stallProfiled === 'headers') return stalled;
+          return { ok: true, blob: () => stalled };
+        }
         if (profiled && state.holdProfiled)
           await new Promise((resolve) => (state.resumeProfiled = resolve));
         if (state.holdSnapshot)
@@ -258,7 +270,7 @@ async function openApp(
             { error: 'too many moves' },
             { status: state.travelStatus },
           );
-        return Response.json({ ms: 800 });
+        return Response.json({ ms: state.travelMs ?? 800 });
       }
       if (resource === 'move') {
         state.moves++;
@@ -2251,11 +2263,13 @@ export const reloadCases = [
       await page.waitForFunction(
         () => !document.getElementById('keySet').disabled,
       );
-      // The response itself is still held, not merely its thumbnail decode.
-      // Drain any ensuing decodes before inspecting persistent records.
+      // The response itself is still held. Ownership is now checked before
+      // body/decode too, so the late response must not reach a decoder.
       await holdDecodes(page);
       await page.evaluate(() => globalThis.probe.resumeSnapshot());
-      await page.waitForFunction(() => globalThis.probe.heldDecodes > 0);
+      await page.waitForFunction(
+        () => globalThis.probe.snapshotResponses === 2,
+      );
       await page.evaluate(async () => {
         const probe = globalThis.probe;
         probe.releaseDecodes();
@@ -2263,6 +2277,7 @@ export const reloadCases = [
         await Promise.all(probe.decodes);
       });
       await page.clock.runFor(10);
+      assert.equal(await page.evaluate(() => globalThis.probe.heldDecodes), 0);
       assert.deepEqual(
         await page.evaluate(() => globalThis.probe.snapshotBridges),
         ['A', 'A'],
@@ -3705,6 +3720,230 @@ const cellState = (page) =>
   }));
 
 export const surveyRaceCases = [
+  ...[false, true].map((beforeAck) => [
+    `Q854: cancellation ${beforeAck ? 'before' : 'after'} trip acknowledgment guards transit captures until the ceiling`,
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(30),
+        calibrated: true,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      const painted = await page.evaluate(() => globalThis.gjSpherePainted());
+      const pictures = await rawPics(page);
+      await page.evaluate((hold) => {
+        globalThis.probe.travelMs = 10000;
+        globalThis.probe.holdTravel = hold;
+        document.getElementById('keyAll').click();
+      }, beforeAck);
+      if (beforeAck) {
+        await page.waitForFunction(() => globalThis.probe.resumeTravel);
+        await page.evaluate(() => {
+          document.getElementById('gridClose').click();
+          globalThis.probe.resumeTravel();
+        });
+      }
+      await page.waitForFunction(() =>
+        /^Pan \+30 .*moving/.test(document.getElementById('pose').textContent),
+      );
+      if (!beforeAck)
+        await page.evaluate(() => document.getElementById('gridClose').click());
+      await page.clock.runFor(510);
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => document.getElementById('shot').click());
+      await statusIs(page, /^Fresh frame/);
+      await page.clock.runFor(50);
+      assert.equal(
+        await page.evaluate(() => globalThis.gjSpherePainted()),
+        painted,
+      );
+      assert.equal(await rawPics(page), pictures);
+      assert.match((await cellState(page)).pose, /moving/);
+      // A same-pose shot press must not release the physical movement guard.
+      await page.evaluate(() =>
+        document.querySelector('#keys [data-slot="1"]').click(),
+      );
+      await page.clock.runFor(50);
+      assert.match((await cellState(page)).pose, /moving/);
+      assert.equal(
+        await page.evaluate(() => globalThis.gjSpherePainted()),
+        painted,
+      );
+      // A transit capture that answers after the ceiling stays a transit
+      // capture; its late response cannot acquire the destination's pose.
+      await page.evaluate(() => {
+        globalThis.probe.holdSnapshot = true;
+        document.getElementById('shot').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      await page.clock.runFor(10000);
+      assert.doesNotMatch((await cellState(page)).pose, /moving/);
+      await page.evaluate(() => {
+        globalThis.probe.holdSnapshot = false;
+        globalThis.probe.resumeSnapshot();
+      });
+      await statusIs(page, /^Fresh frame/);
+      await page.clock.runFor(50);
+      assert.equal(
+        await page.evaluate(() => globalThis.gjSpherePainted()),
+        painted,
+      );
+      assert.equal(await rawPics(page), pictures);
+      await page.evaluate(() => document.getElementById('shot').click());
+      await page.waitForFunction(
+        (n) => globalThis.gjSpherePainted() > n,
+        painted,
+      );
+      await page.waitForFunction(() => {
+        const pics = JSON.parse(
+          localStorage.getItem('gm-shotpics:' + location.origin + '/A') || '{}',
+        );
+        return Object.keys(pics).length === 9;
+      });
+    },
+  ]),
+  ...['headers', 'body', 'decode'].flatMap((stage) =>
+    [false, true].map((cancel) => [
+      `Q857: a travel arrival probe stalled during ${stage} is ${cancel ? 'aborted on cancellation' : 'bounded by the survey deadline'}`,
+      async (page) => {
+        await surveyApp(page, { shots: nineShots(30), paused: true });
+        await settleFirstSnapshot(page);
+        if (stage === 'decode') await holdDecodes(page);
+        await page.evaluate((stage) => {
+          globalThis.probe.travelMs = 60000;
+          if (stage !== 'decode') globalThis.probe.stallProfiled = stage;
+          document.getElementById('keyAll').click();
+        }, stage);
+        await page.waitForFunction(() =>
+          /^Pan \+30 .*moving/.test(
+            document.getElementById('pose').textContent,
+          ),
+        );
+        await page.clock.runFor(510);
+        await page.waitForFunction(
+          () =>
+            globalThis.probe.profiledPending ||
+            globalThis.probe.decodes?.length,
+        );
+        if (cancel) {
+          await page.evaluate(() =>
+            document.getElementById('gridClose').click(),
+          );
+        } else {
+          await page.clock.runFor(20000);
+          await statusIs(page, /^No shots taken/);
+          assert.match((await cellState(page)).status, /took too long/);
+        }
+        assert.equal(
+          await page.evaluate(
+            () => globalThis.probe.profiledSignals[0].aborted,
+          ),
+          true,
+        );
+        if (stage !== 'decode')
+          assert.equal(
+            await page.evaluate(() => globalThis.probe.profiledAborted),
+            true,
+          );
+        const state = await cellState(page);
+        assert.equal(state.fresh, 0);
+        assert.equal(state.now, 0);
+        assert.match(state.pose, /moving/);
+        if (stage === 'decode') {
+          await page.evaluate(async () => {
+            globalThis.probe.releaseDecodes();
+            await Promise.all(globalThis.probe.decodes);
+          });
+          await page.clock.runFor(50);
+          assert.deepEqual(await cellState(page), state);
+        }
+        await page.clock.runFor(60000);
+        assert.doesNotMatch((await cellState(page)).pose, /moving/);
+        if (cancel)
+          assert.equal((await cellState(page)).status, 'Grid closed.');
+      },
+    ]),
+  ),
+  ...[false, true].map((persisted) => [
+    `Q856: readable ${persisted ? 'stale' : 'empty'} storage preserves consecutive in-memory thumbnails after quota failures`,
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : 30)),
+        paused: true,
+      });
+      await page.evaluate((persisted) => {
+        if (persisted) {
+          const tile = document.createElement('canvas');
+          const brush = tile.getContext('2d');
+          brush.fillStyle = 'blue';
+          brush.fillRect(0, 0, tile.width, tile.height);
+          localStorage.setItem(
+            'gm-shotpics:' + location.origin + '/A',
+            JSON.stringify({
+              1: { u: tile.toDataURL('image/jpeg'), cap: 1, at: 1 },
+            }),
+          );
+        }
+        const nativeSet = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+          if (key.startsWith('gm-shotpics:'))
+            throw new DOMException('full', 'QuotaExceededError');
+          return nativeSet.call(this, key, value);
+        };
+        document.querySelector('input[name="keylabel"][value="pics"]').click();
+      }, persisted);
+      const visible = () =>
+        page.evaluate(() =>
+          [...document.querySelectorAll('#keys [data-slot]')]
+            .filter((b) => b.style.backgroundImage)
+            .map((b) => b.dataset.slot),
+        );
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#keys [data-slot="1"]').style.backgroundImage,
+      );
+      assert.deepEqual(await visible(), ['1']);
+      const firstImage = await page.evaluate(
+        () =>
+          document.querySelector('#keys [data-slot="1"]').style.backgroundImage,
+      );
+      const stale = await rawPics(page);
+      await page.evaluate(() =>
+        document.querySelector('#keys [data-slot="2"]').click(),
+      );
+      await page.waitForFunction(() =>
+        /^Pan \+30 /.test(document.getElementById('pose').textContent),
+      );
+      await page.clock.runFor(1200);
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => document.getElementById('shot').click());
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#keys [data-slot="2"]').style.backgroundImage,
+      );
+      assert.deepEqual(await visible(), [
+        '1',
+        '2',
+        '3',
+        '4',
+        '5',
+        '6',
+        '7',
+        '8',
+        '9',
+      ]);
+      assert.equal(await rawPics(page), stale);
+      assert.equal(
+        await page.evaluate(
+          () =>
+            document.querySelector('#keys [data-slot="1"]').style
+              .backgroundImage,
+        ),
+        firstImage,
+      );
+    },
+  ]),
   [
     'Q805: pressing the shot the camera is already at stops a running survey',
     async (page) => {
@@ -3778,7 +4017,8 @@ export const surveyRaceCases = [
       await page.waitForFunction(() =>
         /^Pan \+30 /.test(document.getElementById('pose').textContent),
       );
-      await page.clock.fastForward(1000);
+      // Arrival updates the moving label and restarts the aim-save debounce.
+      await page.clock.runFor(1800);
       const after = await page.evaluate(() => ({
         pose: document.getElementById('pose').textContent,
         posted: globalThis.probe.aimPosts.at(-1)?.[1].pan,
@@ -3799,6 +4039,9 @@ export const surveyRaceCases = [
     async (page) => {
       await surveyApp(page);
       await settleFirstSnapshot(page);
+      await page.waitForFunction(() =>
+        localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+      );
       const before = await rawPics(page);
       await page.evaluate(() => {
         globalThis.probe.holdProfiled = true;
