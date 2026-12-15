@@ -949,6 +949,30 @@ try {
       [['new', true, 1], 'new'],
     ],
     [
+      'Q806: a late older picture leaves no transparent seam beside a newer one',
+      async () => {
+        const { createSphere } = await import('/sphere.js');
+        const sphere = createSphere();
+        const tile = document.createElement('canvas');
+        const brush = tile.getContext('2d');
+        const paint = (color, fovH, fovV, takenAt) => {
+          brush.fillStyle = color;
+          brush.fillRect(0, 0, tile.width, tile.height);
+          sphere.paint(tile, 0, 0, fovH, fovV, takenAt, true);
+        };
+        const now = Date.now();
+        paint('blue', 7.3, 5.1, now); // newer and small: edges fall inside cells
+        paint('red', 60, 40, now - 60000); // older, arrives late
+        const cx = sphere.canvas.getContext('2d');
+        const data = cx.getImageData(1024 - 150, 512 - 100, 300, 200).data;
+        let clear = 0;
+        for (let i = 3; i < data.length; i += 4) if (!data[i]) clear++;
+        const mid = Array.from(cx.getImageData(1024, 512, 1, 1).data);
+        return [clear, mid];
+      },
+      [0, [0, 0, 255, 255]],
+    ],
+    [
       'a stalled autosave reloads its painted pixels after a bounded wait',
       async () => {
         const { createSphere, keep } = await import('/sphere.js');

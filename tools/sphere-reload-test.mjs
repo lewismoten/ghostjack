@@ -149,6 +149,11 @@ async function openApp(
           await new Promise((resolve) => (state.resumeSnapshot = resolve));
         state.snapshotResponded = true;
         state.snapshotResponses++;
+        if (profiled && state.failProfiledFrom !== undefined) {
+          state.profiledSeen = (state.profiledSeen ?? 0) + 1;
+          if (state.profiledSeen > state.failProfiledFrom)
+            return Response.json({ error: 'failed' }, { status: 500 });
+        }
         if (state.failSnapshot)
           return Response.json({ error: 'failed' }, { status: 500 });
         return new Response(responseFrame);
@@ -2428,6 +2433,64 @@ const cellState = (page) =>
   }));
 
 export const surveyRaceCases = [
+  [
+    'Q805: pressing the shot the camera is already at stops a running survey',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots((n) => (n === 1 ? 0 : 30)) });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      const travels = await page.evaluate(
+        () => globalThis.probe.travelRequests.length,
+      );
+      // Shot 1 is where the camera already is.
+      await page.evaluate(() =>
+        document.querySelector('#keys [data-slot="1"]').click(),
+      );
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = false;
+        globalThis.probe.resumeProfiled();
+      });
+      await page.clock.runFor(5000);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.travelRequests.length),
+        travels,
+        'the survey went on to its next stop',
+      );
+      assert.equal(
+        await page.evaluate(
+          () =>
+            globalThis.probe.snapshotUrls.filter((u) => u === 'profiled')
+              .length,
+        ),
+        1,
+      );
+    },
+  ],
+  [
+    'Q807: the you-are-here key follows the last stop reached, not the last picture',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots((n) => (n === 1 ? 0 : 30)) });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        // Stop one's picture arrives; the camera reaches stop two but its picture fails.
+        globalThis.probe.failProfiledFrom = 1;
+        document.getElementById('keyAll').click();
+      });
+      await statusIs(page, /^Only 1 of 9 shots taken/);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          [...document.querySelectorAll('#keys .at')].map(
+            (b) => b.dataset.slot,
+          ),
+        ),
+        ['2'],
+      );
+    },
+  ],
   [
     'Q757: closing the grid on an accepted survey trip keeps the pan estimate',
     async (page) => {
