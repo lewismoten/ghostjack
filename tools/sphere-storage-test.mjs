@@ -67,35 +67,40 @@ async function openPainter(page) {
           alpha,
         };
       },
-      async stored(xs) {
+      async read(key) {
         const db = await new Promise((resolve, reject) => {
           const r = indexedDB.open('ghostjack-sphere', 1);
           r.onsuccess = () => resolve(r.result);
           r.onerror = () => reject(r.error);
         });
         const record = await new Promise((resolve, reject) => {
-          const r = db.transaction('spheres').objectStore('spheres').get('A');
+          const r = db.transaction('spheres').objectStore('spheres').get(key);
           r.onsuccess = () => resolve(r.result);
           r.onerror = () => reject(r.error);
         });
         db.close();
+        return record;
+      },
+      async stored(xs) {
+        const record = await this.read('A');
         const restored = createSphere();
         await restored.unpack(record);
-        const cx = restored.canvas.getContext('2d');
-        const y = H / 2;
         return {
           sequence: record.sequence,
-          samples: xs.map((x) => {
-            const [r, g, b] = cx.getImageData(x, y, 1, 1).data;
-            const color =
-              r > 240 && g < 10 && b < 10
-                ? 'red'
-                : b > 240 && r < 10 && g < 10
-                  ? 'blue'
-                  : [r, g, b];
-            return [color, restored.ages[(y >> 2) * AW + (x >> 2)]];
-          }),
+          samples: this.samples(xs, restored),
         };
+      },
+      samples(xs, target = sphere) {
+        const cx = target.canvas.getContext('2d');
+        const y = H / 2;
+        return xs.map((x) => {
+          const [r, g, b, a] = cx.getImageData(x, y, 1, 1).data;
+          let color = [r, g, b, a];
+          if (a === 0) color = 'empty';
+          if (a === 255 && r > 240 && g < 10 && b < 10) color = 'red';
+          if (a === 255 && b > 240 && r < 10 && g < 10) color = 'blue';
+          return [color, target.ages[(y >> 2) * AW + (x >> 2)]];
+        });
       },
     };
   });
@@ -106,22 +111,13 @@ async function secondPainter(page) {
   await openPainter(other);
   return other;
 }
+const liveSamples = (page) =>
+  page.evaluate(() => globalThis.painter.samples([512, 1024, 1536]));
 // Q745: Stills every second keep restarting the four-second quiet timer.
 async function storedSequence(page) {
-  return page.evaluate(async () => {
-    const db = await new Promise((resolve, reject) => {
-      const r = indexedDB.open('ghostjack-sphere', 1);
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
-    });
-    const record = await new Promise((resolve, reject) => {
-      const r = db.transaction('spheres').objectStore('spheres').get('A');
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
-    });
-    db.close();
-    return record?.sequence ?? 0;
-  });
+  return page.evaluate(
+    async () => (await globalThis.painter.read('A'))?.sequence ?? 0,
+  );
 }
 async function clockPainter(page) {
   await page.clock.install();
@@ -553,7 +549,7 @@ const crossTabCases = [
         sequence: retry === 'same-edit' ? 3 : 4,
         samples: [
           ['red', 11],
-          retry === 'same-edit' ? [[0, 0, 0], 0] : ['blue', 44],
+          retry === 'same-edit' ? ['empty', 0] : ['blue', 44],
           ['red', 33],
         ],
       };
@@ -611,7 +607,7 @@ const crossTabCases = [
           sequence: 1,
           samples: [
             ['red', 11],
-            [[0, 0, 0], 0],
+            ['empty', 0],
           ],
         },
       );
@@ -656,7 +652,7 @@ const crossTabCases = [
           samples: [
             ['red', 11],
             ['red', 33],
-            [[0, 0, 0], 0],
+            ['empty', 0],
           ],
         },
       );
@@ -725,7 +721,7 @@ const crossTabCases = [
           sequence: 1,
           samples: [
             ['red', 11],
-            [[0, 0, 0], 0],
+            ['empty', 0],
           ],
         },
       );
@@ -793,7 +789,7 @@ const crossTabCases = [
         samples: [
           ['blue', 22],
           ['red', 5],
-          [[0, 0, 0], 0],
+          ['empty', 0],
         ],
       });
       await page.evaluate(() => globalThis.painter.paint('red', 90, 33));
@@ -879,25 +875,86 @@ const crossTabCases = [
         painter.paint('red', 90, 22);
         return painter.storage.save();
       });
+      assert.deepEqual(await liveSamples(page), [
+        ['empty', 0],
+        ['blue', 11],
+        ['red', 22],
+      ]);
       await other.evaluate(() => {
         const { painter } = globalThis;
         painter.sphere.clear();
         painter.paint('blue', -90, 33);
         return painter.storage.save();
       });
+      const samples = [
+        ['blue', 33],
+        ['empty', 0],
+        ['empty', 0],
+      ];
+      assert.deepEqual(await liveSamples(other), samples);
       assert.deepEqual(
         await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
-        {
-          sequence: 3,
-          samples: [
-            ['blue', 33],
-            [[0, 0, 0], 0],
-            [[0, 0, 0], 0],
-          ],
-        },
+        { sequence: 3, samples },
       );
+      await page.evaluate(() => globalThis.painter.storage.use('A'));
+      assert.deepEqual(await liveSamples(page), samples);
     },
   ],
+  ...[false, true].map((overlap) => [
+    `Q858: delayed clear and repaint survive ${overlap ? 'newer remote and local saves' : 'a newer remote save'}`,
+    async (page) => {
+      await openPainter(page);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        return painter.storage.save();
+      });
+      const other = await secondPainter(page);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.sphere.clear();
+        painter.paint('blue', -90, 22);
+        painter.holdSave();
+      });
+      // The counter commits independently of the held JPEG.
+      await page.waitForFunction(
+        async () => (await globalThis.painter.read(['A'])) === 2,
+      );
+      await other.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', 90, 33);
+        return painter.storage.save();
+      });
+      assert.deepEqual(await liveSamples(other), [
+        ['empty', 0],
+        ['red', 11],
+        ['red', 33],
+      ]);
+      const samples = [
+        ['blue', 22],
+        overlap ? ['blue', 44] : ['empty', 0],
+        ['red', 33],
+      ];
+      if (overlap) {
+        await page.evaluate(() => {
+          const { painter } = globalThis;
+          painter.paint('blue', 0, 44);
+          return painter.storage.save();
+        });
+        assert.deepEqual(await liveSamples(page), samples);
+      }
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.release();
+        return painter.saving;
+      });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
+        { sequence: overlap ? 4 : 3, samples },
+      );
+      assert.deepEqual(await liveSamples(page), samples);
+    },
+  ]),
   [
     'Q790: the next save after a merge preserves both tabs without another decode',
     async (page) => {
@@ -1011,7 +1068,7 @@ const crossTabCases = [
           sequence: 1,
           samples: [
             ['red', 11],
-            [[0, 0, 0], 0],
+            ['empty', 0],
           ],
         },
       );
