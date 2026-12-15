@@ -10,6 +10,7 @@ async function openApp(
   prepareReload = true,
   seedSpheres = true,
   isolate = '',
+  withScene = false,
 ) {
   const origin = new URL(page.url()).origin;
   let appSource;
@@ -42,7 +43,7 @@ async function openApp(
     }
   }
   await page.clock.install();
-  await page.route('**/*', (route) => {
+  await page.route('**/*', async (route) => {
     const url = new URL(route.request().url());
     if (
       url.origin !== origin ||
@@ -51,7 +52,25 @@ async function openApp(
     )
       return route.abort();
     // The optional 3D scene also saves aim when it starts.
-    if (url.pathname === '/scene.js') return route.abort();
+    if (url.pathname === '/scene.js' && !withScene) return route.abort();
+    if (url.pathname === '/scene.js') {
+      // A read-only observer on the real scene's trip, ring and tether (Q864).
+      const marker = '  mS.add(tether);\n';
+      const source = await readFile(
+        new URL('../web/scene.js', import.meta.url),
+        'utf8',
+      );
+      assert.ok(source.includes(marker));
+      return route.fulfill({
+        contentType: 'text/javascript',
+        body: source.replace(
+          marker,
+          marker +
+            '  globalThis.gjSceneProbe = () => ({ trip: trip !== null,' +
+            ' ring: reticle.visible, tether: tether.visible });\n',
+        ),
+      });
+    }
     if (url.pathname === '/app.js' && appSource)
       return route.fulfill({ body: appSource, contentType: 'text/javascript' });
     return route.fulfill({
@@ -4324,6 +4343,55 @@ export const surveyRaceCases = [
       );
       await page.clock.fastForward(5000);
       assert.ok((await savedSphere(page, 'A')).cells > 0);
+    },
+  ],
+  [
+    "Q864: a direct switch ends the previous bridge's trip ring and tether",
+    async (page) => {
+      const connect = await openApp(page, false, false, '', true);
+      await page.evaluate(() => {
+        globalThis.probe.shots = [{ name: 's1', pan: 80, tilt: 0 }];
+        globalThis.probe.travelMs = 5000;
+        globalThis.probe.aimLens = {
+          A: { fovH: 60, fovV: 40, tiltDegPerUnit: 1 },
+        };
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () =>
+          !document.getElementById('shot').disabled &&
+          document
+            .querySelector('#keys [data-slot="1"]')
+            .getAttribute('aria-label')
+            .includes('s1'),
+      );
+      // the optional scene loads on an idle callback
+      for (let i = 0; i < 20; i++) {
+        if (await page.evaluate(() => !!globalThis.gjSceneProbe)) break;
+        await page.clock.fastForward(500);
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const scene = () => page.evaluate(() => globalThis.gjSceneProbe());
+      await page.evaluate(() =>
+        document.querySelector('#keys [data-slot="1"]').click(),
+      );
+      await page.waitForFunction(() => globalThis.probe.travelRequests.length);
+      await page.clock.fastForward(300);
+      assert.equal((await scene()).trip, true, 'A trip is under way');
+      await connect('B'); // directly, without Forget or Jack out
+      await page.clock.fastForward(1500);
+      assert.deepEqual(await scene(), {
+        trip: false,
+        ring: false,
+        tether: false,
+      });
+      await page.evaluate(() => document.getElementById('jackOut')?.click());
+      await page.clock.fastForward(500);
+      assert.deepEqual(await scene(), {
+        trip: false,
+        ring: false,
+        tether: false,
+      });
     },
   ],
 ];
