@@ -2362,10 +2362,14 @@ export const surveyRaceCases = [
       assert.equal(state.now, 0);
     },
   ],
-  [
-    'Q757: two tabs capturing different slots of one bridge keep both',
+  ...[false, true].map((clear) => [
+    clear
+      ? "Q804: clearing a slot preserves another tab's pictures"
+      : 'Q757: two tabs capturing different slots of one bridge keep both',
     async (page) => {
       const shots = nineShots((n) => n * 10);
+      // Give slot 9 a picture too, so clearing it must remove a real entry.
+      if (clear) shots[8].pan = 10;
       const second = await page.context().newPage();
       second.setDefaultTimeout(10000);
       await second.goto(page.url());
@@ -2424,11 +2428,29 @@ export const surveyRaceCases = [
           )[2],
       );
       const stored = (await shotPicRecords(page)).A;
-      assert.deepEqual(Object.keys(stored), ['1', '2']);
+      assert.deepEqual(
+        Object.keys(stored),
+        clear ? ['1', '2', '9'] : ['1', '2'],
+      );
       assert.equal(stored[2], 'red');
       assert.notEqual(stored[1], 'red');
+
+      if (clear) {
+        // The first tab still has only slots 1 and 9 in memory. Its clear
+        // must read the shared map again to preserve the second tab's slot 2.
+        await page.evaluate(() => {
+          document.getElementById('keySet').click();
+          document.querySelector('#keys [data-slot="9"]').click();
+          document.getElementById('shotClear').click();
+        });
+        await statusIs(page, /^Shot 9 cleared\./);
+        assert.deepEqual((await shotPicRecords(page)).A, {
+          1: stored[1],
+          2: stored[2],
+        });
+      }
     },
-  ],
+  ]),
   [
     'Q757: switching bridges right after a survey keeps its sphere paint',
     async (page) => {
