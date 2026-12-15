@@ -136,49 +136,54 @@ const settledSaves = (page) =>
     await Promise.all(globalThis.painter.saves);
     return globalThis.painter.saves.length;
   });
+async function restoreOverPaintThenSaveFromOtherTab(page) {
+  await clockPainter(page);
+  await page.evaluate(async () => {
+    const { painter } = globalThis;
+    painter.paint('red', 0, 11);
+    await painter.storage.save();
+    painter.saves = [];
+    painter.changes = [];
+    painter.sphere.onChange((reason) => painter.changes.push(reason));
+    const restoring = painter.storage.use('A');
+    // Re-arm both autosave timers after use() cancels them on entry.
+    painter.paint('red', 0, 15);
+    await restoring;
+  });
+  assert.deepEqual(await page.evaluate(() => globalThis.painter.changes), [
+    'paint',
+    'restore',
+  ]);
+  assert.equal(
+    await page.evaluate(() => globalThis.painter.sphere.ages[128 * 512 + 256]),
+    11,
+  );
+  const other = await secondPainter(page);
+  await other.evaluate(() => {
+    const { painter } = globalThis;
+    painter.paint('blue', 0, 22);
+    return painter.storage.save();
+  });
+  assert.deepEqual(
+    await page.evaluate(() => globalThis.painter.stored([1024])),
+    {
+      sequence: 2,
+      samples: [['blue', 22]],
+    },
+  );
+}
 const autosaveCases = [
   [
-    "Q817: restoring an old sphere never autosaves over another tab's newer capture",
+    "Q817/Q822: restoring an old sphere never autosaves over another tab's newer capture",
     async (page) => {
-      await clockPainter(page);
-      await page.evaluate(async () => {
-        const { painter } = globalThis;
-        painter.paint('red', 0, 11);
-        await painter.storage.save();
-        painter.saves = [];
-        painter.changes = [];
-        painter.sphere.onChange((reason) => painter.changes.push(reason));
-        await painter.storage.use('A');
-      });
-      assert.deepEqual(await page.evaluate(() => globalThis.painter.changes), [
-        'restore',
-      ]);
-      const other = await secondPainter(page);
-      await other.evaluate(() => {
-        const { painter } = globalThis;
-        painter.paint('blue', 0, 22);
-        return painter.storage.save();
-      });
-      const newer = { sequence: 2, samples: [['blue', 22]] };
-      assert.deepEqual(
-        await page.evaluate(() => globalThis.painter.stored([1024])),
-        newer,
-      );
-      // The restoring tab still holds the old data. Neither its quiet timer
-      // nor its dirty ceiling may encode it after the newer commit.
-      assert.equal(
-        await page.evaluate(
-          () => globalThis.painter.sphere.ages[128 * 512 + 256],
-        ),
-        11,
-      );
+      await restoreOverPaintThenSaveFromOtherTab(page);
       await page.clock.runFor(4000);
       assert.equal(await settledSaves(page), 0);
       await page.clock.runFor(10000);
       assert.equal(await settledSaves(page), 0);
       assert.deepEqual(
         await page.evaluate(() => globalThis.painter.stored([1024])),
-        newer,
+        { sequence: 2, samples: [['blue', 22]] },
       );
     },
   ],
@@ -214,6 +219,26 @@ const autosaveCases = [
       assert.deepEqual(
         await page.evaluate(() => globalThis.painter.stored([1024])),
         { sequence: 2, samples: [['blue', 22]] },
+      );
+    },
+  ],
+  [
+    "Q823: a disjoint autosave after restore preserves the other tab's newer capture",
+    async (page) => {
+      await restoreOverPaintThenSaveFromOtherTab(page);
+      await page.evaluate(() => globalThis.painter.paint('red', 90, 30));
+      await page.clock.runFor(4000);
+      assert.equal(await settledSaves(page), 1);
+      await waitForSequence(page, 3);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024, 1536])),
+        {
+          sequence: 3,
+          samples: [
+            ['blue', 22],
+            ['red', 30],
+          ],
+        },
       );
     },
   ],
