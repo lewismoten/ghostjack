@@ -1503,6 +1503,40 @@ try {
       [['new', true, 1], 'new'],
     ],
     [
+      'Q855: reversed overlapping captures preserve the full coverage union and newer cell ages',
+      async () => {
+        const { createSphere, W, H } = await import('/sphere.js');
+        const tile = document.createElement('canvas');
+        const brush = tile.getContext('2d');
+        brush.fillStyle = 'red';
+        brush.fillRect(0, 0, tile.width, tile.height);
+        const older = Date.now() - 1000,
+          newer = older + 1000;
+        const ordered = createSphere(),
+          reversed = createSphere();
+        ordered.paint(tile, 30, 0, 60, 40, older, true);
+        ordered.paint(tile, 0, 0, 60, 40, newer, true);
+        reversed.paint(tile, 0, 0, 60, 40, newer, true);
+        const newestAges = reversed.ages.slice();
+        reversed.paint(tile, 30, 0, 60, 40, older, true);
+        const alpha = (sphere) =>
+          sphere.canvas.getContext('2d').getImageData(0, 0, W, H).data;
+        const forward = alpha(ordered),
+          backward = alpha(reversed);
+        let differences = 0,
+          covered = 0,
+          lowered = 0;
+        for (let i = 3; i < forward.length; i += 4) {
+          if (forward[i]) covered++;
+          if (forward[i] !== backward[i]) differences++;
+        }
+        for (let i = 0; i < newestAges.length; i++)
+          if (reversed.ages[i] < newestAges[i]) lowered++;
+        return [covered > 0, differences, lowered];
+      },
+      [true, 0, 0],
+    ],
+    [
       'Q806: a late older picture leaves no transparent seam beside a newer one',
       async () => {
         const { createSphere } = await import('/sphere.js');
