@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import axe from 'axe-core';
 
 async function openApp(
   page,
@@ -421,6 +422,75 @@ const measuredAim = {
 };
 
 export const reloadCases = [
+  ...[1440, 390, 320].flatMap((width) =>
+    ['dark', 'light'].map((theme) => [
+      `Q832/Q839: Sphere accessible name includes its visible label at ${width}px in ${theme}`,
+      async (page) => {
+        await page.setViewportSize({ width, height: 900 });
+        const connect = await openApp(page, false, false);
+        await connect('A');
+        await page.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+        await page.evaluate((theme) => {
+          if (document.documentElement.dataset.theme !== theme)
+            document.getElementById('theme').click();
+        }, theme);
+        const button = page.locator('#keySphere');
+        assert.equal(await button.isVisible(), true);
+        await page.addScriptTag({ content: axe.source });
+        for (const mode of ['numbers', 'names', 'pics']) {
+          await page.evaluate((mode) => {
+            document
+              .querySelector(`input[name="keylabel"][value="${mode}"]`)
+              .click();
+          }, mode);
+          const visibleLabel = (await button.innerText())
+            .replace(/\s+/g, ' ')
+            .trim();
+          assert.equal(visibleLabel, mode === 'names' ? 'SPH sphere' : 'SPH');
+          // A role locator computes the accessible name, including any ARIA
+          // references; checking aria-label alone would miss a broken override.
+          const namedButton = page.getByRole('button', {
+            name: new RegExp(
+              `^${visibleLabel}\\b.*the room as a photo sphere, painted from every picture\\. Key O$`,
+            ),
+          });
+          assert.equal(await namedButton.count(), 1);
+          assert.equal(await namedButton.getAttribute('id'), 'keySphere');
+          const result = await page.evaluate(async () => {
+            const { violations, passes, incomplete } = await window.axe.run(
+              '#keySphere',
+              {
+                runOnly: {
+                  type: 'rule',
+                  values: ['label-content-name-mismatch'],
+                },
+              },
+            );
+            return {
+              violations: violations.length,
+              incomplete: incomplete.length,
+              passed: passes.some((rule) =>
+                rule.nodes.some((node) => node.target.includes('#keySphere')),
+              ),
+            };
+          });
+          assert.deepEqual(
+            result,
+            { violations: 0, incomplete: 0, passed: true },
+            `Sphere label must pass axe in ${mode} mode`,
+          );
+          assert.ok(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= window.innerWidth,
+            ),
+            'the page must not scroll horizontally',
+          );
+        }
+      },
+    ]),
+  ),
   ...['page reload', 'form reconnect', 'stale shared pose'].map((scenario) => [
     `Q826: ${scenario} before the remote write restores the acknowledged nudge`,
     async (page) => {

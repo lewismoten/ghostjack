@@ -19,6 +19,12 @@ https://github.com/mrdoob/three.js/blob/dev/LICENSE
 `playwright-core` 1.64.1 (Apache License 2.0, Microsoft) drives the camera's own
 web page.
 
+## axe-core
+
+`axe-core` 4.14.1 (MPL-2.0, Deque Systems) checks the Sphere button's accessible
+name in offline browser regression tests. It is a development dependency and is
+not included in the page.
+
 ## Bench stand kit
 
 The laser-cut bench stands in `hardware/bench-stands/` (generator script, SVG
@@ -156,6 +162,10 @@ and browser regression tests: OpenAI Codex (`gpt-6.1-sol`).
 
 Q832 existing sphere accessibility label fix verification and browser regression
 checks: OpenAI Codex (GPT-6; exact model ID unavailable in session).
+
+Q832/Q839 Sphere label text separation and axe/browser regression coverage at
+desktop and mobile widths in both themes: OpenAI Codex (GPT-6; exact model ID
+unavailable in session).
 
 Q833 stale snapshot cleanup ownership regression coverage and Q834 Live timer
 test synchronization: OpenAI Codex (`gpt-6.1-sol`).
