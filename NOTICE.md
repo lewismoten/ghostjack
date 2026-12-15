@@ -112,3 +112,6 @@ Q757 survey and thumbnail race fixes (trip settling, nudge invalidation, capture
 order, survey outcomes and deadline, per-slot tab merge, sphere checkpoint on
 switch) and browser regression checks: Claude (Anthropic: Sonnet 5.5,
 `claude-sonnet-5-5`), via the CLI.
+
+OpenAI Codex (GPT-6) contributed the Q785 and Q786 saved-shot and frame
+ownership fixes and their browser regression tests.
