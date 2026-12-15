@@ -256,7 +256,11 @@ export function createSphere() {
       const savedAges = new Uint32Array(ages),
         calib = me.calib;
       onSnapshot?.({ canvas: flat, ages: savedAges, calib });
-      const blob = await new Promise((r) => flat.toBlob(r, 'image/jpeg', 0.85));
+      // Time out the callback itself so even a callback retained by the browser
+      // can't keep this pack (and its snapshot) waiting after the deadline.
+      const blob = await encodeWithDeadline(
+        new Promise((r) => flat.toBlob(r, 'image/jpeg', 0.85)),
+      );
       // toBlob reports an encoder failure as null. Reject it here, before any
       // write, so the last readable record stays in place.
       if (!blob?.size) throw new Error('Sphere JPEG encode failed.');
@@ -404,7 +408,7 @@ async function rebase(record, snapshot, order, sequence) {
   ctx.putImageData(image, 0, 0);
   merged.ages.set(order.ages);
   if (sequence > (record?.sequence ?? 0)) merged.calib = snapshot.calib;
-  const packed = await encodeWithDeadline(merged.pack());
+  const packed = await merged.pack();
   return { packed, image, apply: order.apply };
 }
 
@@ -441,7 +445,7 @@ async function waitForSaves(key) {
       // The pending set is in capture order. Retain only its newest snapshot.
       if (entry.snapshot.canvas) fallbacks.set(key, entry.snapshot);
       // Release all reloads waiting for this save. A late encode can still commit.
-      entry.finish();
+      entry.releaseReload();
     }
   }, SAVE_WAIT_MS);
   try {
@@ -486,13 +490,26 @@ async function commitSnapshot(key, snapshot, packed, earlier) {
 export function keep(sphere) {
   let room,
     timer = 0,
-    deadline = 0;
+    deadline = 0,
+    waiting,
+    retryAvailable = false;
   const cancel = () => {
     clearTimeout(timer);
     clearTimeout(deadline);
     deadline = 0;
+    waiting?.afterSave.delete(autosave);
+    waiting = null;
   };
-  const save = async () => {
+  function autosave() {
+    cancel();
+    if (!room?.key || !sphere.painted || sphere.edit <= room.savedEdit) return;
+    // A deadline passed. Take one snapshot of the latest paint as soon as the
+    // room's current write settles, even if its reload wait already timed out.
+    waiting = saves.get(room.key)?.values().next().value;
+    if (waiting) waiting.afterSave.add(autosave);
+    else return save(true);
+  }
+  const save = async (automatic = false) => {
     cancel();
     if (!room?.key || !sphere.painted) return;
     const selected = room;
@@ -504,7 +521,7 @@ export function keep(sphere) {
       pending = new Set();
       saves.set(savedKey, pending);
     }
-    let resolveDone;
+    let releaseReload;
     const cleared = sphere.cleared > savedEdit ? sphere.cleared : 0;
     const snapshot = { base, footprint, edit, cleared };
     const earlier = [...pending]
@@ -514,20 +531,20 @@ export function keep(sphere) {
     const entry = {
       snapshot,
       room: selected,
-      done: new Promise((resolve) => (resolveDone = resolve)),
-      finish() {
-        if (pending.delete(entry) && !pending.size) saves.delete(savedKey);
-        resolveDone();
-      },
+      done: new Promise((resolve) => (releaseReload = resolve)),
+      releaseReload,
+      afterSave: new Set(),
     };
     pending.add(entry);
     try {
-      const [sequence, packed] = await Promise.all([
+      // Keep the room busy through the encode even if the reservation fails first.
+      const [reservation, encoding] = await Promise.allSettled([
         reserveSequence(savedKey).then((n) => (snapshot.sequence = n)),
-        encodeWithDeadline(
-          sphere.pack((data) => Object.assign(snapshot, data)),
-        ),
+        sphere.pack((data) => Object.assign(snapshot, data)),
       ]);
+      if (reservation.status === 'rejected') throw reservation.reason;
+      if (encoding.status === 'rejected') throw encoding.reason;
+      const packed = encoding.value;
       const commit = await commitSnapshot(savedKey, snapshot, packed, earlier);
       if (edit >= selected.savedEdit) {
         selected.savedEdit = edit;
@@ -538,29 +555,48 @@ export function keep(sphere) {
           selected.revision = commit.revision;
         }
       }
-      if (sequence >= fallbacks.get(savedKey)?.sequence)
+      if (snapshot.sequence >= fallbacks.get(savedKey)?.sequence)
         fallbacks.delete(savedKey);
     } catch (error) {
-      // No storage here, or the JPEG encode failed: the stored record is
-      // unchanged and the next paint retries the unsaved edits.
       console.warn('Sphere save skipped:', error?.message ?? error);
+      // New paint already has a timer or a coalesced save. For the last quiet
+      // edit, give storage one more chance without waiting for another paint.
+      if (
+        automatic &&
+        room === selected &&
+        retryAvailable &&
+        !deadline &&
+        !waiting
+      ) {
+        retryAvailable = false;
+        timer = setTimeout(autosave, QUIET);
+      }
     } finally {
-      entry.finish();
+      pending.delete(entry);
+      if (!pending.size) saves.delete(savedKey);
+      releaseReload();
+      for (const resume of entry.afterSave) resume();
     }
   };
   sphere.onChange((reason) => {
     if (reason === 'merge') return;
     // Restore refreshes the view, but must not queue a write of old data (Q817).
-    if (reason !== 'paint') return cancel();
+    if (reason !== 'paint') {
+      retryAvailable = false;
+      return cancel();
+    }
+    retryAvailable = true;
+    if (waiting) return;
     // Each paint restarts the quiet timer; continuous Stills (every second)
     // would postpone it forever, so the first unsaved paint also sets a ceiling.
     clearTimeout(timer);
-    timer = setTimeout(save, QUIET);
-    deadline ||= setTimeout(save, MAX_DIRTY);
+    timer = setTimeout(autosave, QUIET);
+    deadline ||= setTimeout(autosave, MAX_DIRTY);
   });
   return {
     async use(k, selected = () => true) {
       cancel();
+      retryAvailable = false;
       const selectedRoom = {
         key: k,
         revision: 0,

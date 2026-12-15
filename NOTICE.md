@@ -176,3 +176,7 @@ session).
 
 Q840 partial-body aim timeout and cancellation regression coverage: OpenAI Codex
 (GPT-6; exact model ID unavailable in session).
+
+OpenAI Codex contributed the Q841–Q844 sphere autosave scheduling fixes and
+browser regression tests for stalled encodes, invalid JPEGs, failed writes and
+readable checkpoints.
