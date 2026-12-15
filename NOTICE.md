@@ -118,3 +118,6 @@ ownership fixes and their browser regression tests.
 
 OpenAI Codex (GPT-6.1 "sol") contributed the Q797 saved-shot loading recovery
 and Q798 disconnected trip pose fixes and their browser regression tests.
+
+Q817 restore-autosave fix verification and regression tests: OpenAI Codex
+(`gpt-6.1-sol`).
