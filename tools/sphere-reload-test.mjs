@@ -4323,6 +4323,178 @@ export const surveyRaceCases = [
       }
     },
   ]),
+  ...['before', 'after'].map((order) => [
+    `Q869: a capture that starts ${order} another tab clears a slot cannot restore it`,
+    async (page) => {
+      // Slot 1 has a distinct, non-center pose (pan 10), so a stale capture
+      // there can only be matched by the pose the slot used to mean.
+      const shots = nineShots((n) => n * 10);
+      const second = await page.context().newPage();
+      second.setDefaultTimeout(10000);
+      await second.goto(page.url());
+      const connectFirst = await openApp(page, false, false);
+      const connectSecond = await openApp(second, false, false);
+      for (const tab of [page, second])
+        await tab.clock.pauseAt(await tab.evaluate(() => Date.now() + 10000));
+      for (const [tab, connect] of [
+        [page, connectFirst],
+        [second, connectSecond],
+      ]) {
+        await tab.evaluate((shots) => {
+          globalThis.probe.shots = shots;
+          globalThis.probe.aimResponses = {
+            A: {
+              panMin: -100,
+              panMax: 100,
+              tiltMin: -20,
+              tiltMax: 20,
+              pan: 10,
+              tilt: 0,
+            },
+          };
+        }, shots);
+        await connect('A');
+        await tab.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+        await tab.waitForFunction(() =>
+          document
+            .querySelector('#keys [data-slot="1"]')
+            .getAttribute('aria-label')
+            .includes('s1'),
+        );
+      }
+      await colorSnapshots(second, 'red');
+      const startCapture = async () => {
+        await holdDecodes(second, true);
+        await second.evaluate(() => document.getElementById('shot').click());
+        await second.waitForFunction(() => globalThis.probe.heldDecodes >= 1);
+      };
+      if (order === 'before') await startCapture();
+      // The first tab confirms the clear; the second tab never hears of it.
+      await page.evaluate(() => {
+        document.getElementById('keySet').click();
+        document.querySelector('#keys [data-slot="1"]').click();
+        document.getElementById('shotClear').click();
+      });
+      await statusIs(page, /^Shot 1 cleared\./);
+      if (order === 'after') await startCapture();
+      await second.evaluate(async () => {
+        globalThis.probe.restoreDecodes();
+        globalThis.probe.releaseDecodes();
+        await Promise.all(globalThis.probe.decodes);
+      });
+      for (let i = 0; i < 3; i++) {
+        await second.clock.runFor(10);
+        await second.evaluate(
+          () =>
+            new Promise((r) => {
+              const c = new MessageChannel();
+              c.port1.onmessage = r;
+              c.port2.postMessage(0);
+            }),
+        );
+      }
+      assert.deepEqual((await shotPicRecords(second)).A ?? {}, {});
+      assert.deepEqual((await shotPicRecords(page)).A ?? {}, {});
+    },
+  ]),
+  [
+    'Q871: without Web Locks, two tabs clearing different slots keep both clears',
+    async (page) => {
+      const second = await page.context().newPage();
+      second.setDefaultTimeout(10000);
+      await second.goto(page.url());
+      const connectFirst = await openApp(page, false, false);
+      const connectSecond = await openApp(second, false, false);
+      const tabs = [page, second];
+      for (const tab of tabs)
+        await tab.clock.pauseAt(await tab.evaluate(() => Date.now() + 10000));
+      // Both tabs report a Web Locks-free browser; slots 1 and 2 hold pictures.
+      await page.evaluate(() => {
+        const u = document.createElement('canvas').toDataURL('image/jpeg', 0.7);
+        localStorage.setItem(
+          'gm-shotpics:' + location.origin + '/A',
+          JSON.stringify({
+            1: { u, at: 1, cap: 1, ir: false },
+            2: { u, at: 1, cap: 1, ir: false },
+          }),
+        );
+      });
+      const shots = nineShots((n) => n * 10);
+      for (const [tab, connect] of [
+        [page, connectFirst],
+        [second, connectSecond],
+      ]) {
+        await tab.evaluate((shots) => {
+          Object.defineProperty(navigator, 'locks', {
+            value: undefined,
+            configurable: true,
+          });
+          globalThis.probe.shots = shots;
+        }, shots);
+        await connect('A');
+        await tab.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+        await tab.waitForFunction(() =>
+          document
+            .querySelector('#keys [data-slot="2"]')
+            .getAttribute('aria-label')
+            .includes('s2'),
+        );
+      }
+      // A synchronous request the test answers only once both tabs have read
+      // the stored map holds both writers at the read boundary.
+      let waiting = [];
+      for (const tab of tabs)
+        await tab.route('**/__barrier', (route) => {
+          waiting.push(route);
+          if (waiting.length < 2) return;
+          for (const r of waiting)
+            r.fulfill({ body: 'go', contentType: 'text/plain' });
+          waiting = [];
+        });
+      for (const tab of tabs)
+        await tab.evaluate(() => {
+          const read = Storage.prototype.getItem;
+          let armed = true;
+          Storage.prototype.getItem = function (key) {
+            const value = read.call(this, key);
+            if (
+              armed &&
+              key === 'gm-shotpics:' + location.origin + '/A' &&
+              new Error().stack.includes('mergeShotPics')
+            ) {
+              armed = false;
+              const x = new XMLHttpRequest();
+              x.open('GET', '/__barrier', false);
+              x.send();
+            }
+            return value;
+          };
+        });
+      await Promise.all(
+        [1, 2].map((n) =>
+          tabs[n - 1].evaluate((n) => {
+            document.getElementById('keySet').click();
+            document.querySelector(`#keys [data-slot="${n}"]`).click();
+            document.getElementById('shotClear').click();
+          }, n),
+        ),
+      );
+      await statusIs(page, /^Shot 1 cleared\./);
+      await statusIs(second, /^Shot 2 cleared\./);
+      // Each tab applies the other's clear record to the map when it hears of
+      // the write, so the stale copy that landed last cannot stand.
+      await page.waitForFunction(
+        () =>
+          localStorage.getItem('gm-shotpics:' + location.origin + '/A') ===
+          '{}',
+      );
+      assert.deepEqual((await shotPicRecords(page)).A, {});
+    },
+  ],
   [
     'Q757: switching bridges right after a survey keeps its sphere paint',
     async (page) => {
