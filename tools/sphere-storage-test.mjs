@@ -479,6 +479,66 @@ const crossTabCases = [
       );
     },
   ]),
+  ...['null', 'zero-byte'].map((result) => [
+    `Q815: a newer ${result} JPEG encode cannot suppress an older pending save`,
+    async (page) => {
+      await openPainter(page);
+      const warnings = await page.evaluate(async (result) => {
+        const { painter } = globalThis;
+        const toBlob = HTMLCanvasElement.prototype.toBlob;
+        const warn = console.warn;
+        const warnings = [];
+        console.warn = (...args) => warnings.push(args.join(' '));
+        try {
+          // Older red save: its real JPEG is encoded but held before the write.
+          painter.paint('red', 0, 11);
+          let release;
+          const held = new Promise((resolve) => (release = resolve));
+          HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+            HTMLCanvasElement.prototype.toBlob = toBlob;
+            toBlob.call(
+              this,
+              (blob) => held.then(() => callback(blob)),
+              ...args,
+            );
+          };
+          const older = painter.storage.save();
+          // Newer blue save: the encoder fails.
+          painter.paint('blue', 0, 22);
+          HTMLCanvasElement.prototype.toBlob = function (callback) {
+            HTMLCanvasElement.prototype.toBlob = toBlob;
+            callback(
+              result === 'null' ? null : new Blob([], { type: 'image/jpeg' }),
+            );
+          };
+          await painter.storage.save();
+          release();
+          await older;
+        } finally {
+          HTMLCanvasElement.prototype.toBlob = toBlob;
+          console.warn = warn;
+        }
+        return warnings;
+      }, result);
+      assert.equal(warnings.length, 1);
+      assert.match(warnings[0], /encode failed/);
+      // The record is the older, readable red picture.
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        { sequence: 1, samples: [['red', 11]] },
+      );
+      // A fresh load restores the picture and its age map.
+      assert.deepEqual(
+        await page.evaluate(async () => {
+          const { sphere, storage } = globalThis.painter;
+          sphere.clear();
+          await storage.use('A');
+          return [sphere.painted, sphere.ages[128 * 512 + 256]];
+        }),
+        [1, 11],
+      );
+    },
+  ]),
   ...[false, true].map((reverse) => [
     `two tabs preserve distinct painted regions when saves finish ${reverse ? 'in reverse order' : 'in order'}`,
     async (page) => {
