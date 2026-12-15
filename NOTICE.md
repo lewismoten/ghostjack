@@ -134,3 +134,10 @@ regression tests: Claude (Anthropic: Sonnet 5.5, `claude-sonnet-5-5`).
 Q805 shot-press survey stop, Q806 late-picture sphere seam and Q807 survey
 you-are-here key fixes and browser regression tests: Claude (Anthropic: Sonnet
 5.5, `claude-sonnet-5-5`).
+
+Q819 displayed-frame Save, Download and thumbnail regression checks, Q820
+pending snapshot after Live fix, and Q821 failed aim-read protection and browser
+regression checks: OpenAI Codex (`gpt-6.1-sol`).
+
+OpenAI Codex (`gpt-6.2-astra`) corrected the Q819 thumbnail regression test to
+use the saved slot's pixels independently of the frame's capture timestamp.

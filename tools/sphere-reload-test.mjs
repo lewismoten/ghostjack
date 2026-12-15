@@ -170,6 +170,11 @@ async function openApp(
           }
           if (state.rejectAim === bridge)
             throw new TypeError('Failed to fetch');
+          if (state.aimStatus?.[bridge])
+            return Response.json(
+              { error: 'aim unavailable' },
+              { status: state.aimStatus[bridge] },
+            );
           return Response.json(
             state.aimResponses?.[bridge] ?? {
               panMin: -100,
@@ -1542,12 +1547,20 @@ export const reloadCases = [
     },
   ],
   ...['Tape View', 'a newer snapshot'].map((source) => [
-    `Save and Download keep the image shown by ${source} after a late snapshot`,
+    `Q819: Save, Download and shot thumbnails keep the image shown by ${source} after a late snapshot`,
     async (page) => {
-      const connect = await openApp(page, false);
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      if (source === 'a newer snapshot') {
+        // Automatic snapshots refresh matching poses. Keep slot 1 off center
+        // so only the explicit save below can give it a thumbnail.
+        await page.evaluate(() => {
+          globalThis.probe.shots = [{ name: 'Side view', pan: 30, tilt: 0 }];
+        });
+      }
       await connect('A');
       await page.waitForFunction(
-        () => !document.getElementById('shot').disabled,
+        () => !document.getElementById('keySet').disabled,
       );
       const expected = await page.evaluate(async () => {
         const canvas = document.createElement('canvas');
@@ -1619,6 +1632,93 @@ export const reloadCases = [
           downloaded: bytes.equals(downloaded),
         },
         { saved: true, downloaded: true },
+      );
+      await setSlot(page, 1, 'Shown view');
+      await page.waitForFunction(
+        () =>
+          document.getElementById('status').textContent ===
+          'Shot 1 saved: Shown view.',
+      );
+      if (source === 'a newer snapshot')
+        await page.waitForFunction(
+          () =>
+            JSON.parse(
+              localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            )?.[1],
+        );
+      const pics = await shotPicRecords(page);
+      // Tape images have no camera pose/bridge owner, so saving a position
+      // clears its thumbnail. A current camera image supplies its own pixels.
+      assert.equal(pics.A?.[1], source === 'Tape View' ? undefined : 'red');
+    },
+  ]),
+  ...['stop', 'video error', 'playback failure'].map((ending) => [
+    `Q820: an in-flight snapshot displays after live ends (${ending})`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await redSnapshots(page);
+      await page.evaluate(() => {
+        HTMLMediaElement.prototype.play = () =>
+          new Promise((resolve, reject) => {
+            globalThis.probe.failPlayback = () => reject(new Error('failed'));
+          });
+        HTMLMediaElement.prototype.load = () => {};
+        Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+          set() {},
+          get() {
+            return '';
+          },
+          configurable: true,
+        });
+        globalThis.probe.holdSnapshot = true;
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.evaluate(() => {
+        globalThis.probe.pendingSnapshot = document
+          .getElementById('shot')
+          .onclick();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      await page.evaluate(() => document.getElementById('live').click());
+      await page.evaluate((how) => {
+        if (how === 'stop') document.getElementById('live').click();
+        else if (how === 'video error')
+          document.getElementById('video').onerror();
+        else globalThis.probe.failPlayback();
+      }, ending);
+      await page.waitForFunction(
+        () =>
+          document.getElementById('live').getAttribute('aria-pressed') ===
+          'false',
+      );
+      await page.evaluate(async () => {
+        globalThis.probe.resumeSnapshot();
+        await globalThis.probe.pendingSnapshot;
+      });
+      assert.equal(await page.locator('#snap').isVisible(), true);
+      assert.equal(await page.locator('#video').isHidden(), true);
+      assert.equal(await page.locator('#placeholder').isHidden(), true);
+      assert.equal(await page.locator('#shotSave').isEnabled(), true);
+      assert.equal(await page.locator('#shotDl').isEnabled(), true);
+      const { shown, expected } = await page
+        .locator('#snap')
+        .evaluate(async (img) => ({
+          shown: Array.from(
+            new Uint8Array(await (await fetch(img.src)).arrayBuffer()),
+          ),
+          expected: Array.from(
+            new Uint8Array(await globalThis.probe.snapshotFrame.arrayBuffer()),
+          ),
+        }));
+      assert.deepEqual(shown, expected);
+      await page.clock.fastForward(2000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A'],
       );
     },
   ]),
@@ -2236,6 +2336,29 @@ export const reloadCases = [
       assert.equal(await page.locator('#shot').isEnabled(), true);
     },
   ],
+  ...[500, 502, 503, 404].map((status) => [
+    `Q821: HTTP ${status} reading aim cannot post default calibration over the bridge's saved copy`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate((code) => {
+        globalThis.probe.aimStatus = { B: code };
+      }, status);
+      await connect('B');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.locator('#shot').evaluate((button) => button.onclick());
+      assert.equal(await page.locator('#snap').isVisible(), true);
+      // Let showPose's aim-save debounce expire: an unread stored range and
+      // lens must never be replaced by this browser's default pan/tilt.
+      await page.clock.fastForward(2000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+    },
+  ]),
   [
     "a failed aim read cannot save the new bridge's frame over the previous panorama",
     async (page) => {
