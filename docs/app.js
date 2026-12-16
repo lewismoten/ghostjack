@@ -3357,6 +3357,11 @@ $('limitsStop').onclick = () => {
 };
 $('limitsGo').onclick = async () => {
   if (!aimReady() || finding) return;
+  // The physical trip guard can finish before a survey's picture decodes.
+  // Settle that survey too when Find takes over, including its pending reads
+  // and the grid's in-progress cells, even if Find is subsequently stopped.
+  stopSurvey();
+  closeGrid();
   const request = bridgeRequest;
   const run = (findRun = {
     controller: new AbortController(),
