@@ -150,6 +150,7 @@ function setAim(b) {
 // Saved shots: nine numbered slots of pan, tilt and zoom, like the preset
 // keypad on a camera controller (null = an empty slot). Positions are in the same estimated units as the aim.
 const SHOTS_FILE = join(homedir(), '.config', 'ghostjack', 'shots.json');
+const MAX_SHOTS = 9;
 let shots = [];
 // A missing file is a new, legitimately empty list. Any other failure (a
 // permission error, a half-written file) leaves the saved list unknown, so
@@ -161,6 +162,13 @@ function loadShots() {
   try {
     const list = JSON.parse(readFileSync(SHOTS_FILE, 'utf8'));
     if (!Array.isArray(list)) throw new Error('shots file is not a list');
+    if (list.length > MAX_SHOTS)
+      throw Object.assign(
+        new Error(
+          `Repair shots.json on the bridge to contain at most ${MAX_SHOTS} slots.`,
+        ),
+        { code: 409 },
+      );
     shots = list;
     shotsError = null;
   } catch (e) {
@@ -182,14 +190,18 @@ function loadShots() {
   return !shotsError;
 }
 loadShots();
-const shotsUnreadable = () =>
-  Object.assign(
-    new Error('saved shots exist but cannot be read yet; try again soon'),
-    { code: 503 },
-  );
-const MAX_SHOTS = 9;
+function getShots() {
+  if (shotsError && !loadShots()) {
+    if (shotsError.code === 409) throw shotsError;
+    throw Object.assign(
+      new Error('saved shots exist but cannot be read yet; try again soon'),
+      { code: 503 },
+    );
+  }
+  return shots;
+}
 function setShots(list) {
-  if (shotsError && !loadShots()) throw shotsUnreadable();
+  getShots(); // A replacement requires a readable existing list.
   if (!Array.isArray(list) || list.length > MAX_SHOTS)
     throw Object.assign(new Error(`up to ${MAX_SHOTS} shots`), { code: 400 });
   const num = (v, lim) => {
@@ -232,8 +244,9 @@ function setShot(slot, shot) {
   // Read the current list only after the body is complete. This copy, edit,
   // validation and synchronous file write never yield, so every shots writer
   // in this bridge observes the preceding write, including whole-list writes.
-  const list = Array.from({ length: Math.max(shots.length, slot) }, (_, i) =>
-    i === slot - 1 ? shot : (shots[i] ?? null),
+  const current = getShots();
+  const list = Array.from({ length: Math.max(current.length, slot) }, (_, i) =>
+    i === slot - 1 ? shot : (current[i] ?? null),
   );
   return setShots(list);
 }
@@ -369,7 +382,7 @@ async function goto(req, res) {
     const n = Number(b.shot);
     if (!Number.isInteger(n) || n < 1 || n > MAX_SHOTS)
       return json(res, 400, { error: `shot is 1 to ${MAX_SHOTS}` });
-    const s = shots[n - 1];
+    const s = getShots()[n - 1];
     if (!s) return json(res, 404, { error: `shot ${n} is empty` });
     [tp, tt, crop] = [s.pan, s.tilt, media.parseCrop(s.crop)];
   } else {
@@ -622,20 +635,9 @@ const server = createServer(async (req, res) => {
       lastMove = Math.min(lastMove, Date.now());
       return json(res, 200, { ok: true });
     }
-    if (route === 'GET /api/shots') {
-      if (shotsError && !loadShots())
-        return json(res, 503, { error: shotsUnreadable().message });
-      return json(res, 200, shots);
-    }
-    if (route === 'POST /api/shots') {
-      try {
-        return json(res, 200, setShots(await readBody(req)));
-      } catch (e) {
-        if (e.code === 400 || e.code === 503)
-          return json(res, e.code, { error: e.message });
-        throw e;
-      }
-    }
+    if (route === 'GET /api/shots') return json(res, 200, getShots());
+    if (route === 'POST /api/shots')
+      return json(res, 200, setShots(await readBody(req)));
     const shotSlot = /^POST \/api\/shots\/([^/]+)$/.exec(route);
     if (shotSlot) {
       const shot = await readBody(req);
@@ -775,9 +777,13 @@ const server = createServer(async (req, res) => {
     json(res, 404, { error: 'no such route' });
   } catch (e) {
     if (!res.headersSent)
-      json(res, [400, 404, 409, 413, 415].includes(e.code) ? e.code : 502, {
-        error: String(e.message || e).slice(0, 200),
-      });
+      json(
+        res,
+        [400, 404, 409, 413, 415, 503].includes(e.code) ? e.code : 502,
+        {
+          error: String(e.message || e).slice(0, 200),
+        },
+      );
     else res.end();
   }
 });

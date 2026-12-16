@@ -192,7 +192,7 @@ async function connect(e) {
   e?.preventDefault();
   closeGrid();
   closeName();
-  shots = Array(9).fill(null);
+  shots = Array(MAX_SHOTS).fill(null);
   shotPics = {};
   setting = false;
   atSlot = 0;
@@ -1285,8 +1285,9 @@ async function travel(
   // to this pose until another connection selects its own estimate.
   const mine = () => request === poseRequest;
   const trip = {
-    p: pan + dx,
-    t: tilt + dy,
+    // The bridge supplies the target displacement when it accepts the move.
+    p: pan,
+    t: tilt,
     controller: new AbortController(),
   };
   request.trip = aim = trip;
@@ -1321,14 +1322,16 @@ async function travel(
       const { error } = await r.json();
       throw new Error(error);
     }
-    const { ms } = await r.json();
+    const { dx: acceptedDx, dy: acceptedDy, ms } = await r.json();
     if (!current() && !mine()) return false;
     const sentAt = Date.now();
     accepted = true;
     ceiling = setTimeout(release, ms);
     lastMove = Date.now() + ms - 1100;
-    pan += dx;
-    tilt += dy;
+    pan += acceptedDx;
+    tilt += acceptedDy;
+    trip.p = pan;
+    trip.t = tilt;
     request.pendingPose = true;
     blocked.l = blocked.r = blocked.u = blocked.d = false;
     if (!current()) {
@@ -1338,7 +1341,7 @@ async function travel(
     }
     const k = degPer(),
       kt = degPerTilt(),
-      units = tripUnits(dx, dy);
+      units = tripUnits(acceptedDx, acceptedDy);
     scene?.travel(
       Math.max(-175, Math.min(175, pan * k)),
       Math.max(-60, Math.min(60, tilt * kt)),
@@ -1449,7 +1452,8 @@ function learnSpeed(units, took) {
 // A number goes to that shot (pan, tilt and zoom); SET, then a number, saves
 // the current view there. Keys: 1 to 9 (number row or numpad), S for SET.
 // Kept on the bridge so agents and other browsers share them.
-var shots = Array(9).fill(null);
+const MAX_SHOTS = 9;
+var shots = Array(MAX_SHOTS).fill(null);
 var setting = false;
 var atSlot = 0;
 function renderKeys() {
@@ -1493,15 +1497,23 @@ async function loadShots(request, retryDelay = 1000) {
   const controller = (request.shotsController = new AbortController());
   const timeout = setTimeout(() => controller.abort(), SHOT_READ_TIMEOUT_MS);
   let unauthorized = false;
+  let problem = 'Saved shots could not be loaded.';
+  const repair =
+    'Repair shots.json on the bridge to contain at most nine slots.';
   try {
     const r = await api('/api/shots', { signal: controller.signal });
     if (request !== bridgeRequest) return;
     unauthorized = r.status === 401;
+    if (r.status === 409) problem = repair;
     if (!r.ok) throw new Error('saved shots unavailable');
     const list = await r.json();
     if (request !== bridgeRequest) return;
     if (!Array.isArray(list)) throw new Error('invalid saved shots');
-    shots = Array.from({ length: 9 }, (_, i) => list[i] ?? null);
+    if (list.length > MAX_SHOTS) {
+      problem = repair;
+      throw new Error(problem);
+    }
+    shots = Array.from({ length: MAX_SHOTS }, (_, i) => list[i] ?? null);
     request.savedShots = shots.slice();
     request.shotsReady = true;
     $('shotsLoadStatus').hidden = true;
@@ -1512,7 +1524,7 @@ async function loadShots(request, retryDelay = 1000) {
     // requiring a reconnect; explain failures beside the disabled keys.
     $('shotsLoadStatus').textContent = unauthorized
       ? 'Saved shots need authentication. Reauthenticate in Uplink, then Jack in again.'
-      : `Saved shots could not be loaded. Retrying in ${retryDelay / 1000} second${retryDelay === 1000 ? '' : 's'}.`;
+      : `${problem} Retrying in ${retryDelay / 1000} second${retryDelay === 1000 ? '' : 's'}.`;
     $('shotsLoadStatus').hidden = false;
     if (!unauthorized)
       request.shotsRetryTimer = setTimeout(
