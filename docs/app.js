@@ -192,7 +192,7 @@ async function connect(e) {
   e?.preventDefault();
   closeGrid();
   closeName();
-  shots = Array(9).fill(null);
+  shots = Array(MAX_SHOTS).fill(null);
   shotPics = {};
   setting = false;
   atSlot = 0;
@@ -1285,8 +1285,9 @@ async function travel(
   // to this pose until another connection selects its own estimate.
   const mine = () => request === poseRequest;
   const trip = {
-    p: pan + dx,
-    t: tilt + dy,
+    // The bridge supplies the target displacement when it accepts the move.
+    p: pan,
+    t: tilt,
     controller: new AbortController(),
   };
   request.trip = aim = trip;
@@ -1321,14 +1322,16 @@ async function travel(
       const { error } = await r.json();
       throw new Error(error);
     }
-    const { ms } = await r.json();
+    const { dx: acceptedDx, dy: acceptedDy, ms } = await r.json();
     if (!current() && !mine()) return false;
     const sentAt = Date.now();
     accepted = true;
     ceiling = setTimeout(release, ms);
     lastMove = Date.now() + ms - 1100;
-    pan += dx;
-    tilt += dy;
+    pan += acceptedDx;
+    tilt += acceptedDy;
+    trip.p = pan;
+    trip.t = tilt;
     request.pendingPose = true;
     blocked.l = blocked.r = blocked.u = blocked.d = false;
     if (!current()) {
@@ -1338,7 +1341,7 @@ async function travel(
     }
     const k = degPer(),
       kt = degPerTilt(),
-      units = tripUnits(dx, dy);
+      units = tripUnits(acceptedDx, acceptedDy);
     scene?.travel(
       Math.max(-175, Math.min(175, pan * k)),
       Math.max(-60, Math.min(60, tilt * kt)),
@@ -1449,7 +1452,8 @@ function learnSpeed(units, took) {
 // A number goes to that shot (pan, tilt and zoom); SET, then a number, saves
 // the current view there. Keys: 1 to 9 (number row or numpad), S for SET.
 // Kept on the bridge so agents and other browsers share them.
-var shots = Array(9).fill(null);
+const MAX_SHOTS = 9;
+var shots = Array(MAX_SHOTS).fill(null);
 var setting = false;
 var atSlot = 0;
 function renderKeys() {
@@ -1493,15 +1497,23 @@ async function loadShots(request, retryDelay = 1000) {
   const controller = (request.shotsController = new AbortController());
   const timeout = setTimeout(() => controller.abort(), SHOT_READ_TIMEOUT_MS);
   let unauthorized = false;
+  let problem = 'Saved shots could not be loaded.';
+  const repair =
+    'Repair shots.json on the bridge to contain at most nine slots.';
   try {
     const r = await api('/api/shots', { signal: controller.signal });
     if (request !== bridgeRequest) return;
     unauthorized = r.status === 401;
+    if (r.status === 409) problem = repair;
     if (!r.ok) throw new Error('saved shots unavailable');
     const list = await r.json();
     if (request !== bridgeRequest) return;
     if (!Array.isArray(list)) throw new Error('invalid saved shots');
-    shots = Array.from({ length: 9 }, (_, i) => list[i] ?? null);
+    if (list.length > MAX_SHOTS) {
+      problem = repair;
+      throw new Error(problem);
+    }
+    shots = Array.from({ length: MAX_SHOTS }, (_, i) => list[i] ?? null);
     request.savedShots = shots.slice();
     request.shotsReady = true;
     $('shotsLoadStatus').hidden = true;
@@ -1512,7 +1524,7 @@ async function loadShots(request, retryDelay = 1000) {
     // requiring a reconnect; explain failures beside the disabled keys.
     $('shotsLoadStatus').textContent = unauthorized
       ? 'Saved shots need authentication. Reauthenticate in Uplink, then Jack in again.'
-      : `Saved shots could not be loaded. Retrying in ${retryDelay / 1000} second${retryDelay === 1000 ? '' : 's'}.`;
+      : `${problem} Retrying in ${retryDelay / 1000} second${retryDelay === 1000 ? '' : 's'}.`;
     $('shotsLoadStatus').hidden = false;
     if (!unauthorized)
       request.shotsRetryTimer = setTimeout(
@@ -1864,6 +1876,16 @@ const picsKey = () => `gm-shotpics:${base}`;
 // Only changes that have yet to reach storage overlay the shared map. Keep
 // them by bridge so a reconnect can retry them without crossing connections.
 const pendingPics = new Map();
+// Decoded storage is untrusted: only a plain object of object entries is a slot
+// map. Anything else (a string, number, array, null) is dropped (Q872).
+function slotMap(value) {
+  const map = {};
+  if (value && typeof value === 'object' && !Array.isArray(value))
+    for (const [n, entry] of Object.entries(value))
+      if (entry && typeof entry === 'object' && !Array.isArray(entry))
+        map[n] = entry;
+  return map;
+}
 function loadShotPics() {
   if (!mergeShotPics(picsKey(), false)) reconcileShotPics();
 }
@@ -1954,7 +1976,7 @@ function mergeShotPics(key, persist) {
   let raw, stored;
   try {
     raw = localStorage.getItem(key);
-    stored = JSON.parse(raw);
+    stored = slotMap(JSON.parse(raw));
   } catch {
     // If reads are blocked, keep the last view and overlay any pending edits.
     // A readable but malformed map can be rebuilt from captures.
@@ -2246,6 +2268,15 @@ function storeShot(n, shot) {
       return;
     }
     request.savedShots[index] = shot;
+    // The bridge write is confirmed; a thumbnail-cache failure after this
+    // point must not undo it or stall the edits queued behind it (Q872).
+    try {
+      await finish();
+    } catch {
+      /* the picture cache is best effort */
+    }
+  }
+  async function finish() {
     if (!current()) return;
     // Tell other tabs which view this slot no longer means, before its
     // picture changes (Q869). Saving the pose a slot already had keeps it.
@@ -2271,7 +2302,10 @@ function storeShot(n, shot) {
     setStatus(shot ? `Shot ${n} saved: ${shot.name}.` : `Shot ${n} cleared.`);
     renderKeys();
   }
-  request.shotWrite = (request.shotWrite ?? Promise.resolve()).then(write);
+  // A rejected write must not poison the queue: the next edit still runs.
+  request.shotWrite = (request.shotWrite ?? Promise.resolve())
+    .then(write)
+    .catch(() => {});
 }
 $('shotForm').onsubmit = (e) => {
   e.preventDefault();

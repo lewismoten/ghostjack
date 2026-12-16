@@ -325,7 +325,14 @@ async function openApp(
             { error: 'too many moves' },
             { status: state.travelStatus },
           );
-        return Response.json({ ms: state.travelMs ?? 800 });
+        const clamp = (n, max) =>
+          Math.max(-max, Math.min(max, Math.round(n ?? 0)));
+        return Response.json({
+          ok: true,
+          dx: clamp(body.dx, 480),
+          dy: clamp(body.dy, 190),
+          ms: state.travelMs ?? 800,
+        });
       }
       if (resource === 'move') {
         state.moves++;
@@ -1220,6 +1227,39 @@ export const reloadCases = [
         );
       }
       assert.equal(await page.locator('#keySet').isDisabled(), true);
+    },
+  ],
+  [
+    'Q865: a ten-slot response keeps edits disabled until a valid list loads',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        globalThis.probe.shots = Array.from({ length: 10 }, (_, i) => ({
+          name: `Shot ${i + 1}`,
+          pan: i,
+          tilt: 0,
+        }));
+      });
+      await connect('A');
+      await aimReady(page);
+      assert.ok(await page.locator('#keySet').isDisabled());
+      assert.equal(await page.locator('#keys [data-slot]:disabled').count(), 9);
+      const status = page.locator('#shotsLoadStatus');
+      assert.ok(await status.isVisible());
+      assert.match(await status.textContent(), /shots\.json/);
+      await page.evaluate(() => {
+        globalThis.probe.shots = [];
+      });
+      await page.clock.runFor(1000);
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      assert.ok(await status.isHidden());
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.shotPosts),
+        [],
+      );
     },
   ],
   ...['network', 'http', 'json'].map((failure) => [
@@ -4624,6 +4664,10 @@ export const surveyRaceCases = [
         shots: nineShots(kind === 'travel' ? 30 : 0),
       });
       await settleFirstSnapshot(page);
+      if (kind !== 'travel')
+        await page.waitForFunction(() =>
+          localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+        );
       const before = await rawPics(page);
       await page.evaluate((kind) => {
         const probe = globalThis.probe;
@@ -4964,6 +5008,51 @@ export const surveyRaceCases = [
           '{}',
       );
       assert.deepEqual((await shotPicRecords(page)).A, {});
+    },
+  ],
+  [
+    'Q872: a malformed stored picture record cannot stall later shot clears',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        // A string where the slot map belongs: deleting from it throws.
+        localStorage.setItem(
+          'gm-shotpics:' + location.origin + '/A',
+          JSON.stringify('123456789'),
+        );
+        globalThis.probe.shots = Array.from({ length: 9 }, (_, i) => ({
+          name: 's' + (i + 1),
+          pan: (i + 1) * 10,
+          tilt: 0,
+          crop: null,
+        }));
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await page.evaluate(() => {
+        for (const n of [1, 2]) {
+          document.getElementById('keySet').click();
+          document.querySelector(`#keys [data-slot="${n}"]`).click();
+          document.getElementById('shotClear').click();
+        }
+      });
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 2);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.shotPosts.map(([bridge, shot, slot]) => [
+            bridge,
+            shot,
+            slot,
+          ]),
+        ),
+        [
+          ['A', null, 1],
+          ['A', null, 2],
+        ],
+      );
+      await statusIs(page, /^Shot 2 cleared\./);
     },
   ],
   [

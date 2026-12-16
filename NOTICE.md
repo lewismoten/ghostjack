@@ -206,3 +206,6 @@ session).
 
 OpenAI Codex contributed the Q867 and Q870 thumbnail storage fixes and browser
 tests for lock contention, reload recovery, and storage quota failures.
+
+OpenAI Codex contributed the Q862 accepted travel displacement fix, the Q865
+oversized saved-shot list handling, and their regression tests.
