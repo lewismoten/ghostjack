@@ -209,3 +209,7 @@ tests for lock contention, reload recovery, and storage quota failures.
 
 OpenAI Codex contributed the Q862 accepted travel displacement fix, the Q865
 oversized saved-shot list handling, and their regression tests.
+
+Q875 timed-out shot-save reconciliation (bridge write ids and abandon fence) and
+real-bridge and browser regression tests: Claude (Anthropic: Opus 5.5,
+`claude-opus-5-5`).

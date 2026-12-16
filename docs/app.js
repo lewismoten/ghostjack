@@ -1542,22 +1542,53 @@ async function loadShots(request, retryDelay = 1000) {
 // A save the bridge never answers must not hold the ordered save queue forever
 // (Q791): give up after this long so later saves can go.
 const SHOT_SAVE_TIMEOUT_MS = 5000;
-async function saveShot(n, shot) {
+class ShotSaveTimeout extends Error {}
+async function shotCall(path, options) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), SHOT_SAVE_TIMEOUT_MS);
   try {
-    const r = await api(`/api/shots/${n}`, {
-      method: 'POST',
-      body: JSON.stringify(shot),
-      signal: controller.signal,
-    });
-    if (!r.ok) throw new Error((await r.json()).error);
+    const r = await api(path, { ...options, signal: controller.signal });
+    const body = await r.json();
+    if (!r.ok) throw new Error(body.error);
+    return body;
   } catch (e) {
     if (controller.signal.aborted)
-      throw new Error('the bridge did not answer in time', { cause: e });
+      throw new ShotSaveTimeout('the bridge did not answer in time', {
+        cause: e,
+      });
     throw e;
   } finally {
     clearTimeout(timeout);
+    controller.abort();
+  }
+}
+// Each slot write carries an id, so after a timeout the page can settle what
+// happened: the bridge either applied it already or will refuse it (Q875).
+async function saveShot(n, shot, write) {
+  return shotCall(`/api/shots/${n}?write=${write}`, {
+    method: 'POST',
+    body: JSON.stringify(shot),
+  });
+}
+async function abandonShotSave(write) {
+  try {
+    return (
+      await shotCall('/api/shots/abandon', {
+        method: 'POST',
+        body: JSON.stringify({ write }),
+      })
+    ).applied;
+  } catch {
+    return undefined; // unknown
+  }
+}
+async function readShots() {
+  try {
+    const list = await shotCall('/api/shots');
+    if (!Array.isArray(list) || list.length > MAX_SHOTS) return null;
+    return Array.from({ length: MAX_SHOTS }, (_, i) => list[i] ?? null);
+  } catch {
+    return null;
   }
 }
 function setMode(on) {
@@ -2252,15 +2283,26 @@ function storeShot(n, shot) {
   const cap = shown?.cap ?? captureStamp();
   const before = shots[index];
   shots[index] = shot;
+  // Count queued edits per slot, so a reload from the bridge leaves the
+  // slots still waiting to be written showing their edits.
+  const pending = (request.pendingShots ??= Array(MAX_SHOTS).fill(0));
+  pending[index]++;
   renderKeys();
 
   // Send only this slot: another browser may have edited the shared list since
   // we loaded it. Keep this connection's writes ordered for rollback and status.
   async function write() {
     if (!current()) return;
+    const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     try {
-      await saveShot(n, shot);
+      await saveShot(n, shot, id);
     } catch (e) {
+      if (request !== bridgeRequest) return;
+      if (e instanceof ShotSaveTimeout) {
+        // The bridge may have saved it and only the answer was lost (Q875).
+        if (await settleTimeout(id, e)) return finishQuietly();
+        return;
+      }
       if (!current()) return;
       shots[index] = request.savedShots[index];
       setStatus(`Shot not saved: ${e.message}`, true);
@@ -2268,6 +2310,37 @@ function storeShot(n, shot) {
       return;
     }
     request.savedShots[index] = shot;
+    return finishQuietly();
+  }
+  // Returns true when the timed-out write turned out to be saved.
+  async function settleTimeout(id, e) {
+    const applied = await abandonShotSave(id);
+    const fresh = await readShots();
+    if (request !== bridgeRequest) return false;
+    if (fresh) {
+      // Match the bridge, except slots with later edits still queued.
+      for (let i = 0; i < MAX_SHOTS; i++) {
+        request.savedShots[i] = fresh[i];
+        const waiting = pending[i] - (i === index ? 1 : 0);
+        if (!waiting && (i !== index || current())) shots[i] = fresh[i];
+      }
+    } else if (applied) request.savedShots[index] = shot;
+    else if (current()) shots[index] = request.savedShots[index];
+    renderKeys();
+    if (applied) return current();
+    if (!current()) return false;
+    if (applied === false)
+      setStatus(`Shot ${n} not saved: ${e.message}.`, true);
+    else if (fresh)
+      setStatus(`Shot ${n} save uncertain; reloaded from the bridge.`, true);
+    else
+      setStatus(
+        `Shot ${n} save uncertain: ${e.message}. Reload the page to check.`,
+        true,
+      );
+    return false;
+  }
+  async function finishQuietly() {
     // The bridge write is confirmed; a thumbnail-cache failure after this
     // point must not undo it or stall the edits queued behind it (Q872).
     try {
@@ -2305,7 +2378,8 @@ function storeShot(n, shot) {
   // A rejected write must not poison the queue: the next edit still runs.
   request.shotWrite = (request.shotWrite ?? Promise.resolve())
     .then(write)
-    .catch(() => {});
+    .catch(() => {})
+    .finally(() => pending[index]--);
 }
 $('shotForm').onsubmit = (e) => {
   e.preventDefault();
