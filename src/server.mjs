@@ -626,6 +626,7 @@ const server = createServer(async (req, res) => {
     if (route === 'GET /api/snapshot.jpg') {
       const q = url.searchParams;
       const jpg = await camera.snapshot(q.get('profile') || 'p0');
+      if (res.destroyed || res.writableEnded) return;
       const crop = media.parseCrop(
         (q.get('crop') || '').split(',').map(Number),
       );
