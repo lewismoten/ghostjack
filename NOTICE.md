@@ -242,3 +242,6 @@ recovery, session wall state and rejected estimate fixes and browser tests.
 OpenAI Codex (`gpt-6.2-astra`) fixed the Q890, Q891 and Q894 preset thumbnail,
 still export and live playback bugs and wrote the Q890–Q894 browser regression
 tests.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed zoom request cancellation and stage image
+names, added browser tests for Q895–Q897, and verified the Q898 Sphere label.
