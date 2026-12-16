@@ -726,7 +726,6 @@ code {
   margin: 0;
   font: 600 0.8rem var(--mono);
   color: var(--amber);
-  white-space: nowrap;
 }
 .eyepanel .head button {
   min-height: 28px;

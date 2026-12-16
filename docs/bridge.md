@@ -92,8 +92,11 @@ To save an estimate, send its fields to `POST /api/aim` with
 `settle: { revision, tickets }`. The bridge writes the pose and consumes those
 tickets together. HTTP 409 returns the current record. On a conflict or a lost
 response, use the current coordinates and add only movements whose tickets are
-still open or were issued after that record was read. An ordinary aim POST
-without `settle` replaces the estimate and advances its revision.
+still open or were issued after that record was read. A page may include a
+`writer` identifier in `settle` (1–64 letters, digits, underscores or hyphens).
+The committed record echoes it so a page can recognize its own preceding write
+when a re-center overlaps a lost response. An ordinary aim POST without `settle`
+replaces the estimate and advances its revision.
 
 ## Say (Glassmouth's mouth)
 

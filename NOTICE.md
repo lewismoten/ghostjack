@@ -235,3 +235,6 @@ response and cancellation ordering.
 
 OpenAI Codex (GPT-6) contributed the Q883–Q885 aim reconciliation fixes and
 browser regression tests.
+
+OpenAI Codex (GPT-6) contributed the Q886–Q889 aim write ordering, range
+recovery, session wall state and rejected estimate fixes and browser tests.

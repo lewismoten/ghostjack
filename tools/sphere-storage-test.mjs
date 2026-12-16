@@ -6,7 +6,15 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
-import { reloadCases, surveyRaceCases } from './sphere-reload-test.mjs';
+import {
+  reloadCases,
+  surveyRaceCases,
+  openApp,
+  aimReady,
+  cachedAim,
+  nudgeRight,
+  withAimBridge,
+} from './sphere-reload-test.mjs';
 import { savedShotCases } from './shots-test.mjs';
 
 const moduleSource =
@@ -1479,6 +1487,315 @@ const crossTabCases = [
     },
   ],
 ];
+const rightArrow = '.pad [data-dx="10"][data-dy="0"]';
+const poseText = (page) => page.locator('#pose').textContent();
+const waitForPan = (page, pan) =>
+  page.waitForFunction(
+    (p) =>
+      document.getElementById('pose').textContent.startsWith(`Pan +${p} ·`),
+    pan,
+  );
+const aimCases = [
+  [
+    'Q886: five nudges coalesce and late delivery after timeout cannot undo the committed pose',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (a, attach, read) => {
+          await a.connect();
+          await page.evaluate(() => {
+            const send = window.fetch;
+            const probe = globalThis.probe;
+            probe.sent = [];
+            window.fetch = async (url, options) => {
+              if (!url.endsWith('/A/api/aim') || options.method !== 'POST')
+                return send(url, options);
+              probe.sent.push(JSON.parse(options.body).pan);
+              if (probe.sent.length === 1) {
+                probe.firstSignal = options.signal;
+                await new Promise((resolve) => (probe.deliverLate = resolve));
+                // Deliver a copy already in transit even after the client aborts.
+                const r = await send(url, { ...options, signal: undefined });
+                probe.lateStatus = r.status;
+                return r;
+              }
+              return send(url, options);
+            };
+          });
+          for (const pan of [10, 20, 30, 40, 50]) {
+            if (pan > 10)
+              // The production bridge spaces physical moves on its own real clock.
+              await new Promise((resolve) => setTimeout(resolve, 1010));
+            await nudgeRight(page);
+            await waitForPan(page, pan);
+            await page.clock.runFor(1150);
+          }
+          assert.deepEqual(
+            await page.evaluate(() => globalThis.probe.sent),
+            [10],
+          );
+          await page.clock.runFor(2000);
+          await page.waitForFunction(
+            () => globalThis.probe.firstSignal.aborted,
+          );
+          await page.waitForFunction(() => {
+            const cache = JSON.parse(
+              localStorage.getItem('gm-aim:' + location.origin + '/A'),
+            );
+            return !cache.moves;
+          });
+          assert.deepEqual(
+            await page.evaluate(() => globalThis.probe.sent),
+            [10, 50],
+          );
+          assert.equal((await read()).pan, 50);
+          await page.evaluate(() => globalThis.probe.deliverLate());
+          await page.waitForFunction(() => globalThis.probe.lateStatus);
+          assert.equal(
+            await page.evaluate(() => globalThis.probe.lateStatus),
+            409,
+          );
+          const final = await read();
+          assert.deepEqual(
+            [final.pan, final.tilt, final.openMoves],
+            [50, 0, []],
+          );
+          await a.connect();
+          assert.equal(await poseText(page), 'Pan +50 · Tilt 0 (estimated)');
+        },
+      );
+    },
+  ],
+  [
+    'Q886: a committed POST with a stalled response body cannot undo a queued re-center',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 20, tilt: 7 },
+        async (a, attach, read) => {
+          await a.connect();
+          await page.evaluate(() => {
+            const send = window.fetch;
+            window.fetch = async (url, options) => {
+              const r = await send(url, options);
+              const probe = globalThis.probe;
+              if (
+                url.endsWith('/A/api/aim') &&
+                options.method === 'POST' &&
+                !probe.bodySignal
+              ) {
+                probe.bodySignal = options.signal;
+                const shared = await r.json();
+                r.json = async () => {
+                  await new Promise((resolve) => (probe.finishBody = resolve));
+                  return shared;
+                };
+              }
+              return r;
+            };
+          });
+          await nudgeRight(page);
+          await waitForPan(page, 30);
+          await page.clock.runFor(1000);
+          await page.waitForFunction(() => globalThis.probe.finishBody);
+          await page.locator('#recenter').evaluate((b) => b.click());
+          await page.clock.runFor(5000);
+          assert.deepEqual(
+            a.writes.map(([b, status]) => [b.pan, status]),
+            [[30, 200]],
+          );
+          const conflict = page.waitForResponse(
+            (r) => r.url().endsWith('/A/api/aim') && r.status() === 409,
+          );
+          await page.clock.runFor(1000);
+          await conflict;
+          assert.equal(
+            await page.evaluate(() => globalThis.probe.bodySignal.aborted),
+            true,
+          );
+          await a.flush();
+          await page.evaluate(() => globalThis.probe.finishBody());
+          const final = await read();
+          assert.deepEqual(
+            [final.pan, final.tilt, final.openMoves],
+            [0, 0, []],
+          );
+          await a.connect();
+          assert.equal(await poseText(page), 'Pan 0 · Tilt 0 (estimated)');
+        },
+      );
+    },
+  ],
+  ...[false, true].map((late) => [
+    `Q887: a nudge ${late ? 'acknowledged on B' : 'followed by immediate reconnect'} shifts both range endpoints`,
+    async (page) => {
+      const start = {
+        pan: 37,
+        tilt: 0,
+        panMin: -45,
+        panMax: 45,
+        tiltMin: -10,
+        tiltMax: 10,
+      };
+      await withAimBridge(page, start, async (a, attach, read) => {
+        await a.connect();
+        if (late) {
+          a.holdMove = true;
+          const pending = new Promise((resolve) => (a.held = resolve));
+          await nudgeRight(page);
+          await pending;
+          await a.connect('B');
+          const received = page.waitForEvent('requestfinished', {
+            predicate: (req) => req.url().endsWith('/A/api/move'),
+          });
+          a.release();
+          await received;
+        } else {
+          await nudgeRight(page);
+          await waitForPan(page, 47);
+        }
+        const cached = await cachedAim(page, 'A');
+        assert.deepEqual(
+          [cached.pan, cached.limits.panMin, cached.limits.panMax],
+          [47, -43, 47],
+        );
+        await a.connect();
+        assert.match(
+          await page.locator('#range').getAttribute('aria-label'),
+          /Estimated pan 100 percent across\./,
+        );
+        await a.flush();
+        for (const record of [a.writes[0][0], await read()])
+          assert.deepEqual(
+            [record.pan, record.panMin, record.panMax],
+            [47, -43, 47],
+          );
+      });
+    },
+  ]),
+  ...[1, 2].map((count) => [
+    `Q888: B accepts a right nudge after A records ${count === 1 ? 'one strike' : 'a confirmed wall'}`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate(() => {
+        // A stationary half-white, half-black image makes wall detection repeatable.
+        const video = document.getElementById('video');
+        Object.defineProperties(video, {
+          readyState: { value: 2 },
+          src: { set() {} },
+        });
+        video.play = () => new Promise(() => {});
+        video.load = () => {};
+        const draw = CanvasRenderingContext2D.prototype.drawImage;
+        CanvasRenderingContext2D.prototype.drawImage = function (src, ...args) {
+          if (src !== video) return draw.call(this, src, ...args);
+          this.fillStyle = 'white';
+          this.fillRect(0, 0, this.canvas.width / 2, this.canvas.height);
+        };
+        document.getElementById('live').click();
+      });
+      const right = page.locator(rightArrow);
+      for (let n = 0; n < count; n++) {
+        await nudgeRight(page);
+        await page.clock.runFor(2300);
+      }
+      assert.equal(await right.isDisabled(), count === 2);
+      if (count === 2)
+        assert.match(await right.getAttribute('title'), /At the wall/);
+      await connect('B');
+      await aimReady(page);
+      await page.locator('#live').evaluate((button) => button.click());
+      assert.equal(await right.isEnabled(), true);
+      await nudgeRight(page);
+      await page.clock.runFor(2300);
+      assert.equal(
+        await right.isEnabled(),
+        true,
+        'B has only its first strike',
+      );
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.moveRequests.map(([bridge]) => bridge),
+        ),
+        [...Array(count).fill('A'), 'B'],
+      );
+    },
+  ]),
+  ...[400, 503].map((status) => [
+    `Q889: reconnect ${status === 400 ? 'recovers a permanently rejected maximum-coordinate nudge' : 'preserves a nudge after a transient outage'}`,
+    async (page) => {
+      await page.setViewportSize({ width: 390, height: 900 });
+      await withAimBridge(
+        page,
+        { pan: 100000, tilt: -3 },
+        async (a, attach, read, replace) => {
+          await a.connect();
+          if (status === 503)
+            await page.route(
+              '**/A/api/aim',
+              (route) =>
+                route.fulfill({ status, json: { error: 'unavailable' } }),
+              { times: 1 },
+            );
+          await nudgeRight(page);
+          await waitForPan(page, 100010);
+          const response = page.waitForResponse(
+            (r) =>
+              r.url().endsWith('/A/api/aim') && r.request().method() === 'POST',
+          );
+          await page.clock.runFor(1000);
+          assert.equal((await response).status(), status);
+          if (status === 400) {
+            assert.equal(a.writes[0][1], 400);
+            await page.waitForFunction(() =>
+              document.getElementById('pose').textContent.includes('not saved'),
+            );
+            assert.match(await poseText(page), /bridge rejected/i);
+            assert.ok(
+              await page.evaluate(
+                () => document.documentElement.scrollWidth <= window.innerWidth,
+              ),
+              'the rejection must fit on a narrow screen',
+            );
+            a.failRead = true;
+            await a.connect();
+            assert.match(await poseText(page), /Pan \+100010 .*not saved/);
+            await page.clock.runFor(1200);
+            assert.equal(a.writes.length, 1);
+            a.failRead = false;
+          } else {
+            assert.equal(
+              await poseText(page),
+              'Pan +100010 · Tilt -3 (estimated)',
+            );
+          }
+          assert.equal((await replace({ pan: 5, tilt: 6 })).status, 200);
+          await a.connect();
+          const expected = status === 400 ? 5 : 15;
+          assert.equal(
+            await poseText(page),
+            `Pan +${expected} · Tilt +6 (estimated)`,
+          );
+          await a.flush();
+          const final = await read();
+          assert.deepEqual(
+            [final.pan, final.tilt, final.openMoves],
+            [expected, 6, []],
+          );
+          assert.equal(
+            a.writes.filter(([, code]) => code === 400).length,
+            status === 400 ? 1 : 0,
+          );
+        },
+      );
+    },
+  ]),
+];
+
 let browser;
 try {
   await new Promise((resolve, reject) => {
@@ -1947,6 +2264,7 @@ try {
     async (page) => assert.deepEqual(await page.evaluate(test), expected),
   ]);
   for (const [name, test] of [
+    ...aimCases,
     ...savedShotCases,
     ...crossTabCases,
     ...storageCases,

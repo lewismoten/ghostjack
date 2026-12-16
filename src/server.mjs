@@ -142,6 +142,9 @@ function setAim(b) {
   if (
     settle &&
     (!Number.isSafeInteger(settle.revision) ||
+      (settle.writer !== undefined &&
+        (typeof settle.writer !== 'string' ||
+          !/^[\w-]{1,64}$/.test(settle.writer))) ||
       !Array.isArray(settle.tickets) ||
       !settle.tickets.every(Number.isSafeInteger))
   )
@@ -157,6 +160,7 @@ function setAim(b) {
     updated: Date.now(),
     revision: aim.revision + 1,
     issued: aim.issued,
+    ...(settle?.writer && { writer: settle.writer }),
     openMoves: aim.openMoves.filter((id) => !tickets.has(id)),
   };
   for (const k of AIM_KEYS) {
