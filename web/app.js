@@ -1475,19 +1475,15 @@ function renderKeys() {
     b.style.backgroundImage =
       keyLabel === 'pics' && shotPics?.[n] ? `url(${shotPics[n].u})` : '';
     b.classList.toggle('at', n === atSlot);
-    const what = s ? s.name : 'center (empty)';
-    b.querySelector('span').textContent = setting
-      ? 'save here'
-      : s
-        ? s.name
-        : 'center';
+    const name = s?.name ?? 'center';
+    const caption = setting ? 'save here' : name;
+    const what = s ? name : 'center (empty)';
+    b.querySelector('span').textContent = caption;
     b.title = `${n}: ${what}`;
-    b.setAttribute(
-      'aria-label',
-      setting
-        ? `Save this view as shot ${n} (${what})`
-        : `Go to shot ${n}: ${what}`,
-    );
+    const action = setting
+      ? `save this view as shot ${n} (${what})`
+      : `go to shot ${n}${s ? '' : ' (empty)'}`;
+    b.setAttribute('aria-label', `${n} ${caption}: ${action}`);
   }
 }
 const SHOT_READ_TIMEOUT_MS = 5000;

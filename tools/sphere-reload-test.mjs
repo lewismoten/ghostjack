@@ -899,13 +899,16 @@ export const reloadCases = [
   ]),
   ...[1440, 390, 320].flatMap((width) =>
     ['dark', 'light'].map((theme) => [
-      `Q832/Q839: Sphere accessible name includes its visible label at ${width}px in ${theme}`,
+      `Q832/Q839/Q878: keypad accessible names include their visible labels at ${width}px in ${theme}`,
       async (page) => {
         await page.setViewportSize({ width, height: 900 });
         const connect = await openApp(page, false, false);
+        await page.evaluate(() => {
+          globalThis.probe.shots = [{ name: 'Kitchen', pan: 30, tilt: 0 }];
+        });
         await connect('A');
         await page.waitForFunction(
-          () => !document.getElementById('shot').disabled,
+          () => !document.getElementById('keySet').disabled,
         );
         await page.evaluate((theme) => {
           if (document.documentElement.dataset.theme !== theme)
@@ -914,6 +917,7 @@ export const reloadCases = [
         const button = page.locator('#keySphere');
         assert.equal(await button.isVisible(), true);
         await page.addScriptTag({ content: axe.source });
+        const keys = page.locator('#keys');
         for (const mode of ['numbers', 'names', 'pics']) {
           await page.evaluate((mode) => {
             document
@@ -933,29 +937,43 @@ export const reloadCases = [
           });
           assert.equal(await namedButton.count(), 1);
           assert.equal(await namedButton.getAttribute('id'), 'keySphere');
-          const result = await page.evaluate(async () => {
-            const { violations, passes, incomplete } = await window.axe.run(
-              '#keySphere',
-              {
-                runOnly: {
-                  type: 'rule',
-                  values: ['label-content-name-mismatch'],
-                },
-              },
+          // SET and ALL take their names from their contents, so axe skips them
+          // unless an ARIA override is present. Check their computed names too.
+          for (const [id, name] of [
+            ['keySet', mode === 'names' ? 'SET save' : 'SET'],
+            ['keyAll', mode === 'names' ? 'ALL grid' : 'ALL'],
+          ]) {
+            const control = keys.getByRole('button', { name, exact: true });
+            assert.equal(await control.getAttribute('id'), id);
+          }
+          for (const setting of [false, true]) {
+            assert.equal(
+              await keys.locator('[data-slot="1"] span').textContent(),
+              setting ? 'save here' : 'Kitchen',
             );
-            return {
-              violations: violations.length,
-              incomplete: incomplete.length,
-              passed: passes.some((rule) =>
-                rule.nodes.some((node) => node.target.includes('#keySphere')),
-              ),
-            };
-          });
-          assert.deepEqual(
-            result,
-            { violations: 0, incomplete: 0, passed: true },
-            `Sphere label must pass axe in ${mode} mode`,
-          );
+            const result = await page.evaluate(async () => {
+              const { violations, passes, incomplete } = await window.axe.run(
+                '#keys',
+                { runOnly: ['label-content-name-mismatch'] },
+              );
+              return {
+                violations: violations.flatMap((rule) =>
+                  rule.nodes.map((node) => node.target),
+                ),
+                incomplete: incomplete.length,
+                passedSphere: passes.some((rule) =>
+                  rule.nodes.some((node) => node.target.includes('#keySphere')),
+                ),
+              };
+            });
+            assert.deepEqual(
+              result,
+              { violations: [], incomplete: 0, passedSphere: true },
+              `Key labels in ${mode} mode with SET ${setting ? 'on' : 'off'}`,
+            );
+            // Toggle back to recall after the save-mode check.
+            await page.locator('#keySet').click();
+          }
           assert.ok(
             await page.evaluate(
               () => document.documentElement.scrollWidth <= window.innerWidth,
@@ -1959,7 +1977,7 @@ export const reloadCases = [
           fresh: 0,
           images: 0,
           disabled: true,
-          label: 'Go to shot 1: center (empty)',
+          label: '1 center: go to shot 1 (empty)',
         },
       );
       await page.evaluate(() => globalThis.probe.resumeShots());
