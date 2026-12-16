@@ -216,3 +216,7 @@ regression tests: OpenAI Codex (GPT-6).
 Q875 timed-out shot-save reconciliation (bridge write ids and abandon fence) and
 real-bridge and browser regression tests: Claude (Anthropic: Opus 5.5,
 `claude-opus-5-5`).
+
+Q876 shot-press sweep stop regression test and Q877 sphere restore resetting
+per-pixel capture times, with its regression test: Claude (Anthropic: Opus 5.5,
+`claude-opus-5-5`).

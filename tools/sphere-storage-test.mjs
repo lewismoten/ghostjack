@@ -1596,6 +1596,32 @@ try {
       [true, 0, 0],
     ],
     [
+      'Q877: unpack resets per-pixel capture times, so a newer picture paints over restored content',
+      async () => {
+        const { createSphere } = await import('/sphere.js');
+        const tile = document.createElement('canvas');
+        const brush = tile.getContext('2d');
+        const paint = (sphere, color, takenAt) => {
+          brush.fillStyle = color;
+          brush.fillRect(0, 0, tile.width, tile.height);
+          sphere.paint(tile, 0, 0, 60, 40, takenAt, true);
+        };
+        const now = Date.now();
+        const saved = createSphere();
+        paint(saved, 'red', now - 60000);
+        const record = await saved.pack();
+        const sphere = createSphere();
+        paint(sphere, 'blue', now); // discarded by the unpack below
+        await sphere.unpack(record);
+        paint(sphere, 'lime', now - 30000); // newer than the restored red
+        const [r, g, b] = sphere.canvas
+          .getContext('2d')
+          .getImageData(1024, 512, 1, 1).data;
+        return r < 60 && g > 200 && b < 60 ? 'lime' : `${r},${g},${b}`;
+      },
+      'lime',
+    ],
+    [
       'Q806: a late older picture leaves no transparent seam beside a newer one',
       async () => {
         const { createSphere } = await import('/sphere.js');
