@@ -177,6 +177,8 @@ async function openApp(
         state.snapshots++;
         state.snapshotBridges.push(bridge);
         (state.snapshotUrls ??= []).push(profiled ? 'profiled' : 'full');
+        if (state.nativeZoom && new URL(url).searchParams.has('crop'))
+          return nativeFetch(url, options);
         if (profiled && state.nativeProfiled) {
           const response = await nativeFetch(state.nativeProfiled, options);
           const read = (state.profiledRead = {
@@ -2643,8 +2645,22 @@ export const reloadCases = [
       assert.deepEqual(await frameState(), before);
     },
   ],
-  ...[false, true].map((replacement) => [
-    `Q836: an undecodable 1100-byte snapshot ${replacement ? 'preserves the valid frame and Save/Download targets' : 'cannot become an initial usable frame'}`,
+  ...[
+    [
+      'Q836: an undecodable 1100-byte snapshot cannot become an initial usable frame',
+      false,
+    ],
+    [
+      'Q836: an undecodable 1100-byte snapshot preserves the valid frame and Save/Download targets',
+      true,
+    ],
+    [
+      'Q895: a truncated JPEG preserves the previous pixels and Save/Download targets',
+      true,
+      true,
+    ],
+  ].map(([name, replacement, truncated = false]) => [
+    name,
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
@@ -2665,7 +2681,7 @@ export const reloadCases = [
       await aimReady(page);
       let expected;
       if (replacement) {
-        await colorSnapshots(page, 'red');
+        await colorSnapshots(page, 'red', 'image/jpeg');
         await page.locator('#shot').evaluate((button) => button.onclick());
         await page.waitForFunction(() => {
           const img = document.getElementById('snap');
@@ -2683,10 +2699,12 @@ export const reloadCases = [
         );
       }
       const before = await frameState();
-      await page.evaluate(async () => {
-        const blob = new Blob([new Uint8Array(1100)], { type: 'image/jpeg' });
+      await page.evaluate(async (truncated) => {
+        const blob = truncated
+          ? globalThis.probe.snapshotFrame.slice(0, -32, 'image/jpeg')
+          : new Blob([new Uint8Array(1100)], { type: 'image/jpeg' });
         globalThis.probe.snapshotFrame = blob;
-        // Verify the fixture itself cannot decode, beyond the adapter's size floor.
+        // Verify the fixture itself fails the browser's decoder.
         try {
           const bitmap = await createImageBitmap(blob);
           bitmap.close();
@@ -2694,7 +2712,7 @@ export const reloadCases = [
         } catch (error) {
           if (error.name !== 'InvalidStateError') throw error;
         }
-      });
+      }, truncated);
       if (replacement)
         await page.locator('#shot').evaluate((button) => button.onclick());
       else {
@@ -2710,6 +2728,7 @@ export const reloadCases = [
         /^Lost the angle\. Snapshot failed:/,
       );
       assert.deepEqual(await frameState(), before);
+      if (replacement) assert.equal(await stageColor(page), 'red');
       // Exercise the actual Save target, including a forced handler call when disabled.
       await page.locator('#shotSave').evaluate((button) => button.onclick());
       const saved = await page.evaluate(async () => {
@@ -3877,6 +3896,134 @@ export const reloadCases = [
         ),
         /^data:image\/jpeg;base64,/,
       );
+    },
+  ],
+  [
+    'Q896: keyboard zoom coalesces crops and Jack out closes the last request',
+    async (page) => {
+      const crops = [];
+      const server = createServer((req, res) => {
+        const crop = new URL(req.url, 'http://localhost').searchParams.get(
+          'crop',
+        );
+        if (!crop) return res.end('<title>Zoom test</title>');
+        crops.push(crop);
+        res.writeHead(200, { 'Content-Type': 'image/jpeg' });
+        res.write(Buffer.from([0xff, 0xd8])); // hold the response body open
+        server.emit('crop', res);
+      });
+      try {
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        const origin = `http://127.0.0.1:${server.address().port}`;
+        await page.goto(origin);
+        const connect = await openApp(page, false, false);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+        await connect('A');
+        await aimReady(page);
+        await settleFirstSnapshot(page);
+        await page.route('**/A/api/snapshot.jpg?crop=*', (r) => r.continue());
+        await page.evaluate(() => (globalThis.probe.nativeZoom = true));
+        const count = () => page.evaluate(() => globalThis.probe.snapshots);
+        const zoom = page.locator('#zoom');
+        for (let i = 0; i < 12; i++) {
+          await zoom.press('End');
+          await page.clock.fastForward(10);
+          await zoom.press('ArrowLeft');
+          await page.clock.fastForward(10);
+        }
+        assert.equal(await count(), 1, 'only the initial snapshot has started');
+        const startCrop = async () => {
+          const [[response]] = await Promise.all([
+            once(server, 'crop', { signal: AbortSignal.timeout(2000) }),
+            page.clock.fastForward(150),
+          ]);
+          return response;
+        };
+        const first = await startCrop();
+        await Promise.all([
+          once(first, 'close', { signal: AbortSignal.timeout(2000) }),
+          zoom.press('End'),
+        ]);
+        assert.equal(await count(), 2, 'the next crop still waits for quiet');
+        const last = await startCrop();
+        const jackOut = page.locator('#jackOut');
+        await Promise.all([
+          once(last, 'close', { signal: AbortSignal.timeout(2000) }),
+          jackOut.evaluate((b) => b.click()),
+        ]);
+        await page.clock.fastForward(1000);
+        assert.equal(await count(), 3);
+        assert.deepEqual(crops, [
+          '0.3667,0.3667,0.2667,0.2667',
+          '0.3750,0.3750,0.2500,0.2500',
+        ]);
+        assert.equal(
+          await page.locator('#status').textContent(),
+          'Jacked out. Line closed.',
+        );
+
+        // Jack out during the quiet period must also discard the queued fetch.
+        await connect('A');
+        await aimReady(page);
+        await zoom.press('ArrowLeft');
+        await jackOut.evaluate((b) => b.click());
+        await page.clock.fastForward(1000);
+        assert.equal(await count(), 3);
+      } finally {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      }
+    },
+  ],
+  [
+    'Q897: the stage names its offline frame, current snapshot and selected Tape item',
+    async (page) => {
+      await page.evaluate(() => {
+        const c = document.createElement('canvas');
+        const brush = c.getContext('2d');
+        brush.fillStyle = 'red';
+        brush.fillRect(0, 0, c.width, c.height);
+        localStorage.setItem(
+          'lastFrame',
+          JSON.stringify({ at: Date.now(), data: c.toDataURL('image/jpeg') }),
+        );
+      });
+      const connect = await openApp(page, false, false);
+      const assertStage = async (color, name) => {
+        assert.equal(await stageColor(page), color);
+        assert.equal(
+          await page
+            .locator('#snap')
+            .and(page.getByRole('img', { name, exact: true }))
+            .count(),
+          1,
+          name,
+        );
+      };
+      const offline = 'Last known camera frame, shown while not connected';
+      await assertStage('red', offline);
+      await colorSnapshots(page, 'blue', 'image/jpeg');
+      await connect('A');
+      await statusIs(page, /^Fresh frame/);
+      await assertStage('blue', 'Latest camera snapshot');
+      await page.locator('#shotSave').press('Enter');
+      await page.locator('#tapeList li').waitFor({ state: 'attached' });
+      const name = await page.evaluate(
+        async () => (await (await import('/tape.js')).list())[0].name,
+      );
+      await colorSnapshots(page, 'red', 'image/jpeg');
+      await page.locator('#shot').evaluate((button) => button.onclick());
+      await assertStage('red', 'Latest camera snapshot');
+      await page.locator('#tab-tape').click();
+      await page
+        .locator('#tapeList')
+        .getByRole('button', { name: 'View' })
+        .press('Enter');
+      await assertStage('blue', `Saved Tape snapshot ${name}`);
+      await page.locator('#shot').evaluate((button) => button.onclick());
+      await assertStage('red', 'Latest camera snapshot');
+      await page.locator('#jackOut').evaluate((button) => button.click());
+      await assertStage('red', offline);
     },
   ],
   [

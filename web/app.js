@@ -135,6 +135,7 @@ function setConnected(on) {
     clearTimeout(bridgeRequest?.aimSaveTimer);
     if (bridgeRequest && !bridgeRequest.ready)
       $('pose').textContent = 'Aim unavailable';
+    bridgeRequest?.zoomController?.abort();
     bridgeRequest?.aimController?.abort();
     bridgeRequest?.shotsController?.abort();
     clearTimeout(bridgeRequest?.shotsRetryTimer);
@@ -207,6 +208,7 @@ async function connect(e) {
   scene?.arrive();
   scene?.setMoving(false);
   // Reconnecting to the same address also supersedes its previous reload.
+  bridgeRequest?.zoomController?.abort();
   bridgeRequest?.aimController?.abort();
   bridgeRequest?.shotsController?.abort();
   clearTimeout(bridgeRequest?.shotsRetryTimer);
@@ -351,23 +353,26 @@ setInterval(() => {
   });
 }, 1000);
 
+const snapshotAlt = 'Latest camera snapshot';
+const offlineFrameAlt = 'Last known camera frame, shown while not connected';
 let displayedShot = null;
 function clearDisplayedShot() {
   const snap = $('snap');
   if (snap.dataset.url) URL.revokeObjectURL(snap.dataset.url);
   delete snap.dataset.url;
   snap.removeAttribute('src');
-  snap.alt = 'Latest camera snapshot';
+  snap.alt = '';
   snap.hidden = true;
   displayedShot = null;
   $('shotSave').disabled = $('shotDl').disabled = true;
   $('lastBar').hidden = true;
   $('placeholder').removeAttribute('hidden');
 }
-function showImage(blob) {
+function showImage(blob, description) {
   const src = URL.createObjectURL(blob);
   const old = $('snap').dataset.url;
   if (old) URL.revokeObjectURL(old);
+  $('snap').alt = description;
   $('snap').src = src;
   $('snap').dataset.url = src;
   $('snap').hidden = false;
@@ -404,7 +409,7 @@ function scheduleInitialSnapshot() {
 // line or shutter sound, just a fresh frame.
 // Results distinguish a current failed attempt (which Stills should retry)
 // from a usable capture and from an attempt superseded by another display.
-async function snapshot(auto = false) {
+async function snapshot(auto = false, signal) {
   const request = bridgeRequest;
   if (!request?.ready) return;
   request.initialSnapshotPending = false;
@@ -424,7 +429,7 @@ async function snapshot(auto = false) {
   const q = crop ? `?crop=${crop.map((n) => n.toFixed(4)).join(',')}` : '';
   const frameOrderPromise = reserveFrameOrder();
   try {
-    const r = await api('/api/snapshot.jpg' + q);
+    const r = await api('/api/snapshot.jpg' + q, { signal });
     if (!r.ok) throw new Error((await r.json()).error);
     const blob = await r.blob();
     if (request !== bridgeRequest) return;
@@ -437,7 +442,12 @@ async function snapshot(auto = false) {
     // display, Save/Download target, thumbnails, sphere or last known frame.
     const bitmap = await createImageBitmap(blob);
     bitmap.close();
-    if (request !== bridgeRequest || scanAt !== scanGeneration) return false;
+    if (
+      signal?.aborted ||
+      request !== bridgeRequest ||
+      scanAt !== scanGeneration
+    )
+      return false;
     rememberFrame(blob, scanAt, request, generation, frameOrderPromise, cap);
     if (capturePose && capturePose === settledPose()) {
       // Tape and live can take the stage while this camera capture is in flight.
@@ -449,7 +459,7 @@ async function snapshot(auto = false) {
     // A valid background frame can update its caches while Live or Tape owns
     // the display. Only the current display owner may show it or report success.
     if (!isCurrent()) return false;
-    showImage(blob);
+    showImage(blob, snapshotAlt);
     setStatus(
       auto
         ? 'Fresh frame.'
@@ -459,7 +469,8 @@ async function snapshot(auto = false) {
     );
     return { current: true, captured: true };
   } catch (e) {
-    if (!isCurrent() || scanAt !== scanGeneration) return false;
+    if (signal?.aborted || !isCurrent() || scanAt !== scanGeneration)
+      return false;
     setStatus(`Lost the angle. Snapshot failed: ${e.message}`, true);
     foley.staticBurst();
     return { current: true, captured: false };
@@ -710,7 +721,7 @@ async function renderTape() {
           if (it.kind === 'image') {
             stopLive();
             displayGeneration++;
-            showImage(it.blob);
+            showImage(it.blob, `Saved Tape snapshot ${it.name}`);
           } else media.requestFullscreen?.().catch(() => media.play());
         }),
         mk('Download', () => tape.download(it.blob, it.name)),
@@ -1784,6 +1795,7 @@ async function pressSlot(n) {
   atSlot = n;
   renderKeys();
   // zoom first, so the snapshot after the move is already framed
+  bridgeRequest.zoomController?.abort();
   if (s.crop) {
     crop = s.crop;
     $('zoom').value = Math.min(
@@ -2720,18 +2732,37 @@ $('night').onchange = async () => {
 };
 
 // Digital zoom: a slider (centered crop) or a dragged box on the picture; the bridge crops the 1080p snapshot.
+function queueZoomSnapshot() {
+  const request = bridgeRequest;
+  if (!request?.ready) return;
+  request.zoomController?.abort();
+  const controller = (request.zoomController = new AbortController());
+  stopLive();
+  const generation = ++displayGeneration;
+  // Share the refresh timer so a manual capture, scan or disconnect can clear it.
+  clearTimeout(autoSnapTimer);
+  autoSnapTimer = setTimeout(() => {
+    autoSnapTimer = 0;
+    if (
+      !controller.signal.aborted &&
+      generation === displayGeneration &&
+      !liveOn
+    )
+      snapshot(false, controller.signal);
+  }, 150);
+}
 function setZoom(z) {
   $('zoomOut').textContent = `${z}x`;
   crop = z <= 1 ? null : [(1 - 1 / z) / 2, (1 - 1 / z) / 2, 1 / z, 1 / z];
 }
 $('zoom').oninput = () => {
   setZoom(+$('zoom').value);
-  snapshot();
+  queueZoomSnapshot();
 };
 $('zoomReset').onclick = () => {
   $('zoom').value = 1;
   setZoom(1);
-  snapshot();
+  queueZoomSnapshot();
 };
 let drag = null;
 const stage = $('stage');
@@ -2786,7 +2817,7 @@ function zoomTo(x0, y0, bw, bh) {
   ];
   $('zoom').value = Math.min(4, Math.max(1, Math.round((1 / w) * 4) / 4));
   $('zoomOut').textContent = `${(1 / w).toFixed(1)}x`;
-  snapshot();
+  queueZoomSnapshot();
 }
 
 // Info and settings: read-only facts, plus the safe writes (image, microphone, clock).
@@ -3871,12 +3902,18 @@ function showAge() {
   $('lastAge').textContent = f ? `(${ago(Date.now() - f.at)})` : '';
 }
 function showLastFrame() {
+  if (connected) return;
+  const snap = $('snap');
+  if (!snap.hidden) {
+    if (snap.alt === snapshotAlt) snap.alt = offlineFrameAlt;
+    return;
+  }
   const f = lastFrame();
-  if (!f || connected || !$('snap').hidden) return;
-  $('snap').src = f.data;
-  $('snap').hidden = false;
+  if (!f) return;
+  snap.src = f.data;
+  snap.hidden = false;
   $('placeholder').setAttribute('hidden', '');
-  $('snap').alt = 'Last known camera frame, shown while not connected';
+  snap.alt = offlineFrameAlt;
   showAge();
   $('lastBar').hidden = false;
 }
