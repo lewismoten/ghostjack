@@ -4482,6 +4482,111 @@ const clearShotSlot = (page, slot) =>
   }, slot);
 
 export const surveyRaceCases = [
+  ...['Stop', 'completion', 'search cap'].map((ending) => [
+    `Q852/Q853: Find limits ${ending} settles a travelling survey with a held decode`,
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(30),
+        calibrated: true,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await holdDecodes(page);
+      await page.evaluate(() => {
+        globalThis.probe.travelMs = 2000;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() =>
+        /^Pan \+30 .*moving/.test(document.getElementById('pose').textContent),
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travelRequests),
+        [{ dx: 30, dy: 0 }],
+      );
+      // Q854 keeps Find from taking a neck that is physically still moving.
+      assert.equal(await page.locator('#limitsGo').isDisabled(), true);
+      await page.clock.runFor(510);
+      await page.waitForFunction(() => globalThis.probe.heldDecodes === 1);
+      // The trip ceiling releases movement even while its decode is held.
+      // The survey then waits on its final picture: Find can take over here.
+      await page.clock.runFor(1500);
+      await page.waitForFunction(() => globalThis.probe.heldDecodes === 2);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.done), ['A']);
+      assert.doesNotMatch((await cellState(page)).pose, /moving/);
+      assert.equal((await cellState(page)).now, 9);
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.surveyPictureSignal = probe.profiledSignals.at(-1);
+        probe.restoreDecodes();
+        probe.holdProfiled = true;
+        document.getElementById('limitsGo').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.surveyPictureSignal.aborted),
+        true,
+        'Find must abort the pending survey picture when it takes ownership',
+      );
+      assert.equal((await cellState(page)).now, 0);
+      assert.equal(
+        await page.locator('#grid').evaluate((el) => el.hidden),
+        true,
+      );
+      const status = (await cellState(page)).status;
+      // Actually resolve both old decodes; a late survey cannot reclaim Find's
+      // status, grid, sphere or thumbnails after ownership changes.
+      await page.evaluate(async () => {
+        globalThis.probe.releaseDecodes();
+        await Promise.all(globalThis.probe.decodes);
+      });
+      await page.clock.runFor(50);
+      assert.equal((await cellState(page)).status, status);
+      assert.equal((await cellState(page)).fresh, 0);
+      assert.equal(await rawPics(page), null);
+      assert.equal(await page.evaluate(() => globalThis.gjSpherePainted()), 0);
+      if (ending === 'Stop')
+        await page.evaluate(() =>
+          document.getElementById('limitsStop').click(),
+        );
+      else if (ending === 'search cap')
+        await page.clock.fastForward(20 * 60 * 1000);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = false;
+        globalThis.probe.resumeProfiled();
+      });
+      if (ending === 'completion') {
+        for (let i = 0; i < 30; i++) {
+          if (await page.locator('#limitsStop').evaluate((el) => el.hidden))
+            break;
+          await page.clock.fastForward(1500);
+          await page.waitForTimeout(20);
+        }
+      }
+      await findIdle(page);
+      assert.match(
+        (await cellState(page)).status,
+        ending === 'Stop'
+          ? /The neck could be anywhere/
+          : ending === 'search cap'
+            ? /time cap/
+            : /could not tell the ends/,
+      );
+      assert.doesNotMatch((await cellState(page)).pose, /moving/);
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => document.getElementById('shot').click());
+      await statusIs(page, /^Fresh frame/);
+      await page.waitForFunction(() => {
+        const pics = JSON.parse(
+          localStorage.getItem('gm-shotpics:' + location.origin + '/A') || '{}',
+        );
+        return Object.keys(pics).length === 9;
+      });
+      assert.deepEqual(
+        (await shotPicRecords(page)).A,
+        Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [n, 'red'])),
+      );
+    },
+  ]),
   [
     'Q867: a held thumbnail lock allows both slot POSTs and cleanup after reload',
     async (page) => {
