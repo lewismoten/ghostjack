@@ -1873,6 +1873,9 @@ $('gridClose').onclick = () => {
 // a snapshot is taken at a shot's pan, tilt and zoom, and by ALL.
 var shotPics = {};
 const picsKey = () => `gm-shotpics:${base}`;
+// Only changes that have yet to reach storage overlay the shared map. Keep
+// them by bridge so a reconnect can retry them without crossing connections.
+const pendingPics = new Map();
 // Decoded storage is untrusted: only a plain object of object entries is a slot
 // map. Anything else (a string, number, array, null) is dropped (Q872).
 function slotMap(value) {
@@ -1884,21 +1887,26 @@ function slotMap(value) {
   return map;
 }
 function loadShotPics() {
-  try {
-    shotPics = slotMap(JSON.parse(store.get(picsKey(), '{}')));
-  } catch {
-    shotPics = {};
-  }
+  if (!mergeShotPics(picsKey(), false)) reconcileShotPics();
 }
-async function saveShotPics(slots, pic, current, poses) {
+// A pending slot contains either its decoded picture or the confirmed edit
+// that cleared it. Both use the same ordering when staged and when replayed.
+function stageShotPic(n, change) {
   const key = picsKey();
-  const commit = () => {
-    if (!current()) return; // the lock wait can outlast the connection or edit
-    shotPics = mergeShotPics(key, slots, pic, poses);
-    renderKeys();
-  };
-  if (navigator.locks) await navigator.locks.request(PICS_LOCK, commit);
-  else commit();
+  const previous = pendingPics.get(key)?.[n];
+  if (change.u) {
+    if (
+      shotPics[n]?.cap > change.cap ||
+      (!previous?.u && staleShotPic(previous, change)) ||
+      staleShotPic(readEdit(key, n), change)
+    )
+      return;
+    shotPics[n] = change;
+  } else if (shotPics[n] && staleShotPic(change, shotPics[n])) {
+    delete shotPics[n];
+  }
+  if (!pendingPics.has(key)) pendingPics.set(key, {});
+  pendingPics.get(key)[n] = change;
 }
 async function thumbOf(blob) {
   const bmp = await createImageBitmap(blob);
@@ -1924,79 +1932,129 @@ const poseKey = (s) =>
   `${s.pan},${s.tilt},${s.crop ? s.crop.map((v) => v.toFixed(4)).join(',') : ''}`;
 const editKey = (key, n) => `gm-shotedit:${key}:${n}`;
 function readEdit(key, n) {
+  const name = editKey(key, n);
+  let edit;
   try {
-    return JSON.parse(localStorage.getItem(editKey(key, n)) || 'null');
+    edit = JSON.parse(localStorage.getItem(name));
   } catch {
-    return null;
+    /* The tab may still have a record from a failed shared write. */
   }
+  try {
+    const local = JSON.parse(sessionStorage.getItem(name));
+    if (local && (!edit || local.at > edit.at)) return local;
+  } catch {
+    /* The shared record also works when session storage is unavailable. */
+  }
+  return edit;
 }
 function writeEdit(key, n, edit) {
+  const name = editKey(key, n);
+  const text = JSON.stringify(edit);
   try {
-    localStorage.setItem(editKey(key, n), JSON.stringify(edit));
+    localStorage.setItem(name, text);
   } catch {
-    /* full or blocked: the lock path still orders this tab's own edits */
+    // Even if the shared store is full, this tab can replay the clear on reload.
+    try {
+      sessionStorage.setItem(name, text);
+    } catch {
+      /* storage is blocked; the pending picture change still lives in memory */
+    }
   }
 }
-const staleShotPic = (edit, entry) =>
-  !!edit &&
-  (entry.pose !== undefined
-    ? entry.pose === edit.pose
-    : !(entry.cap > edit.at));
-function mergeShotPics(key, slots, pic, poses = {}) {
-  const readStored = () => {
-    try {
-      return slotMap(JSON.parse(localStorage.getItem(key) || '{}'));
-    } catch {
-      /* unreadable: start from this tab's copy of it */
-      return { ...shotPics };
-    }
-  };
-  const settle = (stored) => {
-    // A failed write can leave newer captures only in memory while reads still
-    // succeed. Merge that copy under the same lock before applying slot edits.
-    for (const [n, memory] of Object.entries(shotPics))
-      if (!stored[n] || !(stored[n].cap > memory.cap)) stored[n] = memory;
-    for (const n of slots) {
-      if (!pic) delete stored[n];
-      else if (!(stored[n]?.cap > pic.cap))
-        stored[n] = { ...pic, pose: poses[n] };
-    }
-    for (const n of Object.keys(stored))
-      if (staleShotPic(readEdit(key, n), stored[n])) delete stored[n];
-    return stored;
-  };
-  const raw = (() => {
-    try {
-      return localStorage.getItem(key);
-    } catch {
-      return null;
-    }
-  })();
-  const stored = settle(readStored());
+// A confirmed clear also retires older captures regardless of pose. The
+// record survives an interrupted lock wait and is reapplied on the next load.
+function staleShotPic(edit, entry) {
+  if (!edit) return false;
+  if (entry.pose === undefined) return !(entry.cap > edit.at);
+  if (entry.pose === edit.pose) return true;
+  if (edit.clear) return !(entry.cap > edit.at);
+  // A position saved before its first frame can still use that frame when
+  // it finishes decoding. Only pictures already made are retired (Q786).
+  return edit.withoutFrame && !(entry.at > edit.at);
+}
+function mergeShotPics(key, persist) {
+  let raw, stored;
+  try {
+    raw = localStorage.getItem(key);
+    stored = slotMap(JSON.parse(raw));
+  } catch {
+    // If reads are blocked, keep the last view and overlay any pending edits.
+    // A readable but malformed map can be rebuilt from captures.
+    if (raw === undefined) stored = { ...shotPics };
+  }
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored))
+    stored = {};
+  const pending = pendingPics.get(key);
+  for (let n = 1; n <= 9; n++) {
+    const change = pending?.[n];
+    if (!stored[n] && !change) continue;
+    const shared = readEdit(key, n);
+    const edit =
+      change && !change.u && !(shared?.at > change.at) ? change : shared;
+    if (stored[n] && staleShotPic(edit, stored[n])) delete stored[n];
+    if (!change?.u) continue;
+    if (stored[n]?.cap > change.cap || staleShotPic(edit, change)) {
+      delete pending[n]; // a newer capture or slot edit superseded this picture
+    } else stored[n] = change;
+  }
+  shotPics = stored;
+  renderKeys();
+  if (raw === undefined) return false;
   const text = JSON.stringify(stored);
-  if (text !== raw) {
+  // An explicit edit writes an empty map too. Merely opening a bridge with
+  // no pictures leaves its storage key absent.
+  const previous = !pending && raw === null ? '{}' : raw;
+  if (text !== previous) {
+    if (!persist) return false;
     try {
       localStorage.setItem(key, text);
     } catch {
-      /* full or blocked: they stay in memory */
+      return false;
     }
   }
-  return stored;
+  pendingPics.delete(key);
+  return true;
 }
-// Without Web Locks, another tab can write between this tab's read and write
-// and be overwritten by a stale copy. Slot edit records live under their own
-// keys, so they survive that. When any tab changes the map or a record, apply
-// the records to the map again; the result is the same in every tab, so it
-// settles (Q871).
-function reconcileShotPics() {
-  const run = () => {
-    if (!base) return;
-    const before = JSON.stringify(shotPics);
-    shotPics = mergeShotPics(picsKey(), [], null);
-    if (JSON.stringify(shotPics) !== before) renderKeys();
-  };
-  if (navigator.locks) navigator.locks.request(PICS_LOCK, run);
-  else run();
+// Each attempt reads the latest map under the origin lock. With no Web Locks,
+// changes to either the map or a slot's separate edit record trigger another
+// merge, so concurrent clears converge (Q871).
+async function reconcileShotPics() {
+  const request = bridgeRequest;
+  if (!request || request.picsFlushing) return;
+  request.picsFlushing = true;
+  clearTimeout(request.picsRetryTimer);
+  let deadline;
+  function finish(saved) {
+    clearTimeout(deadline);
+    request.picsFlushing = false;
+    if (request !== bridgeRequest) return;
+    if (saved) {
+      request.picsRetryDelay = 1000;
+      return;
+    }
+    const delay = request.picsRetryDelay ?? 1000;
+    request.picsRetryTimer = setTimeout(() => {
+      if (request === bridgeRequest) reconcileShotPics();
+    }, delay);
+    request.picsRetryDelay = Math.min(delay * 2, 30000);
+  }
+  // Release the in-flight flag in the same turn as the merge. Every change
+  // staged while waiting is in the map, and the next change can start a flush.
+  const merge = () =>
+    finish(request === bridgeRequest && mergeShotPics(picsKey(), true));
+  try {
+    if (navigator.locks) {
+      const controller = new AbortController();
+      deadline = setTimeout(() => controller.abort(), 2000);
+      await navigator.locks.request(
+        PICS_LOCK,
+        { signal: controller.signal },
+        merge,
+      );
+    } else merge();
+  } catch {
+    finish(false);
+  }
 }
 addEventListener('storage', (e) => {
   const key = picsKey();
@@ -2026,8 +2084,10 @@ async function rememberShotPic(
   try {
     const u = await thumbOf(blob);
     if (!owned()) return;
-    const pic = { u, at: Date.now(), cap, ir };
-    await saveShotPics(slots, pic, owned, poses);
+    const pic = { u, at: captureStamp(), cap, ir };
+    for (const n of slots) stageShotPic(n, { ...pic, pose: poses[n] });
+    renderKeys();
+    reconcileShotPics();
   } catch {
     /* not a picture the browser can read */
   }
@@ -2221,16 +2281,23 @@ function storeShot(n, shot) {
     // Tell other tabs which view this slot no longer means, before its
     // picture changes (Q869). Saving the pose a slot already had keeps it.
     const old = before ? poseKey(before) : null;
-    if (old || readEdit(picsKey(), n))
-      writeEdit(picsKey(), n, {
-        at: Date.now(),
-        pose: old && !(shot && poseKey(shot) === old) ? old : null,
-      });
-    if (shot && frame) {
+    const pictureEdit = {
+      at: captureStamp(),
+      pose: old === poseKey(shot ?? CENTER) ? null : old,
+      clear: !shot,
+      withoutFrame: !frame,
+    };
+    if (old || !shot || !frame || readEdit(picsKey(), n))
+      writeEdit(picsKey(), n, pictureEdit);
+    // The bridge has acknowledged this edit. Let the next POST proceed while
+    // the picture waits for its own lock or for space in browser storage.
+    if (!shot || !frame) {
+      stageShotPic(n, pictureEdit);
+      reconcileShotPics();
+    } else {
       delete shotPics[n];
       rememberShotPic([n], frame, undefined, request, current, cap);
-    } else await saveShotPics([n], null, current);
-    if (!current()) return;
+    }
     atSlot = shot ? n : 0;
     setStatus(shot ? `Shot ${n} saved: ${shot.name}.` : `Shot ${n} cleared.`);
     renderKeys();
