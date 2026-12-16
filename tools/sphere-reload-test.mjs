@@ -262,11 +262,24 @@ async function openApp(
         }
       }
       if (resource === 'shots' && options?.method === 'POST') {
-        const slot = Number(new URL(url).pathname.split('/')[4]);
+        const target = new URL(url);
+        if (target.pathname.endsWith('/shots/abandon')) {
+          const { write } = JSON.parse(options.body);
+          (state.abandoned ??= []).push([bridge, write]);
+          return Response.json({
+            applied: (state.appliedWrites ?? []).includes(write),
+          });
+        }
+        const slot = Number(target.pathname.split('/')[4]);
         const shot = JSON.parse(options.body);
         state.shotPosts.push([bridge, shot, slot]);
         if (state.hangShotPost === bridge) {
           state.hangShotPost = null;
+          if (state.applyHungShotPost) {
+            // The bridge saves it; only the answer never arrives (Q875).
+            (state.shots ??= [])[slot - 1] = shot;
+            (state.appliedWrites ??= []).push(target.searchParams.get('write'));
+          }
           // Never answers; only the page's own timeout can end it.
           await new Promise((resolve, reject) =>
             options.signal?.addEventListener('abort', () =>
@@ -1605,6 +1618,80 @@ export const reloadCases = [
       assert.notEqual(state.title, '1: stalled');
       await page.waitForFunction(() =>
         /^Shot 2 saved/.test(document.getElementById('status').textContent),
+      );
+    },
+  ],
+  [
+    'Q875: a timed-out save the bridge applied ends up shown as saved',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await page.evaluate(() => {
+        globalThis.probe.shots = [];
+        globalThis.probe.hangShotPost = 'A';
+        globalThis.probe.applyHungShotPost = true;
+      });
+      await setSlot(page, 1, 'stalled');
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 1);
+      await setSlot(page, 2, 'after');
+      await page.clock.runFor(5500);
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 2);
+      await page.waitForFunction(() =>
+        /^Shot 2 saved/.test(document.getElementById('status').textContent),
+      );
+      const stalled = { name: 'stalled', pan: 0, tilt: 0, crop: null };
+      const state = await page.evaluate(() => ({
+        abandoned: globalThis.probe.abandoned.length,
+        title: document.querySelector('#keys [data-slot="1"]').title,
+        bridge: globalThis.probe.shots[0],
+      }));
+      // The page asked, learned the save happened, and agrees with the bridge.
+      assert.deepEqual(state, {
+        abandoned: 1,
+        title: '1: stalled',
+        bridge: stalled,
+      });
+      // A later edit is built from the reconciled list and keeps slot 1.
+      await setSlot(page, 3, 'later');
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 3);
+      assert.equal(
+        await page.locator('#keys [data-slot="1"]').getAttribute('title'),
+        '1: stalled',
+      );
+    },
+  ],
+  [
+    'Q875: a timed-out save the bridge did not apply is reported from the bridge',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await page.evaluate(() => {
+        // Another screen saved slot 2 meanwhile; the reload shows it too.
+        globalThis.probe.shots = [
+          null,
+          { name: 'elsewhere', pan: 3, tilt: 0, crop: null },
+        ];
+        globalThis.probe.hangShotPost = 'A';
+      });
+      await setSlot(page, 1, 'lost');
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 1);
+      await page.clock.runFor(5500);
+      await page.waitForFunction(() =>
+        /^Shot 1 not saved/.test(document.getElementById('status').textContent),
+      );
+      assert.deepEqual(
+        await page.evaluate(() => [
+          globalThis.probe.abandoned.length,
+          document.querySelector('#keys [data-slot="1"]').title,
+          document.querySelector('#keys [data-slot="2"]').title,
+        ]),
+        [1, '1: center (empty)', '2: elsewhere'],
       );
     },
   ],

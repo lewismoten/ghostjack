@@ -250,6 +250,25 @@ function setShot(slot, shot) {
   );
   return setShots(list);
 }
+// A page gives up on a slot write it got no answer to (Q875), but the request
+// may still reach the bridge later. Each slot write may carry a write id; the
+// page then asks to abandon that id. The answer is final: either the write
+// already happened, or the bridge refuses it if it ever arrives. Both lists
+// are small and in memory; a restart drops any request still in flight.
+const WRITE_ID = /^[\w-]{1,64}$/;
+const appliedWrites = new Set();
+const abandonedWrites = new Set();
+function remember(set, id) {
+  set.add(id);
+  if (set.size > 256) set.delete(set.values().next().value);
+}
+function abandonWrite(id) {
+  if (typeof id !== 'string' || !WRITE_ID.test(id))
+    throw Object.assign(new Error('write must be a short id'), { code: 400 });
+  if (appliedWrites.has(id)) return { applied: true };
+  remember(abandonedWrites, id);
+  return { applied: false };
+}
 // A travel move (going to a saved shot or re-centering) is one long step at
 // full speed instead of many small ones. The camera can't cancel it, so the
 // bridge refuses other moves until it should have arrived.
@@ -638,10 +657,20 @@ const server = createServer(async (req, res) => {
     if (route === 'GET /api/shots') return json(res, 200, getShots());
     if (route === 'POST /api/shots')
       return json(res, 200, setShots(await readBody(req)));
+    if (route === 'POST /api/shots/abandon')
+      return json(res, 200, abandonWrite((await readBody(req))?.write));
     const shotSlot = /^POST \/api\/shots\/([^/]+)$/.exec(route);
     if (shotSlot) {
+      const write = url.searchParams.get('write');
+      if (write !== null && !WRITE_ID.test(write))
+        return json(res, 400, { error: 'write must be a short id' });
       const shot = await readBody(req);
-      return json(res, 200, setShot(Number(shotSlot[1]), shot));
+      // Check and apply in one synchronous step after the body is complete.
+      if (write !== null && abandonedWrites.has(write))
+        return json(res, 409, { error: 'the page abandoned this save' });
+      const list = setShot(Number(shotSlot[1]), shot);
+      if (write !== null) remember(appliedWrites, write);
+      return json(res, 200, list);
     }
     if (route === 'POST /api/night') {
       const b = await readBody(req);

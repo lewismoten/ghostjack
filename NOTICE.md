@@ -212,3 +212,7 @@ oversized saved-shot list handling, and their regression tests.
 
 Q874 Find limits snapshot deadlines, Stop/reconnect cancellation, and browser
 regression tests: OpenAI Codex (GPT-6).
+
+Q875 timed-out shot-save reconciliation (bridge write ids and abandon fence) and
+real-bridge and browser regression tests: Claude (Anthropic: Opus 5.5,
+`claude-opus-5-5`).

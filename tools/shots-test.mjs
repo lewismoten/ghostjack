@@ -337,6 +337,46 @@ export const savedShotCases = [
     },
   ],
   [
+    'Q875: an abandoned slot write is refused if it arrives, and an applied one is reported',
+    async () => {
+      await withBridge(async ({ request, persisted }) => {
+        const post = (path, body) =>
+          request(path, { method: 'POST', body: JSON.stringify(body) });
+        const abandon = async (write) =>
+          (await post('/api/shots/abandon', { write })).json();
+        const original = await persisted();
+        // Abandoned first: the late body must not overwrite a later save.
+        assert.deepEqual(await abandon('late-1'), { applied: false });
+        assert.equal(
+          (await post('/api/shots/1?write=good-1', shot('Confirmed'))).status,
+          200,
+        );
+        const late = await post('/api/shots/1?write=late-1', shot('Late'));
+        assert.equal(late.status, 409);
+        const expected = [shot('Confirmed'), original[1]];
+        assert.deepEqual(await persisted(), expected);
+        // Applied first: abandoning only reports that it already happened.
+        assert.equal(
+          (await post('/api/shots/2?write=slow-1', shot('Slow'))).status,
+          200,
+        );
+        assert.deepEqual(await abandon('slow-1'), { applied: true });
+        assert.deepEqual(await persisted(), [shot('Confirmed'), shot('Slow')]);
+        // Writes without an id keep working; malformed ids are refused.
+        assert.equal((await post('/api/shots/2', shot('Plain'))).status, 200);
+        assert.equal(
+          (await post('/api/shots/2?write=bad%20id', shot('No'))).status,
+          400,
+        );
+        assert.equal(
+          (await post('/api/shots/abandon', { write: 'x'.repeat(65) })).status,
+          400,
+        );
+        assert.deepEqual(await persisted(), [shot('Confirmed'), shot('Plain')]);
+      });
+    },
+  ],
+  [
     'Q868: two independent clients clear different slots without restoring either',
     async (page) => {
       await withBridge(async ({ base, request, persisted }) => {
