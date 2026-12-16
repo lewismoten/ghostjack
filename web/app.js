@@ -1765,6 +1765,7 @@ async function survey() {
       scanAt === scanGeneration;
   closeGrid();
   // distinct stops, each with the slots that share it
+  const targets = shots.map((_, i) => shotPicTarget(i + 1));
   const stops = [];
   for (let n = 1; n <= 9; n++) {
     let s = shots[n - 1] ?? CENTER;
@@ -1850,7 +1851,14 @@ async function survey() {
           b.classList.add('fresh');
           b.classList.toggle('ir', ir);
         }
-        rememberShotPic(st.slots, blob, scanAt, request, current, cap);
+        rememberShotPic(
+          st.slots.map((n) => targets[n - 1]),
+          blob,
+          scanAt,
+          request,
+          current,
+          cap,
+        );
         if (!st.crop) paintBlob(blob, scanAt, request, current, cap);
       } catch (e) {
         if (!current()) return;
@@ -1930,6 +1938,9 @@ function stageShotPic(n, change) {
     )
       return;
     shotPics[n] = change;
+  } else if (change.target && previous?.u && !staleShotPic(change, previous)) {
+    // A matching capture may still be waiting for the lock or storage space.
+    return;
   } else if (shotPics[n] && staleShotPic(change, shotPics[n])) {
     delete shotPics[n];
   }
@@ -1996,6 +2007,12 @@ function staleShotPic(edit, entry) {
   if (entry.pose === undefined) return !(entry.cap > edit.at);
   if (entry.pose === edit.pose) return true;
   if (edit.clear) return !(entry.cap > edit.at);
+  // A frame-less SET can receive its first matching picture between submit
+  // and acknowledgment, including a picture already stored by another tab.
+  if (edit.target) {
+    if (entry.pose !== edit.target) return true;
+    if (entry.cap > edit.since) return false;
+  }
   // A position saved before its first frame can still use that frame when
   // it finishes decoding. Only pictures already made are retired (Q786).
   return edit.withoutFrame && !(entry.at > edit.at);
@@ -2089,18 +2106,24 @@ addEventListener('storage', (e) => {
   if (e.key === key || e.key?.startsWith(`gm-shotedit:${key}:`))
     reconcileShotPics();
 });
+// Bind the pose and any unconfirmed SET when a snapshot matches a slot or
+// a survey plans its visit. Either can change while the picture is in flight.
+function shotPicTarget(n) {
+  const edit = bridgeRequest.slotEdits[n - 1];
+  return {
+    n,
+    pose: poseKey(shots[n - 1] ?? CENTER),
+    edit: edit?.pending ? edit : null,
+  };
+}
 async function rememberShotPic(
-  slots,
+  targets,
   blob,
   scanAt = scanGeneration,
   request = bridgeRequest,
   current = () => true,
   cap = captureStamp(),
 ) {
-  // Bind the capture to the pose each slot means now, so a clear or remap
-  // elsewhere can reject it when it lands (Q869).
-  const poses = {};
-  for (const n of slots) poses[n] = poseKey(shots[n - 1] ?? CENTER);
   // shotPics belongs to the bridge selected now; a switch or reconnect while
   // the thumbnail decodes reloads it for another bridge, so drop the late one.
   const owned = () =>
@@ -2113,7 +2136,17 @@ async function rememberShotPic(
     const u = await thumbOf(blob);
     if (!owned()) return;
     const pic = { u, at: captureStamp(), cap, ir };
-    for (const n of slots) stageShotPic(n, { ...pic, pose: poses[n] });
+    for (const { n, pose, edit } of targets) {
+      if (
+        (edit && request.slotEdits[n - 1] !== edit) ||
+        pose !== poseKey(shots[n - 1] ?? CENTER)
+      )
+        continue;
+      const entry = { ...pic, pose };
+      if (edit?.pending) {
+        if (!edit.candidate || cap > edit.candidate.cap) edit.candidate = entry;
+      } else stageShotPic(n, entry);
+    }
     renderKeys();
     reconcileShotPics();
   } catch {
@@ -2133,7 +2166,7 @@ function rememberPose(blob, scanAt, cap) {
       Math.abs(s.tilt - tilt) < 2 &&
       sameCrop(s.crop, crop)
     )
-      slots.push(n);
+      slots.push(shotPicTarget(n));
   }
   if (slots.length)
     rememberShotPic(slots, blob, scanAt, bridgeRequest, undefined, cap);
@@ -2269,7 +2302,7 @@ function storeShot(n, shot) {
   const request = bridgeRequest;
   if (!request?.shotsReady || !request.ready) return;
   const index = n - 1;
-  const edit = Symbol();
+  const edit = { pending: !!shot, candidate: null };
   request.slotEdits[index] = edit;
   const current = () =>
     request === bridgeRequest && request.slotEdits[index] === edit;
@@ -2277,8 +2310,8 @@ function storeShot(n, shot) {
   // Save was pressed, so a newer frame still loading is not shut out (Q792).
   const shown = displayedShot?.owner === request ? displayedShot : null;
   const frame = shown?.blob ?? null;
+  // Without a frame, keep the submit time for the conditional cleanup.
   const cap = shown?.cap ?? captureStamp();
-  const before = shots[index];
   shots[index] = shot;
   // Count queued edits per slot, so a reload from the bridge leaves the
   // slots still waiting to be written showing their edits.
@@ -2290,6 +2323,7 @@ function storeShot(n, shot) {
   // we loaded it. Keep this connection's writes ordered for rollback and status.
   async function write() {
     if (!current()) return;
+    const before = request.savedShots[index];
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     try {
       await saveShot(n, shot, id);
@@ -2297,7 +2331,7 @@ function storeShot(n, shot) {
       if (request !== bridgeRequest) return;
       if (e instanceof ShotSaveTimeout) {
         // The bridge may have saved it and only the answer was lost (Q875).
-        if (await settleTimeout(id, e)) return finishQuietly();
+        if (await settleTimeout(id, e)) return finishQuietly(before);
         return;
       }
       if (!current()) return;
@@ -2307,7 +2341,7 @@ function storeShot(n, shot) {
       return;
     }
     request.savedShots[index] = shot;
-    return finishQuietly();
+    return finishQuietly(before);
   }
   // Returns true when the timed-out write turned out to be saved.
   async function settleTimeout(id, e) {
@@ -2337,17 +2371,20 @@ function storeShot(n, shot) {
       );
     return false;
   }
-  async function finishQuietly() {
+  async function finishQuietly(before) {
     // The bridge write is confirmed; a thumbnail-cache failure after this
     // point must not undo it or stall the edits queued behind it (Q872).
     try {
-      await finish();
+      await finish(before);
     } catch {
       /* the picture cache is best effort */
     }
   }
-  async function finish() {
+  async function finish(before) {
     if (!current()) return;
+    edit.pending = false;
+    const candidate = edit.candidate;
+    edit.candidate = null;
     // Tell other tabs which view this slot no longer means, before its
     // picture changes (Q869). Saving the pose a slot already had keeps it.
     const old = before ? poseKey(before) : null;
@@ -2356,17 +2393,26 @@ function storeShot(n, shot) {
       pose: old === poseKey(shot ?? CENTER) ? null : old,
       clear: !shot,
       withoutFrame: !frame,
+      ...(shot && !frame && { target: poseKey(shot), since: cap }),
     };
     if (old || !shot || !frame || readEdit(picsKey(), n))
       writeEdit(picsKey(), n, pictureEdit);
     // The bridge has acknowledged this edit. Let the next POST proceed while
     // the picture waits for its own lock or for space in browser storage.
-    if (!shot || !frame) {
-      stageShotPic(n, pictureEdit);
-      reconcileShotPics();
-    } else {
+    if (!shot || !frame) stageShotPic(n, pictureEdit);
+    if (frame && shot && (!candidate || candidate.cap < cap)) {
       delete shotPics[n];
-      rememberShotPic([n], frame, undefined, request, current, cap);
+      rememberShotPic(
+        [shotPicTarget(n)],
+        frame,
+        undefined,
+        request,
+        current,
+        cap,
+      );
+    } else {
+      if (shot && candidate) stageShotPic(n, candidate);
+      reconcileShotPics();
     }
     atSlot = shot ? n : 0;
     setStatus(shot ? `Shot ${n} saved: ${shot.name}.` : `Shot ${n} cleared.`);
@@ -2376,7 +2422,10 @@ function storeShot(n, shot) {
   request.shotWrite = (request.shotWrite ?? Promise.resolve())
     .then(write)
     .catch(() => {})
-    .finally(() => pending[index]--);
+    .finally(() => {
+      pending[index]--;
+      if (edit.pending && current()) delete request.slotEdits[index];
+    });
 }
 $('shotForm').onsubmit = (e) => {
   e.preventDefault();
