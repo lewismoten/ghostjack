@@ -4803,6 +4803,51 @@ export const surveyRaceCases = [
     },
   ],
   [
+    'Q872: a malformed stored picture record cannot stall later shot clears',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        // A string where the slot map belongs: deleting from it throws.
+        localStorage.setItem(
+          'gm-shotpics:' + location.origin + '/A',
+          JSON.stringify('123456789'),
+        );
+        globalThis.probe.shots = Array.from({ length: 9 }, (_, i) => ({
+          name: 's' + (i + 1),
+          pan: (i + 1) * 10,
+          tilt: 0,
+          crop: null,
+        }));
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await page.evaluate(() => {
+        for (const n of [1, 2]) {
+          document.getElementById('keySet').click();
+          document.querySelector(`#keys [data-slot="${n}"]`).click();
+          document.getElementById('shotClear').click();
+        }
+      });
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 2);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.shotPosts.map(([bridge, shot, slot]) => [
+            bridge,
+            shot,
+            slot,
+          ]),
+        ),
+        [
+          ['A', null, 1],
+          ['A', null, 2],
+        ],
+      );
+      await statusIs(page, /^Shot 2 cleared\./);
+    },
+  ],
+  [
     'Q757: switching bridges right after a survey keeps its sphere paint',
     async (page) => {
       const connect = await surveyApp(page, { calibrated: true, paused: true });
