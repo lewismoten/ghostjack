@@ -1228,7 +1228,7 @@ export const reloadCases = [
               .getElementById('keySphere')
               .getAttribute('aria-pressed') === 'true',
         );
-        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
         const errors = [],
           downloads = [];
         page.on('pageerror', (error) => errors.push(error.message));
@@ -5236,11 +5236,24 @@ export const reloadCases = [
     'superseded reload cannot enable Snapshot or post its lens to the selected bridge',
     async (page) => {
       const connect = await openApp(page);
-      // Pause B inside unpack so A resumes while the canvas still has A's calibration.
+      // Gate B's stored blob specifically: an eager read for the superseded
+      // A reload may also decode after this hook is installed.
       await page.evaluate(() => {
         const decode = window.createImageBitmap;
+        const get = IDBObjectStore.prototype.get;
+        let target;
+        IDBObjectStore.prototype.get = function (key) {
+          const request = get.call(this, key);
+          if (key === 'gm-sphere:' + location.origin + '/B')
+            request.addEventListener('success', () => {
+              target = request.result?.blob;
+            });
+          return request;
+        };
         window.createImageBitmap = async (...args) => {
+          if (!target || args[0] !== target) return decode(...args);
           window.createImageBitmap = decode;
+          IDBObjectStore.prototype.get = get;
           await new Promise(
             (resolve) => (globalThis.probe.resumeDecode = resolve),
           );

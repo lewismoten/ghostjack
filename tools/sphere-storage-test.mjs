@@ -521,6 +521,306 @@ async function rebasePair(page) {
   });
   return other;
 }
+// Keep a real transaction open without blocking the browser's event loop.
+async function holdSphereStore(page) {
+  await page.evaluate(async () => {
+    const { testPendingSaves } = await import('/sphere.js');
+    const test = (globalThis.rebaseTest ??= { testPendingSaves });
+    const db = await new Promise((resolve) => {
+      const request = indexedDB.open('ghostjack-sphere', 1);
+      request.onsuccess = () => resolve(request.result);
+    });
+    const tx = db.transaction('spheres', 'readwrite');
+    test.blocked = true;
+    test.unblock = () => (test.blocked = false);
+    test.drained = new Promise((resolve) => {
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+    });
+    const store = tx.objectStore('spheres');
+    const hold = () => {
+      if (test.blocked) store.get(['held']).onsuccess = hold;
+    };
+    hold();
+  });
+}
+const reservationReloadCases = [
+  [
+    'Q911: mocked bridge readiness resolves within one sphere restoration budget while the store stays locked',
+    async (page) => {
+      const connect = await openApp(page, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+      await holdSphereStore(page);
+      await page.evaluate(() => {
+        const native = IDBObjectStore.prototype.get;
+        globalThis.rebaseTest.reads = 0;
+        IDBObjectStore.prototype.get = function (key) {
+          if (
+            this.name === 'spheres' &&
+            typeof key === 'string' &&
+            key.startsWith('gm-sphere:')
+          )
+            globalThis.rebaseTest.reads++;
+          return native.call(this, key);
+        };
+      });
+      await connect('A');
+      await page.waitForFunction(() => globalThis.rebaseTest.reads > 0);
+      await page.clock.runFor(2999);
+      assert.equal(await page.locator('#shot').isDisabled(), true);
+      await page.clock.runFor(2);
+      await aimReady(page);
+      assert.equal(
+        await page.evaluate(() => globalThis.rebaseTest.blocked),
+        true,
+      );
+      const reads = await page.evaluate(() => globalThis.rebaseTest.reads);
+      await connect('B');
+      await page.waitForFunction(
+        (reads) => globalThis.rebaseTest.reads > reads,
+        reads,
+      );
+      await page.clock.runFor(3001);
+      await aimReady(page);
+      await page.evaluate(async () => {
+        globalThis.rebaseTest.unblock();
+        await globalThis.rebaseTest.drained;
+      });
+      await nudgeRight(page);
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 1);
+    },
+  ],
+  [
+    'Q911: stored read and late decode share one budget and cannot repaint a later room',
+    async (page) => {
+      await clockPainter(page);
+      await page.evaluate(() => {
+        globalThis.painter.paint('red', 0, 11);
+        return globalThis.painter.storage.save();
+      });
+      await holdSphereStore(page);
+      await page.evaluate(() => {
+        const { painter, rebaseTest } = globalThis;
+        const native = globalThis.createImageBitmap;
+        globalThis.createImageBitmap = async (...args) => {
+          globalThis.createImageBitmap = native;
+          const bitmap = await native(...args);
+          rebaseTest.bitmap = bitmap;
+          return new Promise((resolve) => {
+            rebaseTest.releaseDecode = () => resolve(bitmap);
+            rebaseTest.decoding = true;
+          });
+        };
+        painter.sphere.clear();
+        rebaseTest.loading = painter.storage.use('A').then(() => {
+          rebaseTest.ready = true;
+        });
+      });
+      await page.clock.runFor(2000);
+      await page.evaluate(async () => {
+        globalThis.rebaseTest.unblock();
+        await globalThis.rebaseTest.drained;
+      });
+      await page.waitForFunction(() => globalThis.rebaseTest.decoding);
+      await page.clock.runFor(999);
+      assert.equal(
+        await page.evaluate(() => !!globalThis.rebaseTest.ready),
+        false,
+      );
+      await page.clock.runFor(2);
+      assert.equal(
+        await page.evaluate(() => !!globalThis.rebaseTest.ready),
+        true,
+      );
+      await page.evaluate(async () => {
+        const { painter, rebaseTest } = globalThis;
+        painter.sphere.clear();
+        await painter.storage.use('B');
+        painter.paint('blue', 0, 33);
+        rebaseTest.releaseDecode();
+      });
+      await page.waitForFunction(
+        () => globalThis.rebaseTest.bitmap.width === 0,
+      );
+      assert.deepEqual((await liveSamples(page))[1], ['blue', 33]);
+    },
+  ],
+
+  ...['expires', 'completes'].map((outcome) => [
+    `Q909: reload and retry preserve disjoint regions when the pending save ${outcome}`,
+    async (page) => {
+      const other = await rebasePair(page);
+      await holdRebase(other);
+      const saveCenter = () =>
+        page.evaluate(() => {
+          globalThis.painter.paint('red', 0, 33);
+          return globalThis.painter.storage.save();
+        });
+      await saveCenter();
+      await other.evaluate(async () => {
+        const { painter, rebaseTest } = globalThis;
+        painter.sphere.clear();
+        await painter.storage.use('B');
+        painter.sphere.clear();
+        rebaseTest.loading = painter.storage.use('A');
+      });
+      // Native IndexedDB and bitmap work runs on real time, independently of
+      // Playwright's paused clock. Let the available stored image decode before
+      // advancing the pending-save deadline in one jump.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await other.clock.runFor(3001);
+      await other.evaluate(() => globalThis.rebaseTest.loading);
+      const samples = [
+        ['red', 11],
+        ['red', 33],
+        ['blue', 22],
+      ];
+      assert.deepEqual(await liveSamples(other), samples);
+      if (outcome === 'expires') await other.clock.runFor(27000);
+      await other.evaluate(async () => {
+        const { painter, rebaseTest } = globalThis;
+        rebaseTest.restore();
+        rebaseTest.release();
+        await rebaseTest.saving;
+        painter.paint('blue', -50, 44);
+        await painter.storage.save();
+      });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
+        { sequence: 4, samples },
+      );
+      await other.reload();
+      await openPainter(other);
+      assert.deepEqual(await liveSamples(other), samples);
+    },
+  ]),
+  [
+    'Q910: five expired reservations release snapshot canvases under a held transaction and retain retry order',
+    async (page) => {
+      const other = await rebasePair(page);
+      await holdSphereStore(other);
+      await other.evaluate(() => {
+        const { painter, rebaseTest } = globalThis;
+        rebaseTest.canvases = [];
+        const pack = painter.sphere.pack;
+        painter.sphere.pack = (onSnapshot, expires) => {
+          const packing = pack((data) => {
+            rebaseTest.canvases.push(new WeakRef(data.canvas));
+            onSnapshot?.(data);
+          }, expires);
+          rebaseTest.encoded = packing.then(() => true);
+          return packing;
+        };
+      });
+      const cdp = await other.context().newCDPSession(other);
+      for (let attempt = 0; attempt < 5; attempt++) {
+        await other.evaluate((attempt) => {
+          const { painter, rebaseTest } = globalThis;
+          painter.paint('blue', 90, 22 + attempt);
+          rebaseTest.saving = painter.storage.save();
+          return rebaseTest.encoded;
+        }, attempt);
+        await other.clock.runFor(30001);
+        await other.evaluate(() => globalThis.rebaseTest.saving);
+        assert.equal(await rebasePending(other), 0);
+        await cdp.send('HeapProfiler.collectGarbage');
+        await cdp.send('HeapProfiler.collectGarbage');
+        assert.deepEqual(
+          await other.evaluate(() => ({
+            total: globalThis.rebaseTest.canvases.length,
+            retained: globalThis.rebaseTest.canvases.filter((ref) =>
+              ref.deref(),
+            ).length,
+            blocked: globalThis.rebaseTest.blocked,
+          })),
+          { total: attempt + 1, retained: 0, blocked: true },
+        );
+      }
+      await page.evaluate(() => {
+        globalThis.painter.paint('red', 90, 77);
+        globalThis.remoteSaving = globalThis.painter.storage.save();
+      });
+      await other.evaluate(async () => {
+        globalThis.rebaseTest.unblock();
+        await globalThis.rebaseTest.drained;
+      });
+      await page.evaluate(() => globalThis.remoteSaving);
+      await other.evaluate(() => {
+        globalThis.painter.paint('blue', 0, 44);
+        return globalThis.painter.storage.save();
+      });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
+        {
+          sequence: 8,
+          samples: [
+            ['red', 11],
+            ['blue', 44],
+            ['red', 77],
+          ],
+        },
+      );
+      assert.equal(
+        await other.evaluate(() => globalThis.painter.read(['A'])),
+        8,
+      );
+      await cdp.detach();
+    },
+  ],
+  ...[false, true].map((pending) => [
+    `Q911: one reload budget covers a held store ${pending ? 'with pending paint' : 'without a fallback'} and fences a late room result`,
+    async (page) => {
+      await clockPainter(page);
+      await holdSphereStore(page);
+      await page.evaluate((pending) => {
+        const { painter, rebaseTest } = globalThis;
+        if (pending) {
+          painter.paint('red', 0, 22);
+          rebaseTest.saving = painter.storage.save();
+        }
+        painter.sphere.clear();
+        rebaseTest.loading = painter.storage.use('A').then(() => {
+          rebaseTest.ready = true;
+        });
+      }, pending);
+      await page.clock.runFor(2999);
+      assert.equal(
+        await page.evaluate(() => !!globalThis.rebaseTest.ready),
+        false,
+      );
+      await page.clock.runFor(2);
+      assert.equal(
+        await page.evaluate(() => !!globalThis.rebaseTest.ready),
+        true,
+      );
+      assert.deepEqual(
+        (await liveSamples(page))[1],
+        pending ? ['red', 22] : ['empty', 0],
+      );
+      await page.evaluate(() => {
+        const { painter, rebaseTest } = globalThis;
+        painter.sphere.clear();
+        rebaseTest.switching = painter.storage.use('B').then(() => {
+          painter.paint('blue', 0, 33);
+        });
+      });
+      await page.clock.runFor(3001);
+      await page.evaluate(() => globalThis.rebaseTest.switching);
+      await page.evaluate(async () => {
+        const { painter, rebaseTest } = globalThis;
+        rebaseTest.unblock();
+        await rebaseTest.drained;
+        await rebaseTest.saving;
+        // A transaction queued after the abandoned reads is a deterministic barrier.
+        await painter.read('A');
+      });
+      assert.deepEqual((await liveSamples(page))[1], ['blue', 33]);
+    },
+  ]),
+];
+
 const crossTabCases = [
   ...['manual', 'automatic', 'same-edit', 'fallback'].map((retry) => [
     `Q848: expired rebase ${retry} retry retains dirty pixel reservations`,
@@ -2057,12 +2357,14 @@ try {
         await Promise.all([storageA.use('A'), storageB.use('A')]);
 
         sphereA.painted = sphereB.painted = 1;
+        const packedA = await sphereA.pack();
+        const packedB = await sphereB.pack();
         let release;
         sphereA.pack = () =>
           new Promise((resolve) => {
-            release = () => resolve({ room: 'old' });
+            release = () => resolve({ ...packedA, room: 'old' });
           });
-        sphereB.pack = async () => ({ room: 'new' });
+        sphereB.pack = async () => ({ ...packedB, room: 'new' });
         const loaded = [];
         sphereB.unpack = (record) => loaded.push(record.room);
 
@@ -2084,10 +2386,11 @@ try {
         const storage = keep(sphere);
         await storage.use('A');
         sphere.painted = 1;
+        const packed = await sphere.pack();
         let release;
         sphere.pack = () =>
           new Promise((resolve) => {
-            release = () => resolve({ room: 'older' });
+            release = () => resolve({ ...packed, room: 'older' });
           });
         const older = storage.save();
         sphere.pack = async () => {
@@ -2266,6 +2569,7 @@ try {
   for (const [name, test] of [
     ...aimCases,
     ...savedShotCases,
+    ...reservationReloadCases,
     ...crossTabCases,
     ...storageCases,
     ...reloadCases,

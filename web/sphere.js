@@ -339,6 +339,30 @@ async function reserveSequence(key) {
   });
   return sequence;
 }
+// This scope must contain only ordering metadata. A blocked reservation can
+// outlive many save attempts; its callbacks must never retain their snapshots.
+function reserveEdit(selected, key, edit) {
+  const reservation = { edit };
+  reservation.ready = reserveSequence(key).then(
+    (sequence) => (reservation.sequence = sequence),
+    (error) => {
+      selected.reservations = selected.reservations.filter(
+        (r) => r !== reservation,
+      );
+      throw error;
+    },
+  );
+  return reservation;
+}
+function translateReservation(original, offset) {
+  return {
+    edit: original.edit + offset,
+    ready: original.ready,
+    get sequence() {
+      return original.sequence;
+    },
+  };
+}
 const revisionOf = (record) => record?.revision ?? record?.sequence ?? 0;
 const ageCell = (pixel) =>
   (Math.floor(pixel / W) >> 2) * AW + ((pixel % W) >> 2);
@@ -408,6 +432,14 @@ async function rebase(record, snapshot, order, sequence, expires) {
       expires,
     );
   checkDeadline(expires);
+  const image = applySnapshot(merged, record, snapshot, order, sequence);
+  const packed = await merged.pack(undefined, expires);
+  return { packed, image, apply: order.apply };
+}
+
+// Apply exactly the pixels owned by these reservations, for both saves and
+// reloads. The record's highest sequence alone says nothing about disjoint paint.
+function applySnapshot(merged, record, snapshot, order, sequence) {
   const ctx = merged.canvas.getContext('2d');
   const image = ctx.getImageData(0, 0, W, H);
   const pixels = new Uint32Array(image.data.buffer);
@@ -418,8 +450,7 @@ async function rebase(record, snapshot, order, sequence, expires) {
   ctx.putImageData(image, 0, 0);
   merged.ages.set(order.ages);
   if (sequence > (record?.sequence ?? 0)) merged.calib = snapshot.calib;
-  const packed = await merged.pack(undefined, expires);
-  return { packed, image, apply: order.apply };
+  return image;
 }
 
 // Reloads in this page wait for its pending encodes and writes.
@@ -460,25 +491,23 @@ async function withDeadline(operation, expires = Date.now() + ENCODE_WAIT_MS) {
 }
 // Keep at most one timed-out snapshot per bridge until a newer write commits.
 const fallbacks = new Map();
-async function waitForSaves(key) {
+function waitForSaves(key) {
   const pending = saves.get(key);
-  if (!pending) return;
-  const waiting = [...pending];
-  const timer = setTimeout(() => {
-    console.warn('Sphere reload timed out waiting for a pending save.');
-    for (const entry of waiting) {
-      if (!pending.has(entry)) continue;
-      // The pending set is in capture order. Retain only its newest snapshot.
-      if (entry.snapshot.canvas) fallbacks.set(key, entry.snapshot);
-      // Release all reloads waiting for this save. A late encode can still commit.
-      entry.releaseReload();
-    }
-  }, SAVE_WAIT_MS);
-  try {
-    await Promise.all(waiting.map((entry) => entry.done));
-  } finally {
-    clearTimeout(timer);
-  }
+  const waiting = [...(pending ?? [])];
+  return {
+    pending: waiting.length > 0,
+    done: Promise.all(waiting.map((entry) => entry.done)),
+    expire() {
+      if (!waiting.some((entry) => pending.has(entry))) return;
+      console.warn('Sphere reload timed out waiting for a pending save.');
+      for (const entry of waiting) {
+        if (!pending.has(entry)) continue;
+        // The pending set is in capture order. Retain its newest snapshot.
+        if (entry.snapshot.canvas) fallbacks.set(key, entry.snapshot);
+        entry.releaseReload();
+      }
+    },
+  };
 }
 // The revision advances on every commit, including a late save that contributes
 // only disjoint pixels and therefore leaves the highest reservation unchanged.
@@ -563,19 +592,13 @@ export function keep(sphere) {
     // attempts, including an expired rebase. Keep boundaries, not failed canvases.
     let reservation = selected.reservations.at(-1);
     if (!reservation || reservation.edit !== edit) {
-      reservation = { edit };
-      reservation.ready = reserveSequence(savedKey).then(
-        (sequence) => (reservation.sequence = sequence),
-        (error) => {
-          selected.reservations = selected.reservations.filter(
-            (r) => r !== reservation,
-          );
-          throw error;
-        },
-      );
+      reservation = reserveEdit(selected, savedKey, edit);
       if (edit > savedEdit) selected.reservations.push(reservation);
     }
     const snapshot = {
+      get sequence() {
+        return reservation.sequence;
+      },
       base,
       savedEdit,
       footprint,
@@ -594,7 +617,7 @@ export function keep(sphere) {
       // Keep the room busy through the encode even if the reservation fails first.
       const [reserved, encoding] = await withDeadline(
         Promise.allSettled([
-          reservation.ready.then((n) => (snapshot.sequence = n)),
+          reservation.ready,
           sphere.pack((data) => Object.assign(snapshot, data), expires),
         ]),
         expires,
@@ -664,37 +687,93 @@ export function keep(sphere) {
       };
       room = selectedRoom;
       const current = () => room === selectedRoom && selected();
+      const expires = performance.now() + SAVE_WAIT_MS;
+      let available = null,
+        restoring = true,
+        timeout;
+      const active = () =>
+        restoring && performance.now() < expires && current();
+      const load = async () => {
+        const stored = await run('readonly', (s) => s.get(k));
+        if (!stored || !active()) return;
+        // Decode offscreen: late reads and bitmaps never touch the live room.
+        const decoded = createSphere();
+        await decoded.unpack(stored, active);
+        if (active()) available = { stored, decoded };
+      };
+      // Start a read now so a blocked save can still use already available disk
+      // data. After saves settle, refresh it within the SAME elapsed-time budget.
+      const waiting = waitForSaves(k);
+      const reading = load().catch(() => {});
+      const loading = (async () => {
+        await waiting.done;
+        if (!active()) return;
+        await reading;
+        if (waiting.pending && active()) await load();
+      })();
       try {
-        await waitForSaves(k);
-        if (!current()) return;
-        const snapshot = fallbacks.get(k);
-        const stored = await run('readonly', (s) => s.get(k)).catch(() => null);
-        const p =
-          snapshot && (!stored || snapshot.sequence > (stored.sequence ?? 0))
-            ? snapshot
-            : stored;
-        if (p && current()) {
-          await sphere.unpack(p, current);
-          if (current()) {
-            selectedRoom.revision =
-              p === snapshot ? snapshot.base : revisionOf(stored);
-            selectedRoom.savedEdit = sphere.edit;
-            if (p === snapshot && (snapshot.footprint || snapshot.cleared)) {
-              // The reused canvas has its own edit counter. Translate the
-              // fallback's pixels and reservation boundaries by the same offset.
-              const offset = sphere.edit - snapshot.savedEdit;
-              sphere.markFootprint(snapshot, offset);
-              selectedRoom.reservations = snapshot.reservations
-                .filter((r) => r.sequence)
-                .map((r) => ({
-                  ...r,
-                  edit: r.edit + offset,
-                }));
-            }
-          }
-        }
+        await Promise.race([
+          loading,
+          new Promise((resolve) => {
+            timeout = setTimeout(
+              () => {
+                waiting.expire();
+                resolve();
+              },
+              Math.max(0, expires - performance.now()),
+            );
+          }),
+        ]);
       } catch {
-        /* nothing saved */
+        /* use whatever was available before the deadline */
+      } finally {
+        restoring = false;
+        clearTimeout(timeout);
+      }
+      if (!current()) return;
+      const snapshot = fallbacks.get(k);
+      const stored = available?.stored;
+      let p = available && {
+        ...stored,
+        canvas: available.decoded.canvas,
+      };
+      let restoredSnapshot = false;
+      if (snapshot) {
+        const order = orderFootprint(stored, snapshot, true);
+        if (!stored || order) {
+          restoredSnapshot = true;
+          if (stored && order.apply) {
+            applySnapshot(
+              available.decoded,
+              stored,
+              snapshot,
+              order,
+              snapshot.sequence,
+            );
+            p = {
+              canvas: available.decoded.canvas,
+              ages: available.decoded.ages,
+              calib: available.decoded.calib,
+            };
+          } else p = snapshot;
+        }
+      }
+      if (p) {
+        // Canvas restoration is synchronous; all potentially stalled work above
+        // has already spent its one shared budget.
+        await sphere.unpack(p, current);
+        if (!current()) return;
+        selectedRoom.revision = stored
+          ? revisionOf(stored)
+          : (snapshot?.base ?? 0);
+        selectedRoom.savedEdit = sphere.edit;
+        if (restoredSnapshot && (snapshot.footprint || snapshot.cleared)) {
+          const offset = sphere.edit - snapshot.savedEdit;
+          sphere.markFootprint(snapshot, offset);
+          selectedRoom.reservations = snapshot.reservations.map((r) =>
+            translateReservation(r, offset),
+          );
+        }
       }
     },
     save,
