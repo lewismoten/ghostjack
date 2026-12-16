@@ -4523,6 +4523,86 @@ export const surveyRaceCases = [
     },
   ],
   [
+    'Q876: pressing the shot the camera is already at stops a running sweep',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        // The camera already sits at the sweep's first corner, so the sweep
+        // takes a picture there before its first trip.
+        probe.aimResponses = {
+          A: {
+            pan: -90,
+            tilt: -20,
+            panMin: -90,
+            panMax: 90,
+            tiltMin: -20,
+            tiltMax: 20,
+            fovH: 50,
+            fovV: 40,
+            tiltDegPerUnit: 1,
+          },
+        };
+        probe.shots = [{ name: 's1', pan: -90, tilt: -20, crop: null }];
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () =>
+          !document.getElementById('shot').disabled &&
+          document
+            .querySelector('#keys [data-slot="1"]')
+            .getAttribute('aria-label')
+            .includes('s1'),
+      );
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => document.getElementById('keySphere').click());
+      await page.waitForFunction(
+        () =>
+          document.getElementById('keySphere').getAttribute('aria-pressed') ===
+          'true',
+      );
+      await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+      await page.getByRole('button', { name: /^Sweep:/ }).evaluate((button) => {
+        button.onclick().then(() => (globalThis.probe.sweepEnded = true));
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      // Shot 1 is where the camera already is: no trip of its own, and the
+      // survey stop alone would leave the sweep running.
+      await page.evaluate(() =>
+        document.querySelector('#keys [data-slot="1"]').click(),
+      );
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = false;
+        globalThis.probe.resumeProfiled();
+      });
+      // The sphere view's frames are slow on the page clock, so wait in real
+      // time for the sweep to end or reach for its next stop, then close it.
+      await page.waitForFunction(
+        () =>
+          globalThis.probe.sweepEnded || globalThis.probe.travelRequests.length,
+      );
+      await page.evaluate(() => document.getElementById('keySphere').click());
+      await page.clock.runFor(2000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travelRequests),
+        [],
+        'the sweep went on to its next stop',
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.sweepEnded),
+        true,
+      );
+      assert.equal(
+        await page.evaluate(
+          () =>
+            globalThis.probe.snapshotUrls.filter((u) => u === 'profiled')
+              .length,
+        ),
+        1,
+      );
+    },
+  ],
+  [
     'Q807: the you-are-here key follows the last stop reached, not the last picture',
     async (page) => {
       await surveyApp(page, { shots: nineShots((n) => (n === 1 ? 0 : 30)) });

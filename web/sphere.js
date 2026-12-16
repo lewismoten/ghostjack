@@ -277,6 +277,9 @@ export function createSphere() {
       cx.drawImage(bmp ?? p.canvas, 0, 0);
       bmp?.close();
       ages.set(p.ages);
+      // The restored age map is the only authority now, as after clear() (Q877).
+      takenMs.fill(0);
+      pixelMs?.fill(0);
       const d = cx.getImageData(0, 0, W, H);
       let any = 0;
       for (let y = 0; y < H; y++)

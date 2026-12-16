@@ -209,3 +209,7 @@ tests for lock contention, reload recovery, and storage quota failures.
 
 OpenAI Codex contributed the Q862 accepted travel displacement fix, the Q865
 oversized saved-shot list handling, and their regression tests.
+
+Q876 shot-press sweep stop regression test and Q877 sphere restore resetting
+per-pixel capture times, with its regression test: Claude (Anthropic: Opus 5.5,
+`claude-opus-5-5`).
