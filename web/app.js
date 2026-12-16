@@ -132,6 +132,7 @@ function setConnected(on) {
   $('hConn').textContent = on ? 'JACKED IN' : 'FLATLINE';
   if (!on) {
     leaveAimSession();
+    clearTimeout(bridgeRequest?.aimSaveTimer);
     if (bridgeRequest && !bridgeRequest.ready)
       $('pose').textContent = 'Aim unavailable';
     bridgeRequest?.aimController?.abort();
@@ -197,7 +198,7 @@ async function connect(e) {
   setting = false;
   atSlot = 0;
   // Only the remote write is debounced. The previous bridge keeps its cache.
-  clearTimeout(aimSaveTimer);
+  clearTimeout(bridgeRequest?.aimSaveTimer);
   leaveAimSession();
   pan = tilt = 0;
   aim = null;
@@ -214,6 +215,8 @@ async function connect(e) {
     shotsReady: false,
     initialSnapshotPending: true,
     slotEdits: [],
+    blocked: {},
+    strikes: { l: 0, r: 0, u: 0, d: 0 },
   };
   bridgeRequest = poseRequest = request;
   showPose(true);
@@ -735,7 +738,6 @@ let aim = null; // while the camera is being sent to a dragged target: { p, t } 
 // The neck's measured range (units, centered on 0) once "Find limits" has run, and any wall the page ran
 // into since (blocked directions). Both are estimates; Find limits again if someone turned the neck by hand.
 let limits = null; // { panMin, panMax, tiltMin, tiltMax }
-const blocked = { l: false, r: false, u: false, d: false };
 const PAN_DEGREES = 350; // the camera's pan travel (about), from its specification
 const degPer = () =>
   limits ? PAN_DEGREES / (limits.panMax - limits.panMin) : DEG_PER_STEP;
@@ -750,8 +752,9 @@ function room(dx, dy) {
   // The measured range is only an estimate (the camera never reports where it
   // points, and it may be turned by hand or re-home after a power cycle), so
   // it doesn't clamp moves; only a wall confirmed by the picture does.
-  if ((dx > 0 && blocked.r) || (dx < 0 && blocked.l)) rx = 0;
-  if ((dy > 0 && blocked.u) || (dy < 0 && blocked.d)) ry = 0;
+  const blocked = bridgeRequest?.blocked;
+  if ((dx > 0 && blocked?.r) || (dx < 0 && blocked?.l)) rx = 0;
+  if ((dy > 0 && blocked?.u) || (dy < 0 && blocked?.d)) ry = 0;
   // under 2 units is not worth a move
   return [
     Math.abs(rx) < 2 ? 0 : Math.round(rx),
@@ -794,21 +797,23 @@ function showRange() {
   const el = $('range');
   el.hidden = !limits;
   if (!limits) return;
-  const f = (v, lo, hi) =>
-    `${Math.max(0, Math.min(100, ((v - lo) / (hi - lo)) * 100))}%`;
-  $('rangePan').style.setProperty('--at', f(pan, limits.panMin, limits.panMax));
+  const percent = (v, lo, hi) =>
+    hi > lo ? Math.max(0, Math.min(100, ((v - lo) / (hi - lo)) * 100)) : 0;
+  const across = percent(pan, limits.panMin, limits.panMax);
+  $('rangePan').style.setProperty('--at', `${across}%`);
   $('rangeTilt').style.setProperty(
     '--at',
-    f(tilt, limits.tiltMin, limits.tiltMax),
+    `${percent(tilt, limits.tiltMin, limits.tiltMax)}%`,
   );
   el.setAttribute(
     'aria-label',
-    `Pan range about ${PAN_DEGREES} degrees, estimated. Estimated pan ${Math.round(((pan - limits.panMin) / (limits.panMax - limits.panMin)) * 100)} percent across.`,
+    `Pan range about ${PAN_DEGREES} degrees, estimated. Estimated pan ${Math.round(across)} percent across.`,
   );
 }
 // A connection owns its reads and timers. Its bridge owns the displacements,
 // including acceptances that arrive after another connection has taken over.
 const bridgePoses = new Map();
+const aimWriter = crypto.getRandomValues(new Uint32Array(4)).join('-');
 function restoreLocalAim(request) {
   const key = `gm-aim:${base}`;
   if (!bridgePoses.has(key)) {
@@ -828,6 +833,7 @@ function restoreLocalAim(request) {
       lens: mine?.lens ?? null,
       moves: mine?.moves ?? [],
       reset: mine?.reset,
+      rejected: mine?.rejected,
     });
   }
   const state = (request.pose = bridgePoses.get(key));
@@ -838,6 +844,7 @@ function cachePose(state) {
   const record = { pan, tilt, limits, lens };
   if (moves.length) record.moves = moves;
   if (reset) record.reset = reset;
+  if (state.rejected) record.rejected = state.rejected;
   store.set(state.key, JSON.stringify(record));
 }
 function acceptMovement(request, dx, dy, ticket) {
@@ -846,17 +853,19 @@ function acceptMovement(request, dx, dy, ticket) {
   if (state === poseRequest.pose) {
     pan += dx;
     tilt += dy;
-    Object.assign(state, { pan, tilt });
+    shiftRangeToFit(limits, pan, tilt);
+    Object.assign(state, { pan, tilt, limits });
     if (request !== bridgeRequest) showPose(true);
   } else {
     state.pan += dx;
     state.tilt += dy;
+    shiftRangeToFit(state.limits, state.pan, state.tilt);
   }
   cachePose(state);
 }
 function reconcileAim(request, shared) {
   const state = request.pose;
-  request.revision = shared.revision;
+  request.sharedAim = shared;
   // Empty records can still use the pre-movement local estimate. A failed
   // read never enters here. In particular its zero fallback is not a base.
   let basePan = state.pan;
@@ -864,6 +873,14 @@ function reconcileAim(request, shared) {
   for (const move of state.moves) {
     basePan -= move.dx;
     baseTilt -= move.dy;
+  }
+  if (
+    state.rejected &&
+    Number.isFinite(shared.pan) &&
+    Number.isFinite(shared.tilt)
+  ) {
+    if (!state.reset) limits = lens = null;
+    delete state.rejected;
   }
   // A response can arrive after this read took its snapshot. Tickets issued
   // later are still due even though the snapshot cannot list them yet.
@@ -874,6 +891,14 @@ function reconcileAim(request, shared) {
   // Re-center without a range and Find limits explicitly set a new origin.
   // A newer shared revision can already include that reset and subsequent moves.
   if (state.reset) {
+    // A timed-out write from this page may have won the preceding revision.
+    // It cannot supersede a local re-center made while its response was pending.
+    if (
+      shared.writer &&
+      shared.writer === state.reset.writer &&
+      shared.revision === state.reset.revision + 1
+    )
+      state.reset.revision = shared.revision;
     state.reset.revision ??= shared.revision;
     if (state.reset.revision !== shared.revision) delete state.reset;
   }
@@ -898,61 +923,131 @@ function reconcileAim(request, shared) {
       fovV: shared.fovV,
       tiltDegPerUnit: shared.tiltDegPerUnit,
     };
+  shiftRangeToFit(limits, pan, tilt);
   Object.assign(state, { pan, tilt, limits, lens });
 }
-let aimSaveTimer = 0;
 function saveAim(now) {
   const request = poseRequest;
   if (!request?.pose || (!request.ready && !request.pose.reset)) return;
   const state = request.pose;
   Object.assign(state, { pan, tilt, limits, lens });
   cachePose(state);
-  clearTimeout(aimSaveTimer);
+  clearTimeout(request.aimSaveTimer);
   if (request !== bridgeRequest || !request.ready || request.aimUnknown) return;
-  // A long outage can leave more tickets than fit in one bridge request.
-  // Commit a prefix and its corresponding pose, then drain the remainder.
+  request.aimSaveTimer = setTimeout(() => flushAim(request), now ? 0 : 800);
+}
+async function flushAim(request) {
+  if (request !== bridgeRequest || !connected || request.aimUnknown) return;
+  const state = request.pose;
+  if (state.writing) {
+    state.queued = request;
+    return;
+  }
+  clearTimeout(request.aimSaveTimer);
+  // Build the POST only when it gets its turn, using the latest pose, receipts
+  // and revision. The bridge owns the lock even across same-address reconnects.
   const moves = state.moves.slice(0, 128);
-  const remaining = state.moves.slice(moves.length);
   const reset = state.reset;
-  const body = { pan, tilt, ...limits, ...lens };
-  for (const move of remaining) {
+  const body = {
+    pan: state.pan,
+    tilt: state.tilt,
+    ...state.limits,
+    ...state.lens,
+  };
+  for (const move of state.moves.slice(moves.length)) {
     body.pan -= move.dx;
     body.tilt -= move.dy;
   }
+  if (state.limits) shiftRangeToFit(body, body.pan, body.tilt);
+  const estimate = JSON.stringify(body);
+  if (state.rejected === estimate) return;
   const tickets = moves.map((move) => move.ticket).filter(Boolean);
-  if (request.revision !== undefined || tickets.length)
-    // A ticket can be the first sign of an upgraded bridge. Force a conflict
-    // to obtain its revision before publishing any ticketed displacement.
-    body.settle = { revision: request.revision ?? -1, tickets };
-  aimSaveTimer = setTimeout(
-    async () => {
-      if (request !== bridgeRequest || !connected) return;
-      try {
-        const r = await api('/api/aim', {
-          method: 'POST',
-          body: JSON.stringify(body),
-        });
-        if (!r.ok && !(body.settle && r.status === 409)) return;
-        const shared = body.settle ? await r.json() : null;
-        if (request !== poseRequest) return;
-        if (shared && shared.revision < request.revision) return;
-        if (r.status === 409) {
-          reconcileAim(request, shared);
-          showPose(true);
-          return;
-        }
-        if (shared) request.revision = shared.revision;
-        const saved = new Set(moves);
-        state.moves = state.moves.filter((move) => !saved.has(move));
-        if (state.reset === reset) delete state.reset;
-        cachePose(state);
-        if (remaining.length && request === bridgeRequest) saveAim(true);
-      } catch {
-        /* Keep the receipts until a successful read or write settles them. */
+  // A failed read (or a ticket from a newly upgraded bridge) requires a
+  // revision conflict before publishing. Older bridges return no revision.
+  const revision = request.sharedAim?.revision;
+  if (!request.sharedAim || revision !== undefined || tickets.length)
+    body.settle = { revision: revision ?? -1, tickets, writer: aimWriter };
+
+  state.writing = true;
+  try {
+    const { r, shared } = await postAim(body);
+    if (r.status === 400) {
+      state.rejected = estimate;
+      // Keep the displayed estimate until a reread. Close the rejected moves'
+      // tickets with the next valid write without replaying their displacement.
+      for (const move of moves) move.dx = move.dy = 0;
+      if (state.reset === reset) delete state.reset;
+      cachePose(state);
+      if (bridgeRequest?.pose !== state) return;
+      if (request !== bridgeRequest && bridgeRequest.sharedAim) {
+        // This address has already been read again while the POST was pending.
+        reconcileAim(bridgeRequest, bridgeRequest.sharedAim);
+        showPose(true);
+      } else if (bridgeRequest.ready) {
+        showPoseLabel();
+        setStatus(
+          'The bridge rejected this aim estimate. Reconnect to read the shared pose.',
+          true,
+        );
       }
-    },
-    now ? 0 : 800,
-  );
+      return;
+    }
+    if (request !== poseRequest) return;
+    if (r.status === 409 && shared) {
+      reconcileAim(request, shared);
+      showPose(true);
+    } else if (r.ok) {
+      if (shared) {
+        request.sharedAim = shared;
+        if (state.reset && state.reset !== reset)
+          state.reset.revision = shared.revision;
+      }
+      state.moves.splice(0, moves.length);
+      if (state.reset === reset) delete state.reset;
+      delete state.rejected;
+      cachePose(state);
+      showPoseLabel();
+      if (state.moves.length) state.queued = request;
+    }
+  } catch {
+    // Keep receipts on network failure or timeout. A later conditional write
+    // reconciles a lost response even if the first POST reaches the bridge late.
+  } finally {
+    state.writing = false;
+    const next = state.queued;
+    delete state.queued;
+    if (next) flushAim(next);
+  }
+}
+// Bound both headers and JSON. Only the winner of this race reaches the pose
+// state, even if an already transmitted request completes after its deadline.
+async function postAim(body) {
+  const controller = new AbortController();
+  let timer;
+  const send = async () => {
+    const r = await api('/api/aim', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+    const shared =
+      body.settle && (r.ok || r.status === 409) ? await r.json() : null;
+    return { r, shared };
+  };
+  try {
+    return await Promise.race([
+      send(),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('aim write timed out')),
+          6000,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
 }
 // The selected bridge's sphere key and calibration are settled before it can paint (Q737): if its aim
 // read fails, the sphere still switches to its own key and only this browser's copy for that bridge is
@@ -1000,6 +1095,14 @@ async function loadAim(request, current) {
     /* keep the estimate as it is */
   }
 }
+function showPoseLabel() {
+  const target = bridgeRequest?.trip ?? aim;
+  const rejected = poseRequest?.pose?.rejected
+    ? ', not saved because the bridge rejected it'
+    : '';
+  $('pose').textContent =
+    `Pan ${sgn(pan)} · Tilt ${sgn(tilt)} (estimated${target ? ', moving' : ''}${rejected})`;
+}
 function showPose(instant) {
   if (bridgeRequest && !bridgeRequest.ready) {
     $('pose').textContent = 'Loading camera aim…';
@@ -1007,8 +1110,7 @@ function showPose(instant) {
     return;
   }
   const target = bridgeRequest?.trip ?? aim;
-  const t = `Pan ${sgn(pan)} \u00b7 Tilt ${sgn(tilt)} (estimated${target ? ', moving' : ''})`;
-  $('pose').textContent = t;
+  showPoseLabel();
   store.set('gm-pan', pan);
   store.set('gm-tilt', tilt);
   const mp = target ? target.p : pan,
@@ -1029,7 +1131,11 @@ $('recenter').onclick = () => {
   if (bridgeRequest && !bridgeRequest.ready) return;
   if (limits && connected) return aimTo(0, 0, true);
   pan = tilt = 0;
-  if (poseRequest) poseRequest.pose.reset = { revision: poseRequest.revision };
+  if (poseRequest)
+    poseRequest.pose.reset = {
+      revision: poseRequest.sharedAim?.revision,
+      writer: aimWriter,
+    };
   showPose();
 };
 showPose(true);
@@ -1095,19 +1201,12 @@ async function move(dx, dy, quiet) {
     );
     if (request !== bridgeRequest) return false;
     foley.servo(TRAVEL_MS / 1000);
-    if (dx) {
-      blocked.l = blocked.l && dx > 0 ? false : blocked.l;
-      blocked.r = blocked.r && dx < 0 ? false : blocked.r;
-    }
-    if (dy) {
-      blocked.d = blocked.d && dy > 0 ? false : blocked.d;
-      blocked.u = blocked.u && dy < 0 ? false : blocked.u;
-    }
+    if (dx) request.blocked[dx > 0 ? 'l' : 'r'] = false;
+    if (dy) request.blocked[dy > 0 ? 'd' : 'u'] = false;
     if (atSlot) {
       atSlot = 0; // moved off the saved shot
       renderKeys();
     }
-    shiftRangeToFit();
     showPose();
     wallCheck(request, dx, dy, before);
     if (!liveOn) autoSnapSoon(TRAVEL_MS + 300);
@@ -1128,7 +1227,6 @@ let liveNoise = 1;
 // the same direction leave the live picture unchanged (one can just be the
 // video lagging), and never on a plain view (a blank wall looks the same
 // moving or not).
-const strikes = { l: 0, r: 0, u: 0, d: 0 };
 const dirOf = (dx, dy) =>
   dx > 0 ? 'r' : dx < 0 ? 'l' : dy > 0 ? 'u' : dy < 0 ? 'd' : '';
 function plain(frame) {
@@ -1149,6 +1247,7 @@ function wallCheck(request, dx, dy, before) {
     if (request !== bridgeRequest) return;
     const after = liveFrame();
     if (!after) return;
+    const { blocked, strikes } = request;
     if (!lim.same(lim.diff(before, after), liveNoise)) {
       strikes[k] = 0; // it moved: no wall here
       return;
@@ -1180,7 +1279,7 @@ function wallCheck(request, dx, dy, before) {
 }
 // The measured range keeps its width; if the estimate goes past an end and the
 // camera still moved, the range was off, so slide it to fit.
-function shiftRangeToFit() {
+function shiftRangeToFit(limits, pan, tilt) {
   if (!limits) return;
   if (pan > limits.panMax) {
     const d = pan - limits.panMax;
@@ -1405,7 +1504,8 @@ async function travel(
     lastMove = Date.now() + ms - 1100;
     trip.p = pan;
     trip.t = tilt;
-    blocked.l = blocked.r = blocked.u = blocked.d = false;
+    request.blocked = {};
+    request.strikes = { l: 0, r: 0, u: 0, d: 0 };
     if (!current()) {
       // Even a late acknowledgment keeps the moving guard until its ceiling.
       showPose();
@@ -3570,8 +3670,12 @@ $('limitsGo').onclick = async () => {
     pan = tilt = 0;
     // A fresh measurement is worth sharing even if the bridge's copy could not be read.
     if (!request.pose.moves.length) request.aimUnknown = false;
-    request.pose.reset = { revision: request.revision };
-    blocked.l = blocked.r = blocked.u = blocked.d = false;
+    request.pose.reset = {
+      revision: request.sharedAim?.revision,
+      writer: aimWriter,
+    };
+    request.blocked = {};
+    request.strikes = { l: 0, r: 0, u: 0, d: 0 };
     if (res.lens) {
       lens = {
         fovH: res.lens.fovH,

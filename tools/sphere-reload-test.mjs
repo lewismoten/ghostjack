@@ -6230,3 +6230,6 @@ export const surveyRaceCases = [
     },
   ],
 ];
+
+// Shared browser fixtures for the storage suite.
+export { openApp, aimReady, cachedAim, nudgeRight, withAimBridge };
