@@ -24,6 +24,7 @@ const token = 'offline-saved-shot-test';
 export async function withBridge(
   test,
   initialShots = [shot('Original'), shot('Second')],
+  { cameraSource, mediaSource } = {},
 ) {
   const home = await mkdtemp(join(tmpdir(), 'ghostjack-shots-'));
   const config = join(home, '.config', 'ghostjack');
@@ -43,12 +44,15 @@ export async function withBridge(
     await mkdir(config, { recursive: true });
     await writeFile(join(config, 'token'), token);
     await writeFile(file, JSON.stringify(initialShots));
-    // Only travel and shutdown can reach this camera stand-in.
+    // Each test runs its own camera stand-in in the disposable bridge.
     const fake = join(home, 'camera.mjs');
     await writeFile(
       fake,
-      'export async function move() {}\nexport async function shutdown() {}\n',
+      cameraSource ??
+        'export async function move() {}\nexport async function shutdown() {}\n',
     );
+    if (mediaSource)
+      await writeFile(join(home, 'src', 'media.mjs'), mediaSource);
     const portServer = createServer();
     portServer.listen(0, '127.0.0.1');
     await once(portServer, 'listening');

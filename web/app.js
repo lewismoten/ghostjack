@@ -108,8 +108,7 @@ function setConnected(on) {
   if (!on) clearTimeout(stillsTimer);
   // Flatlined: whatever was last on screen stays, drained to grayscale.
   $('stage').classList.toggle('flat', !on);
-  $('lastBar').hidden = on || $('snap').hidden;
-  if (!on) showAge();
+  if (on) $('lastBar').hidden = true;
   for (const id of [
     's-brightness',
     's-contrast',
@@ -131,11 +130,12 @@ function setConnected(on) {
   $('light').classList.toggle('on', on);
   $('hConn').textContent = on ? 'JACKED IN' : 'FLATLINE';
   if (!on) {
+    discardDrag();
     leaveAimSession();
     clearTimeout(bridgeRequest?.aimSaveTimer);
     if (bridgeRequest && !bridgeRequest.ready)
       $('pose').textContent = 'Aim unavailable';
-    bridgeRequest?.zoomController?.abort();
+    bridgeRequest?.snapshotController.abort();
     bridgeRequest?.aimController?.abort();
     bridgeRequest?.shotsController?.abort();
     clearTimeout(bridgeRequest?.shotsRetryTimer);
@@ -208,7 +208,7 @@ async function connect(e) {
   scene?.arrive();
   scene?.setMoving(false);
   // Reconnecting to the same address also supersedes its previous reload.
-  bridgeRequest?.zoomController?.abort();
+  bridgeRequest?.snapshotController.abort();
   bridgeRequest?.aimController?.abort();
   bridgeRequest?.shotsController?.abort();
   clearTimeout(bridgeRequest?.shotsRetryTimer);
@@ -217,6 +217,7 @@ async function connect(e) {
     ready: false,
     shotsReady: false,
     initialSnapshotPending: true,
+    snapshotController: new AbortController(),
     slotEdits: [],
     blocked: {},
     strikes: { l: 0, r: 0, u: 0, d: 0 },
@@ -356,7 +357,11 @@ setInterval(() => {
 const snapshotAlt = 'Latest camera snapshot';
 const offlineFrameAlt = 'Last known camera frame, shown while not connected';
 let displayedShot = null;
+let displayedCrop = null;
+let displayedCameraAt = null;
 function clearDisplayedShot() {
+  discardDrag();
+  displayedCrop = displayedCameraAt = null;
   const snap = $('snap');
   if (snap.dataset.url) URL.revokeObjectURL(snap.dataset.url);
   delete snap.dataset.url;
@@ -368,7 +373,11 @@ function clearDisplayedShot() {
   $('lastBar').hidden = true;
   $('placeholder').removeAttribute('hidden');
 }
-function showImage(blob, description) {
+function showImage(blob, description, sourceCrop, cameraAt = null) {
+  discardDrag();
+  displayedCrop = sourceCrop ?? null;
+  displayedCameraAt = cameraAt;
+  $('lastBar').hidden = true;
   const src = URL.createObjectURL(blob);
   const old = $('snap').dataset.url;
   if (old) URL.revokeObjectURL(old);
@@ -398,35 +407,41 @@ function scheduleInitialSnapshot() {
     !connected ||
     !request?.ready ||
     !request.initialSnapshotPending ||
+    request.initialSnapshotSignal === request.snapshotController.signal ||
     liveOn
   )
     return;
   // An early nudge's settled refresh also satisfies the initial obligation.
   // Keep its later deadline when aim loading or live view finishes (Q742).
-  if (!autoSnapTimer) autoSnapSoon(300);
+  if (!autoSnapTimer) scheduleSnapshot(300, true, $('snap').hidden);
 }
 // auto: a quiet refresh (after jacking in or a move while not live): no voice
 // line or shutter sound, just a fresh frame.
 // Results distinguish a current failed attempt (which Stills should retry)
 // from a usable capture and from an attempt superseded by another display.
-async function snapshot(auto = false, signal) {
+async function snapshot(auto = false, showOnStage = true) {
   const request = bridgeRequest;
   if (!request?.ready) return;
-  request.initialSnapshotPending = false;
+  const { signal } = request.snapshotController;
+  if (request.initialSnapshotPending) request.initialSnapshotSignal = signal;
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;
   stopLive();
-  const generation = ++displayGeneration;
+  // A queued capture may still owe the cache a frame after Tape takes the stage.
+  const generation = showOnStage ? ++displayGeneration : null;
   const scanAt = scanGeneration;
   const cap = captureStamp();
   const capturePose = settledPose();
   const isCurrent = () =>
     request === bridgeRequest && generation === displayGeneration && !liveOn;
-  if (!auto) {
+  if (!auto && isCurrent()) {
     setStatus(glass.line('snapshot'));
     setTimeout(foley.shutter, 450);
   }
-  const q = crop ? `?crop=${crop.map((n) => n.toFixed(4)).join(',')}` : '';
+  const sourceCrop = crop;
+  const q = sourceCrop
+    ? `?crop=${sourceCrop.map((n) => n.toFixed(4)).join(',')}`
+    : '';
   const frameOrderPromise = reserveFrameOrder();
   try {
     const r = await api('/api/snapshot.jpg' + q, { signal });
@@ -443,12 +458,12 @@ async function snapshot(auto = false, signal) {
     const bitmap = await createImageBitmap(blob);
     bitmap.close();
     if (
-      signal?.aborted ||
+      signal.aborted ||
       request !== bridgeRequest ||
       scanAt !== scanGeneration
     )
       return false;
-    rememberFrame(blob, scanAt, request, generation, frameOrderPromise, cap);
+    rememberFrame(blob, scanAt, request, frameOrderPromise, cap);
     if (capturePose && capturePose === settledPose()) {
       // Tape and live can take the stage while this camera capture is in flight.
       if (!request.poseFrame || cap > request.poseFrame.cap)
@@ -459,7 +474,7 @@ async function snapshot(auto = false, signal) {
     // A valid background frame can update its caches while Live or Tape owns
     // the display. Only the current display owner may show it or report success.
     if (!isCurrent()) return false;
-    showImage(blob, snapshotAlt);
+    showImage(blob, snapshotAlt, sourceCrop, cap);
     setStatus(
       auto
         ? 'Fresh frame.'
@@ -469,11 +484,14 @@ async function snapshot(auto = false, signal) {
     );
     return { current: true, captured: true };
   } catch (e) {
-    if (signal?.aborted || !isCurrent() || scanAt !== scanGeneration)
+    if (signal.aborted || !isCurrent() || scanAt !== scanGeneration)
       return false;
     setStatus(`Lost the angle. Snapshot failed: ${e.message}`, true);
     foley.staticBurst();
     return { current: true, captured: false };
+  } finally {
+    // A superseding zoom still owes the first capture if it aborted this one.
+    if (!signal.aborted) request.initialSnapshotPending = false;
   }
 }
 
@@ -609,7 +627,7 @@ $('sound').onclick = () => {
       .play()
       .catch(() => {});
 };
-$('shot').onclick = snapshot;
+$('shot').onclick = () => snapshot(false);
 $('shotDl').onclick = () => {
   if (displayedShot) tape.download(displayedShot, tape.stamp('jpg'));
 };
@@ -617,7 +635,12 @@ $('shotSave').onclick = async () => {
   const blob = displayedShot;
   if (!blob) return;
   try {
-    await tape.add({ kind: 'image', blob, name: tape.stamp('jpg') });
+    await tape.add({
+      kind: 'image',
+      blob,
+      crop: displayedCrop,
+      name: tape.stamp('jpg'),
+    });
     setStatus(
       `Saved to the Tape (${tape.bytes(blob.size)}). It stays in this browser.`,
     );
@@ -721,7 +744,7 @@ async function renderTape() {
           if (it.kind === 'image') {
             stopLive();
             displayGeneration++;
-            showImage(it.blob, `Saved Tape snapshot ${it.name}`);
+            showImage(it.blob, `Saved Tape snapshot ${it.name}`, it.crop);
           } else media.requestFullscreen?.().catch(() => media.play());
         }),
         mk('Download', () => tape.download(it.blob, it.name)),
@@ -1173,14 +1196,18 @@ let finding = false; // Find limits is running: no other moves
 const STEP_MS = 1150; // the bridge allows one move a second
 const TRAVEL_MS = 700; // a guess at how long one queued step takes to run
 
-// When not live, show where the camera ended up: one quiet snapshot after the
-// last move settles (held arrows reset the timer, so only the final position).
-function autoSnapSoon(ms) {
-  clearTimeout(autoSnapTimer);
+// Startup, zoom and the settled refresh after a move share one timer.
+function scheduleSnapshot(ms, auto = true, showOnStage = true) {
   const request = bridgeRequest;
+  const { signal } = request.snapshotController;
+  const generation = displayGeneration;
+  clearTimeout(autoSnapTimer);
   autoSnapTimer = setTimeout(() => {
     autoSnapTimer = 0;
-    if (request === bridgeRequest && connected && !liveOn) snapshot(true);
+    if (signal.aborted || !connected || liveOn) return;
+    const ownsStage = showOnStage && generation === displayGeneration;
+    if (ownsStage || auto || request.initialSnapshotPending)
+      snapshot(auto, ownsStage);
   }, ms);
 }
 async function move(dx, dy, quiet) {
@@ -1225,7 +1252,7 @@ async function move(dx, dy, quiet) {
     }
     showPose();
     wallCheck(request, dx, dy, before);
-    if (!liveOn) autoSnapSoon(TRAVEL_MS + 300);
+    if (!liveOn) scheduleSnapshot(TRAVEL_MS + 300);
     if (!quiet) setStatus('Nudged one small step.');
     return true;
   } catch (e) {
@@ -1806,16 +1833,12 @@ async function pressSlot(n) {
   atSlot = n;
   renderKeys();
   // zoom first, so the snapshot after the move is already framed
-  bridgeRequest.zoomController?.abort();
+  renewSnapshotController(bridgeRequest);
   if (s.crop) {
     crop = s.crop;
-    $('zoom').value = Math.min(
-      4,
-      Math.max(1, Math.round((1 / s.crop[2]) * 4) / 4),
-    );
-    $('zoomOut').textContent = `${(1 / s.crop[2]).toFixed(1)}x`;
+    $('zoom').value = 1 / s.crop[2];
+    $('zoomOut').textContent = `${Number((1 / s.crop[2]).toFixed(2))}x`;
   } else {
-    $('zoom').value = 1;
     setZoom(1);
   }
   setStatus(`Shot ${n}: ${s.name}.`);
@@ -2888,93 +2911,116 @@ $('night').onchange = async () => {
 };
 
 // Digital zoom: a slider (centered crop) or a dragged box on the picture; the bridge crops the 1080p snapshot.
+function renewSnapshotController(request) {
+  request.snapshotController.abort();
+  request.snapshotController = new AbortController();
+}
 function queueZoomSnapshot() {
   const request = bridgeRequest;
   if (!request?.ready) return;
-  request.zoomController?.abort();
-  const controller = (request.zoomController = new AbortController());
+  renewSnapshotController(request);
   stopLive();
-  const generation = ++displayGeneration;
-  // Share the refresh timer so a manual capture, scan or disconnect can clear it.
-  clearTimeout(autoSnapTimer);
-  autoSnapTimer = setTimeout(() => {
-    autoSnapTimer = 0;
-    if (
-      !controller.signal.aborted &&
-      generation === displayGeneration &&
-      !liveOn
-    )
-      snapshot(false, controller.signal);
-  }, 150);
+  displayGeneration++;
+  scheduleSnapshot(150, false);
 }
-function setZoom(z) {
-  $('zoomOut').textContent = `${z}x`;
-  crop = z <= 1 ? null : [(1 - 1 / z) / 2, (1 - 1 / z) / 2, 1 / z, 1 / z];
+function setZoom(value, cx = 0.5, cy = 0.5) {
+  // The range applies its own min, max and step to slider and box selections.
+  const slider = $('zoom');
+  slider.value = value;
+  const zoom = slider.valueAsNumber;
+  const size = 1 / zoom;
+  const origin = (center) => Math.min(1 - size, Math.max(0, center - size / 2));
+  crop = zoom === 1 ? null : [origin(cx), origin(cy), size, size];
+  $('zoomOut').textContent = `${zoom}x`;
 }
 $('zoom').oninput = () => {
-  setZoom(+$('zoom').value);
+  setZoom($('zoom').valueAsNumber);
   queueZoomSnapshot();
 };
 $('zoomReset').onclick = () => {
-  $('zoom').value = 1;
   setZoom(1);
   queueZoomSnapshot();
 };
 let drag = null;
 const stage = $('stage');
-function frac(e) {
-  const r = stage.getBoundingClientRect();
+function discardDrag() {
+  if (drag && stage.hasPointerCapture(drag.pointerId))
+    stage.releasePointerCapture(drag.pointerId);
+  drag = null;
+  $('box').hidden = true;
+}
+function dragPoint(e) {
+  const { left, top, width, height } = drag;
   return [
-    Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
-    Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)),
+    Math.min(width, Math.max(0, e.clientX - left)),
+    Math.min(height, Math.max(0, e.clientY - top)),
   ];
 }
 stage.addEventListener('pointerdown', (e) => {
-  if (!connected || $('snap').hidden) return;
-  // controls over the picture (grid tiles, questions, arrows) keep their clicks
+  const snap = $('snap');
+  if (drag || !connected || snap.hidden || !snap.naturalWidth) return;
+  // Controls over the picture (grid tiles, questions, arrows) keep their clicks.
   if (e.target.closest('button, input, form, .shotgrid')) return;
-  drag = frac(e);
+  // object-fit: contain centers the picture inside the image element.
+  const rect = snap.getBoundingClientRect();
+  const scale = Math.min(
+    rect.width / snap.naturalWidth,
+    rect.height / snap.naturalHeight,
+  );
+  const width = snap.naturalWidth * scale,
+    height = snap.naturalHeight * scale;
+  const offsetX = (rect.width - width) / 2,
+    offsetY = (rect.height - height) / 2;
+  const left = rect.left + offsetX,
+    top = rect.top + offsetY;
+  const x = e.clientX - left,
+    y = e.clientY - top;
+  if (x < 0 || y < 0 || x > width || y > height) return;
+  drag = {
+    pointerId: e.pointerId,
+    left,
+    top,
+    width,
+    height,
+    offsetX,
+    offsetY,
+    x,
+    y,
+  };
   stage.setPointerCapture(e.pointerId);
 });
 stage.addEventListener('pointermove', (e) => {
-  if (!drag) return;
-  const [x, y] = frac(e),
-    b = $('box');
-  b.hidden = false;
-  Object.assign(b.style, {
-    left: `${Math.min(x, drag[0]) * 100}%`,
-    top: `${Math.min(y, drag[1]) * 100}%`,
-    width: `${Math.abs(x - drag[0]) * 100}%`,
-    height: `${Math.abs(y - drag[1]) * 100}%`,
+  if (e.pointerId !== drag?.pointerId) return;
+  const [x, y] = dragPoint(e);
+  const box = $('box');
+  box.hidden = false;
+  Object.assign(box.style, {
+    left: `${drag.offsetX + Math.min(x, drag.x)}px`,
+    top: `${drag.offsetY + Math.min(y, drag.y)}px`,
+    width: `${Math.abs(x - drag.x)}px`,
+    height: `${Math.abs(y - drag.y)}px`,
   });
 });
 stage.addEventListener('pointerup', (e) => {
-  if (!drag) return;
-  const [x, y] = frac(e),
-    x0 = Math.min(x, drag[0]),
-    y0 = Math.min(y, drag[1]);
-  const w = Math.abs(x - drag[0]),
-    h = Math.abs(y - drag[1]);
-  drag = null;
-  $('box').hidden = true;
+  if (e.pointerId !== drag?.pointerId) return;
+  const [x, y] = dragPoint(e);
+  const { x: startX, y: startY, width, height } = drag;
+  discardDrag();
+  const w = Math.abs(x - startX) / width,
+    h = Math.abs(y - startY) / height;
   if (w < 0.04 || h < 0.04) return;
-  zoomTo(x0, y0, w, h);
-});
-function zoomTo(x0, y0, bw, bh) {
-  const w = Math.min(1, Math.max(bw, bh * (16 / 9))),
-    h = w * (9 / 16);
-  const cx = x0 + bw / 2,
-    cy = y0 + bh / 2;
-  crop = [
-    Math.min(1 - w, Math.max(0, cx - w / 2)),
-    Math.min(1 - h, Math.max(0, cy - h / 2)),
-    w,
-    h,
-  ];
-  $('zoom').value = Math.min(4, Math.max(1, Math.round((1 / w) * 4) / 4));
-  $('zoomOut').textContent = `${(1 / w).toFixed(1)}x`;
+  const [sx, sy, sw, sh] = displayedCrop ?? [0, 0, 1, 1];
+  setZoom(
+    1 / Math.max(w * sw, h * sh),
+    sx + ((x + startX) / (2 * width)) * sw,
+    sy + ((y + startY) / (2 * height)) * sh,
+  );
   queueZoomSnapshot();
-}
+});
+for (const type of ['pointercancel', 'lostpointercapture'])
+  stage.addEventListener(type, (e) => {
+    if (e.pointerId === drag?.pointerId) discardDrag();
+  });
 
 // Info and settings: read-only facts, plus the safe writes (image, microphone, clock).
 const sliders = {
@@ -3961,7 +4007,7 @@ $('forgetIce').onclick = async () => {
 // flatlined. Forget the ICE removes it too.
 
 let lastFrameGeneration = 0; // Forget invalidates every pending frame write.
-let lastFrameWritten = 0; // display generation of the newest frame stored
+let lastFrameWritten = 0; // capture stamp of the newest frame stored
 // Web Locks serialize allocation and commits across tabs sharing this origin.
 // The durable counter also invalidates captures when Forget removes the image.
 const frameLock = 'ghostjack-last-frame';
@@ -3996,14 +4042,7 @@ function forgetFrame() {
 // A frame is stored only while its bridge request is still current (a switch
 // or reconnect supersedes it) and no newer snapshot has already stored one
 // (Q753).
-async function rememberFrame(
-  blob,
-  scanAt,
-  request,
-  order,
-  frameOrderPromise,
-  cap,
-) {
+async function rememberFrame(blob, scanAt, request, frameOrderPromise, order) {
   const generation = lastFrameGeneration;
   const frameOrder = await frameOrderPromise;
   if (frameOrder === null) return;
@@ -4032,7 +4071,7 @@ async function rememberFrame(
         order < lastFrameWritten
       )
         return;
-      localStorage.setItem('lastFrame', JSON.stringify({ at: cap, data }));
+      localStorage.setItem('lastFrame', JSON.stringify({ at: order, data }));
       lastFrameWritten = order;
     });
   } catch {
@@ -4053,25 +4092,23 @@ function ago(ms) {
   const h = Math.round(m / 60);
   return h < 48 ? `${h} h ago` : `${Math.round(h / 24)} days ago`;
 }
-function showAge() {
-  const f = lastFrame();
-  $('lastAge').textContent = f ? `(${ago(Date.now() - f.at)})` : '';
-}
 function showLastFrame() {
   if (connected) return;
   const snap = $('snap');
-  if (!snap.hidden) {
-    if (snap.alt === snapshotAlt) snap.alt = offlineFrameAlt;
-    return;
+  if (snap.hidden) {
+    const frame = lastFrame();
+    if (!frame) return;
+    snap.src = frame.data;
+    snap.hidden = false;
+    displayedCameraAt = frame.at;
+    $('placeholder').setAttribute('hidden', '');
   }
-  const f = lastFrame();
-  if (!f) return;
-  snap.src = f.data;
-  snap.hidden = false;
-  $('placeholder').setAttribute('hidden', '');
-  snap.alt = offlineFrameAlt;
-  showAge();
-  $('lastBar').hidden = false;
+  // Tape pictures keep their own accessible name and have no camera-loss caption.
+  $('lastBar').hidden = displayedCameraAt == null;
+  if (displayedCameraAt != null) {
+    snap.alt = offlineFrameAlt;
+    $('lastAge').textContent = `(${ago(Date.now() - displayedCameraAt)})`;
+  }
 }
 
 // Stills (bank-camera mode): one quiet snapshot every N seconds while not live.
@@ -4088,7 +4125,9 @@ function stillsTick() {
     return;
   }
   const started = Date.now();
+  const request = bridgeRequest;
   snapshot(true).then((result) => {
+    if (request !== bridgeRequest) return;
     if (result?.current && result.captured) {
       stillsCount++;
       setStatus(
