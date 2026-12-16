@@ -5515,7 +5515,214 @@ const clearShotSlot = (page, slot) =>
     document.getElementById('shotClear').click();
   }, slot);
 
+// Two independently connected tabs with synthetic shots and paused timers.
+async function shotPeers(page, firstPan = 10, secondPan = 10) {
+  const second = await page.context().newPage();
+  await second.goto(page.url());
+  for (const [tab, aimPan] of [
+    [page, firstPan],
+    [second, secondPan],
+  ]) {
+    await surveyApp(tab, {
+      shots: nineShots((n) => n * 10),
+      aimPan,
+      paused: true,
+    });
+    await tab.evaluate(() => {
+      document.querySelector('input[name="keylabel"][value="pics"]').click();
+    });
+  }
+  return second;
+}
+
 export const surveyRaceCases = [
+  [
+    'Q899: equal-time captures converge and stop writing',
+    async (page) => {
+      const second = await shotPeers(page);
+      const tabs = [page, second];
+      for (const tab of tabs) {
+        await tab.evaluate(() => {
+          const set = Storage.prototype.setItem;
+          globalThis.probe.picWrites = 0;
+          Storage.prototype.setItem = function (key, value) {
+            if (key === 'gm-shotpics:' + location.origin + '/A')
+              globalThis.probe.picWrites++;
+            return set.call(this, key, value);
+          };
+        });
+        await tab.clock.setFixedTime(new Date('2035-01-01T00:00:00Z'));
+      }
+      for (const [tab, color] of [
+        [page, 'red'],
+        [second, 'blue'],
+      ]) {
+        await colorSnapshots(tab, color);
+        await tab.evaluate(() => document.getElementById('shot').click());
+        await tab.waitForFunction(() => globalThis.probe.picWrites > 0);
+        await settleShotPics(tab);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const first = await Promise.all(
+        tabs.map((tab) => tab.evaluate(() => globalThis.probe.picWrites)),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      const last = await Promise.all(
+        tabs.map((tab) => tab.evaluate(() => globalThis.probe.picWrites)),
+      );
+      assert.deepEqual(last, first, 'thumbnail writes must stop');
+      const records = await Promise.all(
+        tabs.map((tab) =>
+          tab.evaluate(() => {
+            const n = JSON.parse(
+              localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            )[1];
+            return {
+              cap: n.cap,
+              u: n.u,
+              shown: document.querySelector('#keys [data-slot="1"]').style
+                .backgroundImage,
+            };
+          }),
+        ),
+      );
+      assert.equal(records[0].cap, Date.parse('2035-01-01T00:00:00Z'));
+      assert.deepEqual(records[0], records[1]);
+      assert.ok(records[0].shown.includes(records[0].u));
+    },
+  ],
+  [
+    'Q900: peer thumbnail and shot destination update together',
+    async (page) => {
+      const second = await shotPeers(page, 30, 0);
+      await colorSnapshots(page, 'blue');
+      await page.evaluate(() => document.getElementById('shot').click());
+      await page.waitForFunction(() => globalThis.probe.snapshotResponses > 0);
+      await settleShotPics(page);
+      const holder = await page.context().newPage();
+      await holder.goto(page.url());
+      await holder.evaluate(() => {
+        navigator.locks.request(
+          'gm-shotpics',
+          () =>
+            new Promise((resolve) => (globalThis.releasePictures = resolve)),
+        );
+      });
+      await holder.waitForFunction(() => globalThis.releasePictures);
+      await setSlot(page, 1, 'new view');
+      await statusIs(page, /^Shot 1 saved/);
+      await second.waitForFunction(
+        () => document.querySelector('#keys [data-slot="1"]').disabled,
+      );
+      await second.evaluate(() =>
+        document.querySelector('#keys [data-slot="1"]').click(),
+      );
+      assert.equal(
+        await second.evaluate(() => globalThis.probe.travelRequests.length),
+        0,
+      );
+      await holder.evaluate(() => globalThis.releasePictures());
+      await second.waitForFunction(() => {
+        const button = document.querySelector('#keys [data-slot="1"]');
+        const pic = JSON.parse(
+          localStorage.getItem('gm-shotpics:' + location.origin + '/A') || '{}',
+        )[1];
+        return (
+          !button.disabled &&
+          pic?.pose === '30,0,' &&
+          button.style.backgroundImage.includes(pic.u) &&
+          button.getAttribute('aria-label').includes('new view')
+        );
+      });
+      await second.evaluate(() =>
+        document.querySelector('#keys [data-slot="1"]').click(),
+      );
+      await second.waitForFunction(
+        () => globalThis.probe.travelRequests.length > 0,
+      );
+      const move = await second.evaluate(
+        () => globalThis.probe.travelRequests[0],
+      );
+      assert.equal(move.dx, 30);
+      assert.equal(move.dy, 0);
+    },
+  ],
+  [
+    'Q901: a quota-limited clear survives a peer pending capture',
+    async (page) => {
+      const second = await shotPeers(page);
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => document.getElementById('shot').click());
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A') ||
+              '{}',
+          )[1]?.u,
+      );
+      await second.waitForFunction(
+        () =>
+          document.querySelector('#keys [data-slot="1"]').style.backgroundImage,
+      );
+      const holder = await page.context().newPage();
+      await holder.goto(page.url());
+      await holder.evaluate(() => {
+        navigator.locks.request(
+          'gm-shotpics',
+          () =>
+            new Promise((resolve) => {
+              globalThis.releasePictures = resolve;
+            }),
+        );
+      });
+      await holder.waitForFunction(() => globalThis.releasePictures);
+      await colorSnapshots(second, 'blue');
+      await second.evaluate(() => document.getElementById('shot').click());
+      await second.waitForFunction(async () =>
+        (await navigator.locks.query()).pending.some(
+          (lock) => lock.name === 'gm-shotpics',
+        ),
+      );
+      await page.evaluate(() => {
+        let size = 1024 * 1024,
+          i = 0;
+        while (size >= 1) {
+          try {
+            localStorage.setItem('quota-fill-' + i++, 'x'.repeat(size));
+          } catch (error) {
+            if (error.name !== 'QuotaExceededError') throw error;
+            size /= 2;
+          }
+        }
+      });
+      await clearShotSlot(page, 1);
+      await statusIs(page, /^Shot 1 cleared\./);
+      const cleared = await page.evaluate(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )[1],
+      );
+      assert.equal(cleared.cleared.clear, true);
+      await holder.evaluate(() => globalThis.releasePictures());
+      await settleShotPics(second);
+      await settleShotPics(page);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      const after = await page.evaluate(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )[1],
+      );
+      assert.ok(!after?.u, 'the stale peer must not restore a picture');
+      assert.equal(
+        await second
+          .locator('#keys [data-slot="1"]')
+          .evaluate((b) => b.style.backgroundImage),
+        '',
+      );
+    },
+  ],
   ...['Stop', 'completion', 'search cap'].map((ending) => [
     `Q852/Q853: Find limits ${ending} settles a travelling survey with a held decode`,
     async (page) => {
@@ -5738,7 +5945,10 @@ export const surveyRaceCases = [
       const picture = await first.evaluate((b) => b.style.backgroundImage);
       assert.deepEqual(JSON.parse(await rawPics(page)) ?? {}, {});
       await clearShotSlot(page, 2);
-      await statusIs(page, /^Shot 2 cleared/);
+      await statusIs(
+        page,
+        /^Shot 2 cleared on the bridge, but its picture change could not be saved/,
+      );
       await settleShotPics(page);
       assert.equal(
         await first.evaluate((b) => b.style.backgroundImage),

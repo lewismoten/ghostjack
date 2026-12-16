@@ -245,3 +245,6 @@ tests.
 
 OpenAI Codex (`gpt-6.2-astra`) fixed zoom request cancellation and stage image
 names, added browser tests for Q895–Q897, and verified the Q898 Sphere label.
+
+OpenAI Codex (`gpt-6.1-terra`) fixed Q899–Q901 saved-shot reconciliation and
+added browser regression tests.
