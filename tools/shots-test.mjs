@@ -1,5 +1,5 @@
-// Saved-shot browser regressions against the real bridge. Each case uses two
-// independent browser contexts and a throwaway config; no camera is contacted.
+// Saved-shot browser regressions against the real bridge. Each case uses a
+// throwaway configuration and a camera stand-in.
 // Run with the rest of the app cases: node tools/sphere-storage-test.mjs
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -21,7 +21,10 @@ import { fileURLToPath } from 'node:url';
 const shot = (name) => ({ name, pan: 0, tilt: 0, crop: null });
 const token = 'offline-saved-shot-test';
 
-async function withBridge(test) {
+async function withBridge(
+  test,
+  initialShots = [shot('Original'), shot('Second')],
+) {
   const home = await mkdtemp(join(tmpdir(), 'ghostjack-shots-'));
   const config = join(home, '.config', 'ghostjack');
   const file = join(config, 'shots.json');
@@ -39,10 +42,13 @@ async function withBridge(test) {
     );
     await mkdir(config, { recursive: true });
     await writeFile(join(config, 'token'), token);
-    await writeFile(file, JSON.stringify([shot('Original'), shot('Second')]));
-    // The stub only supports shutdown: an unexpected camera call fails.
+    await writeFile(file, JSON.stringify(initialShots));
+    // Only travel and shutdown can reach this camera stand-in.
     const fake = join(home, 'camera.mjs');
-    await writeFile(fake, 'export async function shutdown() {}\n');
+    await writeFile(
+      fake,
+      'export async function move() {}\nexport async function shutdown() {}\n',
+    );
     const portServer = createServer();
     portServer.listen(0, '127.0.0.1');
     await once(portServer, 'listening');
@@ -89,6 +95,7 @@ async function withBridge(test) {
     await test({
       base,
       request,
+      file,
       persisted: async () => JSON.parse(await readFile(file, 'utf8')),
     });
   } finally {
@@ -156,6 +163,123 @@ async function edit(page, slot, name = null) {
 }
 
 export const savedShotCases = [
+  ...['before', 'after'].map((order) => [
+    `Q862: clamped travel acknowledgment ${order} Jack out preserves both accepted axes`,
+    async (page) => {
+      await withBridge(
+        async ({ base, request }) => {
+          const start = {
+            pan: -300,
+            tilt: 120,
+            panMin: -360,
+            panMax: 360,
+            tiltMin: -150,
+            tiltMax: 150,
+          };
+          assert.equal(
+            (
+              await request('/api/aim', {
+                method: 'POST',
+                body: JSON.stringify(start),
+              })
+            ).status,
+            200,
+          );
+          await openClient(page, base);
+          await ready(page);
+          let holdTravel;
+          const pending = new Promise((resolve) => (holdTravel = resolve));
+          await page.route('**/api/travel', holdTravel);
+          await page.evaluate(() =>
+            document.querySelector('#keys [data-slot="1"]').click(),
+          );
+          const route = await pending;
+          assert.deepEqual(route.request().postDataJSON(), {
+            dx: 600,
+            dy: -240,
+          });
+          const response = await route.fetch();
+          const { dx, dy } = await response.json();
+          assert.deepEqual([dx, dy], [480, -190]);
+          const disconnect = () =>
+            page.evaluate(() => document.getElementById('jackOut').click());
+          if (order === 'after') await disconnect();
+          await route.fulfill({ response });
+          // Wait for the acknowledgment to change the estimate without assuming the result.
+          await page.waitForFunction(
+            () => localStorage.getItem('gm-pan') !== '-300',
+          );
+          if (order === 'before') await disconnect();
+          assert.equal(
+            await page.locator('#pose').textContent(),
+            'Pan +180 · Tilt -70 (estimated)',
+          );
+          const cached = await page.evaluate(() =>
+            JSON.parse(localStorage.getItem('gm-aim:' + location.origin)),
+          );
+          assert.deepEqual(
+            [cached.pan, cached.tilt],
+            [start.pan + dx, start.tilt + dy],
+          );
+        },
+        [{ ...shot('Far corner'), pan: 300, tilt: -120 }],
+      );
+    },
+  ]),
+  [
+    'Q865: an oversized shots file blocks reads and both writes until repaired',
+    async (page) => {
+      const ten = Array.from({ length: 10 }, (_, i) => shot(`Shot ${i + 1}`));
+      await withBridge(async ({ base, request, persisted, file }) => {
+        const original = await readFile(file);
+        assert.equal((await request()).status, 409);
+        for (const [path, body] of [
+          ['/api/shots', []],
+          ['/api/shots/2', shot('Changed')],
+        ]) {
+          assert.equal(
+            (
+              await request(path, {
+                method: 'POST',
+                body: JSON.stringify(body),
+              })
+            ).status,
+            409,
+          );
+        }
+        assert.deepEqual(await readFile(file), original);
+        await openClient(page, base);
+        await page.waitForFunction(
+          () => !document.getElementById('shotsLoadStatus').hidden,
+        );
+        assert.match(
+          await page.locator('#shotsLoadStatus').textContent(),
+          /shots\.json/,
+        );
+        assert.ok(await page.locator('#keySet').isDisabled());
+        const nine = ten.slice(0, 9);
+        await writeFile(file, JSON.stringify(nine));
+        // A slot write can be the first request to see the repaired file.
+        assert.equal(
+          (
+            await request('/api/shots/2', {
+              method: 'POST',
+              body: JSON.stringify(shot('Changed')),
+            })
+          ).status,
+          200,
+        );
+        nine[1] = shot('Changed');
+        assert.deepEqual(await persisted(), nine);
+        await page.clock.runFor(1000);
+        await ready(page);
+        assert.equal(
+          await page.locator('#keys [data-slot="9"]').getAttribute('title'),
+          '9: Shot 9',
+        );
+      }, ten);
+    },
+  ],
   [
     'Q860/Q868: slot writes validate edits, serialize concurrent saves and preserve whole-list support',
     async () => {
