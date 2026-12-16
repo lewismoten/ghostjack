@@ -408,6 +408,9 @@ function scheduleInitialSnapshot() {
     !request?.ready ||
     !request.initialSnapshotPending ||
     request.initialSnapshotSignal === request.snapshotController.signal ||
+    request.scanActive ||
+    request.trip ||
+    !$('grid').hidden ||
     liveOn
   )
     return;
@@ -531,18 +534,23 @@ function stopLive() {
   setEye('Nobody');
   scheduleInitialSnapshot();
 }
-// A scan (Survey, Sweep, Strip scan, Find limits) takes the camera and
-// delivers its own frames, which satisfies the initial-snapshot obligation.
-// Drop it and any pending quiet refresh before stopping live, so stopLive()
-// can't re-arm a full snapshot that lands mid-scan (Q748). A snapshot already
-// in flight is voided too: its late answer can't touch the status, the shown
-// frame or the shot thumbnails (Q750).
+// Scans use their own frames, but do not satisfy the main stage's first frame.
+// Fence in-flight full captures and defer that obligation until the scan ends.
 function scanTakesCamera() {
   scanGeneration++;
-  if (bridgeRequest) bridgeRequest.initialSnapshotPending = false;
+  const request = bridgeRequest;
+  const owner = (request.scanActive = {});
+  if (liveOn && $('snap').hidden) request.initialSnapshotPending = true;
+  renewSnapshotController(request);
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;
   stopLive();
+  return owner;
+}
+function scanReleasesCamera(request, owner) {
+  if (request.scanActive !== owner) return;
+  request.scanActive = null;
+  if (request === bridgeRequest) scheduleInitialSnapshot();
 }
 // The picture is really playing: settle the loop sound, then Glassmouth says so.
 function liveStarted() {
@@ -1204,7 +1212,8 @@ function scheduleSnapshot(ms, auto = true, showOnStage = true) {
   clearTimeout(autoSnapTimer);
   autoSnapTimer = setTimeout(() => {
     autoSnapTimer = 0;
-    if (signal.aborted || !connected || liveOn) return;
+    if (signal.aborted || !connected || liveOn || request.scanActive) return;
+    if (request.trip) return; // its release will re-arm the first frame
     const ownsStage = showOnStage && generation === displayGeneration;
     if (ownsStage || auto || request.initialSnapshotPending)
       snapshot(auto, ownsStage);
@@ -1523,7 +1532,10 @@ async function travel(
       scene?.setMoving(false);
       showPose();
     }
-    if (request === bridgeRequest) updateAimControls();
+    if (request === bridgeRequest) {
+      updateAimControls();
+      scheduleInitialSnapshot();
+    }
   };
   updateAimControls();
   scene?.setMoving(true);
@@ -1891,6 +1903,7 @@ function closeGrid() {
     img.hidden = true;
     b.classList.remove('now', 'fresh', 'ir');
   }
+  scheduleInitialSnapshot();
 }
 // One survey owns the camera at a time. Anything that moves the camera or
 // switches bridges invalidates it, and its pending reads are aborted (Q757).
@@ -1899,6 +1912,8 @@ let surveyGeneration = 0,
 function stopSurvey() {
   surveyGeneration++;
   surveyController?.abort();
+  if (surveyController?.scanOwner)
+    scanReleasesCamera(surveyController.request, surveyController.scanOwner);
   surveyController = null;
 }
 // A survey stop shares this deadline across arrival probes and its final
@@ -1977,7 +1992,8 @@ async function survey() {
   const mySurvey = surveyGeneration,
     ctl = (surveyController = new AbortController());
   holdStop();
-  scanTakesCamera();
+  ctl.scanOwner = scanTakesCamera();
+  ctl.request = bridgeRequest;
   const request = bridgeRequest,
     scanAt = scanGeneration,
     current = () =>
@@ -2111,6 +2127,8 @@ async function survey() {
         `${taken.length ? `Only ${taken.length} of 9 shots taken` : 'No shots taken'}. ${failed.length} failed (shot${failed.length > 1 ? 's' : ''} ${failed.sort((x, y) => x - y).join(', ')}): ${lastWhy}.`,
         true,
       );
+    surveyController = null;
+    scanReleasesCamera(request, ctl.scanOwner);
   }
 }
 $('keyAll').onclick = () => survey();
@@ -3431,7 +3449,7 @@ async function sweep() {
   sweeping = me;
   sphereView?.setSweeping(true);
   holdStop();
-  scanTakesCamera();
+  const scanOwner = scanTakesCamera();
   const axis = (min, max, fov, k) => {
     const n = Math.max(1, Math.ceil((max - min) / ((0.8 * fov) / k)) + 1),
       out = [];
@@ -3494,6 +3512,7 @@ async function sweep() {
       sphereView?.setSweeping(false);
       if (!current()) sphereView?.note('Sweep stopped.');
     }
+    scanReleasesCamera(request, scanOwner);
   }
 }
 // Strip scan (strips.js, stripView.js): a panorama from thin slices of small steps; positions come from the
@@ -3557,7 +3576,8 @@ async function stripScan(st, o) {
   stripping = true;
   stripView.setRunning(true);
   holdStop();
-  scanTakesCamera();
+  const request = bridgeRequest,
+    scanOwner = scanTakesCamera();
   const profile = o.hd ? 'p0' : 'p1';
   const painted = new Map(); // row -> strips already on the sphere
   let lastRows = [];
@@ -3621,6 +3641,7 @@ async function stripScan(st, o) {
   } finally {
     stripping = false;
     stripView.setRunning(false);
+    scanReleasesCamera(request, scanOwner);
   }
 }
 // Best effort: each strip is the center meridian of a pinhole picture at its step's pan, so it goes on the
@@ -3843,7 +3864,7 @@ $('limitsGo').onclick = async () => {
   sphereNow().clear();
   openSphere().catch(() => {}); // watch the room come together
   holdStop();
-  scanTakesCamera(); // the picture comes from small snapshots; the live view would only get in the way
+  const scanOwner = scanTakesCamera(); // Find uses small snapshots
   $('limitsGo').disabled = true;
   $('limitsStop').hidden = false;
   $('limitsBar').hidden = false;
@@ -3892,6 +3913,7 @@ $('limitsGo').onclick = async () => {
   if (findRun !== run) return;
   findRun = null;
   finding = false;
+  scanReleasesCamera(request, scanOwner);
   liveLens = null;
   // the run's pictures stay until repaintRun has painted them with the final lens
   if (!res || !res.lens) {
