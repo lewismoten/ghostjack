@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 const shot = (name) => ({ name, pan: 0, tilt: 0, crop: null });
 const token = 'offline-saved-shot-test';
 
-async function withBridge(
+export async function withBridge(
   test,
   initialShots = [shot('Original'), shot('Second')],
 ) {
@@ -197,6 +197,7 @@ export const savedShotCases = [
           assert.deepEqual(route.request().postDataJSON(), {
             dx: 600,
             dy: -240,
+            trackAim: true,
           });
           const response = await route.fetch();
           const { dx, dy } = await response.json();

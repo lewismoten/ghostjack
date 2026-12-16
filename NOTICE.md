@@ -232,3 +232,6 @@ regression tests and corrected the Q879 investigation and fix credits.
 OpenAI Codex (GPT-6) fixed the Q880 and Q881 saved-shot thumbnail races and
 wrote the browser regression tests, including Q882 coverage of both survey
 response and cancellation ordering.
+
+OpenAI Codex (GPT-6) contributed the Q883–Q885 aim reconciliation fixes and
+browser regression tests.

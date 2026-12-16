@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import axe from 'axe-core';
+import { withBridge } from './shots-test.mjs';
 
 async function openApp(
   page,
@@ -164,6 +165,11 @@ async function openApp(
     window.fetch = async (url, options) => {
       if (url.startsWith('blob:')) return nativeFetch(url);
       const [, bridge, , resource] = new URL(url).pathname.split('/');
+      if (
+        state.realAimBridge === bridge &&
+        ['aim', 'move', 'travel'].includes(resource)
+      )
+        return nativeFetch(url, options);
       if (resource === 'snapshot.jpg') {
         const responseFrame = state.snapshotFrame ?? frame;
         const profiled = new URL(url).searchParams.has('profile');
@@ -785,7 +791,286 @@ async function findIdle(page, disabled = false) {
   );
 }
 
+// Exercise the production aim store on a throwaway bridge. Only move, travel
+// and aim are forwarded to it. The camera is the withBridge stand-in.
+async function withAimBridge(page, start, test) {
+  await withBridge(async ({ request }) => {
+    const path = '/api/aim';
+    assert.equal(
+      (await request(path, { method: 'POST', body: JSON.stringify(start) }))
+        .status,
+      200,
+    );
+    const read = async () => (await request(path)).json();
+    const attach = async (p) => {
+      const connect = await openApp(p, false, false);
+      await p.clock.pauseAt(await p.evaluate(() => Date.now() + 10000));
+      const client = { writes: [], movements: [] };
+      await p.route('**/A/api/**', async (route) => {
+        const req = route.request();
+        const apiPath = new URL(req.url()).pathname.slice(2);
+        const write = apiPath === path && req.method() === 'POST';
+        if (apiPath === path && !write && client.failRead)
+          return route.fulfill({ status: 503, json: {} });
+        const res = await request(apiPath, {
+          method: req.method(),
+          body: req.postData() ?? undefined,
+        });
+        const json = await res.json();
+        if (write) {
+          client.writes.push([req.postDataJSON(), res.status]);
+          if (client.dropSave && res.ok) {
+            client.dropSave = false;
+            return route.abort();
+          }
+        }
+        if (apiPath === '/api/move' || apiPath === '/api/travel') {
+          client.movements.push([apiPath, res.status]);
+          if (client.holdMove)
+            await new Promise((resolve) => {
+              client.release = resolve;
+              client.held();
+            });
+        }
+        return route.fulfill({ status: res.status, json });
+      });
+      await p.evaluate((b) => {
+        globalThis.probe.realAimBridge = 'A';
+        globalThis.probe.aimResponses = { B: b };
+      }, measuredAim);
+      client.connect = async (name = 'A') => {
+        await connect(name);
+        await aimReady(p);
+      };
+      client.flush = async () => {
+        const response = p.waitForEvent('requestfinished', {
+          predicate: (req) =>
+            req.url().endsWith('/A/api/aim') && req.method() === 'POST',
+          timeout: 3000,
+        });
+        await p.clock.runFor(1000);
+        await response;
+      };
+      return client;
+    };
+    const replace = (pose) =>
+      request(path, { method: 'POST', body: JSON.stringify(pose) });
+    await test(await attach(page), attach, read, replace);
+  });
+}
+const jackOut = (page) =>
+  page.locator('#jackOut').evaluate((button) => button.click());
+async function assertAim(page, pan, tilt) {
+  const sign = (n) => (n > 0 ? '+' : '') + n;
+  assert.equal(
+    await page.locator('#pose').textContent(),
+    `Pan ${sign(pan)} · Tilt ${sign(tilt)} (estimated)`,
+  );
+  const cached = await cachedAim(page, 'A');
+  assert.deepEqual([cached.pan, cached.tilt], [pan, tilt]);
+}
+
+const aimReconciliationCases = [
+  [
+    'Aim reconciliation Q883: two browsers reconcile separate axes and a lost save response once',
+    async (page) => {
+      const context = await page.context().browser().newContext();
+      try {
+        const other = await context.newPage();
+        await other.goto(page.url());
+        await withAimBridge(
+          page,
+          { pan: 20, tilt: 7 },
+          async (a, attach, read) => {
+            const b = await attach(other);
+            await a.connect();
+            const moved = page.waitForResponse('**/A/api/move');
+            await nudgeRight(page);
+            await moved;
+            await page.waitForFunction(() =>
+              document
+                .getElementById('pose')
+                .textContent.startsWith('Pan +30 '),
+            );
+            await jackOut(page);
+            await b.connect();
+            // The stand-in uses the production one-second hardware guard.
+            await new Promise((resolve) => setTimeout(resolve, 1050));
+            await other
+              .locator('.pad [data-dx="0"][data-dy="10"]')
+              .evaluate((button) => button.click());
+            await other.waitForFunction(() =>
+              document.getElementById('pose').textContent.includes('Tilt +17 '),
+            );
+            await b.flush();
+            await assertAim(other, 20, 17);
+            const second = await read();
+            assert.deepEqual([second.pan, second.tilt], [20, 17]);
+            a.dropSave = true;
+            await a.connect();
+            const lost = page.waitForEvent('requestfailed', {
+              predicate: (req) => req.url().endsWith('/A/api/aim'),
+            });
+            await page.clock.runFor(1000);
+            await lost;
+            const first = await read();
+            assert.deepEqual([first.pan, first.tilt], [30, 17]);
+            await a.connect();
+            await a.flush();
+            await assertAim(page, 30, 17);
+            await b.connect();
+            await assertAim(other, 30, 17);
+            const final = await read();
+            assert.deepEqual([final.pan, final.tilt], [30, 17]);
+            assert.deepEqual(final.openMoves, []);
+            assert.deepEqual(
+              [...a.movements, ...b.movements],
+              [
+                ['/api/move', 200],
+                ['/api/move', 200],
+              ],
+            );
+          },
+        );
+      } finally {
+        await context.close();
+      }
+    },
+  ],
+  [
+    'Aim reconciliation Q883: a competing write between read and save forces a rebase',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 20, tilt: 7 },
+        async (a, attach, read, replace) => {
+          await a.connect();
+          await nudgeRight(page);
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.startsWith('Pan +30 '),
+          );
+          assert.equal((await replace({ pan: 25, tilt: 17 })).status, 200);
+          await a.flush();
+          assert.equal(a.writes[0][1], 409);
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.startsWith('Pan +35 '),
+          );
+          a.dropSave = true;
+          const lost = page.waitForEvent('requestfailed', {
+            predicate: (req) => req.url().endsWith('/A/api/aim'),
+          });
+          await page.clock.runFor(1000);
+          await lost;
+          const first = await read();
+          assert.deepEqual([first.pan, first.tilt], [35, 17]);
+          // Another writer advances the shared record after the lost response.
+          assert.equal((await replace({ pan: 35, tilt: 27 })).status, 200);
+          await a.connect();
+          await a.flush();
+          await assertAim(page, 35, 27);
+          const final = await read();
+          assert.deepEqual([final.pan, final.tilt], [35, 27]);
+          assert.deepEqual(a.movements, [['/api/move', 200]]);
+        },
+      );
+    },
+  ],
+  [
+    'Aim reconciliation Q884: a nudge during an unavailable aim read uses the recovered baseline',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { ...measuredAim, pan: 37, tilt: -8 },
+        async (a, attach, read) => {
+          a.failRead = true;
+          await a.connect();
+          const moved = page.waitForEvent('requestfinished', {
+            predicate: (req) => req.url().endsWith('/A/api/move'),
+          });
+          await nudgeRight(page);
+          await moved;
+          await page.clock.runFor(1000);
+          assert.deepEqual(a.writes, []);
+          const before = await read();
+          assert.deepEqual([before.pan, before.tilt], [37, -8]);
+          a.failRead = false;
+          await a.connect();
+          await a.flush();
+          await assertAim(page, 47, -8);
+          const final = await read();
+          assert.deepEqual(
+            [final.pan, final.tilt, final.fovH],
+            [47, -8, measuredAim.fovH],
+          );
+        },
+      );
+    },
+  ],
+  ...[
+    ['jack out', false],
+    ['same address', false],
+    ['A-B-A', false],
+    ['on B', true],
+    ['A-B-A', true],
+  ].map(([order, travel]) => [
+    `Aim reconciliation Q885: held ${travel ? 'travel' : 'nudge'} acknowledgment (${order}) belongs to A`,
+    async (page) => {
+      const start = {
+        ...measuredAim,
+        pan: travel ? 37 : 30,
+        tilt: travel ? -8 : 4,
+      };
+      await withAimBridge(page, start, async (a, attach, read) => {
+        await a.connect();
+        a.holdMove = true;
+        const pending = new Promise((resolve) => (a.held = resolve));
+        if (travel)
+          await page.locator('#recenter').evaluate((button) => button.click());
+        else await nudgeRight(page);
+        await pending;
+        await jackOut(page);
+        if (order === 'A-B-A' || order === 'on B') {
+          await a.connect('B');
+          await page.clock.runFor(1000);
+        }
+        if (order === 'same address' || order === 'A-B-A') await a.connect();
+        const received = page.waitForEvent('requestfinished', {
+          predicate: (req) => /\/api\/(move|travel)$/.test(req.url()),
+        });
+        a.release();
+        await received;
+        if (order === 'on B') {
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /^Pan -7 · Tilt -2 /,
+          );
+        }
+        if (order === 'jack out' || order === 'on B') await a.connect();
+        await a.flush();
+        const expected = travel ? [0, 0] : [40, 4];
+        await assertAim(page, ...expected);
+        const final = await read();
+        assert.deepEqual([final.pan, final.tilt], expected);
+        assert.deepEqual(a.movements, [
+          [travel ? '/api/travel' : '/api/move', 200],
+        ]);
+        if (order === 'A-B-A' || order === 'on B') {
+          const b = await cachedAim(page, 'B');
+          assert.deepEqual([b.pan, b.tilt], [-7, -2]);
+          assert.deepEqual(
+            await page.evaluate(() =>
+              globalThis.probe.aimPosts.filter(([bridge]) => bridge === 'B'),
+            ),
+            [['B', measuredAim]],
+          );
+        }
+      });
+    },
+  ]),
+];
+
 export const reloadCases = [
+  ...aimReconciliationCases,
   ...['Save sphere', 'Save 360°'].flatMap((label) =>
     ['missing', 'null', 'zero-byte', 'throw', 'wrong-type'].map((result) => [
       `Q850: ${label} recovers from a ${result} JPEG callback`,
@@ -1131,7 +1416,7 @@ export const reloadCases = [
           snapshots: globalThis.probe.snapshotBridges,
         })),
         {
-          moves: [['A', { dx: 10, dy: 0, speed: 100 }]],
+          moves: [['A', { dx: 10, dy: 0, speed: 100, trackAim: true }]],
           posts: [['B', measuredAim]],
           snapshots: ['B'],
         },
@@ -2663,7 +2948,7 @@ export const reloadCases = [
       assert.match(await page.locator('#pose').textContent(), /Pan \+25 /);
       await slot.press('Enter');
       assert.deepEqual(await page.evaluate(() => globalThis.probe.travels), [
-        ['A', { dx: -13, dy: 0 }],
+        ['A', { dx: -13, dy: 0, trackAim: true }],
       ]);
     },
   ],
@@ -4764,7 +5049,7 @@ export const surveyRaceCases = [
       );
       assert.deepEqual(
         await page.evaluate(() => globalThis.probe.travelRequests),
-        [{ dx: 30, dy: 0 }],
+        [{ dx: 30, dy: 0, trackAim: true }],
       );
       // Q854 keeps Find from taking a neck that is physically still moving.
       assert.equal(await page.locator('#limitsGo').isDisabled(), true);
