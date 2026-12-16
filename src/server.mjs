@@ -112,17 +112,53 @@ async function readRaw(req, max) {
 // Shared aim state (estimated pan and tilt in move units, plus the neck's measured range), so agents and
 // other browsers see what the page learned. Kept in the owner's config folder, never in the repo.
 const AIM_FILE = join(homedir(), '.config', 'ghostjack', 'aim.json');
-let aim = { updated: 0 };
+let aim = { updated: 0, revision: 0, issued: 0, openMoves: [] };
 try {
-  aim = JSON.parse(readFileSync(AIM_FILE, 'utf8'));
+  Object.assign(aim, JSON.parse(readFileSync(AIM_FILE, 'utf8')));
 } catch {
   /* none yet */
 }
 const AIM_KEYS = ['pan', 'tilt', 'panMin', 'panMax', 'tiltMin', 'tiltMax'];
 // Lens numbers from Find limits (degrees, degrees per move unit): decimals kept to 2 places.
 const AIM_LENS = { fovH: [10, 170], fovV: [5, 120], tiltDegPerUnit: [0.01, 5] };
+function persistAim(next) {
+  mkdirSync(dirname(AIM_FILE), { recursive: true, mode: 0o700 });
+  const tmp = AIM_FILE + '.tmp';
+  writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
+  renameSync(tmp, AIM_FILE);
+  aim = next;
+  return aim;
+}
+// An opt-in move gets a receipt after camera acceptance. It stays open until
+// an aim write consumes it. Losing that write's response never reopens it.
+function movementReceipt(b) {
+  if (b.trackAim !== true) return {};
+  const ticket = aim.issued + 1;
+  persistAim({ ...aim, issued: ticket, openMoves: [...aim.openMoves, ticket] });
+  return { ticket };
+}
 function setAim(b) {
-  const n = { updated: Date.now() };
+  const { settle } = b;
+  if (
+    settle &&
+    (!Number.isSafeInteger(settle.revision) ||
+      !Array.isArray(settle.tickets) ||
+      !settle.tickets.every(Number.isSafeInteger))
+  )
+    throw Object.assign(new Error('invalid aim settlement'), { code: 400 });
+  const tickets = new Set(settle?.tickets);
+  if (
+    settle &&
+    (settle.revision !== aim.revision ||
+      !settle.tickets.every((id) => aim.openMoves.includes(id)))
+  )
+    throw Object.assign(new Error('aim changed'), { code: 409 });
+  const n = {
+    updated: Date.now(),
+    revision: aim.revision + 1,
+    issued: aim.issued,
+    openMoves: aim.openMoves.filter((id) => !tickets.has(id)),
+  };
   for (const k of AIM_KEYS) {
     if (b[k] === null || b[k] === undefined) continue;
     const v = Number(b[k]);
@@ -141,10 +177,7 @@ function setAim(b) {
       });
     n[k] = Math.round(v * 100) / 100;
   }
-  aim = n;
-  mkdirSync(dirname(AIM_FILE), { recursive: true, mode: 0o700 });
-  writeFileSync(AIM_FILE, JSON.stringify(aim), { mode: 0o600 });
-  return aim;
+  return persistAim(n);
 }
 
 // Saved shots: nine numbered slots of pan, tilt and zoom, like the preset
@@ -634,7 +667,7 @@ const server = createServer(async (req, res) => {
         return json(res, 429, { error: 'one move per second' });
       lastMove = now;
       await camera.move(dx, dy, speed);
-      return json(res, 200, { ok: true, dx, dy, speed });
+      return json(res, 200, { ok: true, dx, dy, speed, ...movementReceipt(b) });
     }
     if (route === 'POST /api/travel') {
       const b = await readBody(req);
@@ -647,7 +680,7 @@ const server = createServer(async (req, res) => {
       const ms = travelMs(dx, dy);
       lastMove = now + ms - 1000; // other moves wait until it arrives
       await camera.move(dx, dy, 100);
-      return json(res, 200, { ok: true, dx, dy, ms });
+      return json(res, 200, { ok: true, dx, dy, ms, ...movementReceipt(b) });
     }
     if (route === 'POST /api/travel/done') {
       // the page saw the picture settle: the trip is over, nudges may follow
@@ -760,6 +793,7 @@ const server = createServer(async (req, res) => {
       try {
         return json(res, 200, setAim(await readBody(req)));
       } catch (e) {
+        if (e.code === 409) return json(res, 409, aim);
         if (e.code === 400) return json(res, 400, { error: e.message });
         throw e;
       }

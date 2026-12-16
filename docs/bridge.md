@@ -81,6 +81,20 @@ Not implemented on purpose: Wi-Fi setup, reboot, factory restore, firmware
 upgrade, disk format and password change. The page lists them as disabled ("not
 enabled in this build").
 
+### Saving aim after a move
+
+The page sends `trackAim: true` with a nudge or travel request. On success the
+bridge returns the accepted displacement and a numbered `ticket`. The aim record
+includes its pose `revision`, the last ticket `issued`, and the `openMoves`
+tickets whose displacements still need to be saved.
+
+To save an estimate, send its fields to `POST /api/aim` with
+`settle: { revision, tickets }`. The bridge writes the pose and consumes those
+tickets together. HTTP 409 returns the current record. On a conflict or a lost
+response, use the current coordinates and add only movements whose tickets are
+still open or were issued after that record was read. An ordinary aim POST
+without `settle` replaces the estimate and advances its revision.
+
 ## Say (Glassmouth's mouth)
 
 Says wait in one queue in `src/say.mjs`, because the camera's speaker takes one

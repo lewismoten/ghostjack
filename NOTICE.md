@@ -228,3 +228,6 @@ session).
 
 OpenAI Codex (GPT-6) fixed the Q878 shot-slot labels, expanded the keypad
 regression tests and corrected the Q879 investigation and fix credits.
+
+OpenAI Codex (GPT-6) contributed the Q883–Q885 aim reconciliation fixes and
+browser regression tests.
