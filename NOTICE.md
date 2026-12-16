@@ -209,3 +209,6 @@ tests for lock contention, reload recovery, and storage quota failures.
 
 OpenAI Codex contributed the Q862 accepted travel displacement fix, the Q865
 oversized saved-shot list handling, and their regression tests.
+
+Q874 Find limits snapshot deadlines, Stop/reconnect cancellation, and browser
+regression tests: OpenAI Codex (GPT-6).
