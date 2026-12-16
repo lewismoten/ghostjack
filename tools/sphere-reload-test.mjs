@@ -176,6 +176,7 @@ async function openApp(
         const responseFrame = state.snapshotFrame ?? frame;
         const profiled = new URL(url).searchParams.has('profile');
         if (profiled) (state.profiledSignals ??= []).push(options.signal);
+        else (state.fullSignals ??= []).push(options.signal);
         state.snapshots++;
         state.snapshotBridges.push(bridge);
         (state.snapshotUrls ??= []).push(profiled ? 'profiled' : 'full');
@@ -5217,8 +5218,68 @@ export const reloadCases = [
       );
     },
   ]),
+  ...['success', 'failure', 'cancel', 'prior frame'].map((outcome) => [
+    `Q933: ${outcome} before the first frame restores the main picture`,
+    async (page) => {
+      const connect = await openApp(page, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        HTMLMediaElement.prototype.play = () => new Promise(() => {});
+        HTMLMediaElement.prototype.load = () => {};
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      if (outcome === 'prior frame') {
+        await page.clock.fastForward(300);
+        await page.waitForFunction(
+          () => !document.getElementById('snap').hidden,
+        );
+      }
+      await page.evaluate((outcome) => {
+        document.getElementById('live').click();
+        globalThis.probe.holdProfiled = true;
+        if (outcome === 'failure') globalThis.probe.failProfiledFrom = 0;
+        document.getElementById('keyAll').click();
+      }, outcome);
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      await page.clock.fastForward(2000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotUrls),
+        outcome === 'prior frame' ? ['full', 'profiled'] : ['profiled'],
+      );
+      if (outcome === 'cancel') {
+        await page.evaluate(() => document.getElementById('gridClose').click());
+      } else {
+        await page.evaluate(() => globalThis.probe.resumeProfiled());
+        await page.waitForFunction(
+          (outcome) =>
+            document
+              .getElementById('status')
+              .textContent.startsWith(
+                outcome === 'failure' ? 'No shots taken' : 'All shots taken.',
+              ),
+          outcome,
+        );
+        await page.evaluate(() => document.getElementById('gridClose').click());
+      }
+      await page.clock.fastForward(2000);
+      await page.waitForFunction(
+        (count) =>
+          globalThis.probe.snapshotUrls.filter((url) => url === 'full')
+            .length === count,
+        outcome === 'prior frame' ? 2 : 1,
+      );
+      await page.waitForFunction(() => !document.getElementById('snap').hidden);
+      assert.equal(
+        await page.evaluate(() => document.getElementById('video').hidden),
+        true,
+      );
+    },
+  ]),
   ...[false, true].map((fail) => [
-    `Q750: an in-flight initial snapshot ${fail ? 'failure' : 'success'} cannot overwrite a scan`,
+    `Q932/Q750: an in-flight initial snapshot ${fail ? 'failure' : 'success'} cannot overwrite a scan`,
     async (page) => {
       const connect = await openApp(page, false);
       // Hold the initial full snapshot after it has been sent.
@@ -5242,6 +5303,11 @@ export const reloadCases = [
         document.getElementById('keyAll').click();
       });
       await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.fullSignals[0].aborted),
+        true,
+        'the scan aborts the outstanding full snapshot',
+      );
       const scanStatus = await page.evaluate(
         () => document.getElementById('status').textContent,
       );
@@ -5285,6 +5351,16 @@ export const reloadCases = [
       assert.deepEqual(
         after.A,
         Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [n, 'red'])),
+      );
+      // Aborting the first capture must not consume the stage's obligation.
+      await page.evaluate(() => document.getElementById('gridClose').click());
+      await page.clock.fastForward(2000);
+      await page.waitForFunction(
+        () => globalThis.probe.snapshotUrls.length === 3,
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotUrls),
+        ['full', 'profiled', 'full'],
       );
     },
   ]),

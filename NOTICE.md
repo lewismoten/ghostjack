@@ -259,3 +259,6 @@ keyboard recall and survey gating, and added the Q912–Q915 browser regressions
 OpenAI Codex (`gpt-6.2-astra`) fixed Q916–Q922 in snapshot caching and
 cancellation, Tape captions, box zoom and keyboard capture, and added browser
 and bridge regression tests.
+
+OpenAI Codex (`gpt-6.1-terra`) fixed Q932–Q933 snapshot cancellation and
+post-scan stage refresh and added browser regression tests.
