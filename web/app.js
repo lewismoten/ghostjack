@@ -138,6 +138,7 @@ function setConnected(on) {
     bridgeRequest?.aimController?.abort();
     bridgeRequest?.shotsController?.abort();
     clearTimeout(bridgeRequest?.shotsRetryTimer);
+    if (bridgeRequest) delete bridgeRequest.poseFrame;
     bridgeRequest = null;
     $('shotsLoadStatus').hidden = true;
     // Accepted moves cannot be stopped by dropping the line. Keep their
@@ -363,7 +364,7 @@ function clearDisplayedShot() {
   $('lastBar').hidden = true;
   $('placeholder').removeAttribute('hidden');
 }
-function showImage(blob, owner = null, cap = null) {
+function showImage(blob) {
   const src = URL.createObjectURL(blob);
   const old = $('snap').dataset.url;
   if (old) URL.revokeObjectURL(old);
@@ -372,7 +373,7 @@ function showImage(blob, owner = null, cap = null) {
   $('snap').hidden = false;
   $('placeholder').setAttribute('hidden', '');
   $('video').hidden = true;
-  displayedShot = { blob, owner, cap };
+  displayedShot = blob;
   $('shotSave').disabled = $('shotDl').disabled = false;
 }
 let displayGeneration = 0; // a newer snapshot or Tape View supersedes older pictures
@@ -413,7 +414,7 @@ async function snapshot(auto = false) {
   const generation = ++displayGeneration;
   const scanAt = scanGeneration;
   const cap = captureStamp();
-  const settled = !aim && !request.trip;
+  const capturePose = settledPose();
   const isCurrent = () =>
     request === bridgeRequest && generation === displayGeneration && !liveOn;
   if (!auto) {
@@ -438,14 +439,17 @@ async function snapshot(auto = false) {
     bitmap.close();
     if (request !== bridgeRequest || scanAt !== scanGeneration) return false;
     rememberFrame(blob, scanAt, request, generation, frameOrderPromise, cap);
-    if (settled) {
+    if (capturePose && capturePose === settledPose()) {
+      // Tape and live can take the stage while this camera capture is in flight.
+      if (!request.poseFrame || cap > request.poseFrame.cap)
+        request.poseFrame = { blob, cap, pose: capturePose };
       rememberPose(blob, scanAt, cap);
       if (!crop) paintBlob(blob, scanAt, request, undefined, cap);
     }
     // A valid background frame can update its caches while Live or Tape owns
     // the display. Only the current display owner may show it or report success.
     if (!isCurrent()) return false;
-    showImage(blob, request, cap);
+    showImage(blob);
     setStatus(
       auto
         ? 'Fresh frame.'
@@ -535,8 +539,8 @@ async function startLive() {
   liveOn = true;
   scene?.setLive(true);
   v.muted = $('sound').getAttribute('aria-pressed') !== 'true';
+  clearDisplayedShot();
   v.hidden = false;
-  $('snap').hidden = true;
   $('placeholder').setAttribute('hidden', '');
   $('live').textContent = 'Stop live';
   $('live').setAttribute('aria-pressed', 'true');
@@ -596,10 +600,10 @@ $('sound').onclick = () => {
 };
 $('shot').onclick = snapshot;
 $('shotDl').onclick = () => {
-  if (displayedShot) tape.download(displayedShot.blob, tape.stamp('jpg'));
+  if (displayedShot) tape.download(displayedShot, tape.stamp('jpg'));
 };
 $('shotSave').onclick = async () => {
-  const blob = displayedShot?.blob;
+  const blob = displayedShot;
   if (!blob) return;
   try {
     await tape.add({ kind: 'image', blob, name: tape.stamp('jpg') });
@@ -704,6 +708,7 @@ async function renderTape() {
       row.append(
         mk('View', () => {
           if (it.kind === 'image') {
+            stopLive();
             displayGeneration++;
             showImage(it.blob);
           } else media.requestFullscreen?.().catch(() => media.play());
@@ -2140,6 +2145,9 @@ const PICS_LOCK = 'gm-shotpics';
 // (Q869). A picture without a pose predates the record: kept only if newer.
 const poseKey = (s) =>
   `${s.pan},${s.tilt},${s.crop ? s.crop.map((v) => v.toFixed(4)).join(',') : ''}`;
+function settledPose() {
+  return aim || bridgeRequest?.trip ? null : poseKey({ pan, tilt, crop });
+}
 const editKey = (key, n) => `gm-shotedit:${key}:${n}`;
 function readEdit(key, n) {
   const name = editKey(key, n);
@@ -2328,7 +2336,6 @@ const sameCrop = (a, b) =>
   (!a && !b) || (a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.002));
 // After a snapshot: if the camera is at one or more shots, refresh them.
 function rememberPose(blob, scanAt, cap) {
-  if (aim || bridgeRequest?.trip) return; // still on its way
   const slots = [];
   for (let n = 1; n <= 9; n++) {
     const s = shots[n - 1] ?? CENTER;
@@ -2477,12 +2484,14 @@ function storeShot(n, shot) {
   request.slotEdits[index] = edit;
   const current = () =>
     request === bridgeRequest && request.slotEdits[index] === edit;
-  // The thumbnail is stamped with its own frame's capture time, not the time
-  // Save was pressed, so a newer frame still loading is not shut out (Q792).
-  const shown = displayedShot?.owner === request ? displayedShot : null;
-  const frame = shown?.blob ?? null;
+  // Bind the submitted position to its camera capture before queuing the POST.
+  // Its original stamp lets a newer matching frame win during the write (Q792).
+  const frame =
+    shot && request.poseFrame?.pose === poseKey(shot)
+      ? request.poseFrame
+      : null;
   // Without a frame, keep the submit time for the conditional cleanup.
-  const cap = shown?.cap ?? captureStamp();
+  const cap = frame?.cap ?? captureStamp();
   shots[index] = shot;
   // Count queued edits per slot, so a reload from the bridge leaves the
   // slots still waiting to be written showing their edits.
@@ -2575,7 +2584,7 @@ function storeShot(n, shot) {
       delete shotPics[n];
       rememberShotPic(
         [shotPicTarget(n)],
-        frame,
+        frame.blob,
         undefined,
         request,
         current,
