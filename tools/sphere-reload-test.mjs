@@ -385,6 +385,11 @@ async function holdDecodes(page, afterValidation = false) {
   }, afterValidation);
 }
 
+// A bridge acknowledgment can precede its thumbnail write. Wait behind any
+// already queued writer before inspecting durable pictures.
+const settleShotPics = (page) =>
+  page.evaluate(() => navigator.locks?.request('gm-shotpics', () => {}));
+
 // Each bridge's stored shot-thumbnail record, summarized as slot -> color.
 async function shotPicRecords(page) {
   return page.evaluate(async () => {
@@ -1549,6 +1554,7 @@ export const reloadCases = [
           document.getElementById('status').textContent ===
           'Shot 1 saved: B position.',
       );
+      await settleShotPics(page);
       assert.deepEqual((await shotPicRecords(page)).B, {});
       // Reopening A's image from Tape while B is selected does not make it
       // a camera frame from B. No thumbnail decode should even start.
@@ -3058,6 +3064,7 @@ export const reloadCases = [
               localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
             )?.[1],
         );
+      await settleShotPics(page);
       const pics = await shotPicRecords(page);
       // Tape images have no camera pose/bridge owner, so saving a position
       // clears its thumbnail. A current camera image supplies its own pixels.
@@ -4057,7 +4064,163 @@ const cellState = (page) =>
     pose: document.getElementById('pose').textContent,
   }));
 
+const clearShotSlot = (page, slot) =>
+  page.evaluate((n) => {
+    document.getElementById('keySet').click();
+    document.querySelector(`#keys [data-slot="${n}"]`).click();
+    document.getElementById('shotClear').click();
+  }, slot);
+
 export const surveyRaceCases = [
+  [
+    'Q867: a held thumbnail lock allows both slot POSTs and cleanup after reload',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 9 ? 10 : n * 10)),
+        aimPan: 10,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )?.[1],
+      );
+      const original = JSON.parse(await rawPics(page));
+      assert.deepEqual(Object.keys(original), ['1', '9']);
+      const holder = await page.context().newPage();
+      await holder.goto(new URL(page.url()).origin);
+      await holder.evaluate(
+        () =>
+          new Promise((held) => {
+            navigator.locks.request(
+              'gm-shotpics',
+              () =>
+                new Promise((release) => {
+                  globalThis.releasePics = release;
+                  held();
+                }),
+            );
+          }),
+      );
+      await clearShotSlot(page, 1);
+      await page.waitForFunction(
+        () => globalThis.probe.shotLists?.A[0] === null,
+      );
+      await clearShotSlot(page, 2);
+      await page.clock.fastForward(120000);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.shotPosts), [
+        ['A', null, 1],
+        ['A', null, 2],
+      ]);
+      assert.deepEqual(JSON.parse(await rawPics(page)), original);
+
+      const shots = await page.evaluate(() => {
+        localStorage.setItem('token', 'test');
+        return globalThis.probe.shotLists.A;
+      });
+      await page.route('**/A/api/**', (route) => {
+        const resource = new URL(route.request().url()).pathname
+          .split('/')
+          .pop();
+        if (resource === 'snapshot.jpg') return route.abort();
+        return route.fulfill({
+          json: { shots, voices: [] }[resource] ?? { ok: true },
+        });
+      });
+      await page.reload();
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      const lockPending = () =>
+        navigator.locks
+          .query()
+          .then(({ pending }) =>
+            pending.some(({ name }) => name === 'gm-shotpics'),
+          );
+      await holder.waitForFunction(lockPending);
+      await page.clock.fastForward(120000);
+      assert.equal(
+        await holder.evaluate(lockPending),
+        false,
+        'lock wait expired',
+      );
+      await holder.evaluate(() => globalThis.releasePics());
+      await page.clock.fastForward(120000);
+      await page.waitForFunction(
+        () =>
+          !JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )[1],
+      );
+      assert.deepEqual(JSON.parse(await rawPics(page)), { 9: original[9] });
+    },
+  ],
+  [
+    'Q870: an unrelated clear preserves a quota-limited capture until it reaches storage',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => n * 10),
+        aimPan: 10,
+        paused: true,
+      });
+      await page.evaluate(() => {
+        document.querySelector('input[name="keylabel"][value="pics"]').click();
+        // Use progressively smaller blocks until even a one-character write fails.
+        let block = 1024 * 1024,
+          i = 0;
+        while (block >= 1) {
+          try {
+            localStorage.setItem('quota-filler-' + i, 'x'.repeat(block));
+            i++;
+          } catch (error) {
+            if (error.name !== 'QuotaExceededError') throw error;
+            block /= 2;
+          }
+        }
+      });
+      const first = page.locator('#keys [data-slot="1"]');
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#keys [data-slot="1"]').style.backgroundImage,
+      );
+      const picture = await first.evaluate((b) => b.style.backgroundImage);
+      assert.deepEqual(JSON.parse(await rawPics(page)) ?? {}, {});
+      await clearShotSlot(page, 2);
+      await statusIs(page, /^Shot 2 cleared/);
+      await settleShotPics(page);
+      assert.equal(
+        await first.evaluate((b) => b.style.backgroundImage),
+        picture,
+      );
+      assert.deepEqual(JSON.parse(await rawPics(page)) ?? {}, {});
+
+      await page.evaluate(() => localStorage.removeItem('quota-filler-0'));
+      await clearShotSlot(page, 3);
+      await statusIs(page, /^Shot 3 cleared/);
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )?.[1],
+      );
+      const saved = JSON.parse(await rawPics(page));
+      assert.ok(picture.includes(saved[1].u));
+      // Once persisted, this capture must no longer override the shared map.
+      const other = await page.context().newPage();
+      await other.goto(new URL(page.url()).origin);
+      await other.evaluate(() =>
+        localStorage.setItem('gm-shotpics:' + location.origin + '/A', '{}'),
+      );
+      await clearShotSlot(page, 4);
+      await statusIs(page, /^Shot 4 cleared/);
+      await settleShotPics(page);
+      assert.deepEqual(Object.keys(JSON.parse(await rawPics(page))), []);
+      assert.equal(await first.evaluate((b) => b.style.backgroundImage), '');
+    },
+  ],
   ...[false, true].map((beforeAck) => [
     `Q854: cancellation ${beforeAck ? 'before' : 'after'} trip acknowledgment guards transit captures until the ceiling`,
     async (page) => {
@@ -4623,6 +4786,7 @@ export const surveyRaceCases = [
           document.getElementById('shotClear').click();
         });
         await statusIs(page, /^Shot 9 cleared\./);
+        await settleShotPics(page);
         assert.deepEqual((await shotPicRecords(page)).A, {
           1: stored[1],
           2: stored[2],

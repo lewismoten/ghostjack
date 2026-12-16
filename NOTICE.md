@@ -203,3 +203,6 @@ recovery messaging, and native HTTP/browser regression tests: OpenAI Codex
 Q860/Q868 atomic saved-shot slot edits and real-bridge browser regression tests,
 and Q873 missing Q804 credit: OpenAI Codex (GPT-6; exact model ID unavailable in
 session).
+
+OpenAI Codex contributed the Q867 and Q870 thumbnail storage fixes and browser
+tests for lock contention, reload recovery, and storage quota failures.
