@@ -1861,9 +1861,19 @@ $('gridClose').onclick = () => {
 // a snapshot is taken at a shot's pan, tilt and zoom, and by ALL.
 var shotPics = {};
 const picsKey = () => `gm-shotpics:${base}`;
+// Decoded storage is untrusted: only a plain object of object entries is a slot
+// map. Anything else (a string, number, array, null) is dropped (Q872).
+function slotMap(value) {
+  const map = {};
+  if (value && typeof value === 'object' && !Array.isArray(value))
+    for (const [n, entry] of Object.entries(value))
+      if (entry && typeof entry === 'object' && !Array.isArray(entry))
+        map[n] = entry;
+  return map;
+}
 function loadShotPics() {
   try {
-    shotPics = JSON.parse(store.get(picsKey(), '{}')) || {};
+    shotPics = slotMap(JSON.parse(store.get(picsKey(), '{}')));
   } catch {
     shotPics = {};
   }
@@ -1923,7 +1933,7 @@ const staleShotPic = (edit, entry) =>
 function mergeShotPics(key, slots, pic, poses = {}) {
   const readStored = () => {
     try {
-      return JSON.parse(localStorage.getItem(key) || '{}') || {};
+      return slotMap(JSON.parse(localStorage.getItem(key) || '{}'));
     } catch {
       /* unreadable: start from this tab's copy of it */
       return { ...shotPics };
@@ -2186,6 +2196,15 @@ function storeShot(n, shot) {
       return;
     }
     request.savedShots[index] = shot;
+    // The bridge write is confirmed; a thumbnail-cache failure after this
+    // point must not undo it or stall the edits queued behind it (Q872).
+    try {
+      await finish();
+    } catch {
+      /* the picture cache is best effort */
+    }
+  }
+  async function finish() {
     if (!current()) return;
     // Tell other tabs which view this slot no longer means, before its
     // picture changes (Q869). Saving the pose a slot already had keeps it.
@@ -2204,7 +2223,10 @@ function storeShot(n, shot) {
     setStatus(shot ? `Shot ${n} saved: ${shot.name}.` : `Shot ${n} cleared.`);
     renderKeys();
   }
-  request.shotWrite = (request.shotWrite ?? Promise.resolve()).then(write);
+  // A rejected write must not poison the queue: the next edit still runs.
+  request.shotWrite = (request.shotWrite ?? Promise.resolve())
+    .then(write)
+    .catch(() => {});
 }
 $('shotForm').onsubmit = (e) => {
   e.preventDefault();
