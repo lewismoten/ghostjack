@@ -1653,11 +1653,12 @@ function renderKeys() {
   $('keySet').setAttribute('aria-pressed', String(setting));
   const ready = connected && bridgeRequest?.ready && bridgeRequest?.shotsReady;
   $('keySet').disabled = !ready;
-  $('keyAll').disabled = !ready;
+  const slotsDisabled = !ready || !!bridgeRequest?.picsRefreshing;
+  $('keyAll').disabled = slotsDisabled;
   for (const b of box.querySelectorAll('[data-slot]')) {
     const n = +b.dataset.slot,
       s = shots?.[n - 1];
-    b.disabled = !ready || !!bridgeRequest?.picsRefreshing;
+    b.disabled = slotsDisabled;
     b.classList.toggle('has', !!s);
     b.style.backgroundImage =
       keyLabel === 'pics' && shotPics?.[n]?.u ? `url(${shotPics[n].u})` : '';
@@ -1944,7 +1945,8 @@ async function survey() {
     finding ||
     bridgeRequest?.trip ||
     !bridgeRequest?.ready ||
-    !bridgeRequest?.shotsReady
+    !bridgeRequest?.shotsReady ||
+    bridgeRequest.picsRefreshing
   )
     return;
   const me = ++aimRun;
@@ -2131,15 +2133,19 @@ function stageShotPic(n, change) {
   if (change.u) {
     if (
       compareShotPics(shotPics[n], change) > 0 ||
-      (!previous?.u && staleShotPic(previous, change)) ||
-      staleShotPic(readEdit(key, n), change)
+      (!previous?.u && staleShotPic(previous, change, n)) ||
+      staleShotPic(readEdit(key, n), change, n)
     )
       return;
     shotPics[n] = change;
-  } else if (change.target && previous?.u && !staleShotPic(change, previous)) {
+  } else if (
+    change.target &&
+    previous?.u &&
+    !staleShotPic(change, previous, n)
+  ) {
     // A matching capture may still be waiting for the lock or storage space.
     return;
-  } else if (shotPics[n] && staleShotPic(change, shotPics[n])) {
+  } else if (shotPics[n] && staleShotPic(change, shotPics[n], n)) {
     delete shotPics[n];
   }
   if (!pendingPics.has(key)) pendingPics.set(key, {});
@@ -2181,13 +2187,13 @@ function compareShotPics(a, b) {
     order(JSON.stringify(a), JSON.stringify(b))
   );
 }
-function readEdit(key, n) {
+function readEdit(key, n, stored) {
   const name = editKey(key, n);
   let edit;
   try {
     edit = JSON.parse(localStorage.getItem(name));
-    const tombstone = slotMap(JSON.parse(localStorage.getItem(key)))[n]
-      ?.cleared;
+    const pictures = stored ?? slotMap(JSON.parse(localStorage.getItem(key)));
+    const tombstone = pictures[n]?.cleared;
     if (tombstone && (!edit || tombstone.at >= edit.at)) edit = tombstone;
   } catch {
     /* The tab may still have a record from a failed shared write. */
@@ -2222,8 +2228,19 @@ function writeEdit(key, n, edit) {
 }
 // A confirmed clear also retires older captures regardless of pose. The
 // record survives an interrupted lock wait and is reapplied on the next load.
-function staleShotPic(edit, entry) {
+function staleShotPic(edit, entry, n) {
   if (!edit) return false;
+  // A delayed record from an older page can describe a superseded edit.
+  // Keep a picture that matches the destination we verified on the bridge.
+  const request = bridgeRequest;
+  const i = n - 1;
+  if (
+    Object.hasOwn(edit, 'shot') &&
+    request?.shotsReady &&
+    request.knownShotEdits[i] === JSON.stringify(edit) &&
+    JSON.stringify(edit.shot) !== JSON.stringify(request.savedShots[i])
+  )
+    return entry.pose !== poseKey(request.savedShots[i] ?? CENTER);
   if (entry.pose === undefined) return !(entry.cap > edit.at);
   if (entry.pose === edit.pose) return true;
   if (edit.clear) return !(entry.cap > edit.at);
@@ -2237,7 +2254,7 @@ function staleShotPic(edit, entry) {
   // it finishes decoding. Only pictures already made are retired (Q786).
   return edit.withoutFrame && !(entry.at > edit.at);
 }
-function mergeShotPics(key, persist) {
+function readPicCache(key) {
   let raw, stored;
   try {
     raw = localStorage.getItem(key);
@@ -2249,40 +2266,70 @@ function mergeShotPics(key, persist) {
   }
   if (!stored || typeof stored !== 'object' || Array.isArray(stored))
     stored = {};
+  const records = Array.from({ length: MAX_SHOTS }, (_, i) =>
+    readEdit(key, i + 1, stored),
+  );
+  return { raw, stored, records };
+}
+// Edit records notify peers that a slot changed. Only the bridge can say
+// which POST won, since HTTP acknowledgments can arrive in any order.
+function peerShotEdits(records) {
+  const edits = new Map();
+  const request = bridgeRequest;
+  if (!request?.shotsReady) return edits;
+  for (let i = 0; i < MAX_SHOTS; i++) {
+    if (request.pendingShots?.[i]) continue;
+    const record = records[i];
+    if (!record || !Object.hasOwn(record, 'shot')) continue;
+    const marker = JSON.stringify(record);
+    if (marker !== request.knownShotEdits[i]) edits.set(i, marker);
+  }
+  return edits;
+}
+function mergeShotPics(key, persist, verified) {
+  const { raw, stored, records } = readPicCache(key);
+  const request = bridgeRequest;
+  const edits = peerShotEdits(records);
+  if (edits.size) {
+    // A peer notified us during the GET, or this is the initial cache read.
+    // Leave the keys gated until a read covers every outstanding change.
+    if (
+      !verified ||
+      [...edits].some(([i, marker]) => verified.edits.get(i) !== marker)
+    ) {
+      request.picsRefreshing = true;
+      renderKeys();
+      return null; // Fetch these destinations outside the picture lock.
+    }
+    if (!$('grid').hidden) {
+      aimRun++;
+      stopSurvey();
+      closeGrid();
+    }
+    for (const [i, marker] of edits) {
+      shots[i] = request.savedShots[i] = verified.shots[i];
+      request.knownShotEdits[i] = marker;
+    }
+  }
   const pending = pendingPics.get(key);
   for (let n = 1; n <= 9; n++) {
     const change = pending?.[n];
-    const shared = readEdit(key, n);
-    // Apply the slot and its picture together before rendering or accepting a
-    // press. Local queued edits keep ownership of their slot.
-    const revision = JSON.stringify(shared);
-    if (
-      shared &&
-      Object.hasOwn(shared, 'shot') &&
-      bridgeRequest?.shotsReady &&
-      bridgeRequest.knownShotEdits?.[n - 1] !== revision &&
-      !bridgeRequest.pendingShots?.[n - 1]
-    ) {
-      // A survey grid and its planned route describe the old slot list.
-      if (!$('grid').hidden) {
-        aimRun++;
-        stopSurvey();
-        closeGrid();
-      }
-      shots[n - 1] = shared.shot;
-      bridgeRequest.savedShots[n - 1] = shared.shot;
-      bridgeRequest.knownShotEdits[n - 1] = revision;
-    }
     if (!stored[n] && !change) continue;
+    const shared = records[n - 1];
     const edit =
       change && !change.u && !(shared?.at > change.at) ? change : shared;
-    if (stored[n]?.u && staleShotPic(edit, stored[n])) delete stored[n];
+    if (stored[n]?.u && staleShotPic(edit, stored[n], n)) delete stored[n];
     if (!change?.u) continue;
-    if (compareShotPics(stored[n], change) > 0 || staleShotPic(edit, change)) {
+    if (
+      compareShotPics(stored[n], change) > 0 ||
+      staleShotPic(edit, change, n)
+    ) {
       delete pending[n]; // a newer capture or slot edit superseded this picture
     } else stored[n] = change;
   }
   shotPics = stored;
+  // Quota can delay storing a picture, but the reconciled keys are usable.
+  if (raw !== undefined && request) request.picsRefreshing = false;
   renderKeys();
   if (raw === undefined) return false;
   const text = JSON.stringify(stored);
@@ -2308,15 +2355,18 @@ async function reconcileShotPics() {
   if (!request || request.picsFlushing) return;
   request.picsFlushing = true;
   clearTimeout(request.picsRetryTimer);
-  let deadline;
+  const key = picsKey();
+  let deadline, verified;
   function finish(saved) {
     clearTimeout(deadline);
     request.picsFlushing = false;
     if (request !== bridgeRequest) return;
+    if (saved === null) {
+      reconcileShotPics();
+      return;
+    }
     if (saved) {
       request.picsRetryDelay = 1000;
-      request.picsRefreshing = false;
-      renderKeys();
       return;
     }
     const delay = request.picsRetryDelay ?? 1000;
@@ -2328,8 +2378,16 @@ async function reconcileShotPics() {
   // Release the in-flight flag in the same turn as the merge. Every change
   // staged while waiting is in the map, and the next change can start a flush.
   const merge = () =>
-    finish(request === bridgeRequest && mergeShotPics(picsKey(), true));
+    finish(request === bridgeRequest && mergeShotPics(key, true, verified));
   try {
+    if (request.picsRefreshing) {
+      const edits = peerShotEdits(readPicCache(key).records);
+      if (edits.size) {
+        const shots = await readShots();
+        if (!shots || request !== bridgeRequest) return finish(false);
+        verified = { edits, shots };
+      }
+    }
     if (navigator.locks) {
       const controller = new AbortController();
       deadline = setTimeout(() => controller.abort(), 2000);
@@ -2570,14 +2628,33 @@ function storeShot(n, shot) {
   async function write() {
     if (!current()) return;
     const before = request.savedShots[index];
+    const previousRecord = JSON.stringify(readEdit(picsKey(), n));
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     try {
-      await saveShot(n, shot, id);
+      const applied = await saveShot(n, shot, id);
+      if (request !== bridgeRequest) return;
+      // Another tab published this slot while our response was in flight.
+      // Preserve its thumbnail and clear record if the bridge moved on.
+      const peerRecord = JSON.stringify(readEdit(picsKey(), n));
+      if (previousRecord !== peerRecord) {
+        const fresh = await readShots();
+        if (request !== bridgeRequest) return;
+        if (
+          !fresh ||
+          peerRecord !== JSON.stringify(readEdit(picsKey(), n)) ||
+          JSON.stringify(fresh[index]) !==
+            JSON.stringify(applied[index] ?? null)
+        ) {
+          if (current()) setStatus(`Refreshing shot ${n} from the bridge.`);
+          return;
+        }
+      }
     } catch (e) {
       if (request !== bridgeRequest) return;
       if (e instanceof ShotSaveTimeout) {
         // The bridge may have saved it and only the answer was lost (Q875).
-        if (await settleTimeout(id, e)) return finishQuietly(before);
+        if (await settleTimeout(id, e, previousRecord))
+          return finishQuietly(before);
         return;
       }
       if (!current()) return;
@@ -2590,8 +2667,9 @@ function storeShot(n, shot) {
     return finishQuietly(before);
   }
   // Returns true when the timed-out write turned out to be saved.
-  async function settleTimeout(id, e) {
+  async function settleTimeout(id, e, previousRecord) {
     const applied = await abandonShotSave(id);
+    if (request !== bridgeRequest) return false;
     const fresh = await readShots();
     if (request !== bridgeRequest) return false;
     if (fresh) {
@@ -2604,7 +2682,17 @@ function storeShot(n, shot) {
     } else if (applied) request.savedShots[index] = shot;
     else if (current()) shots[index] = request.savedShots[index];
     renderKeys();
-    if (applied) return current();
+    if (applied) {
+      if (
+        fresh &&
+        previousRecord !== JSON.stringify(readEdit(picsKey(), n)) &&
+        JSON.stringify(fresh[index]) !== JSON.stringify(shot)
+      ) {
+        if (current()) setStatus(`Shot ${n} reloaded from the bridge.`);
+        return false;
+      }
+      return current();
+    }
     if (!current()) return false;
     if (applied === false)
       setStatus(`Shot ${n} not saved: ${e.message}.`, true);
@@ -2643,6 +2731,7 @@ function storeShot(n, shot) {
       ...(shot && !frame && { target: poseKey(shot), since: cap }),
     };
     const persisted = writeEdit(picsKey(), n, pictureEdit);
+    if (persisted) request.knownShotEdits[index] = JSON.stringify(pictureEdit);
     // The bridge has acknowledged this edit. Let the next POST proceed while
     // the picture waits for its own lock or for space in browser storage.
     if (!shot || !frame) stageShotPic(n, pictureEdit);
@@ -2678,6 +2767,12 @@ function storeShot(n, shot) {
     .finally(() => {
       pending[index]--;
       if (edit.pending && current()) delete request.slotEdits[index];
+      if (
+        request === bridgeRequest &&
+        !pending[index] &&
+        request.knownShotEdits[index] !== JSON.stringify(readEdit(picsKey(), n))
+      )
+        reconcileShotPics();
     });
 }
 $('shotForm').onsubmit = (e) => {

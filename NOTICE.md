@@ -248,3 +248,6 @@ names, added browser tests for Q895–Q897, and verified the Q898 Sphere label.
 
 OpenAI Codex (`gpt-6.1-terra`) fixed Q899–Q901 saved-shot reconciliation and
 added browser regression tests.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed Q912–Q914 saved-shot reconciliation,
+keyboard recall and survey gating, and added the Q912–Q915 browser regressions.
