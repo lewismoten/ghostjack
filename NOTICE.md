@@ -238,3 +238,7 @@ browser regression tests.
 
 OpenAI Codex (GPT-6) contributed the Q886–Q889 aim write ordering, range
 recovery, session wall state and rejected estimate fixes and browser tests.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed the Q890, Q891 and Q894 preset thumbnail,
+still export and live playback bugs and wrote the Q890–Q894 browser regression
+tests.

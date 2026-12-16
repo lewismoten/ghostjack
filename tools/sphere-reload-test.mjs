@@ -516,14 +516,153 @@ async function lastFrameRace(page, newer, isolate = '') {
   assert.equal(await lastFrameColor(page), 'red');
 }
 
-async function colorSnapshots(page, color) {
-  await page.evaluate(async (color) => {
+async function colorSnapshots(page, color, type = 'image/png') {
+  await page.evaluate(
+    async ([color, type]) => {
+      const canvas = document.createElement('canvas');
+      const g = canvas.getContext('2d');
+      g.fillStyle = color;
+      g.fillRect(0, 0, canvas.width, canvas.height);
+      globalThis.probe.snapshotFrame = await new Promise((r) =>
+        canvas.toBlob(r, type),
+      );
+    },
+    [color, type],
+  );
+}
+
+async function openRedSnapshot(page) {
+  const connect = await openApp(page, false, false);
+  await colorSnapshots(page, 'red', 'image/jpeg');
+  await connect('A');
+  await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+  assert.equal(await stageColor(page), 'red');
+}
+
+async function disconnectedFrame(page) {
+  await page.reload();
+  await page.waitForFunction(
+    () => document.getElementById('hConn').textContent === 'FLATLINE',
+  );
+  return {
+    cached: await lastFrameColor(page),
+    shown: (await page.locator('#snap').isVisible())
+      ? await stageColor(page)
+      : 'none',
+  };
+}
+
+// Serve a blue canvas recording through the same video URL the bridge uses.
+async function playBlueVideo(page) {
+  const bytes = await page.evaluate(async () => {
     const canvas = document.createElement('canvas');
-    const g = canvas.getContext('2d');
-    g.fillStyle = color;
-    g.fillRect(0, 0, canvas.width, canvas.height);
-    globalThis.probe.snapshotFrame = await new Promise((r) => canvas.toBlob(r));
-  }, color);
+    canvas.width = canvas.height = 32;
+    const ctx = canvas.getContext('2d');
+    const draw = () => {
+      ctx.fillStyle = 'blue';
+      ctx.fillRect(0, 0, 32, 32);
+    };
+    const stream = canvas.captureStream(15);
+    const recording = new MediaRecorder(stream, { mimeType: 'video/webm' });
+    const chunk = new Promise((resolve) => {
+      recording.ondataavailable = (event) => resolve(event.data);
+    });
+    recording.start();
+    draw();
+    const timer = setInterval(draw, 60);
+    await new Promise((resolve) => setTimeout(resolve, 1600));
+    recording.stop();
+    clearInterval(timer);
+    stream.getTracks().forEach((track) => track.stop());
+    return Array.from(new Uint8Array(await (await chunk).arrayBuffer()));
+  });
+  await page.route('**/A/api/stream*', (route) =>
+    route.fulfill({ contentType: 'video/webm', body: Buffer.from(bytes) }),
+  );
+  await page.locator('#live').press('Enter');
+  await page.waitForFunction(() => {
+    const v = document.getElementById('video');
+    return !v.hidden && !v.paused && v.currentTime > 0.05;
+  });
+  assert.equal(await stageColor(page, '#video'), 'blue');
+}
+
+async function stageColor(page, selector = '#snap') {
+  const media = page.locator(selector);
+  await media.waitFor({ state: 'visible' });
+  return media.evaluate(async (el) => {
+    if (el instanceof HTMLImageElement) await el.decode();
+    const c = document.createElement('canvas');
+    const ctx = c.getContext('2d');
+    ctx.drawImage(el, 0, 0, 1, 1);
+    const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+    if (r > 240 && g < 10 && b < 10) return 'red';
+    if (b > 240 && g < 10 && r < 10) return 'blue';
+    return [r, g, b];
+  });
+}
+
+// Track real bitmap completions, optionally pausing their delivery. A snapshot
+// can finish before its independent cache decodes and locked writes finish.
+async function trackFrameDecodes(page, hold = false) {
+  await page.evaluate((hold) => {
+    const probe = globalThis.probe;
+    const decode = window.createImageBitmap;
+    probe.decodes = [];
+    probe.decoded = 0;
+    probe.releaseBitmaps = [];
+    probe.restoreDecodes = () => (window.createImageBitmap = decode);
+    window.createImageBitmap = (...args) => {
+      const decoded = decode(...args).then(async (bmp) => {
+        probe.decoded++;
+        if (hold) await new Promise((r) => probe.releaseBitmaps.push(r));
+        return bmp;
+      });
+      probe.decodes.push(decoded);
+      return decoded;
+    };
+  }, hold);
+}
+
+const frameLockIdle = (page) =>
+  page.evaluate(() =>
+    navigator.locks.request('ghostjack-last-frame', () => {}),
+  );
+
+async function settleFrameDecodes(page) {
+  await frameLockIdle(page);
+  await page.evaluate(async () => {
+    const probe = globalThis.probe;
+    probe.restoreDecodes();
+    probe.releaseBitmaps.forEach((release) => release());
+    await Promise.all(probe.decodes);
+  });
+  await frameLockIdle(page);
+}
+
+// Hold downstream decodes after the red/blue frame has reached the stage.
+async function holdFrameCache(page) {
+  await trackFrameDecodes(page, true);
+  await page.evaluate(() => {
+    const probe = globalThis.probe;
+    probe.captured = document
+      .getElementById('shot')
+      .onclick()
+      .then(() => {
+        probe.onStage = true;
+      });
+  });
+  await page.waitForFunction(() => globalThis.probe.releaseBitmaps.length);
+  await page.evaluate(async () => {
+    const probe = globalThis.probe;
+    if (!probe.onStage) probe.releaseBitmaps.shift()(); // snapshot validation
+    await probe.captured;
+  });
+  await frameLockIdle(page); // order reservation precedes lastFrame's decode
+  await page.waitForFunction(() => {
+    const { decoded, decodes, releaseBitmaps } = globalThis.probe;
+    return releaseBitmaps.length > 0 && decoded === decodes.length;
+  });
 }
 
 async function switchToBBeforeFirstFrame(page, connect) {
@@ -3740,8 +3879,203 @@ export const reloadCases = [
       );
     },
   ],
+  [
+    'Q890: SET binds the matching crop before its bridge acknowledgment',
+    async (page) => {
+      await openRedSnapshot(page);
+      await page.evaluate(() => (globalThis.probe.holdShotPost = 'A'));
+      await keyboardSetOne(page);
+      await page.waitForFunction(() => globalThis.probe.finishShotPost);
+      await colorSnapshots(page, 'blue', 'image/jpeg');
+      await page.locator('#zoom').press('End');
+      await statusIs(page, /Zoomed snapshot taken/);
+      assert.equal(await stageColor(page), 'blue');
+      await trackFrameDecodes(page);
+      await page.evaluate(() => globalThis.probe.finishShotPost(200));
+      await statusIs(page, /^Shot 1 saved/);
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.equal((await shotPicRecords(page)).A[1], 'red');
+
+      // The cropped blue image stays on stage until the uncropped request answers.
+      await page.evaluate(() => (globalThis.probe.holdSnapshot = true));
+      await page.locator('#zoom').press('Home');
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      await trackFrameDecodes(page);
+      await setSlot(page, 2, 'Uncropped');
+      await statusIs(page, /^Shot 2 saved/);
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.notEqual(
+        (await shotPicRecords(page)).A[2],
+        '0,0,254',
+        'an uncropped preset must not acquire a cropped picture',
+      );
+    },
+  ],
+  [
+    'Q891: still exports follow the stage through live start, stop and a fresh snapshot',
+    async (page) => {
+      await openRedSnapshot(page);
+      const save = page.locator('#shotSave');
+      const download = page.locator('#shotDl');
+      const disabled = async () => [
+        await save.isDisabled(),
+        await download.isDisabled(),
+      ];
+      assert.deepEqual(await disabled(), [false, false]);
+      await playBlueVideo(page);
+      assert.equal(await page.locator('#snap').isHidden(), true);
+      const liveState = await disabled();
+      const downloads = [];
+      page.on('download', (file) => downloads.push(file));
+      // Pressing Enter on an enabled control invokes its native handler.
+      // With disabled controls, Enter must not fall through to the live toggle.
+      await page.locator('#tab-tape').focus();
+      await save.press('Enter');
+      await download.press('Enter');
+      const { saved: hiddenSaves, red } = await page.evaluate(async () => {
+        const items = await (await import('/tape.js')).list();
+        const bytes = async (blob) =>
+          Array.from(new Uint8Array(await blob.arrayBuffer()));
+        return {
+          saved: await Promise.all(items.map(({ blob }) => bytes(blob))),
+          red: await bytes(globalThis.probe.snapshotFrame),
+        };
+      });
+      const hiddenDownloads = await Promise.all(
+        downloads.map(async (file) =>
+          (await readFile(await file.path())).equals(Buffer.from(red)),
+        ),
+      );
+      assert.deepEqual(
+        {
+          liveState,
+          savedRed: hiddenSaves.map((bytes) =>
+            Buffer.from(bytes).equals(Buffer.from(red)),
+          ),
+          downloadedRed: hiddenDownloads,
+        },
+        { liveState: [true, true], savedRed: [], downloadedRed: [] },
+      );
+      await page.locator('#live').press('Enter');
+      assert.deepEqual(await disabled(), [true, true]);
+      await colorSnapshots(page, 'blue', 'image/jpeg');
+      await page.locator('#shot').evaluate((button) => button.onclick());
+      assert.equal(await stageColor(page), 'blue');
+      assert.deepEqual(await disabled(), [false, false]);
+      await save.press('Enter');
+      await page.waitForFunction(() => document.querySelector('#tapeList li'));
+      const downloading = page.waitForEvent('download');
+      await download.press('Enter');
+      const file = await readFile(await (await downloading).path());
+      const [expected, saved] = await page.evaluate(async () => {
+        const [item] = await (await import('/tape.js')).list();
+        return Promise.all(
+          [globalThis.probe.snapshotFrame, item.blob].map(async (b) =>
+            Array.from(new Uint8Array(await b.arrayBuffer())),
+          ),
+        );
+      });
+      assert.deepEqual(saved, expected);
+      assert.deepEqual(file, Buffer.from(expected));
+    },
+  ],
+  [
+    'Q892: Forget during thumbnail decode leaves no frame on disconnected reload',
+    async (page) => {
+      await openRedSnapshot(page);
+      await colorSnapshots(page, 'blue', 'image/jpeg');
+      await holdFrameCache(page);
+      assert.equal(await stageColor(page), 'blue');
+      assert.equal(await lastFrameColor(page), 'red');
+      await page.locator('#forgetIce').evaluate((button) => button.click());
+      assert.equal(await lastFrameColor(page), 'none');
+      await settleFrameDecodes(page);
+      assert.deepEqual(await disconnectedFrame(page), {
+        cached: 'none',
+        shown: 'none',
+      });
+    },
+  ],
+  ...['response', 'decode'].map((race) => [
+    `Q893: a late ${race} leaves the newer frame on disconnected reload`,
+    async (page) => {
+      await openRedSnapshot(page);
+      const shot = page.locator('#shot');
+      if (race === 'response') {
+        await page.evaluate(() => {
+          const probe = globalThis.probe;
+          probe.holdSnapshot = true;
+          probe.olderSnapshot = document.getElementById('shot').onclick();
+        });
+        await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+        await page.evaluate(() => (globalThis.probe.holdSnapshot = false));
+      } else {
+        await holdFrameCache(page);
+        await page.evaluate(() => globalThis.probe.restoreDecodes());
+      }
+      const previous = await page.evaluate(() =>
+        localStorage.getItem('lastFrame'),
+      );
+      await colorSnapshots(page, 'blue', 'image/jpeg');
+      await shot.evaluate((button) => button.onclick());
+      await page.waitForFunction(
+        (old) => localStorage.getItem('lastFrame') !== old,
+        previous,
+      );
+      assert.equal(await lastFrameColor(page), '0,0,254');
+      if (race === 'response') {
+        await trackFrameDecodes(page);
+        await page.evaluate(() => {
+          globalThis.probe.resumeSnapshot();
+          return globalThis.probe.olderSnapshot;
+        });
+      }
+      await settleFrameDecodes(page);
+      assert.equal(await stageColor(page), 'blue');
+      assert.deepEqual(await disconnectedFrame(page), {
+        cached: '0,0,254',
+        shown: 'blue',
+      });
+    },
+  ]),
+  [
+    'Q894: Tape View stops playing video and resets Go live',
+    async (page) => {
+      await openRedSnapshot(page);
+      await page.locator('#shotSave').press('Enter');
+      await playBlueVideo(page);
+      await page.locator('#tab-tape').click();
+      await page
+        .locator('#tapeList')
+        .getByRole('button', { name: 'View' })
+        .press('Enter');
+      assert.equal(await stageColor(page), 'red');
+      assert.deepEqual(
+        await page.locator('#video').evaluate((v) => ({
+          paused: v.paused,
+          hidden: v.hidden,
+          source: v.getAttribute('src'),
+          pressed: document.getElementById('live').getAttribute('aria-pressed'),
+        })),
+        { paused: true, hidden: true, source: null, pressed: 'false' },
+      );
+      assert.equal(await page.locator('#live').textContent(), 'Go live');
+      assert.equal(
+        await page.locator('#video').evaluate(async (v) => {
+          const stoppedAt = v.currentTime;
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          return v.currentTime === stoppedAt;
+        }),
+        true,
+      );
+      assert.equal(await page.locator('#shotSave').isEnabled(), true);
+      assert.equal(await page.locator('#shotDl').isEnabled(), true);
+    },
+  ],
   ...['Tape View', 'a newer snapshot'].map((source) => [
-    `Q819: Save, Download and shot thumbnails keep the image shown by ${source} after a late snapshot`,
+    `Q819/Q890: ${source} keeps its exports while SET uses the matching camera capture`,
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
@@ -3762,7 +4096,9 @@ export const reloadCases = [
         const ctx = canvas.getContext('2d');
         ctx.fillStyle = 'red';
         ctx.fillRect(0, 0, 1, 1);
-        const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+        const blob = await new Promise((resolve) =>
+          canvas.toBlob(resolve, 'image/jpeg'),
+        );
         globalThis.probe.viewedFrame = blob;
         return Array.from(new Uint8Array(await blob.arrayBuffer()));
       });
@@ -3777,6 +4113,7 @@ export const reloadCases = [
         // Put a different image on screen so View must select the saved one.
         await page.evaluate(() => (globalThis.probe.snapshotFrame = null));
         await shot.evaluate((button) => button.onclick());
+        await colorSnapshots(page, 'blue', 'image/jpeg');
       }
       await page.evaluate(() => {
         const probe = globalThis.probe;
@@ -3795,10 +4132,13 @@ export const reloadCases = [
         });
         await shot.evaluate((button) => button.onclick());
       }
+      await trackFrameDecodes(page);
       await page.evaluate(async () => {
         globalThis.probe.resumeSnapshot();
         await globalThis.probe.olderSnapshot;
       });
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
       const snap = page.locator('#snap');
       assert.equal(await snap.isVisible(), true);
       const shown = await snap.evaluate(async (img) =>
@@ -3827,24 +4167,23 @@ export const reloadCases = [
         },
         { saved: true, downloaded: true },
       );
-      await setSlot(page, 1, 'Shown view');
-      await page.waitForFunction(
-        () =>
-          document.getElementById('status').textContent ===
-          'Shot 1 saved: Shown view.',
-      );
-      if (source === 'a newer snapshot')
-        await page.waitForFunction(
-          () =>
-            JSON.parse(
-              localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
-            )?.[1],
+      const expectedPic = source === 'Tape View' ? '0,0,254' : 'red';
+      if (source === 'Tape View')
+        assert.equal(
+          (await shotPicRecords(page)).A[1],
+          expectedPic,
+          'camera thumbnail before SET',
         );
+      await trackFrameDecodes(page);
+      await keyboardSetOne(page);
+      await statusIs(page, /^Shot 1 saved/);
+      await settleFrameDecodes(page);
       await settleShotPics(page);
-      const pics = await shotPicRecords(page);
-      // Tape images have no camera pose/bridge owner, so saving a position
-      // clears its thumbnail. A current camera image supplies its own pixels.
-      assert.equal(pics.A?.[1], source === 'Tape View' ? undefined : 'red');
+      assert.equal(
+        (await shotPicRecords(page)).A[1],
+        expectedPic,
+        'camera thumbnail after SET',
+      );
     },
   ]),
   ...['stop', 'video error', 'playback failure'].map((ending) => [
