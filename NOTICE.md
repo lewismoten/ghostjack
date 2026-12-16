@@ -2,34 +2,34 @@
 
 ## three.js
 
-The control page (`web/scene.js`, `web/sphereView.js`) imports three.js 0.170.0,
-copied unchanged from the npm package (`build/three.module.js`) into
+The control page (`web/scene.js`, `web/sphereView.js`) imports three.js
+0.170.0, copied unchanged from the npm package (`build/three.module.js`) into
 `web/vendor/three.module.js` (license in `web/vendor/three.LICENSE`), so the
 page needs no outside download and works with no internet.
 
 Copyright (c) 2010-2024 three.js authors. MIT License: permission is granted,
-free of charge, to use, copy, modify, merge, publish, distribute, sublicense and
-sell copies of the software, provided the copyright notice and this permission
-notice are included in all copies. The software is provided "as is", without
-warranty of any kind. Full text:
+free of charge, to use, copy, modify, merge, publish, distribute, sublicense
+and sell copies of the software, provided the copyright notice and this
+permission notice are included in all copies. The software is provided "as is",
+without warranty of any kind. Full text:
 https://github.com/mrdoob/three.js/blob/dev/LICENSE
 
 ## Playwright
 
-`playwright-core` 1.64.1 (Apache License 2.0, Microsoft) drives the camera's own
-web page.
+`playwright-core` 1.64.1 (Apache License 2.0, Microsoft) drives the camera's
+own web page.
 
 ## axe-core
 
-`axe-core` 4.14.1 (MPL-2.0, Deque Systems) checks the Sphere button's accessible
-name in offline browser regression tests. It is a development dependency and is
-not included in the page.
+`axe-core` 4.14.1 (MPL-2.0, Deque Systems) checks the saved-shot keypad's
+accessible names in offline browser regression tests. It is a development
+dependency and is not included in the page.
 
 ## Bench stand kit
 
 The laser-cut bench stands in `hardware/bench-stands/` (generator script, SVG
-sheets and previews) were written with Claude (Anthropic, Sonnet 5.5). The label
-font is a plain 5x7 pixel grid drawn for this project as rectangles. The
+sheets and previews) were written with Claude (Anthropic, Sonnet 5.5). The
+label font is a plain 5x7 pixel grid drawn for this project as rectangles. The
 previews use the Playwright entry above.
 
 ## Sounds
@@ -39,9 +39,10 @@ API. No samples or recordings are used.
 
 ## ffmpeg and macOS say
 
-ffmpeg (LGPL/GPL, ffmpeg.org) is run as an external program for the live stream,
-digital zoom and speech; it is not included. Speech uses the macOS `say` command
-and the voices installed on your Mac; they are not included either.
+ffmpeg (LGPL/GPL, ffmpeg.org) is run as an external program for the live
+stream, digital zoom and speech; it is not included. Speech uses the macOS
+`say` command and the voices installed on your Mac; they are not included
+either.
 
 ## Credits for the making
 
@@ -78,8 +79,8 @@ Codex (`gpt-6.2-astra`).
 Q742 double-capture-on-early-nudge fix and browser regression checks: OpenAI
 Codex (`gpt-6.1-sol`).
 
-Q743 empty-snapshot fix and browser regression checks: OpenAI Codex (exact model
-ID unavailable in session).
+Q743 empty-snapshot fix and browser regression checks: OpenAI Codex (exact
+model ID unavailable in session).
 
 Q744 stalled-aim-request-recovery fix and browser regression checks: OpenAI
 Codex (exact model ID unavailable in session).
@@ -87,8 +88,8 @@ Codex (exact model ID unavailable in session).
 Q745 continuous-stills-autosave-ceiling fix and browser regression checks:
 Claude (Anthropic: Opus 5.5, `claude-opus-5-5`).
 
-Q746 null JPEG encode fix and browser regression checks: Claude (Anthropic: Opus
-5.5, `claude-opus-5-5`).
+Q746 null JPEG encode fix and browser regression checks: Claude (Anthropic:
+Opus 5.5, `claude-opus-5-5`).
 
 Q747 stalled encoder cleanup fix and browser regression checks: OpenAI Codex
 (GPT-6; exact model ID unavailable in session).
@@ -102,8 +103,8 @@ Q749 rebase encode timeout fix and browser regression check: OpenAI Codex
 Q750 in-flight snapshot invalidation on scan start and browser regression
 checks: Claude (Anthropic: Opus 5.5, `claude-opus-5-5`).
 
-Q751 scan-generation continuation fix and browser regression check: OpenAI Codex
-(gpt-6.1-terra).
+Q751 scan-generation continuation fix and browser regression check: OpenAI
+Codex (gpt-6.1-terra).
 
 Q752 survey ownership fix and browser regression checks: OpenAI Codex
 (`gpt-6.1-terra`).
@@ -114,10 +115,10 @@ Claude (Anthropic: Sonnet 5.5, `claude-sonnet-5-5`), via the CLI.
 Q754–Q756 bridge ownership and shared frame ordering fixes and browser
 regression checks: OpenAI Codex (GPT-6; exact model ID unavailable in session).
 
-Q757 survey and thumbnail race fixes (trip settling, nudge invalidation, capture
-order, survey outcomes and deadline, per-slot tab merge, sphere checkpoint on
-switch) and browser regression checks: Claude (Anthropic: Sonnet 5.5,
-`claude-sonnet-5-5`), via the CLI.
+Q757 survey and thumbnail race fixes (trip settling, nudge invalidation,
+capture order, survey outcomes and deadline, per-slot tab merge, sphere
+checkpoint on switch) and browser regression checks: Claude (Anthropic: Sonnet
+5.5, `claude-sonnet-5-5`), via the CLI.
 
 OpenAI Codex (GPT-6) contributed the Q785 and Q786 saved-shot and frame
 ownership fixes and their browser regression tests.
@@ -145,8 +146,8 @@ you-are-here key fixes and browser regression tests: Claude (Anthropic: Sonnet
 5.5, `claude-sonnet-5-5`).
 
 Q819 displayed-frame Save, Download and thumbnail regression checks, Q820
-pending snapshot after Live fix, and Q821 failed aim-read protection and browser
-regression checks: OpenAI Codex (`gpt-6.1-sol`).
+pending snapshot after Live fix, and Q821 failed aim-read protection and
+browser regression checks: OpenAI Codex (`gpt-6.1-sol`).
 
 OpenAI Codex (`gpt-6.2-astra`) corrected the Q819 thumbnail regression test to
 use the saved slot's pixels independently of the frame's capture timestamp.
@@ -163,12 +164,12 @@ and browser regression tests.
 Q830 ALL-response and Q831 displayed-frame thumbnail ownership fix verification
 and browser regression tests: OpenAI Codex (`gpt-6.1-sol`).
 
-Q832 existing sphere accessibility label fix verification and browser regression
-checks: OpenAI Codex (GPT-6; exact model ID unavailable in session).
+OpenAI Codex (`gpt-6.1-sol`) investigated Q832 in `70e1b96`. The initial
+numbers-mode check missed the Sphere label mismatch in names mode.
 
-Q832/Q839 Sphere label text separation and axe/browser regression coverage at
-desktop and mobile widths in both themes: OpenAI Codex (GPT-6; exact model ID
-unavailable in session).
+OpenAI Codex (`gpt-6.1-sol`) fixed Q832 in `5474b2e` by adding a space between
+`SPH` and `sphere`. The same commit added the Q839 axe regression test at
+desktop and mobile widths in both themes.
 
 Q833 stale snapshot cleanup ownership regression coverage and Q834 Live timer
 test synchronization: OpenAI Codex (`gpt-6.1-sol`).
@@ -177,8 +178,8 @@ Q836 snapshot decode validation and Q837 Stills failure reporting fixes and
 browser regression tests: OpenAI Codex (GPT-6; exact model ID unavailable in
 session).
 
-Q840 partial-body aim timeout and cancellation regression coverage: OpenAI Codex
-(GPT-6; exact model ID unavailable in session).
+Q840 partial-body aim timeout and cancellation regression coverage: OpenAI
+Codex (GPT-6; exact model ID unavailable in session).
 
 OpenAI Codex contributed the Q841–Q844 sphere autosave scheduling fixes and
 browser regression tests for stalled encodes, invalid JPEGs, failed writes and
@@ -188,9 +189,9 @@ OpenAI Codex (`gpt-6.2-astra`) contributed the Q845–Q847 sphere retry ordering
 and panorama export fixes and browser tests for cross-tab saves, failed
 downloads and restored pixels.
 
-Q848–Q851 expired-rebase reservation verification, shared save deadline, bounded
-exports and deterministic browser regression checks: OpenAI Codex (GPT-6; exact
-model ID unavailable in session).
+Q848–Q851 expired-rebase reservation verification, shared save deadline,
+bounded exports and deterministic browser regression checks: OpenAI Codex
+(GPT-6; exact model ID unavailable in session).
 
 Q854–Q857 accepted-trip cancellation guards, sphere coverage ordering,
 quota-failure thumbnail preservation, bounded arrival probes and browser
@@ -200,9 +201,9 @@ Q863 saved-shot read deadlines and connection cancellation, Q866 authentication
 recovery messaging, and native HTTP/browser regression tests: OpenAI Codex
 (GPT-6; exact model ID unavailable in session).
 
-Q860/Q868 atomic saved-shot slot edits and real-bridge browser regression tests,
-and Q873 missing Q804 credit: OpenAI Codex (GPT-6; exact model ID unavailable in
-session).
+Q860/Q868 atomic saved-shot slot edits and real-bridge browser regression
+tests, and Q873 missing Q804 credit: OpenAI Codex (GPT-6; exact model ID
+unavailable in session).
 
 OpenAI Codex contributed the Q867 and Q870 thumbnail storage fixes and browser
 tests for lock contention, reload recovery, and storage quota failures.
@@ -213,8 +214,8 @@ oversized saved-shot list handling, and their regression tests.
 Q874 Find limits snapshot deadlines, Stop/reconnect cancellation, and browser
 regression tests: OpenAI Codex (GPT-6).
 
-Q875 timed-out shot-save reconciliation (bridge write ids and abandon fence) and
-real-bridge and browser regression tests: Claude (Anthropic: Opus 5.5,
+Q875 timed-out shot-save reconciliation (bridge write ids and abandon fence)
+and real-bridge and browser regression tests: Claude (Anthropic: Opus 5.5,
 `claude-opus-5-5`).
 
 Q876 shot-press sweep stop regression test and Q877 sphere restore resetting
@@ -224,3 +225,6 @@ per-pixel capture times, with its regression test: Claude (Anthropic: Opus 5.5,
 Q852 Find limits survey handoff cleanup and Q853 real-travel, held-decode
 browser regression tests: OpenAI Codex (GPT-6; exact model ID unavailable in
 session).
+
+OpenAI Codex (GPT-6) fixed the Q878 shot-slot labels, expanded the keypad
+regression tests and corrected the Q879 investigation and fix credits.
