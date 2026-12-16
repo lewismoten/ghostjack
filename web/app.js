@@ -1204,6 +1204,7 @@ function leaveAimSession() {
   holdStop();
   heldKey = null;
   stopSurvey();
+  findRun?.controller.abort();
   if (sweeping) {
     sweeping = false;
     sphereView?.setSweeping(false);
@@ -3162,20 +3163,60 @@ function showLimitsInfo() {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // keep: hold the small picture (g.bmp) and its 160 x 90 gray (g.hi) for measuring and painting the sphere.
-async function grabSmall(keep) {
-  const r = await api('/api/snapshot.jpg?profile=p1');
-  if (!r.ok) throw new Error((await r.json()).error);
-  const bmp = await createImageBitmap(
-    await r.blob(),
-    keep ? { resizeWidth: 480, resizeHeight: 270 } : {},
-  );
-  const g = lim.gray(bmp);
-  if (!g) throw new Error('the browser would not give the picture pixels');
-  if (keep) {
-    g.hi = lim.grayHi(bmp);
-    g.bmp = bmp;
-  } else bmp.close();
-  return g;
+async function grabSmall(keep, signal, expires = Infinity) {
+  // Bound headers, body and decode together. A run's cap can end this sooner.
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  signal?.addEventListener('abort', stop);
+  const deadline = Math.min(expires, Date.now() + 20000);
+  const check = () => {
+    if (controller.signal.aborted || Date.now() >= deadline)
+      throw new Error('the picture timed out or was stopped');
+  };
+  const gone = new Promise((_, reject) => {
+    controller.signal.addEventListener('abort', () =>
+      reject(new Error('the picture timed out or was stopped')),
+    );
+  });
+  const timer = setTimeout(stop, Math.max(0, deadline - Date.now()));
+  if (signal?.aborted) stop();
+  try {
+    return await Promise.race([
+      (async () => {
+        check();
+        const r = await api('/api/snapshot.jpg?profile=p1', {
+          signal: controller.signal,
+        });
+        check();
+        if (!r.ok) throw new Error((await r.json()).error);
+        const blob = await r.blob();
+        check();
+        const bmp = await createImageBitmap(
+          blob,
+          keep ? { resizeWidth: 480, resizeHeight: 270 } : {},
+        );
+        let retained = false;
+        try {
+          check();
+          const g = lim.gray(bmp);
+          if (!g)
+            throw new Error('the browser would not give the picture pixels');
+          if (keep) {
+            g.hi = lim.grayHi(bmp);
+            g.bmp = bmp;
+            retained = true;
+          }
+          return g;
+        } finally {
+          if (!retained) bmp.close();
+        }
+      })(),
+      gone,
+    ]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stop);
+  }
 }
 async function sendStep(axis, dir, current = () => true) {
   for (let tries = 0; tries < 5; tries++) {
@@ -3199,7 +3240,7 @@ async function sendStep(axis, dir, current = () => true) {
 }
 // One fast trip for Find limits (back over ground it already covered, and to
 // the middle at the end); resolves once two small pictures in a row match.
-async function travelFind(axis, units, current = () => true) {
+async function travelFind(axis, units, current = () => true, run) {
   const check = () => {
     if (!current()) throw new Error('connection changed');
   };
@@ -3220,12 +3261,12 @@ async function travelFind(axis, units, current = () => true) {
   const end = Date.now() + ms;
   await sleep(500);
   check();
-  let prev = await grabSmall();
+  let prev = await grabSmall(false, run?.controller.signal, run?.expires);
   check();
   while (Date.now() < end) {
     await sleep(150);
     check();
-    const cur = await grabSmall();
+    const cur = await grabSmall(false, run?.controller.signal, run?.expires);
     check();
     if (lim.same(lim.diff(prev, cur), 1)) break;
     prev = cur;
@@ -3233,17 +3274,27 @@ async function travelFind(axis, units, current = () => true) {
   lastMove = Date.now();
   api('/api/travel/done', { method: 'POST' }).catch(() => {});
 }
-let cancelFind = false;
+let findRun = null;
 $('limitsSweep').checked = store.get('gm-limits-sweep', '1') === '1';
 $('limitsSweep').onchange = () =>
   store.set('gm-limits-sweep', $('limitsSweep').checked ? '1' : '0');
 $('limitsStop').onclick = () => {
-  cancelFind = true;
+  findRun?.controller.abort();
 };
 $('limitsGo').onclick = async () => {
   if (!aimReady() || finding) return;
   const request = bridgeRequest;
-  const current = () => connected && request === bridgeRequest;
+  const run = (findRun = {
+    controller: new AbortController(),
+    expires: Date.now() + lim.CAP_MS,
+    timedOut: false,
+  });
+  const sameBridge = () => connected && request === bridgeRequest;
+  const current = () =>
+    sameBridge() &&
+    findRun === run &&
+    !run.controller.signal.aborted &&
+    Date.now() < run.expires;
   const owned = async (operation) => {
     if (!current()) throw new Error('connection changed');
     const result = await operation();
@@ -3251,7 +3302,6 @@ $('limitsGo').onclick = async () => {
     return result;
   };
   finding = true;
-  cancelFind = false;
   liveLens = null;
   sphereNow().clear();
   openSphere().catch(() => {}); // watch the room come together
@@ -3263,27 +3313,47 @@ $('limitsGo').onclick = async () => {
   $('limitsBar').value = 0;
   setStatus(glass.line('limitsStart'));
   let res = null;
+  let stopped;
+  // Wake even when an operation ignores its signal. Late continuations still
+  // have to pass current() before they can move, paint or update the controls.
+  const gone = new Promise((_, reject) => {
+    stopped = () => reject(new Error('stopped'));
+    run.controller.signal.addEventListener('abort', stopped);
+  });
+  const timer = setTimeout(() => {
+    run.timedOut = true;
+    run.controller.abort();
+  }, lim.CAP_MS);
   try {
-    res = await lim.findLimits({
-      grab: () => owned(() => grabSmall(true)),
-      frame: (frame, calibration) => {
-        if (current()) runFrame(frame, calibration);
-      },
-      send: (axis, dir) => owned(() => sendStep(axis, dir, current)),
-      travel: (axis, units) => travelFind(axis, units, current),
-      cancelled: () => cancelFind || !current(),
-      wait: sleep,
-      line: (e) => glass.line(e),
-      progress: (t, f) => {
-        if (!current()) return;
-        $('limitsInfo').textContent = t;
-        $('limitsBar').value = f;
-      },
-    });
+    res = await Promise.race([
+      lim.findLimits({
+        grab: () =>
+          owned(() => grabSmall(true, run.controller.signal, run.expires)),
+        frame: (frame, calibration) => {
+          if (current()) runFrame(frame, calibration);
+        },
+        send: (axis, dir) => owned(() => sendStep(axis, dir, current)),
+        travel: (axis, units) => travelFind(axis, units, current, run),
+        cancelled: () => !current(),
+        wait: sleep,
+        line: (e) => glass.line(e),
+        progress: (t, f) => {
+          if (!current()) return;
+          $('limitsInfo').textContent = t;
+          $('limitsBar').value = f;
+        },
+      }),
+      gone,
+    ]);
   } catch (e) {
     if (current())
       setStatus(`Lost the angle. Mapping failed: ${e.message}`, true);
+  } finally {
+    clearTimeout(timer);
+    run.controller.signal.removeEventListener('abort', stopped);
   }
+  if (findRun !== run) return;
+  findRun = null;
   finding = false;
   liveLens = null;
   // the run's pictures stay until repaintRun has painted them with the final lens
@@ -3294,7 +3364,7 @@ $('limitsGo').onclick = async () => {
   $('limitsGo').disabled = !aimReady();
   $('limitsStop').hidden = true;
   $('limitsBar').hidden = true;
-  if (!current()) return;
+  if (!sameBridge()) return;
   if (res) {
     limits = {
       panMin: res.pan.min,
@@ -3321,7 +3391,7 @@ $('limitsGo').onclick = async () => {
       await sleep(1500);
       if (connected && !finding) sweep();
     }
-  } else if (cancelFind || !connected) {
+  } else if (run.controller.signal.aborted && !run.timedOut) {
     setStatus(
       `${glass.line('limitsStop')} The neck could be anywhere; the estimate is unchanged.`,
     );
