@@ -22,14 +22,18 @@ async function openApp(
       'utf8',
     );
     if (isolate === 'survey') {
-      // Model a response that wins the race with cancellation, so the
-      // post-response ownership check must reject it.
-      const original = '      gone,\n';
+      // Hold a validated response after it has won Promise.race, immediately
+      // before the caller gets it. All fetch and abort checks run normally.
+      const original = "    survey.removeEventListener('abort', stop);";
       assert.ok(appSource.includes(original));
-      appSource = appSource.replace(original, '      new Promise(() => {}),\n');
       appSource = appSource.replace(
-        '    return await Promise.race([',
-        '    gone.catch(() => {});\n    return await Promise.race([',
+        original,
+        original +
+          `
+    if (globalThis.probe.holdSurveyResult) {
+      globalThis.probe.holdSurveyResult = false;
+      await new Promise((resolve) => (globalThis.probe.releaseSurveyResult = resolve));
+    }`,
       );
     } else if (isolate === 'frame') {
       // Isolate bridge ownership from the independent frame-order safeguards.
@@ -290,7 +294,8 @@ async function openApp(
         if (state.holdShotPost === bridge) {
           state.holdShotPost = null;
           const status = await new Promise((r) => (state.finishShotPost = r));
-          return Response.json({ error: 'save failed' }, { status });
+          if (status !== 200)
+            return Response.json({ error: 'save failed' }, { status });
         }
         const lists = (state.shotLists ??= {});
         const list = (lists[bridge] ??= Array.from(
@@ -513,6 +518,38 @@ async function colorSnapshots(page, color) {
     g.fillRect(0, 0, canvas.width, canvas.height);
     globalThis.probe.snapshotFrame = await new Promise((r) => canvas.toBlob(r));
   }, color);
+}
+
+async function switchToBBeforeFirstFrame(page, connect) {
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+  await colorSnapshots(page, 'red');
+  await connect('A');
+  await page.waitForFunction(() => !document.getElementById('shot').disabled);
+  await page.clock.runFor(305);
+  await page.waitForFunction(() => {
+    const image = document.getElementById('snap');
+    return (
+      !image.hidden &&
+      image.complete &&
+      image.naturalWidth > 0 &&
+      localStorage.getItem('gm-shotpics:' + location.origin + '/A')
+    );
+  });
+  const before = await shotPicRecords(page);
+  assert.equal(before.A[1], 'red');
+  await connect('B');
+  await page.waitForFunction(() => !document.getElementById('keySet').disabled);
+  return before;
+}
+
+async function keyboardSetOne(page) {
+  await page.locator('body').evaluate((body) => {
+    body.tabIndex = -1;
+    body.focus();
+  });
+  await page.keyboard.press('s');
+  await page.keyboard.press('1');
+  await page.keyboard.press('Enter');
 }
 
 async function setSlot(page, slot, name) {
@@ -2028,7 +2065,7 @@ export const reloadCases = [
     },
   ]),
   // The later survey finishes first; the held earlier response arrives last.
-  // Cancellation is bypassed here to exercise the post-response check itself.
+  // The earlier response has already won its race with cancellation.
   ...[false, true].map((switchBridge) => [
     `Q752: a held survey response cannot overwrite ${switchBridge ? 'a new bridge' : 'a newer survey'}`,
     async (page) => {
@@ -2040,11 +2077,12 @@ export const reloadCases = [
       await page.clock.fastForward(305);
       await page.waitForFunction(() => globalThis.probe.snapshotResponses >= 1);
       await page.evaluate(() => {
-        globalThis.probe.holdProfiled = true;
-        document.getElementById('keyAll').click();
+        globalThis.probe.holdSurveyResult = true;
+        globalThis.probe.surveyDone = document
+          .getElementById('keyAll')
+          .onclick();
       });
-      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
-      await page.evaluate(() => (globalThis.probe.holdProfiled = false));
+      await page.waitForFunction(() => globalThis.probe.releaseSurveyResult);
       await colorSnapshots(page, 'red');
       if (switchBridge) {
         await connect('B');
@@ -2073,14 +2111,11 @@ export const reloadCases = [
       const before = await page.evaluate(() => ({
         status: document.getElementById('status').textContent,
         grid: [...document.querySelectorAll('#grid img')].map((img) => img.src),
-        responses: globalThis.probe.snapshotResponses,
       }));
-      await page.evaluate(() => globalThis.probe.resumeProfiled());
-      await page.waitForFunction(
-        (count) => globalThis.probe.snapshotResponses > count,
-        before.responses,
-      );
-      await page.clock.runFor(50);
+      await page.evaluate(() => {
+        globalThis.probe.releaseSurveyResult();
+        return globalThis.probe.surveyDone;
+      });
       assert.deepEqual(await shotPicRecords(page), newer);
       assert.deepEqual(
         await page.evaluate(() => ({
@@ -2816,10 +2851,15 @@ export const reloadCases = [
       assert.deepEqual(result.records, { A: null, B: null });
     },
   ],
-  [
-    "Q830: an ALL response held across A to B cannot populate B's thumbnails",
+  ...[false, true].map((responseWon) => [
+    `Q830/Q882: A's ALL response stays out of B when ${responseWon ? 'the response' : 'cancellation'} wins`,
     async (page) => {
-      const connect = await openApp(page, false, false);
+      const connect = await openApp(
+        page,
+        false,
+        false,
+        responseWon ? 'survey' : '',
+      );
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
       await colorSnapshots(page, 'red');
       await connect('A');
@@ -2838,80 +2878,60 @@ export const reloadCases = [
         before.A,
         Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [n, 'red'])),
       );
-      await page.evaluate(() => {
+      await page.evaluate((responseWon) => {
         const probe = globalThis.probe;
-        probe.holdSnapshot = true;
-        const button = document.getElementById('keyAll');
-        const run = button.onclick;
-        button.onclick = () => (probe.surveyDone = run());
-        button.click();
-      });
-      await page.waitForFunction(() => globalThis.probe.snapshots === 2);
-      assert.equal(
-        await page.evaluate(() => globalThis.probe.snapshotResponses),
-        1,
-      );
+        probe.holdProfiled = true;
+        probe.holdSurveyResult = responseWon;
+        probe.surveyDone = document.getElementById('keyAll').onclick();
+      }, responseWon);
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      if (responseWon) {
+        await page.evaluate(() => globalThis.probe.resumeProfiled());
+        await page.waitForFunction(() => globalThis.probe.releaseSurveyResult);
+      }
       await connect('B');
       await page.waitForFunction(
         () => !document.getElementById('keySet').disabled,
       );
-      // The response itself is still held. Ownership is now checked before
-      // body/decode too, so the late response must not reach a decoder.
-      await holdDecodes(page);
-      await page.evaluate(() => globalThis.probe.resumeSnapshot());
+      if (responseWon) {
+        await page.evaluate(() => globalThis.probe.releaseSurveyResult());
+      } else {
+        await page.evaluate(() => globalThis.probe.surveyDone);
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.snapshotResponses),
+          1,
+        );
+        await holdDecodes(page);
+        await page.evaluate(() => globalThis.probe.resumeProfiled());
+      }
       await page.waitForFunction(
         () => globalThis.probe.snapshotResponses === 2,
       );
-      await page.evaluate(async () => {
-        const probe = globalThis.probe;
-        probe.releaseDecodes();
-        await probe.surveyDone;
-        await Promise.all(probe.decodes);
-      });
-      await page.clock.runFor(10);
-      assert.equal(await page.evaluate(() => globalThis.probe.heldDecodes), 0);
+      await page.evaluate(() => globalThis.probe.surveyDone);
+      if (!responseWon) {
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.heldDecodes),
+          0,
+        );
+      }
       assert.deepEqual(
         await page.evaluate(() => globalThis.probe.snapshotBridges),
         ['A', 'A'],
       );
       assert.deepEqual(await shotPicRecords(page), before);
-      assert.equal(await page.locator('#grid .fresh').count(), 0);
+      assert.equal(
+        await page.locator('#grid .fresh, #grid img[src]').count(),
+        0,
+      );
     },
-  ],
+  ]),
   [
     "Q831: keyboard SET 1 Enter on B cannot save A's displayed pixels",
     async (page) => {
       const connect = await openApp(page, false, false);
-      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
-      await colorSnapshots(page, 'red');
-      await connect('A');
-      await page.waitForFunction(
-        () => !document.getElementById('shot').disabled,
-      );
-      await page.clock.runFor(305);
-      await page.waitForFunction(() => {
-        const image = document.getElementById('snap');
-        return (
-          !image.hidden &&
-          image.complete &&
-          image.naturalWidth > 0 &&
-          localStorage.getItem('gm-shotpics:' + location.origin + '/A')
-        );
-      });
-      const before = await shotPicRecords(page);
-      assert.equal(before.A[1], 'red');
-      await connect('B');
-      await page.waitForFunction(
-        () => !document.getElementById('keySet').disabled,
-      );
+      const before = await switchToBBeforeFirstFrame(page, connect);
       await holdDecodes(page);
-      await page.locator('body').evaluate((body) => {
-        body.tabIndex = -1;
-        body.focus();
-      });
-      await page.keyboard.press('s');
-      await page.keyboard.press('1');
-      await page.keyboard.press('Enter');
+      await keyboardSetOne(page);
       await page.waitForFunction(() =>
         document
           .getElementById('status')
@@ -2937,6 +2957,229 @@ export const reloadCases = [
           ]),
         ),
         [['B', 'Shot 1']],
+      );
+    },
+  ],
+  ...['rejected', 'frame first', 'reply first'].map((order) => [
+    order === 'rejected'
+      ? 'Q880: a rejected SET preserves the saved pose and its picture'
+      : `Q881: SET retains the first matching picture after reload (${order})`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      const rejected = order === 'rejected';
+      await page.evaluate((rejected) => {
+        document.getElementById('token').value = 'test';
+        globalThis.probe.holdShotPost = 'B';
+        if (rejected) {
+          globalThis.probe.shots = {
+            B: [{ name: 'Side view', pan: 30, tilt: 0 }],
+          };
+          const canvas = document.createElement('canvas');
+          const g = canvas.getContext('2d');
+          g.fillStyle = 'lime';
+          g.fillRect(0, 0, canvas.width, canvas.height);
+          localStorage.setItem(
+            'gm-shotpics:' + location.origin + '/B',
+            JSON.stringify({
+              1: { u: canvas.toDataURL(), pose: '30,0,', cap: 1, at: 2 },
+            }),
+          );
+        }
+      }, rejected);
+      const before = await switchToBBeforeFirstFrame(page, connect);
+      const original = JSON.parse(await rawPics(page, 'B'))?.[1];
+      await colorSnapshots(page, 'blue');
+      await keyboardSetOne(page);
+      await page.waitForFunction(() => globalThis.probe.finishShotPost);
+      const reply = async () => {
+        await page.evaluate(
+          (status) => globalThis.probe.finishShotPost(status),
+          rejected ? 503 : 200,
+        );
+        await statusIs(page, rejected ? /^Shot not saved/ : /^Shot 1 saved/);
+      };
+      if (order === 'reply first') await reply();
+      await page.clock.runFor(305);
+      // Slot 2 shares the center. Its durable picture proves the matching
+      // frame finished decoding, regardless of what SET does with slot 1.
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/B'),
+          )?.[2],
+      );
+      if (order !== 'reply first') {
+        const pending = JSON.parse(await rawPics(page, 'B'));
+        assert.deepEqual(
+          pending[1],
+          original,
+          'unconfirmed SET published a picture',
+        );
+        await reply();
+      }
+      await settleShotPics(page);
+      const records = await shotPicRecords(page);
+      assert.deepEqual(records.A, before.A);
+      assert.equal(records.B[2], '0,0,254');
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A', 'B'],
+      );
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.shotPosts.map(([bridge, , n]) => [bridge, n]),
+        ),
+        [['B', 1]],
+      );
+      if (rejected) {
+        await page.locator('#keys [data-slot="1"]').evaluate((b) => b.click());
+        await page.waitForFunction(
+          () => globalThis.probe.travelRequests.length,
+        );
+        const { dx, dy } = await page.evaluate(
+          () => globalThis.probe.travelRequests[0],
+        );
+        assert.deepEqual([dx, dy], [30, 0]);
+        assert.equal(records.B[1], '0,255,0');
+        assert.deepEqual(JSON.parse(await rawPics(page, 'B'))[1], original);
+        return;
+      }
+      const blue = Object.fromEntries(
+        Array.from({ length: 9 }, (_, i) => [i + 1, '0,0,254']),
+      );
+      assert.deepEqual(records.B, blue);
+      const shots = await page.evaluate(() => globalThis.probe.shotLists.B);
+      // Reconnect to the saved list with no replacement snapshot on reload.
+      await page.route('**/B/api/**', (route) => {
+        const resource = new URL(route.request().url()).pathname
+          .split('/')
+          .pop();
+        if (resource === 'snapshot.jpg') return route.abort();
+        return route.fulfill({
+          json: { shots, voices: [] }[resource] ?? { ok: true },
+        });
+      });
+      await page.reload();
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await settleShotPics(page);
+      assert.deepEqual((await shotPicRecords(page)).B, blue);
+    },
+  ]),
+  [
+    'Q880: an acknowledged but superseded SET cannot publish its candidate',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await page.evaluate(() => (globalThis.probe.holdShotPost = 'A'));
+      await setSlot(page, 1, 'first');
+      await page.waitForFunction(() => globalThis.probe.finishShotPost);
+      await colorSnapshots(page, 'blue');
+      await page.clock.runFor(305);
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )?.[2],
+      );
+      await setSlot(page, 1, 'second');
+      await page.evaluate(() => {
+        globalThis.probe.holdShotPost = 'A';
+        globalThis.probe.finishShotPost(200);
+      });
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 2);
+      await page.evaluate(() => globalThis.probe.finishShotPost(503));
+      await statusIs(page, /^Shot not saved/);
+      await settleShotPics(page);
+      const { A } = await shotPicRecords(page);
+      assert.equal(A[2], '0,0,254');
+      assert.equal(A[1], undefined);
+      assert.equal(
+        await page.locator('#keys [data-slot="1"]').getAttribute('title'),
+        '1: first',
+      );
+    },
+  ],
+  [
+    'Q880: a survey of a pending pose cannot relabel its picture after rejection',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        globalThis.probe.shots = [{ name: 'Side view', pan: 30, tilt: 0 }];
+        globalThis.probe.holdShotPost = 'A';
+        globalThis.probe.holdProfiled = true;
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await setSlot(page, 1, 'center');
+      await page.waitForFunction(() => globalThis.probe.finishShotPost);
+      await colorSnapshots(page, 'blue');
+      await page.evaluate(() => document.getElementById('keyAll').click());
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      await page.evaluate(() => globalThis.probe.finishShotPost(503));
+      await statusIs(page, /^Shot not saved/);
+      await page.evaluate(() => globalThis.probe.resumeProfiled());
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )?.[2],
+      );
+      const { A } = await shotPicRecords(page);
+      assert.equal(A[2], '0,0,254');
+      assert.equal(A[1], undefined);
+    },
+  ],
+  [
+    'Q881: a SET without a frame preserves a matching capture from another tab',
+    async (page) => {
+      const other = await page.context().newPage();
+      await other.goto(page.url());
+      const connect = await openApp(page, false, false);
+      const connectOther = await openApp(other, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      for (const [tab, jackIn] of [
+        [page, connect],
+        [other, connectOther],
+      ]) {
+        await jackIn('A');
+        await tab.waitForFunction(
+          () => !document.getElementById('keySet').disabled,
+        );
+      }
+      await page.evaluate(() => (globalThis.probe.holdShotPost = 'A'));
+      await setSlot(page, 1, 'center');
+      await page.waitForFunction(() => globalThis.probe.finishShotPost);
+      await page.clock.runFor(40);
+      await colorSnapshots(other, 'blue');
+      await other.locator('#shot').evaluate((b) => b.click());
+      await other.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )?.[1],
+      );
+      const before = await rawPics(other);
+      assert.equal((await shotPicRecords(other)).A[1], '0,0,254');
+      await page.clock.runFor(40);
+      await page.evaluate(() => globalThis.probe.finishShotPost(200));
+      await statusIs(page, /^Shot 1 saved/);
+      await settleShotPics(page);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        [],
+      );
+      assert.ok(
+        (await rawPics(page)) === before,
+        'SET changed the other tab’s stored pictures',
       );
     },
   ],
@@ -4475,9 +4718,11 @@ async function savedSphere(page, bridge) {
   }
   throw new Error(`no saved sphere for ${bridge}`);
 }
-const rawPics = (page) =>
-  page.evaluate(() =>
-    localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+const rawPics = (page, bridge = 'A') =>
+  page.evaluate(
+    (bridge) =>
+      localStorage.getItem('gm-shotpics:' + location.origin + '/' + bridge),
+    bridge,
   );
 const cellState = (page) =>
   page.evaluate(() => ({
