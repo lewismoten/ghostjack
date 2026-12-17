@@ -447,16 +447,19 @@ function coupon(P) {
       specs,
     ),
   ];
+  const cardWidth = 26;
+  const tabLeft = (cardWidth - tab) / 2;
+  const tabRight = cardWidth - tabLeft;
   for (const o of offs) {
     const tl = t + 2;
     const pts = [
       [0, 0],
-      [26, 0],
-      [26, 18],
-      [19, 18],
-      [19, 18 + tl],
-      [7, 18 + tl],
-      [7, 18],
+      [cardWidth, 0],
+      [cardWidth, 18],
+      [tabRight, 18],
+      [tabRight, 18 + tl],
+      [tabLeft, 18 + tl],
+      [tabLeft, 18],
       [0, 18],
     ];
     parts.push(
@@ -469,7 +472,7 @@ function coupon(P) {
         [
           {
             options: [[fmt(o), 'GJ BENCH'], [fmt(o)]],
-            boxes: [inset([0, 0, 26, 18])],
+            boxes: [inset([0, 0, cardWidth, 18])],
           },
         ],
       ),

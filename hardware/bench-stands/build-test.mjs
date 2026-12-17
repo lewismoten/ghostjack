@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runChecks } from './check.mjs';
 import { assemblySvg } from './diagram.mjs';
+import { bbox } from './geom.mjs';
 import { parseParams } from './params.mjs';
 import { buildParts } from './parts.mjs';
 import { pack, sheetSvg } from './sheets.mjs';
@@ -34,6 +35,23 @@ const build = (...args) =>
 const readManifest = () => JSON.parse(readFileSync(manifest, 'utf8'));
 
 try {
+  const custom = parseParams(['--tabWidth', '10']);
+  const couponParts = buildParts(custom).parts;
+  const bar = couponParts.find((part) => part.id === 'coupon-bar');
+  const offsets = ['-0.1', '0.0', '+0.1', '+0.2'];
+  assert.equal(bar.holes.length, offsets.length);
+  for (const [i, offset] of offsets.entries()) {
+    const card = couponParts.find((part) => part.id === 'coupon-card' + offset);
+    const [left, , right] = bbox(card.outline.filter(([, y]) => y === card.h));
+    const [start, , end] = bbox(bar.holes[i].pts);
+    assert.equal(end - start, custom.tabWidth, `slot length at ${offset}`);
+    assert.equal(right - left, end - start, `tab and slot match at ${offset}`);
+    assert.equal(left, card.w - right, `equal shoulders at ${offset}`);
+  }
+  console.log(
+    'PASS: all four 10 mm coupon tabs are centered and match their slots',
+  );
+
   assert.throws(
     () => buildParts(parseParams(['--pi.length', '60'])),
     /pi\.length = 60 mm: ledge notch .*62\.6 mm.*61\.2 mm edge/,
