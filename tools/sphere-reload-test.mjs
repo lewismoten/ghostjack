@@ -7146,6 +7146,13 @@ export const surveyRaceCases = [
       await other.evaluate(() =>
         localStorage.setItem('gm-shotpics:' + location.origin + '/A', '{}'),
       );
+      // The peer storage event temporarily gates the slots during reconciliation.
+      // Wait for its removal to land before clicking another slot.
+      await page.waitForFunction(
+        () =>
+          !document.querySelector('#keys [data-slot="1"]').style
+            .backgroundImage,
+      );
       await clearShotSlot(page, 4);
       await statusIs(page, /^Shot 4 cleared/);
       await settleShotPics(page);

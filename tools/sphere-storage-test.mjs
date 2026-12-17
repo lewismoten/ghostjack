@@ -209,6 +209,166 @@ async function restoreOverPaintThenSaveFromOtherTab(page) {
   );
 }
 const autosaveCases = [
+  ...['synchronous', 'microtask'].flatMap((timing) => [
+    [
+      `Q997: ${timing} restore-listener paint is checkpointed before a room switch`,
+      async (page) => {
+        await clockPainter(page);
+        await page.evaluate(async (timing) => {
+          const { painter } = globalThis;
+          painter.paint('red', 0, 11);
+          await painter.storage.save();
+          painter.sphere.clear();
+          painter.sphere.onChange((reason) => {
+            if (reason !== 'restore') return;
+            const paint = () => painter.paint('blue', 90, 22);
+            if (timing === 'microtask') queueMicrotask(paint);
+            else paint();
+          });
+          await painter.storage.use('A');
+        }, timing);
+        assert.deepEqual(await liveSamples(page), [
+          ['empty', 0],
+          ['red', 11],
+          ['blue', 22],
+        ]);
+        const result = await page.evaluate(async () => {
+          const { createSphere, keep } = await import('/sphere.js');
+          const { painter } = globalThis;
+          // Match the app: snapshot now, clear immediately, then select B.
+          const saving = painter.storage.checkpoint();
+          painter.sphere.clear();
+          await painter.storage.use('B');
+          await saving;
+          const reopened = createSphere();
+          await keep(reopened).use('A');
+          return {
+            checkpointed: saving instanceof Promise,
+            samples: painter.samples([1024, 1536], reopened),
+          };
+        });
+        assert.deepEqual(result, {
+          checkpointed: true,
+          samples: [
+            ['red', 11],
+            ['blue', 22],
+          ],
+        });
+        assert.equal(await storedSequence(page), 2);
+      },
+    ],
+    [
+      `Q997: ${timing} restore-listener paint autosaves across another tab's revision`,
+      async (page) => {
+        await clockPainter(page);
+        await page.evaluate(async () => {
+          const { painter } = globalThis;
+          painter.paint('red', 0, 11);
+          await painter.storage.save();
+          painter.saves = [];
+        });
+        const other = await secondPainter(page);
+        await page.evaluate(async (timing) => {
+          const { painter } = globalThis;
+          painter.sphere.onChange((reason) => {
+            if (reason !== 'restore') return;
+            const paint = () => painter.paint('red', 90, 30);
+            if (timing === 'microtask') queueMicrotask(paint);
+            else paint();
+          });
+          await painter.storage.use('A');
+        }, timing);
+        assert.deepEqual(await liveSamples(page), [
+          ['empty', 0],
+          ['red', 11],
+          ['red', 30],
+        ]);
+        await other.evaluate(() => {
+          const { painter } = globalThis;
+          painter.paint('blue', 0, 22);
+          return painter.storage.save();
+        });
+        await page.clock.runFor(3999);
+        assert.equal(await attemptCount(page), 0);
+        await page.clock.runFor(1);
+        await waitForAttempt(page);
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.painter.stored([1024, 1536])),
+          {
+            sequence: 3,
+            samples: [
+              ['blue', 22],
+              ['red', 30],
+            ],
+          },
+        );
+        assert.equal(await settledSaves(page), 1);
+      },
+    ],
+    [
+      `Q997: ${timing} restore-listener paint retains its footprint after fallback recovery`,
+      async (page) => {
+        await clockPainter(page);
+        await page.evaluate(async () => {
+          const { painter } = globalThis;
+          painter.paint('red', 0, 11);
+          await painter.storage.save();
+          painter.paint('red', 90, 15);
+          painter.holdSave();
+        });
+        assert.equal(
+          await page.evaluate(() => globalThis.painter.read(['A'])),
+          2,
+        );
+        const other = await secondPainter(page);
+        await page.evaluate((timing) => {
+          const { painter } = globalThis;
+          painter.sphere.clear();
+          painter.sphere.onChange((reason) => {
+            if (reason !== 'restore') return;
+            const paint = () => painter.paint('blue', -90, 30);
+            if (timing === 'microtask') queueMicrotask(paint);
+            else paint();
+          });
+          painter.restoring = painter.storage.use('A');
+        }, timing);
+        await page.clock.runFor(3000);
+        await page.evaluate(() => globalThis.painter.restoring);
+        assert.deepEqual(await liveSamples(page), [
+          ['blue', 30],
+          ['red', 11],
+          ['red', 15],
+        ]);
+        await other.evaluate(() => {
+          const { painter } = globalThis;
+          painter.paint('blue', 0, 22);
+          return painter.storage.save();
+        });
+        // Let the held save expire; the fallback and listener paint must both
+        // survive the ensuing autosave merge with the other tab's revision.
+        await page.clock.fastForward(27000);
+        await waitForAttempt(page);
+        assert.deepEqual(
+          await page.evaluate(() =>
+            globalThis.painter.stored([512, 1024, 1536]),
+          ),
+          {
+            sequence: 4,
+            samples: [
+              ['blue', 30],
+              ['blue', 22],
+              ['red', 15],
+            ],
+          },
+        );
+        await page.evaluate(() => {
+          const { painter } = globalThis;
+          painter.release();
+          return painter.saving;
+        });
+      },
+    ],
+  ]),
   [
     'Q945: a one-second capture during encoding reaches disk as soon as the encoder is free',
     async (page) => {

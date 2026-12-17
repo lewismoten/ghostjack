@@ -290,7 +290,7 @@ export function createSphere() {
       const blob = await withDeadline(encodeJpeg(flat, 0.85), expires);
       return { blob, ages: savedAges, calib };
     },
-    async unpack(p, current = () => true) {
+    async unpack(p, current = () => true, onRestored) {
       const bmp = p.canvas ? null : await createImageBitmap(p.blob);
       if (!current()) {
         bmp?.close();
@@ -314,6 +314,9 @@ export function createSphere() {
       cx.putImageData(d, 0, 0);
       me.calib = p.calib ?? null;
       me.painted = any ? 1 : 0;
+      // Finalize saved edits and fallback footprints before listeners can paint
+      // (synchronously or in a microtask before the awaiting keeper resumes).
+      onRestored?.(edit);
       changed('restore');
     },
   };
@@ -785,19 +788,20 @@ export function keep(sphere) {
       if (p) {
         // Canvas restoration is synchronous; all potentially stalled work above
         // has already spent its one shared budget.
-        await sphere.unpack(p, current);
+        await sphere.unpack(p, current, (edit) => {
+          selectedRoom.revision = stored
+            ? revisionOf(stored)
+            : (snapshot?.base ?? 0);
+          selectedRoom.savedEdit = edit;
+          if (restoredSnapshot && (snapshot.footprint || snapshot.cleared)) {
+            const offset = edit - snapshot.savedEdit;
+            sphere.markFootprint(snapshot, offset);
+            selectedRoom.reservations = snapshot.reservations.map((r) =>
+              translateReservation(r, offset),
+            );
+          }
+        });
         if (!current()) return;
-        selectedRoom.revision = stored
-          ? revisionOf(stored)
-          : (snapshot?.base ?? 0);
-        selectedRoom.savedEdit = sphere.edit;
-        if (restoredSnapshot && (snapshot.footprint || snapshot.cleared)) {
-          const offset = sphere.edit - snapshot.savedEdit;
-          sphere.markFootprint(snapshot, offset);
-          selectedRoom.reservations = snapshot.reservations.map((r) =>
-            translateReservation(r, offset),
-          );
-        }
       }
       return p?.calib ?? null;
     },
