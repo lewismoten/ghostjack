@@ -492,7 +492,8 @@ async function snapshot(auto = false, showOnStage = true) {
   // thumbnails or sphere paint (Q854). Any later movement still voids them.
   const hasCurrentView = () =>
     captureView === poseKey({ pan, tilt, crop }) &&
-    poseGeneration === request.poseGeneration;
+    (poseGeneration === request.poseGeneration ||
+      request.refusedPoseGenerations?.has(poseGeneration));
   const isCurrent = () =>
     request === bridgeRequest &&
     generation === displayGeneration &&
@@ -556,7 +557,13 @@ async function snapshot(auto = false, showOnStage = true) {
     return { current: true, captured: false };
   } finally {
     // A superseding zoom still owes the first capture if it aborted this one.
-    if (!signal.aborted) request.initialSnapshotPending = false;
+    if (!signal.aborted) {
+      request.initialSnapshotPending = false;
+      // A refused nudge may re-arm this obligation after a fenced capture
+      // finishes. Its completed signal must no longer look in flight.
+      if (request.initialSnapshotSignal === signal)
+        delete request.initialSnapshotSignal;
+    }
   }
 }
 
@@ -963,6 +970,7 @@ function cachePose(state) {
 function invalidatePoseFrames(request) {
   // Even a move away and back invalidates pending and held captures (Q993).
   request.poseGeneration = (request.poseGeneration ?? 0) + 1;
+  delete request.refusedPoseGenerations;
   delete request.poseFrame;
 }
 function acceptMovement(request, dx, dy, ticket) {
@@ -1306,8 +1314,14 @@ async function move(dx, dy, quiet) {
   lastMove = Date.now();
   const before = liveFrame();
   if (!quiet) setStatus('Nudging...');
+  const poseGeneration = request.poseGeneration;
+  const refusedPoseGenerations = request.refusedPoseGenerations;
+  const poseFrame = request.poseFrame;
+  const initialSnapshotPending = request.initialSnapshotPending;
+  const { signal } = request.snapshotController;
   // The camera can move before its acknowledgment reaches us.
   invalidatePoseFrames(request);
+  const pendingGeneration = request.poseGeneration;
   try {
     const r = await api('/api/move', {
       method: 'POST',
@@ -1318,7 +1332,10 @@ async function move(dx, dy, quiet) {
         trackAim: true,
       }),
     });
-    if (!r.ok) throw new Error((await r.json()).error);
+    if (!r.ok)
+      throw Object.assign(new Error((await r.json()).error), {
+        status: r.status,
+      });
     const accepted = await r.json();
     acceptMovement(
       request,
@@ -1341,6 +1358,29 @@ async function move(dx, dy, quiet) {
     return true;
   } catch (e) {
     if (request !== bridgeRequest) return false;
+    // The bridge's 429 refuses dispatch before camera.move(). Only undo this
+    // attempt's fence: later movement, zoom or scans must keep it invalidated.
+    if (
+      e.status === 429 &&
+      request.poseGeneration === pendingGeneration &&
+      request.snapshotController.signal === signal &&
+      !signal.aborted
+    ) {
+      // Captures asked for both before and during this refused attempt still
+      // show the same view. The next movement invalidates this allowance.
+      request.refusedPoseGenerations = new Set([
+        ...(refusedPoseGenerations ?? []),
+        poseGeneration,
+      ]);
+      if (initialSnapshotPending && !request.poseFrame)
+        request.initialSnapshotPending = true;
+      if (
+        poseFrame?.pose === settledPose() &&
+        (!request.poseFrame || poseFrame.cap > request.poseFrame.cap)
+      )
+        request.poseFrame = poseFrame;
+      scheduleInitialSnapshot();
+    }
     setStatus(`Lost the angle. Move failed: ${e.message}`, true);
     return false;
   }
