@@ -11,7 +11,6 @@ import {
   writeFileSync,
   chmodSync,
   createReadStream,
-  rmSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, extname, join, normalize } from 'node:path';
@@ -367,7 +366,29 @@ function redact(v, k = '') {
 
 const clamp = (n, lim) =>
   Math.max(-lim, Math.min(lim, Math.round(Number(n) || 0)));
-let lastMove = 0;
+let movement = null;
+function checkMovement() {
+  if (movement && performance.now() < movement.until)
+    throw Object.assign(new Error('still moving'), { code: 429 });
+}
+
+async function dispatchMove(dx, dy, speed, ms, travelId) {
+  checkMovement();
+  const owner = { until: Infinity, travelId };
+  movement = owner;
+  try {
+    await camera.move(dx, dy, speed);
+  } finally {
+    // An uncertain acknowledgment can still mean the camera queued the move.
+    owner.until = performance.now() + Math.max(1000, ms);
+  }
+  return owner;
+}
+
+function finishMovement(owner) {
+  if (owner && movement === owner && Number.isFinite(owner.until))
+    owner.until = Math.min(owner.until, performance.now() + 1000);
+}
 const sayTimes = []; // timestamps of recent say, play and ask requests (10 per minute, shared)
 // Counts one use of the speaker; false when ten were used in the last minute.
 function sayAllowed() {
@@ -459,16 +480,14 @@ async function goto(req, res) {
   const cur = { pan: aim.pan ?? 0, tilt: aim.tilt ?? 0 };
   const dx = clamp(tp - cur.pan, 480),
     dy = clamp(tt - cur.tilt, 190);
-  const now = Date.now();
-  if (now - lastMove < 1000) return json(res, 429, { error: 'still moving' });
   const ms = travelMs(dx, dy);
+  let settled = true;
   if (dx || dy) {
-    lastMove = now + ms - 1000;
-    await camera.move(dx, dy, 100);
+    const owner = await dispatchMove(dx, dy, 100, ms);
     setAim({ ...aim, pan: cur.pan + dx, tilt: cur.tilt + dy });
-  }
-  const settled = dx || dy ? await media.waitSettled(ms) : true; // nothing moved: the picture is as settled as it will be
-  lastMove = Math.min(lastMove, Date.now());
+    settled = await media.waitSettled(ms);
+    if (settled) finishMovement(owner);
+  } else checkMovement();
   const jpg = await media.reshapeJpeg(await camera.snapshot('p0'), {
     crop,
     width,
@@ -515,7 +534,7 @@ async function capture(req, res, isClip) {
     });
     res.end(body);
   } finally {
-    rmSync(file, { force: true });
+    media.removeCapture(file);
   }
 }
 
@@ -636,11 +655,13 @@ const server = createServer(async (req, res) => {
         : crop
           ? 1280
           : 0;
+      const image = await media.reshapeJpeg(jpg, { crop, width });
+      if (res.destroyed || res.writableEnded) return;
       res.writeHead(200, {
         'Content-Type': 'image/jpeg',
         'Cache-Control': 'no-store',
       });
-      return res.end(await media.reshapeJpeg(jpg, { crop, width }));
+      return res.end(image);
     }
     if (route === 'POST /api/goto') return await goto(req, res);
     if (route === 'POST /api/clip' || route === 'POST /api/listen')
@@ -667,11 +688,7 @@ const server = createServer(async (req, res) => {
         dy = clamp(b.dy, 20),
         speed = Math.max(1, clamp(b.speed ?? 100, 100));
       if (!dx && !dy) return json(res, 400, { error: 'dx or dy needed' });
-      const now = Date.now();
-      if (now - lastMove < 1000)
-        return json(res, 429, { error: 'one move per second' });
-      lastMove = now;
-      await camera.move(dx, dy, speed);
+      await dispatchMove(dx, dy, speed, 1000);
       return json(res, 200, { ok: true, dx, dy, speed, ...movementReceipt(b) });
     }
     if (route === 'POST /api/travel') {
@@ -679,17 +696,21 @@ const server = createServer(async (req, res) => {
       const dx = clamp(b.dx, 480),
         dy = clamp(b.dy, 190);
       if (!dx && !dy) return json(res, 400, { error: 'dx or dy needed' });
-      const now = Date.now();
-      if (now - lastMove < 1000)
-        return json(res, 429, { error: 'still moving' });
       const ms = travelMs(dx, dy);
-      lastMove = now + ms - 1000; // other moves wait until it arrives
-      await camera.move(dx, dy, 100);
-      return json(res, 200, { ok: true, dx, dy, ms, ...movementReceipt(b) });
+      const travelId = randomBytes(6).toString('hex');
+      await dispatchMove(dx, dy, 100, ms, travelId);
+      return json(res, 200, {
+        ok: true,
+        dx,
+        dy,
+        ms,
+        travelId,
+        ...movementReceipt(b),
+      });
     }
     if (route === 'POST /api/travel/done') {
-      // the page saw the picture settle: the trip is over, nudges may follow
-      lastMove = Math.min(lastMove, Date.now());
+      const { travelId } = await readBody(req);
+      if (travelId && movement?.travelId === travelId) finishMovement(movement);
       return json(res, 200, { ok: true });
     }
     if (route === 'GET /api/shots') return json(res, 200, getShots());
@@ -847,7 +868,7 @@ const server = createServer(async (req, res) => {
     if (!res.headersSent)
       json(
         res,
-        [400, 404, 409, 413, 415, 503].includes(e.code) ? e.code : 502,
+        [400, 404, 409, 413, 415, 429, 503].includes(e.code) ? e.code : 502,
         {
           error: String(e.message || e).slice(0, 200),
         },
@@ -856,10 +877,19 @@ const server = createServer(async (req, res) => {
   }
 });
 
-function stop() {
+let stopping = false;
+async function stop() {
+  if (stopping) return;
+  stopping = true;
+  server.close();
+  server.closeAllConnections();
   for (const p of children) p.kill('SIGKILL');
-  rec.cleanup();
-  camera.shutdown().finally(() => process.exit(0));
+  const results = await Promise.allSettled([
+    rec.cleanup(),
+    media.cleanup(),
+    camera.shutdown(),
+  ]);
+  process.exit(results.some((result) => result.status === 'rejected') ? 1 : 0);
 }
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);

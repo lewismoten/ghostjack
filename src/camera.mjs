@@ -103,13 +103,18 @@ function send(name, extra) {
 const failed = (msg) => !msg || (msg.ret && msg.ret.code);
 
 // Run fn(); on a failure, sign in again once and retry.
-function run(fn) {
+function run(fn, signal) {
   const next = chain.then(async () => {
+    // A settling probe can expire behind another operation or during sign-in.
+    signal?.throwIfAborted();
     if (!page) await signIn();
+    signal?.throwIfAborted();
     try {
       return await fn();
     } catch {
+      signal?.throwIfAborted();
       await signIn();
+      signal?.throwIfAborted();
       return fn();
     }
   });
@@ -124,7 +129,7 @@ async function call(name, extra) {
   return msg;
 }
 
-export function snapshot(profile = 'p0') {
+export function snapshot(profile = 'p0', { signal } = {}) {
   if (!['p0', 'p1'].includes(profile)) profile = 'p0';
   return run(async () => {
     const msg = await call('ccm_snapshot', { token: profile });
@@ -133,12 +138,13 @@ export function snapshot(profile = 'p0') {
         `http://${g_ref.server_device}/ccm/ccm_pic_get.jpg?hfrom_handle=887330&dsess=1&dsess_nid=${acs.create_nid(acs.ctrl({ type: 'get_info' }))}&dsess_sn=${sn}&dtoken=${token}`,
       [deviceId, msg.token],
     );
+    signal?.throwIfAborted();
     const res = await page.request.get(url);
     const body = await res.body();
     if (res.status() !== 200 || body.length < 1000)
       throw new Error('picture download failed');
     return body;
-  });
+  }, signal);
 }
 
 export function move(dx, dy, speed = 100) {

@@ -1,0 +1,336 @@
+// Regression tests for the agent bridge. All captures, config, and fake camera state
+// live in a separate temporary tree per test. Run: node --test tools/agent-media-test.mjs
+import assert from 'node:assert/strict';
+import childProcess, { spawn, execFileSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import { once } from 'node:events';
+import {
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
+import test from 'node:test';
+
+const root = new URL('../', import.meta.url);
+const ffmpeg = process.env.FFMPEG || 'ffmpeg';
+const read = (name) => readFileSync(new URL(name, root), 'utf8');
+
+async function until(check) {
+  for (let i = 0; i < 200; i++) {
+    if (await check()) return;
+    await sleep(20);
+  }
+  assert.fail('timed out waiting for fixture');
+}
+
+function fixture(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'gj-agent-'));
+  const servers = [];
+  t.after(async () => {
+    await Promise.all(servers.map((stop) => stop('SIGTERM')));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const path = (name) => join(dir, name);
+  const write = (name, value) => writeFileSync(path(name), value);
+  cpSync(new URL('src/', root), path('src'), { recursive: true });
+  copyFileSync(
+    new URL('fixtures/agent-camera.mjs', import.meta.url),
+    path('camera.mjs'),
+  );
+  mkdirSync(path('captures'));
+  mkdirSync(path('.config/ghostjack'), { recursive: true });
+  write('.config/ghostjack/token', 'offline-test');
+  write(
+    'home.cjs',
+    "require('node:os').homedir = () => __dirname; require('node:module').syncBuiltinESMExports();",
+  );
+  const fakeFfmpeg = path('ffmpeg');
+  // A nonempty output exists before sleep, just as during a microphone capture.
+  writeFileSync(
+    fakeFfmpeg,
+    `#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+for output do :; done
+case "$output" in
+  pipe:1)
+    if test -f exit-code; then printf 'partial'; exit "$(cat exit-code)"; fi
+    if test -f stall; then echo $$ > thumb-pid; exec sleep 2; fi
+    cat >/dev/null
+    head -c 2304 /dev/zero ;;
+  *)
+    head -c 2048 /dev/zero > "$output"
+    if test -f recording; then exec sleep 5; fi ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  const env = { GJ_FAKE_CAMERA: path('camera.mjs'), FFMPEG: fakeFfmpeg };
+  async function bridge(bin = fakeFfmpeg) {
+    const probe = createServer().listen(0, '127.0.0.1');
+    await once(probe, 'listening');
+    const port = probe.address().port;
+    await new Promise((resolve) => probe.close(resolve));
+    const child = spawn(
+      process.execPath,
+      ['--require', path('home.cjs'), path('src/server.mjs')],
+      {
+        cwd: dir,
+        env: {
+          ...process.env,
+          ...env,
+          PORT: String(port),
+          HOST: '127.0.0.1',
+          FFMPEG: bin,
+        },
+        stdio: ['ignore', 'pipe', 'inherit'],
+      },
+    );
+    const closed = once(child, 'close');
+    const stop = async (signal = 'SIGTERM') => {
+      child.kill(signal);
+      return closed;
+    };
+    servers.push(stop);
+    await once(child.stdout, 'data');
+    const api = (route, body) =>
+      fetch(`http://127.0.0.1:${port}/api/${route}`, {
+        method: body ? 'POST' : 'GET',
+        body: body && JSON.stringify(body),
+        headers: { Authorization: 'Bearer offline-test' },
+      });
+    return { api, stop };
+  }
+  async function load(module, bin = fakeFfmpeg) {
+    const previous = new Map(
+      Object.keys(env).map((key) => [key, process.env[key]]),
+    );
+    Object.assign(process.env, env, { FFMPEG: bin });
+    try {
+      return await import(pathToFileURL(path('src/' + module)));
+    } finally {
+      for (const [key, value] of previous)
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+    }
+  }
+  return { path, write, bridge, load };
+}
+
+test('Q934 shutdown removes an interrupted nonempty microphone capture', async (t) => {
+  const f = fixture(t);
+  f.write('recording', '');
+  const { api, stop } = await f.bridge();
+  const pending = api('listen', { seconds: 20 }).catch(() => null);
+  const captures = () => readdirSync(f.path('captures'));
+  await until(() =>
+    captures().some((name) => statSync(f.path('captures/' + name)).size > 0),
+  );
+  assert.deepEqual(await stop(), [0, null]);
+  await pending;
+  assert.deepEqual(captures(), []);
+});
+
+test('Q934 restart sweeps only bridge-generated capture names', async (t) => {
+  const f = fixture(t);
+  const first = await f.bridge();
+  for (const name of [
+    'agent-abcdef123456.wav',
+    'agent-abcdef123456.m4a',
+    'agent-abcdef123456.mp4',
+    'rec-abcdef123456.mp4',
+    'agent-keep.wav',
+    'agent-abcdef123456.jpg',
+    'owner.wav',
+  ])
+    f.write('captures/' + name, 'synthetic');
+  await first.stop('SIGKILL');
+  await f.bridge();
+  assert.deepEqual(readdirSync(f.path('captures')).sort(), [
+    'agent-abcdef123456.jpg',
+    'agent-keep.wav',
+    'owner.wav',
+  ]);
+});
+
+test('Q935 goto owns movement through delayed dispatch and its cooldown', async (t) => {
+  const f = fixture(t);
+  f.write('move-delay', '1600');
+  const { api } = await f.bridge();
+  const trip = api('goto', { pan: 10, tilt: 0 });
+  await until(() => existsSync(f.path('move-request')));
+  await sleep(1250);
+  const during = await api('move', { dx: 10 });
+  await until(() => existsSync(f.path('move-ack')));
+  const after = await api('travel', { dx: 10 });
+  assert.equal((await trip).status, 200);
+  assert.deepEqual([during.status, after.status], [429, 429]);
+  assert.equal(statSync(f.path('move-request')).size, 1);
+});
+
+test('Q935 a stale arrival cannot shorten another trip', async (t) => {
+  const { bridge } = fixture(t);
+  const { api } = await bridge();
+  const travel = async () => (await api('travel', { dx: 80 })).json();
+  const first = await travel();
+  await api('travel/done', { travelId: first.travelId });
+  await sleep(1100);
+  const second = await travel();
+  await api('travel/done', { travelId: first.travelId });
+  await sleep(1100);
+  assert.equal((await api('move', { dx: 10 })).status, 429);
+  assert.ok(second.travelId && second.travelId !== first.travelId);
+});
+
+test('Q936 recording startup reserves the stream and releases it on failure and completion', async (t) => {
+  const f = fixture(t);
+  f.write('stream-delay', '400');
+  f.write('stream-error', '');
+  const { api } = await f.bridge();
+  const start = api('record/start', {});
+  await until(() => existsSync(f.path('stream-request')));
+  const attempts = await Promise.all([
+    api('listen', { seconds: 1 }),
+    api('clip', { seconds: 1 }),
+    api('record/start', {}),
+  ]);
+  assert.equal((await start).status, 502);
+  assert.deepEqual(
+    attempts.map((r) => r.status),
+    [409, 409, 409],
+  );
+  assert.equal(statSync(f.path('stream-request')).size, 1);
+  rmSync(f.path('stream-error'));
+  assert.equal((await api('record/start', {})).status, 202);
+  await until(async () => !(await (await api('record')).json()).recording);
+  assert.equal((await api('listen', { seconds: 1 })).status, 200);
+});
+
+test('Q937 manual ask answers are documented as API-only', () => {
+  for (const name of ['docs/agent-api.md', 'src/ask.mjs'])
+    assert.match(read(name), /API-only/i, name);
+  const guide = read('docs/agent-api.md');
+  assert.match(guide, /GET \/api\/ask\/pending/);
+  assert.match(guide, /POST \/api\/ask\/<id>\/answer/);
+});
+
+for (const mode of ['missing executable', 'nonzero exit']) {
+  test(
+    'Q938 snapshot conversion returns a JSON error for ' + mode,
+    async (t) => {
+      const f = fixture(t);
+      f.write('exit-code', '9');
+      const { api } = await f.bridge(
+        mode === 'missing executable' ? f.path('missing') : undefined,
+      );
+      const r = await api('snapshot.jpg?width=320');
+      assert.equal(r.status, 502);
+      assert.match(r.headers.get('content-type'), /application\/json/);
+      assert.ok((await r.json()).error);
+    },
+  );
+}
+
+test('Q939 decoded WAV accepts exactly 30 seconds and rejects one additional sample', async (t) => {
+  const f = fixture(t);
+  const { decodeUpload } = await f.load('say.mjs', ffmpeg);
+  for (const samples of [480000, 480001]) {
+    const wav = f.path('input.wav');
+    execFileSync(ffmpeg, [
+      '-loglevel',
+      'error',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'anullsrc=r=16000:cl=mono',
+      '-af',
+      `atrim=end_sample=${samples}`,
+      '-metadata',
+      'comment=extra RIFF metadata',
+      wav,
+    ]);
+    const input = readFileSync(wav);
+    assert.ok(input.length > samples * 2 + 44);
+    if (samples === 480000) {
+      const decoded = await decodeUpload(input);
+      assert.equal(decoded.seconds, 30);
+      rmSync(decoded.file);
+    } else
+      await assert.rejects(decodeUpload(input), {
+        code: 400,
+        message: 'audio is 30 seconds at most',
+      });
+  }
+});
+
+for (const stage of ['snapshot', 'thumbnail']) {
+  test('Q940 settling deadline bounds the ' + stage, async (t) => {
+    const f = fixture(t);
+    f.write(stage === 'snapshot' ? 'snapshot-delay' : 'stall', '1200');
+    const { waitSettled, children } = await f.load('media.mjs');
+    const started = Date.now();
+    assert.equal(await waitSettled(100, { startMs: 0, pollMs: 0 }), false);
+    assert.ok(Date.now() - started < 600, stage + ' exceeded the deadline');
+    assert.ok(existsSync(f.path('snapshot-request')));
+    if (stage === 'thumbnail') {
+      const pid = Number(readFileSync(f.path('thumb-pid')));
+      await until(() => children.size === 0);
+      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    } else {
+      await sleep(1250);
+      assert.equal(existsSync(f.path('snapshot-complete')), false);
+    }
+  });
+}
+
+test('Q940 expired camera reads skip sign-in in the shared queue', async (t) => {
+  const security = t.mock.method(childProcess, 'execFileSync', () => {
+    throw new Error('unexpected sign-in');
+  });
+  syncBuiltinESMExports();
+  try {
+    const { snapshot } = await import('../src/camera.mjs');
+    const signal = AbortSignal.abort(new Error('expired'));
+    await assert.rejects(snapshot('p1', { signal }), signal.reason);
+    assert.equal(security.mock.callCount(), 0);
+  } finally {
+    security.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('Q940 an outstanding camera read cannot accumulate work after timeout', async (t) => {
+  const f = fixture(t);
+  f.write('ignore-abort', '');
+  f.write('snapshot-delay', '700');
+  f.write('stall', '');
+  const { waitSettled } = await f.load('media.mjs');
+  for (let i = 0; i < 3; i++)
+    assert.equal(await waitSettled(80, { startMs: 0, pollMs: 10 }), false);
+  assert.equal(statSync(f.path('snapshot-request')).size, 1);
+  await until(() => existsSync(f.path('snapshot-complete')));
+  assert.equal(existsSync(f.path('thumb-pid')), false);
+});
+
+test('Q941 NOTICE identifies the optional Whisper runtime and model provenance', () => {
+  const notice = read('NOTICE.md');
+  for (const dependency of [
+    'whisper-cli',
+    'whisper.cpp',
+    'ggml-large-v3.bin',
+    'openai/whisper',
+  ])
+    assert.ok(notice.includes(dependency), dependency);
+});

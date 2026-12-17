@@ -44,6 +44,17 @@ stream, digital zoom and speech; it is not included. Speech uses the macOS
 `say` command and the voices installed on your Mac; they are not included
 either.
 
+## whisper.cpp and Whisper models
+
+The optional local transcription in `src/ask.mjs` uses `whisper-cli` from
+whisper.cpp. The operator supplies the executable and model separately.
+[whisper.cpp license (MIT)](https://github.com/ggml-org/whisper.cpp/blob/master/LICENSE)
+
+The default `ggml-large-v3.bin` is a GGML conversion of OpenAI's Whisper
+large-v3 weights. Check the model card and license for the specific weights you
+install. [GGML model card](https://huggingface.co/ggerganov/whisper.cpp) and
+[OpenAI Whisper license](https://github.com/openai/whisper#license).
+
 ## Credits for the making
 
 Glassmouth's character sketch came from Lewis Moten's conversation with GPT-6.1
@@ -262,3 +273,6 @@ and bridge regression tests.
 
 OpenAI Codex (`gpt-6.1-terra`) fixed Q932–Q933 snapshot cancellation and
 post-scan stage refresh and added browser regression tests.
+
+OpenAI Codex (GPT-6) contributed the Q934–Q941 bridge fixes, documentation, and
+regression tests.
