@@ -21,9 +21,14 @@ export function createSphere() {
   canvas.height = H;
   const cx = canvas.getContext('2d', { willReadFrequently: true });
   const ages = new Uint32Array(AW * AH);
-  // Exact capture times are allocated on first paint. Restored pixels use
-  // their persisted cell age until they receive a new capture.
+  // Allocate per-pixel times on first paint. Positive values are exact capture
+  // milliseconds; negative values retain a restored cell's rounded age until
+  // that pixel is refreshed. Painting a neighbor must not advance its age.
   let pixelMs;
+  const resetPixelTimes = () => {
+    if (pixelMs)
+      for (let i = 0; i < pixelMs.length; i++) pixelMs[i] = -ages[ageCell(i)];
+  };
   const src = document.createElement('canvas');
   src.width = SRC_W;
   src.height = SRC_H;
@@ -85,7 +90,7 @@ export function createSphere() {
       }
       cleared = ++edit;
       ages.set(projected.ages);
-      pixelMs?.fill(0);
+      resetPixelTimes();
       me.calib = projected.calib;
       me.painted = projected.painted;
       changed('paint');
@@ -109,7 +114,10 @@ export function createSphere() {
       cx.putImageData(live, 0, 0);
       if (pixelMs)
         for (let i = 0; i < pixelMs.length; i++)
-          if (ages[ageCell(i)] !== mergedAges[ageCell(i)]) pixelMs[i] = 0;
+          // Seed adopted pixels after all continuing edits have reconciled
+          // the shared ages, preserving the merge's conservative ordering.
+          if (!pixelMs[i] || ages[ageCell(i)] !== mergedAges[ageCell(i)])
+            pixelMs[i] = -mergedAges[ageCell(i)];
       ages.set(mergedAges);
       if (me.calib === snapshot.calib) me.calib = packed.calib;
       changed('merge');
@@ -189,7 +197,10 @@ export function createSphere() {
       const mid = Math.round(((((panDeg / 360 + 0.5) % 1) + 1) % 1) * W),
         half = Math.min(W / 2, Math.ceil(((reach + 1) / 360) * W));
       edits ??= new Uint32Array(W * H);
-      pixelMs ??= new Float64Array(W * H);
+      if (!pixelMs) {
+        pixelMs = new Float64Array(W * H);
+        resetPixelTimes();
+      }
       const nextEdit = edit + 1;
       const stamp = Math.max(1, Math.round(takenAt / 1000) - EPOCH);
       let wrote = 0;
@@ -209,13 +220,13 @@ export function createSphere() {
           if (nx < -1 || nx > 1 || ny < -1 || ny > 1) continue;
           const cell = (y >> 2) * AW + (x >> 2),
             px = y * W + x;
-          // Judge each pixel by what it shows: its own capture time, or (a
-          // restored pixel has none) its cell's age. Unpainted pixels are free.
+          // Judge each pixel by what it shows, including its own retained
+          // restored age. Unpainted pixels are free.
           if (newestOnly && out[((y - y0) * W + x) * 4 + 3]) {
             const shown = pixelMs[px];
             // Persisted pixels have only a rounded second. Require a later
             // second when the order of two captures cannot be distinguished.
-            if (shown ? shown > takenAt : ages[cell] >= stamp) continue;
+            if (shown > 0 ? shown > takenAt : -shown >= stamp) continue;
           }
           const u = Math.min(SRC_W - 1, Math.floor(((nx + 1) / 2) * SRC_W)),
             v = Math.min(SRC_H - 1, Math.floor(((1 - ny) / 2) * SRC_H));
@@ -234,8 +245,8 @@ export function createSphere() {
           }
           edits[px] = nextEdit;
           pixelMs[px] = takenAt;
-          // Filling a previously empty pixel must not lower its cell's newer
-          // ordering metadata (also used by restored pixels without pixelMs).
+          // Filling an older pixel must not lower its cell's newer metadata
+          // used for stale-area dimming and compact persisted ages.
           ages[cell] = newestOnly ? Math.max(ages[cell], stamp) : stamp;
           wrote++;
         }
@@ -289,8 +300,9 @@ export function createSphere() {
       cx.drawImage(bmp ?? p.canvas, 0, 0);
       bmp?.close();
       ages.set(p.ages);
-      // The restored age map is the only authority now, as after clear() (Q877).
-      pixelMs?.fill(0);
+      // Discard prior capture times and seed each pixel from the restored map
+      // (Q877). Its rounded age then stays fixed until that pixel is refreshed.
+      resetPixelTimes();
       const d = cx.getImageData(0, 0, W, H);
       let any = 0;
       for (let y = 0; y < H; y++)

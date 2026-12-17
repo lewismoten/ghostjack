@@ -298,5 +298,9 @@ OpenAI Codex (GPT-6) fixed Q993 pending snapshot and held thumbnail
 invalidation after movement during Live and extended the Q820 browser
 regression tests.
 
+OpenAI Codex (GPT-6; exact model ID unavailable in this session) fixed Q994
+restored sphere pixel ages and added full-cell repaint and partial-cell capture
+ordering regression tests.
+
 OpenAI Codex (`gpt-6.2-astra`) added Q995 browser regressions for delayed
 panorama clears and repaints across tabs, including reload timeout recovery.

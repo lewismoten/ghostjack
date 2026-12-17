@@ -2348,6 +2348,77 @@ async function runStorageTests() {
       },
       'lime',
     ],
+    ...[false, true].map((twice) => [
+      `Q994: restored cell refreshes all 16 pixels after ${twice ? 'two consecutive newer captures' : 'one newer capture'}`,
+      async (twice) => {
+        const { createSphere, keep, EPOCH, AW } = await import('/sphere.js');
+        const tile = document.createElement('canvas');
+        tile.width = 480;
+        tile.height = 270;
+        const brush = tile.getContext('2d');
+        const paint = (sphere, color, age) => {
+          brush.fillStyle = color;
+          brush.fillRect(0, 0, tile.width, tile.height);
+          sphere.paint(tile, 0, 0, 60, 40, (EPOCH + age) * 1000, true);
+        };
+        const saved = createSphere();
+        const storage = keep(saved);
+        await storage.use('A');
+        paint(saved, 'red', 120);
+        await storage.save();
+        const sphere = createSphere();
+        await keep(sphere).use('A');
+        const cx = sphere.canvas.getContext('2d');
+        const pixels = () => Array.from(cx.getImageData(1024, 512, 4, 4).data);
+        const restored = pixels();
+        const wasRed = restored.every((v, i) =>
+          i % 4 === 0 ? v > 240 : i % 4 === 3 ? v === 255 : v < 10,
+        );
+        paint(sphere, 'blue', 122);
+        const first = pixels();
+        if (twice) paint(sphere, 'lime', 124);
+        return [wasRed, first, pixels(), sphere.ages[128 * AW + 256]];
+      },
+      [
+        true,
+        Array(16).fill([0, 0, 255, 255]).flat(),
+        Array(16)
+          .fill(twice ? [0, 255, 0, 255] : [0, 0, 255, 255])
+          .flat(),
+        twice ? 124 : 122,
+      ],
+      twice,
+    ]),
+    [
+      'Q994: a partial-cell capture preserves untouched restored pixel ages for a delayed frame',
+      async () => {
+        const { createSphere, EPOCH, AW } = await import('/sphere.js');
+        const tile = document.createElement('canvas');
+        const brush = tile.getContext('2d');
+        const paint = (sphere, color, age, fovH = 60, fovV = 40) => {
+          brush.fillStyle = color;
+          brush.fillRect(0, 0, tile.width, tile.height);
+          sphere.paint(tile, 0, 0, fovH, fovV, (EPOCH + age) * 1000, true);
+        };
+        const saved = createSphere();
+        paint(saved, 'red', 120);
+        const sphere = createSphere();
+        await sphere.unpack(await saved.pack());
+        paint(sphere, 'blue', 124, 0.4, 0.4);
+        const cx = sphere.canvas.getContext('2d');
+        const first = Array.from(cx.getImageData(1024, 512, 1, 1).data);
+        // This older frame must preserve the blue pixel but refresh its red
+        // neighbors, whose actual restored age is still 120, not 124.
+        paint(sphere, 'lime', 122);
+        const cell = Array.from(cx.getImageData(1024, 512, 4, 4).data);
+        return [first, cell, sphere.ages[128 * AW + 256]];
+      },
+      [
+        [0, 0, 255, 255],
+        [[0, 0, 255, 255], ...Array(15).fill([0, 255, 0, 255])].flat(),
+        124,
+      ],
+    ],
     [
       'Q806/Q984: late older coverage keeps newer edge pixels and their restored cell age',
       async () => {
@@ -2689,9 +2760,10 @@ async function runStorageTests() {
       [true, 11, 'A'],
     ],
   ];
-  const storageCases = cases.map(([name, test, expected]) => [
+  const storageCases = cases.map(([name, test, expected, input]) => [
     name,
-    async (page) => assert.deepEqual(await page.evaluate(test), expected),
+    async (page) =>
+      assert.deepEqual(await page.evaluate(test, input), expected),
   ]);
   await runSphereTests([
     ...aimCases,
