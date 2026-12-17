@@ -2700,6 +2700,17 @@ function storeShot(n, shot) {
   request.slotEdits[index] = edit;
   const current = () =>
     request === bridgeRequest && request.slotEdits[index] === edit;
+  // Compare readback with what the bridge stores, including its name cleanup
+  // and coordinate rounding, so normalization alone is not supersession.
+  const definition = shot && {
+    name: shot.name
+      .replace(/[^\p{L}\p{N} .,'&()-]/gu, '')
+      .trim()
+      .slice(0, 24),
+    pan: Math.round(shot.pan),
+    tilt: Math.round(shot.tilt),
+    crop: shot.crop?.map((v) => Math.round(v * 1000) / 1000) ?? null,
+  };
   // Bind the submitted position to its camera capture before queuing the POST.
   // Its original stamp lets a newer matching frame win during the write (Q792).
   const frame =
@@ -2745,8 +2756,7 @@ function storeShot(n, shot) {
       if (request !== bridgeRequest) return;
       if (e instanceof ShotSaveTimeout) {
         // The bridge may have saved it and only the answer was lost (Q875).
-        if (await settleTimeout(id, e, previousRecord))
-          return finishQuietly(before);
+        if (await settleTimeout(id, e)) return finishQuietly(before);
         return;
       }
       if (!current()) return;
@@ -2758,8 +2768,8 @@ function storeShot(n, shot) {
     request.savedShots[index] = shot;
     return finishQuietly(before);
   }
-  // Returns true when the timed-out write turned out to be saved.
-  async function settleTimeout(id, e, previousRecord) {
+  // Returns true only when the slot still contains the timed-out write.
+  async function settleTimeout(id, e) {
     let applied, fresh;
     let retryDelay = 1000;
     while (request === bridgeRequest) {
@@ -2783,11 +2793,16 @@ function storeShot(n, shot) {
     }
     renderKeys();
     if (applied) {
-      if (
-        previousRecord !== JSON.stringify(readEdit(picsKey(), n)) &&
-        JSON.stringify(fresh[index]) !== JSON.stringify(shot)
-      ) {
-        if (current()) setStatus(`Shot ${n} reloaded from the bridge.`);
+      // An applied write can already have been superseded by another device
+      // or API client, with no local thumbnail record to notify this browser.
+      if (JSON.stringify(fresh[index]) !== JSON.stringify(definition)) {
+        if (current()) {
+          if (atSlot === n) atSlot = 0;
+          setStatus(
+            `Shot ${n} save superseded by another write. Reloaded from the bridge.`,
+          );
+          renderKeys();
+        }
         return false;
       }
       return current();
@@ -2827,7 +2842,15 @@ function storeShot(n, shot) {
     // the picture waits for its own lock or for space in browser storage.
     if (!shot || !frame) stageShotPic(n, pictureEdit);
     if (frame && shot && (!candidate || candidate.cap < cap)) {
-      rememberShotPic([shotPicTarget(n)], frame.blob, request, cap, current);
+      // These pixels belong to their captured pose even if the slot changed
+      // during the save. Never derive their pose from its current definition.
+      rememberShotPic(
+        [{ n, pose: frame.pose, edit: null }],
+        frame.blob,
+        request,
+        cap,
+        current,
+      );
     } else {
       if (shot && candidate) stageShotPic(n, candidate);
       reconcileShotPics();

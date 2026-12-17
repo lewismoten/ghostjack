@@ -6020,6 +6020,9 @@ export const reloadCases = [
     'superseded reload cannot enable Snapshot or post its lens to the selected bridge',
     async (page) => {
       const connect = await openApp(page);
+      // Keep native JPEG/IndexedDB work from spending B's restore deadline
+      // while its decode is deliberately held. Advance only the intended second.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
       // Gate B's stored blob specifically: an eager read for the superseded
       // A reload may also decode after this hook is installed.
       await page.evaluate(() => {
