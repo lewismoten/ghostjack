@@ -50,6 +50,19 @@ function segDist(a, b, c, d) {
   return Math.min(pt(a, c, d), pt(b, c, d), pt(c, a, b), pt(d, a, b));
 }
 
+/** Nonadjacent edges of a simple outline must neither cross nor touch. */
+export function selfIntersects(pts) {
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 2; j < n; j++) {
+      if (i === 0 && j === n - 1) continue; // adjacent across the closing vertex
+      if (segDist(pts[i], pts[i + 1], pts[j], pts[(j + 1) % n]) < 1e-9)
+        return true;
+    }
+  }
+  return false;
+}
+
 /** Minimum distance between two polygon outlines (edges only). */
 export function edgeDist(A, B) {
   let best = Infinity;

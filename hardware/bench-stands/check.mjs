@@ -2,7 +2,14 @@
 // stays clear of every cut, everything is inside the bed margins, and every
 // slot is thickness + fitOffset - kerf wide. Throws on the first failure list.
 
-import { bbox, edgeDist, pointInPoly, polyGap, rectPoly } from './geom.mjs';
+import {
+  bbox,
+  edgeDist,
+  pointInPoly,
+  polyGap,
+  rectPoly,
+  selfIntersects,
+} from './geom.mjs';
 import { BED, toSheet } from './sheets.mjs';
 import { LM, slotWidth } from './parts.mjs';
 
@@ -25,6 +32,7 @@ export function runChecks(sheets, P, geos) {
     for (const pl of sheet.placed) {
       const p = pl.part;
       const w = `${sheet.name}/${p.id}`;
+      if (selfIntersects(p.outline)) bad(`${w}: part outline self-intersects`);
       for (const h of p.holes) {
         if (h.role === 'slot') {
           slots++;
