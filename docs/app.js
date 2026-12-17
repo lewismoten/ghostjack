@@ -1230,6 +1230,7 @@ async function move(dx, dy, quiet) {
     if (!quiet) setStatus("That's the wall. The neck stops there (estimated).");
     return false;
   }
+  if (sweeping === aimRun) aimRun++;
   lastMove = Date.now();
   const before = liveFrame();
   if (!quiet) setStatus('Nudging...');
@@ -1438,9 +1439,9 @@ function leaveAimSession() {
     sphereView?.note('Sweep stopped.');
   }
 }
-async function aimTo(tp, tt, fast) {
+async function aimTo(tp, tt, fast, run) {
   if (!aimReady()) return;
-  const me = ++aimRun;
+  const me = run ?? ++aimRun;
   const request = bridgeRequest;
   const current = () => request === bridgeRequest && connected && me === aimRun;
   stopSurvey();
@@ -1516,6 +1517,8 @@ async function travel(
     t: tilt,
     controller: new AbortController(),
   };
+  let finishTrip;
+  trip.finished = new Promise((resolve) => (finishTrip = resolve));
   request.trip = aim = trip;
   const stop = () => trip.controller.abort();
   signal?.addEventListener('abort', stop);
@@ -1525,6 +1528,7 @@ async function travel(
   // Physical travel belongs to the connection, independently of the survey
   // that requested it. Cancellation stops reads, never the accepted move.
   const release = () => {
+    finishTrip();
     clearTimeout(ceiling);
     if (request.trip === trip) delete request.trip;
     if (mine() && aim === trip) {
@@ -1605,7 +1609,7 @@ async function travel(
     foley.servo(Math.min(4, ms / 1000));
     showPose();
     const settledAt = await waitArrival(
-      ms,
+      sentAt + ms,
       tracking,
       trip.controller.signal,
       expires,
@@ -1649,8 +1653,7 @@ async function probeFrame(signal, expires, current) {
     return null;
   }
 }
-async function waitArrival(ms, current, signal, expires) {
-  const end = Date.now() + ms;
+async function waitArrival(end, current, signal, expires) {
   const deadline = Math.min(end, expires);
   const nap = (t) => new Promise((r) => setTimeout(r, t));
   const probe = async () => {
@@ -1729,6 +1732,8 @@ function renderKeys() {
     b.style.backgroundImage =
       keyLabel === 'pics' && shotPics?.[n]?.u ? `url(${shotPics[n].u})` : '';
     b.classList.toggle('at', n === atSlot);
+    if (n === atSlot) b.setAttribute('aria-current', 'location');
+    else b.removeAttribute('aria-current');
     const name = s?.name ?? 'center';
     const caption = setting ? 'save here' : name;
     const what = s ? name : 'center (empty)';
@@ -1794,8 +1799,8 @@ async function loadShots(request, retryDelay = 1000) {
   }
   renderKeys();
 }
-// A save the bridge never answers must not hold the ordered save queue forever
-// (Q791): give up after this long so later saves can go.
+// Bound each write and readback. A write whose reply times out keeps its
+// place in the queue until the bridge confirms the result.
 const SHOT_SAVE_TIMEOUT_MS = 5000;
 class ShotSaveTimeout extends Error {}
 async function shotCall(path, options) {
@@ -1864,12 +1869,22 @@ async function pressSlot(n) {
     setMode(false);
     return askName(n);
   }
-  aimRun++; // a shot press ends a survey or sweep still running (Q805)
+  const me = ++aimRun; // a shot press ends a survey or sweep still running
+  const request = bridgeRequest;
   stopSurvey();
   closeGrid();
-  // an empty slot is the center: pan 0, tilt 0, no zoom
-  const s = shots[n - 1] ?? { name: 'center', pan: 0, tilt: 0, crop: null };
-  atSlot = n;
+  if (request.trip) {
+    atSlot = 0;
+    renderKeys();
+    // A cancelled survey can still have a physical trip awaiting its reply
+    // or arrival. Only the last recall on this connection may follow it.
+    await request.trip.finished;
+    if (me !== aimRun || request !== bridgeRequest || request.picsRefreshing)
+      return;
+  }
+  const s = shots[n - 1] ?? CENTER;
+  const here = () => Math.abs(s.pan - pan) < 2 && Math.abs(s.tilt - tilt) < 2;
+  atSlot = here() ? n : 0;
   renderKeys();
   // zoom first, so the snapshot after the move is already framed
   renewSnapshotController(bridgeRequest);
@@ -1881,11 +1896,20 @@ async function pressSlot(n) {
     setZoom(1);
   }
   setStatus(`Shot ${n}: ${s.name}.`);
-  if (Math.abs(s.pan - pan) < 2 && Math.abs(s.tilt - tilt) < 2) {
+  if (here()) {
     if (!liveOn) snapshot(true);
     return;
   }
-  await aimTo(s.pan, s.tilt, true);
+  await aimTo(s.pan, s.tilt, true, me);
+  if (
+    me === aimRun &&
+    request === bridgeRequest &&
+    (shots[n - 1] ?? CENTER) === s &&
+    here()
+  ) {
+    atSlot = n;
+    renderKeys();
+  }
 }
 // All nine shots at once: visit every distinct shot (empty slots share the
 // center) on the shortest route from here, take a small picture at each, and
@@ -2117,12 +2141,12 @@ async function survey() {
           b.classList.add('fresh');
           b.classList.toggle('ir', ir);
         }
+        // A validated stop owns these pixels even if the next recall cancels
+        // the survey. Its bridge, slot definitions and capture stamp still apply.
         rememberShotPic(
           st.slots.map((n) => targets[n - 1]),
           blob,
-          scanAt,
           request,
-          current,
           cap,
         );
         if (!st.crop) paintBlob(blob, scanAt, request, current, cap);
@@ -2199,10 +2223,12 @@ function stageShotPic(n, change) {
   const key = picsKey();
   const previous = pendingPics.get(key)?.[n];
   if (change.u) {
+    const edit = readEdit(key, n);
     if (
-      compareShotPics(shotPics[n], change) > 0 ||
+      (compareShotPics(shotPics[n], change) > 0 &&
+        !staleShotPic(edit, shotPics[n], n)) ||
       (!previous?.u && staleShotPic(previous, change, n)) ||
-      staleShotPic(readEdit(key, n), change, n)
+      staleShotPic(edit, change, n)
     )
       return;
     shotPics[n] = change;
@@ -2245,9 +2271,10 @@ function settledPose() {
   return aim || bridgeRequest?.trip ? null : poseKey({ pan, tilt, crop });
 }
 const editKey = (key, n) => `gm-shotedit:${key}:${n}`;
-// Equal millisecond captures have the same winner in every tab.
+// Only captures of the same view compete on freshness. Break equal capture
+// times consistently across tabs, including older records without pose tags.
 function compareShotPics(a, b) {
-  if (!a?.u) return -1;
+  if (!a?.u || (a.pose !== undefined && a.pose !== b.pose)) return -1;
   const order = (x, y) => (x > y ? 1 : x < y ? -1 : 0);
   return (
     (a.cap ?? 0) - (b.cap ?? 0) ||
@@ -2490,22 +2517,13 @@ function shotPicTarget(n) {
 async function rememberShotPic(
   targets,
   blob,
-  scanAt = scanGeneration,
-  request = bridgeRequest,
+  request,
+  cap,
   current = () => true,
-  cap = captureStamp(),
 ) {
-  // shotPics belongs to the bridge selected now; a switch or reconnect while
-  // the thumbnail decodes reloads it for another bridge, so drop the late one.
-  const owned = () =>
-    request &&
-    request === bridgeRequest &&
-    !request.trip &&
-    scanAt === scanGeneration &&
-    current();
   try {
     const u = await thumbOf(blob);
-    if (!owned()) return;
+    if (request !== bridgeRequest || !current()) return;
     const pic = { u, at: captureStamp(), cap, ir };
     for (const { n, pose, edit } of targets) {
       if (
@@ -2539,7 +2557,13 @@ function rememberPose(blob, scanAt, cap) {
       slots.push(shotPicTarget(n));
   }
   if (slots.length)
-    rememberShotPic(slots, blob, scanAt, bridgeRequest, undefined, cap);
+    rememberShotPic(
+      slots,
+      blob,
+      bridgeRequest,
+      cap,
+      () => scanAt === scanGeneration && !bridgeRequest.trip,
+    );
 }
 // What the shot keys show: numbers (compact), names, or pictures.
 var keyLabel = store.get('gm-keylabel', 'numbers');
@@ -2736,23 +2760,30 @@ function storeShot(n, shot) {
   }
   // Returns true when the timed-out write turned out to be saved.
   async function settleTimeout(id, e, previousRecord) {
-    const applied = await abandonShotSave(id);
+    let applied, fresh;
+    let retryDelay = 1000;
+    while (request === bridgeRequest) {
+      applied ??= await abandonShotSave(id);
+      if (request !== bridgeRequest) return false;
+      fresh = await readShots();
+      if (request !== bridgeRequest) return false;
+      if (applied !== undefined && fresh) break;
+      setStatus(
+        `Shot ${n} save unconfirmed. Waiting for the bridge before sending queued edits.`,
+      );
+      await sleep(retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 30000);
+    }
     if (request !== bridgeRequest) return false;
-    const fresh = await readShots();
-    if (request !== bridgeRequest) return false;
-    if (fresh) {
-      // Match the bridge, except slots with later edits still queued.
-      for (let i = 0; i < MAX_SHOTS; i++) {
-        request.savedShots[i] = fresh[i];
-        const waiting = pending[i] - (i === index ? 1 : 0);
-        if (!waiting && (i !== index || current())) shots[i] = fresh[i];
-      }
-    } else if (applied) request.savedShots[index] = shot;
-    else if (current()) shots[index] = request.savedShots[index];
+    // Refresh confirmed state while keeping later queued edits visible.
+    for (let i = 0; i < MAX_SHOTS; i++) {
+      request.savedShots[i] = fresh[i];
+      const waiting = pending[i] - (i === index ? 1 : 0);
+      if (!waiting && (i !== index || current())) shots[i] = fresh[i];
+    }
     renderKeys();
     if (applied) {
       if (
-        fresh &&
         previousRecord !== JSON.stringify(readEdit(picsKey(), n)) &&
         JSON.stringify(fresh[index]) !== JSON.stringify(shot)
       ) {
@@ -2762,15 +2793,7 @@ function storeShot(n, shot) {
       return current();
     }
     if (!current()) return false;
-    if (applied === false)
-      setStatus(`Shot ${n} not saved: ${e.message}.`, true);
-    else if (fresh)
-      setStatus(`Shot ${n} save uncertain; reloaded from the bridge.`, true);
-    else
-      setStatus(
-        `Shot ${n} save uncertain: ${e.message}. Reload the page to check.`,
-        true,
-      );
+    setStatus(`Shot ${n} not saved: ${e.message}.`, true);
     return false;
   }
   async function finishQuietly(before) {
@@ -2789,7 +2812,7 @@ function storeShot(n, shot) {
     edit.candidate = null;
     // Tell other tabs which view this slot no longer means, before its
     // picture changes (Q869). Saving the pose a slot already had keeps it.
-    const old = before ? poseKey(before) : null;
+    const old = poseKey(before ?? CENTER);
     const pictureEdit = {
       at: captureStamp(),
       shot,
@@ -2804,15 +2827,7 @@ function storeShot(n, shot) {
     // the picture waits for its own lock or for space in browser storage.
     if (!shot || !frame) stageShotPic(n, pictureEdit);
     if (frame && shot && (!candidate || candidate.cap < cap)) {
-      delete shotPics[n];
-      rememberShotPic(
-        [shotPicTarget(n)],
-        frame.blob,
-        undefined,
-        request,
-        current,
-        cap,
-      );
+      rememberShotPic([shotPicTarget(n)], frame.blob, request, cap, current);
     } else {
       if (shot && candidate) stageShotPic(n, candidate);
       reconcileShotPics();
@@ -3490,12 +3505,15 @@ async function sweep() {
   const key = `gm-sphere:${base}`;
   if (request.sphereKey !== key) return;
   const me = ++aimRun;
-  const current = () =>
-    me === aimRun && bridgeRequest === request && request.sphereKey === key;
   sweeping = me;
   sphereView?.setSweeping(true);
   holdStop();
   const scanOwner = scanTakesCamera();
+  const current = () =>
+    me === aimRun &&
+    bridgeRequest === request &&
+    request.sphereKey === key &&
+    request.scanActive === scanOwner;
   const axis = (min, max, fov, k) => {
     const n = Math.max(1, Math.ceil((max - min) / ((0.8 * fov) / k)) + 1),
       out = [];

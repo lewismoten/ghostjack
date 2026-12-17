@@ -21,11 +21,8 @@ export function createSphere() {
   canvas.height = H;
   const cx = canvas.getContext('2d', { willReadFrequently: true });
   const ages = new Uint32Array(AW * AH);
-  // Capture time (ms) of what each cell shows, for pictures painted with
-  // newestOnly. Not saved: a restored sphere only has the age map to go by.
-  const takenMs = new Float64Array(AW * AH);
-  // The same per pixel (allocated on the first paint): a picture covers single
-  // pixels, so a 4x4 cell can be half newer and half unpainted (Q806).
+  // Exact capture times are allocated on first paint. Restored pixels use
+  // their persisted cell age until they receive a new capture.
   let pixelMs;
   const src = document.createElement('canvas');
   src.width = SRC_W;
@@ -73,7 +70,6 @@ export function createSphere() {
       cleared = ++edit;
       cx.clearRect(0, 0, W, H);
       ages.fill(0);
-      takenMs.fill(0);
       pixelMs?.fill(0);
       me.painted = 0;
       changed('clear');
@@ -89,7 +85,6 @@ export function createSphere() {
       }
       cleared = ++edit;
       ages.set(projected.ages);
-      takenMs.fill(0);
       pixelMs?.fill(0);
       me.calib = projected.calib;
       me.painted = projected.painted;
@@ -109,8 +104,6 @@ export function createSphere() {
         } else if (!apply[i]) pixels[i] = merged[i];
       }
       cx.putImageData(live, 0, 0);
-      for (let i = 0; i < ages.length; i++)
-        if (ages[i] !== mergedAges[i]) takenMs[i] = 0;
       if (pixelMs)
         for (let i = 0; i < pixelMs.length; i++)
           if (ages[ageCell(i)] !== mergedAges[ageCell(i)]) pixelMs[i] = 0;
@@ -238,10 +231,7 @@ export function createSphere() {
           pixelMs[px] = takenAt;
           // Filling a previously empty pixel must not lower its cell's newer
           // ordering metadata (also used by restored pixels without pixelMs).
-          if (!newestOnly || takenAt >= takenMs[cell]) {
-            ages[cell] = newestOnly ? Math.max(ages[cell], stamp) : stamp;
-            takenMs[cell] = takenAt;
-          }
+          ages[cell] = newestOnly ? Math.max(ages[cell], stamp) : stamp;
           wrote++;
         }
       }
@@ -295,7 +285,6 @@ export function createSphere() {
       bmp?.close();
       ages.set(p.ages);
       // The restored age map is the only authority now, as after clear() (Q877).
-      takenMs.fill(0);
       pixelMs?.fill(0);
       const d = cx.getImageData(0, 0, W, H);
       let any = 0;

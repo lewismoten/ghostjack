@@ -140,7 +140,7 @@ async function openClient(page, base) {
 }
 const ready = (page) =>
   page.waitForFunction(() => !document.getElementById('keySet').disabled);
-async function edit(page, slot, name = null) {
+async function submitEdit(page, slot, name) {
   await page.evaluate(
     ([slot, name]) => {
       document.getElementById('keySet').click();
@@ -153,6 +153,10 @@ async function edit(page, slot, name = null) {
     },
     [slot, name],
   );
+}
+
+async function edit(page, slot, name = null) {
+  await submitEdit(page, slot, name);
   await page.waitForFunction(
     ({ slot, name }) =>
       document
@@ -378,6 +382,54 @@ export const savedShotCases = [
           400,
         );
         assert.deepEqual(await persisted(), [shot('Confirmed'), shot('Plain')]);
+      });
+    },
+  ],
+  [
+    'Q980: a committed clear with a lost reply survives a queued save and offline readback',
+    async (page) => {
+      await withBridge(async ({ base, request, persisted }) => {
+        await openClient(page, base);
+        await ready(page);
+        let confirmClear;
+        const committed = new Promise((resolve) => (confirmClear = resolve));
+        await page.route('**/api/shots/1?*', async (route) => {
+          const reply = await route.fetch();
+          confirmClear(reply.status());
+          // The real bridge has written shots.json. Withhold its answer from
+          // the page so the save can only settle through the timeout path.
+        });
+        let offline = true;
+        await page.route('**/api/shots', (route) =>
+          offline ? route.abort() : route.fallback(),
+        );
+        await submitEdit(page, 1, null);
+        assert.equal(await committed, 200);
+        assert.equal((await persisted())[0], null);
+        await submitEdit(page, 2, 'After');
+        await page.clock.runFor(5500);
+        await page.waitForFunction(() =>
+          document.getElementById('status').textContent.includes('unconfirmed'),
+        );
+        assert.equal((await persisted())[1].name, 'Second');
+        assert.equal(
+          await page.locator('#keys [data-slot="2"]').getAttribute('title'),
+          '2: After',
+        );
+        offline = false;
+        await page.clock.runFor(1100);
+        await page.waitForFunction(() =>
+          document
+            .getElementById('status')
+            .textContent.startsWith('Shot 2 saved:'),
+        );
+        const expected = [null, shot('After')];
+        assert.deepEqual(await persisted(), expected);
+        assert.deepEqual(await (await request()).json(), expected);
+        assert.equal(
+          await page.locator('#keys [data-slot="1"]').getAttribute('title'),
+          '1: center (empty)',
+        );
       });
     },
   ],
