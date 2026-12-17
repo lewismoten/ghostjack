@@ -3,7 +3,7 @@
 // the strips go side by side. Where each strip goes comes from the pictures: the sideways shift between two
 // consecutive pictures is measured (coarse on 160 x 90 with limits.js imageShift, then refined at full size
 // on the central band) and the strips' x positions are the sums of those shifts, so uneven steps still line
-// up. Nothing here trusts the camera's own idea of where it points. Pictures stay in memory only.
+// up. Nothing here trusts the camera's own idea of where it points. The strip panorama stays in memory.
 // What it cannot see: a blank wall (no shift to measure), moving things, and a camera whose first steps after
 // a turn-around move nothing (backlash), which is why a wall is only called after 3 still measurements.
 import * as lim from './limits.js';
@@ -24,10 +24,6 @@ const WALL_STILLS = 3; // consecutive still measurements that mean a wall
 const CLIMB = 0.65; // of the picture height from one row to the next (about a third overlaps)
 const THROWAWAY = 2; // steps taken in the scan direction before the first picture of a row
 
-const median = (a) => {
-  const s = [...a].sort((x, y) => x - y);
-  return s.length ? s[s.length >> 1] : 0;
-};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const cvA = document.createElement('canvas');
@@ -108,6 +104,30 @@ export function refine(a, b, w, h, ex, ey, rx, ry, band) {
     sy: by + sub(g(bx, by - 1), best, g(bx, by + 1)),
     score: best,
   };
+}
+
+// Align adjacent anchors, falling back to a calibrated signed tilt displacement
+// when the pictures do not provide a convincing match.
+export function alignRows(ref, g, expectedY) {
+  const k = g.w / 640;
+  const r = refine(
+    ref.full,
+    g.full,
+    g.w,
+    g.h,
+    0,
+    expectedY,
+    Math.round(10 * k),
+    8,
+    'y',
+  );
+  const difference = lim.diff(ref.hi, g.hi);
+  if (
+    Math.abs(r.sy - expectedY) > 7.5 ||
+    r.score > Math.max(4, difference * 0.8)
+  )
+    return { sx: 0, sy: expectedY, guess: true };
+  return { sx: r.sx, sy: r.sy };
 }
 
 // Brightness of `cur` against `prev` over their overlap (the central band, shifted by dx, dy): the factor that
@@ -269,6 +289,10 @@ export async function stripScan(d, plan) {
   await sleep(1200);
   let noise = 0;
   {
+    if (over()) {
+      first.bmp.close();
+      return { rows: state.rows, steps: 0, cancelled: true };
+    }
     const b = analyze(await d.snap());
     noise = lim.diff(first.small, b.small);
     first.bmp.close();
@@ -291,16 +315,12 @@ export async function stripScan(d, plan) {
   const expectPx = (w) => 0.043 * w * (plan.step / 4);
   // the sideways shift of `cur` against `prev`: px, positive when the camera turned toward +pan
   let mvy = 0; // the vertical offset of the latest measure() (px, positive: cur's content sits higher)
-  function measure(prev, cur, recent) {
+  function measure(prev, cur) {
     mvy = 0;
-    const c = lim.imageShift(prev.hi, cur.hi, 'pan'),
-      est = c
-        ? c.sx * prev.w
-        : recent.length
-          ? median(recent)
-          : expectPx(prev.w);
-    // no coarse answer (smooth or stretched picture, or a different pitch than the last steps): search wide
-    const rx = c ? 6 : Math.round(est * 0.9) + 2,
+    const c = lim.imageShift(prev.hi, cur.hi, 'pan');
+    if (!c) return null; // no unique match: neither movement nor a wall is confirmed
+    const est = c.sx * prev.w;
+    const rx = 6,
       ry = Math.round((VRANGE * prev.h) / 360),
       r = refine(prev.full, cur.full, prev.w, prev.h, est, 0, rx, ry, 'x'),
       z = refine(prev.full, cur.full, prev.w, prev.h, 0, 0, 2, 1, 'x');
@@ -308,107 +328,157 @@ export async function stripScan(d, plan) {
     if (z.score <= r.score) return z.sx;
     let s = r.sx;
     mvy = r.sy;
-    if (recent.length >= 3) {
-      const m = median(recent);
-      if (m > stillPx(prev) && Math.abs(s - m) > 0.6 * m + 3) s = m; // a bad match
-    }
     return s;
   }
   // Step toward -pan until the picture stops sliding (3 near-zero measurements in a row).
   async function seekWall() {
     say('Looking for the left wall.');
     let prev = await settle(),
-      still = 0;
+      still = 0,
+      ambiguous = 0,
+      wall = false;
     for (let i = 0; i * plan.step < MAX_UNITS && !over(); i++) {
       await d.step(-plan.step, 0);
       const cur = await settle(),
-        s = Math.abs(measure(prev, cur, []));
+        match = measure(prev, cur),
+        s = match === null ? null : Math.abs(match);
       prev.bmp.close();
       prev = cur;
-      if (s < stillPx(cur)) {
-        if (++still >= WALL_STILLS) break;
+      if (s === null) {
+        still = 0;
+        if (++ambiguous >= 3)
+          throw new Error(
+            'Too little image detail to confirm movement; scan stopped.',
+          );
+      } else if (s < stillPx(cur)) {
+        ambiguous = 0;
+        if (++still >= WALL_STILLS) {
+          wall = true;
+          break;
+        }
       } else {
+        ambiguous = 0;
         still = 0;
         d.moved(-plan.step, 0);
       }
       say(`Looking for the left wall (${i + 1} steps).`);
     }
     prev.bmp.close();
+    if (!over() && !wall)
+      throw new Error(
+        'Left wall not found before the safety limit; coverage is partial.',
+      );
   }
-  async function scanRow(r) {
+  async function scanRow(r, place) {
     const row = newRow(first.h);
     state.rows.push(row);
-    // a turn-around can swallow the first steps: take two before the first picture
+    // Measure reversal steps too: either one may move despite backlash.
+    let prev = await settle();
     for (let k = 0; k < THROWAWAY && !over(); k++) {
       await d.step(plan.step, 0);
-      await sleep(wait);
+      const cur = await settle();
+      const shift = measure(prev, cur);
+      prev.bmp.close();
+      prev = cur;
+      if (shift === null) {
+        prev.bmp.close();
+        throw new Error(
+          'Too little image detail to confirm movement; coverage is partial.',
+        );
+      }
+      if (shift >= stillPx(cur)) {
+        row.moves = (row.moves || 0) + 1;
+        d.moved(plan.step, 0);
+      }
     }
-    let prev = await settle(),
-      Xc = 0,
+    let Xc = 0,
       still = 0,
+      ambiguous = 0,
+      wall = false,
       pend = { pic: prev, Xc: 0, B: null, step: 0, vy: 0, gain: 1 },
       s = expectPx(prev.w);
-    const recent = [],
-      gains = [];
+    const gains = [];
     let vy = 0, // this row's vertical drift, px
       gain = 1; // the smoothed brightness factor of the latest picture
     row.picW = prev.w;
     row.firstPanUnits = d.pose().pan;
     row.firstGray = { full: prev.full, hi: prev.hi, w: prev.w, h: prev.h };
-    for (let i = 1; i * plan.step <= MAX_UNITS && !over(); i++) {
-      await d.step(plan.step, 0);
-      const cur = await settle(),
-        m = measure(prev, cur, recent);
-      if (m < stillPx(cur)) {
-        cur.bmp.close();
-        if (++still >= WALL_STILLS) break;
-        continue;
-      }
-      still = 0;
-      s = m;
-      // the slice goes where the picture really sits: drift up or down, within limits
-      vy = Math.max(-VDRIFT, Math.min(VDRIFT, vy * VLEAK + mvy));
-      // brightness: the new picture against the (already matched) previous one over their overlap
-      const raw = gain * overlapGain(prev, cur, m, mvy);
-      gains.unshift(Math.max(GAIN_MIN, Math.min(GAIN_MAX, raw)));
-      gains.length = Math.min(gains.length, GAIN_W.length);
-      gain = smooth(gains);
-      row.moves = (row.moves || 0) + 1;
-      recent.push(s);
-      d.moved(plan.step, 0);
-      const mid = Xc + s / 2;
-      if (pend.B === null) {
-        pend.B = Xc - s / 2;
-        row.origin = pend.B;
-      }
-      cut(row, pend.pic, pend.Xc, pend.B, mid, pend.step, pend.vy, pend.gain);
-      pend.pic.bmp.close();
-      pend = { pic: cur, Xc: Xc + s, B: mid, step: i, vy, gain };
-      prev = cur;
-      Xc += s;
-      state.steps++;
-      say(`Row ${r + 1}: ${row.strips.length} strips.`);
-    }
-    if (pend.B !== null)
-      cut(
-        row,
-        pend.pic,
-        pend.Xc,
-        pend.B,
-        Xc + s / 2,
-        pend.step,
-        pend.vy,
-        pend.gain,
-      );
-    pend.pic.bmp.close();
     row.tilt = d.pose().tilt;
-    d.update(state);
+    place(row);
+    try {
+      for (let i = 1; i * plan.step <= MAX_UNITS && !over(); i++) {
+        await d.step(plan.step, 0);
+        const cur = await settle(),
+          m = measure(prev, cur);
+        if (m === null) {
+          cur.bmp.close();
+          still = 0;
+          if (++ambiguous >= 3) break;
+          continue;
+        }
+        ambiguous = 0;
+        if (m < stillPx(cur)) {
+          cur.bmp.close();
+          if (++still >= WALL_STILLS) {
+            wall = true;
+            break;
+          }
+          continue;
+        }
+        still = 0;
+        s = m;
+        // the slice goes where the picture really sits: drift up or down, within limits
+        vy = Math.max(-VDRIFT, Math.min(VDRIFT, vy * VLEAK + mvy));
+        // brightness: the new picture against the (already matched) previous one over their overlap
+        const raw = gain * overlapGain(prev, cur, m, mvy);
+        gains.unshift(Math.max(GAIN_MIN, Math.min(GAIN_MAX, raw)));
+        gains.length = Math.min(gains.length, GAIN_W.length);
+        gain = smooth(gains);
+        row.moves = (row.moves || 0) + 1;
+        d.moved(plan.step, 0);
+        const mid = Xc + s / 2;
+        if (pend.B === null) {
+          pend.B = Xc - s / 2;
+          row.origin = pend.B;
+          row.ox = row.baseX + row.origin;
+        }
+        cut(row, pend.pic, pend.Xc, pend.B, mid, pend.step, pend.vy, pend.gain);
+        pend.pic.bmp.close();
+        pend = { pic: cur, Xc: Xc + s, B: mid, step: i, vy, gain };
+        prev = cur;
+        Xc += s;
+        state.steps++;
+        say(`Row ${r + 1}: ${row.strips.length} strips.`);
+      }
+    } finally {
+      if (pend.B !== null)
+        cut(
+          row,
+          pend.pic,
+          pend.Xc,
+          pend.B,
+          Xc + s / 2,
+          pend.step,
+          pend.vy,
+          pend.gain,
+        );
+      pend.pic.bmp.close();
+      row.tilt = d.pose().tilt;
+      d.update(state);
+    }
+    if (!over() && !wall)
+      throw new Error(
+        ambiguous >= 3
+          ? 'Too little image detail; coverage is partial.'
+          : 'Right wall not found before the safety limit; coverage is partial.',
+      );
     return row;
   }
   // Vertical shift of `cur` against `prev`, px: negative when the camera tilted up (content moves down).
   function measureV(prev, cur) {
-    const c = lim.imageShift(prev.hi, cur.hi, 'tilt'),
-      est = c ? c.sy * prev.h : 0,
+    const c = lim.imageShift(prev.hi, cur.hi, 'tilt');
+    if (!c) return null;
+    const est = c.sy * prev.h,
       r = refine(prev.full, cur.full, prev.w, prev.h, 0, est, 2, 6, 'y'),
       z = refine(prev.full, cur.full, prev.w, prev.h, 0, 0, 2, 2, 'y');
     return z.score <= r.score ? z.sy : r.sy;
@@ -419,22 +489,40 @@ export async function stripScan(d, plan) {
   async function bottomWall() {
     say('Looking for the bottom wall.');
     let prev = await settle(),
-      still = 0;
+      still = 0,
+      ambiguous = 0,
+      wall = false;
     for (let i = 0; i * plan.step < MAX_UNITS && !over(); i++) {
       await d.step(0, -plan.step);
       const cur = await settle(),
-        s = Math.abs(measureV(prev, cur));
+        match = measureV(prev, cur),
+        s = match === null ? null : Math.abs(match);
       prev.bmp.close();
       prev = cur;
-      if (s < stillV(cur)) {
-        if (i >= THROWAWAY && ++still >= WALL_STILLS) break;
+      if (s === null) {
+        still = 0;
+        if (++ambiguous >= 3)
+          throw new Error(
+            'Too little image detail to confirm tilt; coverage is partial.',
+          );
+      } else if (s < stillV(cur)) {
+        ambiguous = 0;
+        if (i >= THROWAWAY && ++still >= WALL_STILLS) {
+          wall = true;
+          break;
+        }
       } else {
+        ambiguous = 0;
         still = 0;
         d.moved(0, -plan.step);
       }
       say(`Looking for the bottom wall (${i + 1} steps).`);
     }
     prev.bmp.close();
+    if (!over() && !wall)
+      throw new Error(
+        'Bottom wall not found before the safety limit; coverage is partial.',
+      );
   }
   // Step up until the measured shifts add up to CLIMB of the picture height, or the top wall (3 stills after
   // 2 throwaway steps). Returns { accum (px, the measured content shift: negative going up), top }.
@@ -442,6 +530,7 @@ export async function stripScan(d, plan) {
     let prev = await settle(),
       accum = 0,
       still = 0,
+      ambiguous = 0,
       top = false;
     for (
       let i = 0;
@@ -453,29 +542,31 @@ export async function stripScan(d, plan) {
         s = measureV(prev, cur);
       prev.bmp.close();
       prev = cur;
-      if (Math.abs(s) < stillV(cur)) {
+      if (s === null) {
+        still = 0;
+        if (++ambiguous >= 3)
+          throw new Error(
+            'Too little image detail to confirm tilt; coverage is partial.',
+          );
+      } else if (Math.abs(s) < stillV(cur)) {
+        ambiguous = 0;
         if (i >= THROWAWAY && ++still >= WALL_STILLS) {
           top = true;
           break;
         }
       } else {
+        ambiguous = 0;
         still = 0;
         accum += s;
         d.moved(0, plan.step);
       }
       say(`Stepping up (${Math.round((Math.abs(accum) / prev.h) * 100)}%).`);
     }
+    const short = Math.abs(accum) < CLIMB * prev.h;
     prev.bmp.close();
+    if (!over() && !top && short)
+      throw new Error('Tilt safety limit reached; coverage is partial.');
     return { accum, top };
-  }
-  // Where this row's first picture sits against the previous row's first picture. Both were taken at the
-  // left wall, so x is nearly the same (a small refine of +-10 px at 640); y is the measured climb (+-8).
-  function align(row, ref, ey) {
-    const g = row.firstGray,
-      k = g.w / 640,
-      r = refine(ref.full, g.full, g.w, g.h, 0, ey, Math.round(10 * k), 8, 'y');
-    if (Math.abs(r.sy - ey) > 7.5) return { sx: 0, sy: ey, guess: true };
-    return { sx: r.sx, sy: r.sy };
   }
   const maxRows = plan.multi ? (plan.maxRows ?? 8) : 1;
   let ref = null,
@@ -486,26 +577,48 @@ export async function stripScan(d, plan) {
   for (let r = 0; r < maxRows && !over(); r++) {
     await seekWall();
     if (over()) break;
-    const row = await scanRow(r);
-    if (r > 0 && row.firstGray) {
-      const a = align(row, ref, climbed);
-      master = { x: master.x + a.sx, y: master.y + a.sy };
-      row.alignedBy = a;
-    }
-    ref = row.firstGray;
-    row.ox = master.x + row.firstGray.w / 2 + (row.origin ?? 0);
-    row.oy = master.y;
+    const row = await scanRow(r, (row) => {
+      if (r > 0 && row.firstGray) {
+        const a = alignRows(ref, row.firstGray, climbed);
+        master = { x: master.x + a.sx, y: master.y + a.sy };
+        row.alignedBy = a;
+      }
+      if (row.alignedBy?.guess) state.approximate = true;
+      ref = row.firstGray;
+      row.baseX = master.x + row.firstGray.w / 2;
+      row.ox = row.baseX;
+      row.oy = master.y;
+    });
     d.update(state);
     if (!plan.multi || last || r + 1 >= maxRows) break;
     // up at the right wall by small measured steps, then one fast trip back to the left
     say(`Row ${r + 1} done: stepping up.`);
     const c = await climb();
     if (over()) break;
-    climbed = c.accum;
+    const tiltDelta = d.pose().tilt - row.tilt;
+    climbed = plan.tiltPixelsPerUnit
+      ? -tiltDelta * plan.tiltPixelsPerUnit(first.h)
+      : -Math.abs(c.accum);
     if (c.top && Math.abs(c.accum) < 0.25 * first.h) break; // nothing new above
     last = c.top;
-    if (d.travelBy && row.moves > 0) await d.travelBy(-row.moves * plan.step);
+    if (
+      d.travelBy &&
+      row.moves > 0 &&
+      !(await d.travelBy(-row.moves * plan.step))
+    )
+      throw new Error('Could not reach the next row; coverage is partial.');
   }
-  say(over() ? 'Strip scan stopped.' : 'Strip scan done.');
-  return { rows: state.rows, steps: state.steps, cancelled: over() };
+  say(
+    over()
+      ? 'Strip scan stopped. Partial coverage.'
+      : state.approximate
+        ? 'Strip scan done. Some row alignment is approximate.'
+        : 'Strip scan done.',
+  );
+  return {
+    rows: state.rows,
+    steps: state.steps,
+    cancelled: over(),
+    approximate: state.approximate,
+  };
 }

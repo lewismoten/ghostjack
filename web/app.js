@@ -810,7 +810,7 @@ function room(dx, dy) {
 }
 function updateAimControls() {
   $('recenter').disabled = !!bridgeRequest && !bridgeRequest.ready;
-  $('limitsGo').disabled = !aimReady() || finding;
+  $('limitsGo').disabled = !aimReady() || finding || stripping;
   updateArrows();
 }
 function updateArrows() {
@@ -1224,7 +1224,7 @@ async function move(dx, dy, quiet) {
   const request = bridgeRequest;
   stopSurvey(); // moving stops the survey, even a capture still on its way
   closeGrid();
-  if (finding || Date.now() - lastMove < 1100) return false;
+  if (finding || stripping || Date.now() - lastMove < 1100) return false;
   [dx, dy] = room(dx, dy);
   if (!dx && !dy) {
     if (!quiet) setStatus("That's the wall. The neck stops there (estimated).");
@@ -1398,6 +1398,7 @@ const keys = {
 let heldKey = null;
 document.addEventListener('keydown', (e) => {
   if (
+    e.defaultPrevented ||
     !aimReady() ||
     !keys[e.key] ||
     ['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)
@@ -1430,6 +1431,7 @@ function leaveAimSession() {
   heldKey = null;
   stopSurvey();
   findRun?.controller.abort();
+  stripController?.abort();
   if (sweeping) {
     sweeping = false;
     sphereView?.setSweeping(false);
@@ -3003,7 +3005,7 @@ stage.addEventListener('pointerdown', (e) => {
   const snap = $('snap');
   if (drag || !connected || snap.hidden || !snap.naturalWidth) return;
   // Controls over the picture (grid tiles, questions, arrows) keep their clicks.
-  if (e.target.closest('button, input, form, .shotgrid')) return;
+  if (e.target.closest('button, input, form, .shotgrid, .stripview')) return;
   // object-fit: contain centers the picture inside the image element.
   const rect = snap.getBoundingClientRect();
   const scale = Math.min(
@@ -3447,6 +3449,7 @@ async function openSphere() {
   $('keySphere').setAttribute('aria-pressed', 'true');
 }
 function closeSphere() {
+  if (stripView?.isOpen) closeStrips();
   sphereWanted = false;
   if (sweeping) aimRun++;
   sphereView?.hide();
@@ -3572,7 +3575,8 @@ async function sweep() {
 // Strip scan (strips.js, stripView.js): a panorama from thin slices of small steps; positions come from the
 // pictures, not from the pose estimate.
 var stripView = null,
-  stripping = false;
+  stripping = false,
+  stripController = null;
 globalThis.gjStrip = () => stripView?.panorama ?? null;
 async function openStrips() {
   if (!stripView) {
@@ -3582,15 +3586,21 @@ async function openStrips() {
     ]);
     stripView = m.createStripView($('stage'), {
       start: (o) => stripScan(st, o),
-      stop: () => aimRun++,
+      stop: stopStrips,
       download: downloadStrips,
       close: closeStrips,
     });
   }
   stripView.show();
 }
+function stopStrips() {
+  if (stripping) {
+    aimRun++;
+    stripController?.abort();
+  }
+}
 function closeStrips() {
-  if (stripping) aimRun++;
+  stopStrips();
   stripView?.hide();
 }
 async function downloadStrips() {
@@ -3607,9 +3617,11 @@ async function downloadStrips() {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   stripView.note(`Saved ${name}.`);
 }
-async function sendMove(dx, dy) {
+async function sendMove(dx, dy, signal, belongs) {
+  const current = () => !signal.aborted && belongs();
   for (let tries = 0; tries < 5; tries++) {
-    while (Date.now() - lastMove < 1100) await sleep(100);
+    while (current() && Date.now() - lastMove < 1100) await sleep(100);
+    if (!current()) throw new DOMException('Stopped', 'AbortError');
     lastMove = Date.now();
     const r = await api('/api/move', {
       method: 'POST',
@@ -3628,6 +3640,13 @@ async function stripScan(st, o) {
   const ready = lens && limits; // only for painting the sphere
   const me = ++aimRun;
   stripping = true;
+  const controller = (stripController = new AbortController());
+  const current = () =>
+    me === aimRun &&
+    connected &&
+    bridgeRequest === request &&
+    !controller.signal.aborted;
+  updateAimControls();
   stripView.setRunning(true);
   holdStop();
   const request = bridgeRequest,
@@ -3643,11 +3662,18 @@ async function stripScan(st, o) {
         snap: async () => {
           let last;
           for (let i = 0; i < 4; i++) {
+            if (!current()) throw new DOMException('Stopped', 'AbortError');
             try {
-              const r = await api(`/api/snapshot.jpg?profile=${profile}`);
+              const r = await api(`/api/snapshot.jpg?profile=${profile}`, {
+                signal: AbortSignal.any([
+                  controller.signal,
+                  AbortSignal.timeout(10000),
+                ]),
+              });
               if (!r.ok) throw new Error((await r.json()).error);
               return await createImageBitmap(await r.blob());
             } catch (e) {
+              if (!current()) throw e;
               last = e;
               await sleep(300);
             }
@@ -3655,19 +3681,31 @@ async function stripScan(st, o) {
           throw last;
         },
         step: async (dx, dy) => {
-          if (me !== aimRun) return;
-          await sendMove(dx, dy);
+          if (!current()) throw new DOMException('Stopped', 'AbortError');
+          await sendMove(dx, dy, controller.signal, current);
         },
         pose: () => ({ pan, tilt }),
         moved: (dx, dy) => {
+          if (!current()) return;
           pan += dx; // only steps that were seen to move the picture count
           tilt += dy;
+          Object.assign(request.pose, { pan, tilt });
+          cachePose(request.pose);
+          showPose();
         },
         travelBy: async (dx) => {
-          if (me !== aimRun) return;
-          await travel(Math.round(dx), 0, me, true);
+          if (!current()) return false;
+          const result = await travel(
+            Math.round(dx),
+            0,
+            me,
+            true,
+            current,
+            controller.signal,
+          );
+          return result.reached;
         },
-        cancelled: () => me !== aimRun || !connected,
+        cancelled: () => !current(),
         note: (t) => {
           stripView.note(t);
           setStatus(t);
@@ -3684,17 +3722,29 @@ async function stripScan(st, o) {
         multi: !!o.rows,
         maxRows: 8,
         hd: o.hd,
+        tiltPixelsPerUnit:
+          lens?.fovV && lens?.tiltDegPerUnit
+            ? (h) =>
+                (h * Math.tan((lens.tiltDegPerUnit * Math.PI) / 180)) /
+                (2 * Math.tan((lens.fovV * Math.PI) / 360))
+            : null,
       },
     );
-    stripView.update(res.rows, true);
+    stripView.update(res.rows, true, res.cancelled);
     if (o.paint && ready) paintStrips(res, o.step || 4, painted);
   } catch (e) {
-    setStatus(`Lost the angle. Strip scan failed: ${e.message}`, true);
-    stripView.note(`Strip scan failed: ${e.message}`);
-    stripView.update(lastRows, true); // keep what was scanned, ready to download
+    const message = current()
+      ? `Strip scan failed: ${e.message} Partial coverage.`
+      : 'Strip scan stopped. Partial coverage.';
+    setStatus(message, current());
+    stripView.note(message);
+    stripView.update(lastRows, true, true); // keep what was scanned, ready to download
   } finally {
     stripping = false;
+    if (stripController === controller) stripController = null;
+    updateAimControls();
     stripView.setRunning(false);
+    if (request === bridgeRequest && request.ready) saveAim(true);
     scanReleasesCamera(request, scanOwner);
   }
 }
@@ -3892,7 +3942,7 @@ $('limitsStop').onclick = () => {
   findRun?.controller.abort();
 };
 $('limitsGo').onclick = async () => {
-  if (!aimReady() || finding) return;
+  if (!aimReady() || finding || stripping || sweeping) return;
   // The physical trip guard can finish before a survey's picture decodes.
   // Settle that survey too when Find takes over, including its pending reads
   // and the grid's in-progress cells, even if Find is subsequently stopped.

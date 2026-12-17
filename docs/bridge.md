@@ -216,9 +216,10 @@ of the picture height (the next row goes above, since tilting up moves content
 down), makes one fast trip back to the left wall, and stops at the top wall (up
 to 8 rows). Rows near the top or bottom are narrower in pixels than the middle
 one (a flat picture's pan shift shrinks with the cosine of the pitch). The
-panorama lives in memory until you press Download panorama. While a scan runs
-the sphere view does not follow the camera. Find limits uses the same wall test
-(3 steps whose measured shift is about 0, after 2 backlash steps), with the
-small-gray comparison only for blank views.
+panorama lives in memory until you save it. If you select **Paint the sphere**,
+the painted imagery is also saved in this browser as part of the photo sphere.
+While a scan runs the sphere view does not follow the camera. Find limits uses
+the same wall test (3 steps whose measured shift is about 0, after 2 backlash
+steps), with the small-gray comparison only for blank views.
 `node tools/strip-scan-test.mjs <outdir> [--rows [--quick]]` checks a row, or
 Find limits plus a multi-row scan, against the fake room.
