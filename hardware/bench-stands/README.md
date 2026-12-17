@@ -34,6 +34,11 @@ every label clear of every cut, and every slot exactly
 It also checks that the ledge clears the stop bar at every angle. It prints the
 part count per sheet.
 
+The output directory's `.bench-stands-manifest.json` tracks files written by
+this kit. Rebuilds replace current output and remove only tracked files that are
+no longer needed (including previews when using `--no-png`). Without a manifest,
+existing files are preserved unless they have the same name as new output.
+
 Settings (`--name value`; device settings are `--pi.length`, `--cyd28.stack` and
 so on; the rest are in `params.mjs`): `thickness` 3.0, `kerf` 0.15, `fitOffset`
 0, `tabWidth` 12, `boardClear` 0.6, `ledgeHeight` 10, `strutLength` 40,

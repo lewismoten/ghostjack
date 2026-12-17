@@ -319,3 +319,7 @@ added the saved-shot travel regression.
 OpenAI Codex (`gpt-6.2-astra`) fixed the Q838 empty-snapshot regression test,
 added held-body coverage, and verified Q816 cross-tab save ordering, Q817
 restore autosave suppression, and Q840 aim timeouts after headers.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed Q1008 bench stand output cleanup and added
+regression tests for preserving unrelated artwork and replacing tracked kit
+files.

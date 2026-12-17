@@ -3,7 +3,13 @@
 //   node hardware/bench-stands/build.mjs [--thickness 3.1 --fitOffset 0.1 ...]
 // See README.md for every setting.
 
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseParams } from './params.mjs';
@@ -21,11 +27,30 @@ const sheets = pack(parts);
 const stats = runChecks(sheets, P, geos);
 
 mkdirSync(outDir, { recursive: true });
-for (const f of readdirSync(outDir)) {
-  if (/\.(svg|png)$/.test(f)) rmSync(join(outDir, f));
+const diagram = 'assembly.svg';
+const svgFiles = [...sheets.map((s) => s.file), diagram];
+const outputFiles = new Set(svgFiles);
+if (!P['no-png']) {
+  for (const file of svgFiles) outputFiles.add(file.replace('.svg', '.png'));
+}
+const manifest = join(outDir, '.bench-stands-manifest.json');
+const previousFiles = existsSync(manifest)
+  ? JSON.parse(readFileSync(manifest, 'utf8'))
+  : [];
+// Only accept local output filenames; a bad manifest must not delete elsewhere.
+if (
+  !Array.isArray(previousFiles) ||
+  !previousFiles.every(
+    (file) => typeof file === 'string' && /^[^/\\]+\.(svg|png)$/.test(file),
+  )
+) {
+  throw new Error('Invalid bench-stands output manifest');
+}
+// Without a manifest, preserve all existing files, including older kit output.
+for (const file of previousFiles) {
+  if (!outputFiles.has(file)) rmSync(join(outDir, file), { force: true });
 }
 for (const s of sheets) writeFileSync(join(outDir, s.file), sheetSvg(s, P));
-const diagram = 'assembly.svg';
 writeFileSync(
   join(outDir, diagram),
   assemblySvg(P, P.devices.cyd28, geos.cyd28),
@@ -41,7 +66,7 @@ if (!P['no-png']) {
       viewport: { width: 495, height: 300 },
       deviceScaleFactor: 3,
     });
-    for (const file of [...sheets.map((s) => s.file), diagram]) {
+    for (const file of svgFiles) {
       const h = file === diagram ? 300 : 279;
       await page.setViewportSize({ width: 495, height: h });
       await page.goto('file://' + join(outDir, file));
@@ -59,6 +84,8 @@ if (!P['no-png']) {
     await browser.close();
   }
 }
+
+writeFileSync(manifest, JSON.stringify([...outputFiles], null, 2) + '\n');
 
 for (const s of sheets) {
   console.log(
