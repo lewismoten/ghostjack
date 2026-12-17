@@ -241,7 +241,8 @@ async function connect(e) {
   clearTimeout(bridgeRequest?.shotsRetryTimer);
   $('shotsLoadStatus').hidden = true;
   const request = {
-    ready: false,
+    ready: false, // movement needs a trusted pose for this bridge
+    snapshotReady: false,
     shotsReady: false,
     initialSnapshotPending: true,
     snapshotController: new AbortController(),
@@ -322,7 +323,8 @@ async function connect(e) {
       loadDevice();
       loadAim(request, current).then(() => {
         if (!current()) return;
-        request.ready = true;
+        request.ready = request.pose.trusted;
+        request.snapshotReady = true;
         showPose(true);
         updateAimControls();
         $('shot').disabled = false;
@@ -456,7 +458,7 @@ function scheduleInitialSnapshot() {
   const request = bridgeRequest;
   if (
     !connected ||
-    !request?.ready ||
+    !request?.snapshotReady ||
     !request.initialSnapshotPending ||
     request.initialSnapshotSignal === request.snapshotController.signal ||
     request.scanActive ||
@@ -475,7 +477,7 @@ function scheduleInitialSnapshot() {
 // from a usable capture and from an attempt superseded by another display.
 async function snapshot(auto = false, showOnStage = true) {
   const request = bridgeRequest;
-  if (!request?.ready) return;
+  if (!request?.snapshotReady) return;
   const { signal } = request.snapshotController;
   if (request.initialSnapshotPending) request.initialSnapshotSignal = signal;
   clearTimeout(autoSnapTimer);
@@ -944,6 +946,11 @@ function restoreLocalAim(request) {
     // remain a fallback for axes missing from the shared record.
     bridgePoses.set(key, {
       key,
+      // Older caches could have saved the reset zero after a failed read.
+      trusted:
+        mine?.trusted === true &&
+        Number.isFinite(mine.pan) &&
+        Number.isFinite(mine.tilt),
       pan: mine?.pan ?? 0,
       tilt: mine?.tilt ?? 0,
       limits: mine?.limits ?? null,
@@ -959,7 +966,7 @@ function restoreLocalAim(request) {
 }
 function cachePose(state) {
   const { pan, tilt, limits, lens, moves, reset } = state;
-  const record = { pan, tilt, limits, lens };
+  const record = { pan, tilt, limits, lens, trusted: state.trusted };
   if (moves.length) record.moves = moves;
   if (reset) record.reset = reset;
   if (state.rejected) record.rejected = state.rejected;
@@ -1051,7 +1058,13 @@ function reconcileAim(request, shared) {
       tiltDegPerUnit: shared.tiltDegPerUnit,
     };
   shiftRangeToFit(limits, pan, tilt);
-  Object.assign(state, { pan, tilt, limits, lens });
+  Object.assign(state, {
+    pan,
+    tilt,
+    limits,
+    lens,
+    trusted: Number.isFinite(pan) && Number.isFinite(tilt),
+  });
 }
 function saveAim(now) {
   const request = poseRequest;
@@ -1232,7 +1245,9 @@ function showPoseLabel() {
 }
 function showPose(instant) {
   if (bridgeRequest && !bridgeRequest.ready) {
-    $('pose').textContent = 'Loading camera aim…';
+    $('pose').textContent = bridgeRequest.snapshotReady
+      ? 'Aim unavailable. Open Uplink and select Jack in to retry.'
+      : 'Loading camera aim…';
     $('range').hidden = true;
     return;
   }
@@ -2403,7 +2418,7 @@ const PICS_LOCK = 'gm-shotpics';
 const poseKey = (s) =>
   `${s.pan},${s.tilt},${s.crop ? s.crop.map((v) => v.toFixed(4)).join(',') : ''}`;
 function settledPose() {
-  return aim || bridgeRequest?.trip ? null : poseKey({ pan, tilt, crop });
+  return aimReady() && !aim ? poseKey({ pan, tilt, crop }) : null;
 }
 const editKey = (key, n) => `gm-shotedit:${key}:${n}`;
 // Only captures of the same view compete on freshness. Break equal capture
@@ -3135,7 +3150,7 @@ function renewSnapshotController(request) {
 }
 function queueZoomSnapshot() {
   const request = bridgeRequest;
-  if (!request?.ready) return;
+  if (!request?.snapshotReady) return;
   renewSnapshotController(request);
   stopLive();
   displayGeneration++;

@@ -1204,8 +1204,13 @@ const aimReconciliationCases = [
     async (page) => {
       await withAimBridge(
         page,
-        { ...measuredAim, pan: 37, tilt: -8 },
-        async (a, attach, read) => {
+        { ...measuredAim, pan: 20, tilt: -8 },
+        async (a, attach, read, replace) => {
+          await a.connect(); // establish a trusted pose before the read fails
+          assert.equal(
+            (await replace({ ...measuredAim, pan: 37, tilt: -8 })).status,
+            200,
+          );
           a.failRead = true;
           await a.connect();
           const moved = page.waitForEvent('requestfinished', {
@@ -3443,6 +3448,7 @@ export const reloadCases = [
             localStorage.setItem(
               'gm-aim:' + location.origin + '/A',
               JSON.stringify({
+                trusted: true,
                 pan: 12,
                 tilt: 3,
                 limits: {
@@ -3479,7 +3485,7 @@ export const reloadCases = [
         assert.match(request.failure().errorText, /ERR_ABORTED/);
         assert.match(
           await page.locator('#pose').textContent(),
-          cached ? /Pan \+12.*Tilt \+3/ : /Pan 0.*Tilt 0/,
+          cached ? /Pan \+12.*Tilt \+3/ : /Aim unavailable/,
         );
         await page.clock.runFor(1000);
         await page.waitForFunction(() => globalThis.probe.snapshots === 1);
@@ -3590,6 +3596,65 @@ export const reloadCases = [
         () => !document.querySelector('#keys [data-slot="1"]').disabled,
       );
       assert.match(await page.locator('#pose').textContent(), /Pan \+25 /);
+      await slot.press('Enter');
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.travels), [
+        ['A', { dx: -13, dy: 0, trackAim: true }],
+      ]);
+    },
+  ],
+  [
+    'Q999: failed aim reload blocks movement until Jack in recovers the shared pose',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate((shots) => {
+        globalThis.probe.shots = shots;
+        globalThis.probe.aimResponses = { A: { pan: 25, tilt: 0 } };
+        globalThis.probe.aimStatus = { A: 503 };
+      }, nineShots(12));
+      const slot = page.locator('#keys [data-slot="1"]');
+      // Repeat the failure: the first attempt must not seed a trusted zero.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await connect('A');
+        await aimReady(page); // Snapshot is available after the failed read.
+        await page.waitForFunction(() =>
+          document.querySelector('#keys [data-slot="1"]').title.includes('s1'),
+        );
+        await slot.evaluate((b) => b.click());
+        await page.keyboard.press('Digit1');
+        await page.keyboard.press('ArrowRight');
+        await nudgeRight(page);
+        const model = await page.locator('#model').boundingBox();
+        assert.ok(model);
+        await page.mouse.move(model.x + 5, model.y + 5);
+        await page.mouse.down();
+        await page.mouse.move(model.x + 50, model.y + 5);
+        await page.mouse.up();
+        await page.clock.runFor(1500);
+        assert.deepEqual(
+          await page.evaluate(() => [
+            globalThis.probe.travelRequests,
+            globalThis.probe.moves,
+            globalThis.probe.aimPosts,
+          ]),
+          [[], 0, []],
+        );
+        assert.equal(await slot.isDisabled(), true);
+        assert.equal(await page.locator('.pad button:enabled').count(), 0);
+        assert.match(
+          await page.locator('#pose').textContent(),
+          /Aim unavailable.*Jack in/,
+        );
+        await page.locator('#shot').evaluate((b) => b.onclick());
+        assert.equal(await page.locator('#snap').isVisible(), true);
+        assert.equal(await cachedAim(page, 'A'), null);
+      }
+      await page.evaluate(() => (globalThis.probe.aimStatus = {}));
+      await page.getByRole('tab', { name: /uplink/i }).click();
+      await page.getByRole('button', { name: /^Jack in:/ }).click();
+      await page.waitForFunction(
+        () => !document.querySelector('#keys [data-slot="1"]').disabled,
+      );
       await slot.press('Enter');
       assert.deepEqual(await page.evaluate(() => globalThis.probe.travels), [
         ['A', { dx: -13, dy: 0, trackAim: true }],
@@ -4227,6 +4292,7 @@ export const reloadCases = [
           JSON.parse(localStorage.getItem('gm-aim:' + location.origin + '/B')),
         ),
         {
+          trusted: true,
           pan,
           tilt,
           limits:
