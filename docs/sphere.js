@@ -101,7 +101,10 @@ export function createSphere() {
         if (edits?.[i] > snapshot.edit) {
           const cell = ageCell(i);
           mergedAges[cell] = ages[cell];
-        } else if (!apply[i]) pixels[i] = merged[i];
+        } else if (!apply[i]) {
+          pixels[i] = merged[i];
+          if (pixelMs) pixelMs[i] = 0;
+        }
       }
       cx.putImageData(live, 0, 0);
       if (pixelMs)
@@ -210,7 +213,9 @@ export function createSphere() {
           // restored pixel has none) its cell's age. Unpainted pixels are free.
           if (newestOnly && out[((y - y0) * W + x) * 4 + 3]) {
             const shown = pixelMs[px];
-            if (shown ? shown > takenAt : ages[cell] > stamp) continue;
+            // Persisted pixels have only a rounded second. Require a later
+            // second when the order of two captures cannot be distinguished.
+            if (shown ? shown > takenAt : ages[cell] >= stamp) continue;
           }
           const u = Math.min(SRC_W - 1, Math.floor(((nx + 1) / 2) * SRC_W)),
             v = Math.min(SRC_H - 1, Math.floor(((1 - ny) / 2) * SRC_H));

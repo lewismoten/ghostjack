@@ -289,3 +289,7 @@ thumbnail fixes, sphere timestamp cleanup, and regression tests for Q980–Q988.
 OpenAI Codex (`gpt-6.1-sol`) fixed Q989 offline saved-shot supersession
 (timeout reconciliation accepting a competing write) and added regression
 tests.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed saved-shot recall after readback, travel
+reply timeouts, and capture ordering on sphere merges (Q990–Q992), and added
+browser regression tests.

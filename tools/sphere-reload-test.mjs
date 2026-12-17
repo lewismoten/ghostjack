@@ -184,6 +184,17 @@ async function openApp(
         ['aim', 'move', 'travel'].includes(resource)
       )
         return nativeFetch(url, options);
+      if (
+        state.nativeTravel &&
+        bridge === 'A' &&
+        ['travel', 'aim'].includes(resource)
+      ) {
+        if (url.endsWith('/api/travel'))
+          state.travelRequests.push(JSON.parse(options.body));
+        const response = await nativeFetch(url, options);
+        if (url.endsWith('/api/travel')) state.travelHeaders = true;
+        return response;
+      }
       if (resource === 'snapshot.jpg') {
         state.snapshotCrop = new URL(url).searchParams.get('crop');
         const responseFrame = state.snapshotFrame ?? frame;
@@ -378,6 +389,7 @@ async function openApp(
       }
       if (resource === 'travel') {
         const body = JSON.parse(options.body);
+        delete body.attempt; // the recorded motion is independent of its random receipt key
         (state.travels ??= []).push([bridge, body]);
         state.travelRequests.push(body);
         if (state.holdTravel)
@@ -7038,6 +7050,9 @@ export const surveyRaceCases = [
         paused: true,
       });
       await settleFirstSnapshot(page);
+      // Snapshot HTTP completion precedes the initial sphere bitmap decode.
+      // Count transit paints only after the stationary frame has landed.
+      await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
       const painted = await page.evaluate(() => globalThis.gjSpherePainted());
       const pictures = await rawPics(page);
       await page.evaluate((hold) => {
@@ -7334,6 +7349,112 @@ export const surveyRaceCases = [
         outcome === 'refused' ? [30] : [30, -30],
       );
     },
+  ]),
+  ...['headers', 'body', 'bridge switch'].map((stage) => [
+    `Q991: a deferred recall settles safely after a lost travel reply (${stage})`,
+    async (page) => {
+      await withBridge(async ({ request }) => {
+        // Buffer only the receipt. The real bridge dispatches the move and
+        // owns its guard. Chromium reads a socket stalled at headers or JSON.
+        const server = createServer(async (req, res) => {
+          if (!req.url.startsWith('/A/api/'))
+            return res.end('<title>Travel test</title>');
+          let body = '';
+          for await (const chunk of req) body += chunk;
+          const accepted = await request(req.url.slice(2), {
+            method: req.method,
+            body: body || undefined,
+          });
+          if (req.url !== '/A/api/travel') {
+            res.writeHead(accepted.status, {
+              'Content-Type': 'application/json',
+            });
+            return res.end(await accepted.text());
+          }
+          if (stage !== 'headers') {
+            res.writeHead(accepted.status, {
+              'Content-Type': 'application/json',
+            });
+            res.write('{"ok":true,"dx":');
+          }
+          server.emit('receipt', accepted.status, once(res, 'close'));
+        });
+        try {
+          await new Promise((resolve) =>
+            server.listen(0, '127.0.0.1', resolve),
+          );
+          await page.goto(`http://127.0.0.1:${server.address().port}`);
+          const connect = await surveyApp(page, {
+            shots: nineShots((n) => (n === 1 ? 0 : 30)),
+            paused: true,
+          });
+          await settleFirstSnapshot(page);
+          await page.route('**/A/api/{travel,travel/reconcile,aim}', (route) =>
+            route.continue(),
+          );
+          const pending = once(server, 'receipt');
+          await page.evaluate(() => {
+            globalThis.probe.nativeTravel = true;
+            document.getElementById('keyAll').click();
+          });
+          const [status, closed] = await pending;
+          assert.equal(status, 200);
+          if (stage !== 'headers')
+            await page.waitForFunction(() => globalThis.probe.travelHeaders);
+          await page.keyboard.press('1');
+          await statusIs(page, /waiting for the previous move/);
+          if (stage === 'bridge switch') {
+            await connect('B');
+            await aimReady(page);
+          }
+          await page.clock.fastForward(8100);
+          await closed;
+          if (stage === 'bridge switch') {
+            assert.equal(await page.locator('#keySet').isEnabled(), true);
+            assert.doesNotMatch(
+              await page.locator('#status').textContent(),
+              /timed out/,
+            );
+          } else {
+            await statusIs(page, /Travel reply timed out.*Jack in/);
+            assert.equal(await page.locator('.pad button:enabled').count(), 0);
+            assert.equal(
+              await page.evaluate(() => globalThis.probe.fullSignals.length),
+              1,
+            );
+          }
+          assert.equal(await page.locator('#keys [aria-current]').count(), 0);
+          await connect('A');
+          await statusIs(page, /Travel unconfirmed: still moving/);
+          assert.equal(await page.locator('#keySet').isEnabled(), false);
+          // The page clock cannot expire a real bridge's travel guard.
+          const attempt = await page.evaluate(
+            () => globalThis.probe.travelRequests[0].attempt,
+          );
+          const check = () =>
+            request('/api/travel/reconcile', {
+              method: 'POST',
+              body: JSON.stringify({ attempt }),
+            });
+          while ((await check()).status === 429)
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          await connect('A');
+          await aimReady(page);
+          await assertAim(page, 30, 0);
+          assert.equal(await page.locator('#keys .at').count(), 0);
+          assert.deepEqual(
+            await page.evaluate(() =>
+              globalThis.probe.travelRequests.map((r) => r.dx),
+            ),
+            [30],
+          );
+        } finally {
+          server.closeAllConnections();
+          await new Promise((resolve) => server.close(resolve));
+        }
+      });
+    },
+    15000,
   ]),
   ...['headers', 'body'].map((stage) => [
     `Q983: the travel ceiling aborts stalled arrival ${stage} before the destination picture`,
