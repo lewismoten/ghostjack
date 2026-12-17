@@ -3287,6 +3287,45 @@ export const reloadCases = [
     ],
   ),
   [
+    'Q996: a nudge during snapshot validation keeps the source frame out of the destination slot',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n - 1) * 10),
+        paused: true,
+      });
+      await colorSnapshots(page, 'red');
+      await holdDecodes(page);
+      await page.evaluate(() => {
+        globalThis.probe.pendingSnapshot = document
+          .getElementById('shot')
+          .onclick();
+      });
+      await page.waitForFunction(() => globalThis.probe.heldDecodes === 1);
+      await nudgeRight(page);
+      await page.waitForFunction(() =>
+        document
+          .getElementById('pose')
+          .textContent.startsWith('Pan +10 · Tilt 0 '),
+      );
+
+      // Keep the post-move refresh paused. Drain any thumbnail decode and
+      // write from the center snapshot before inspecting the +10 slot.
+      await page.evaluate(async () => {
+        const probe = globalThis.probe;
+        probe.releaseDecodes();
+        await probe.pendingSnapshot;
+        await Promise.all(probe.decodes);
+        probe.restoreDecodes();
+      });
+      await settleShotPics(page);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshotResponses),
+        1,
+      );
+      assert.equal((await shotPicRecords(page)).A?.[2], undefined);
+    },
+  ],
+  [
     'Q837: consecutive empty, HTTP 500 and undecodable Stills failures retain errors until recovery',
     async (page) => {
       const connect = await openApp(page, false, false);
