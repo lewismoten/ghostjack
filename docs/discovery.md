@@ -32,8 +32,8 @@ the internet and the home network.
 Find the interface and confirm the link:
 
 ```sh
-networksetup -listallhardwareports
-ifconfig en10 | grep -E "status|media|inet"
+networksetup -listallhardwareports | grep -E '^(Hardware Port|Device):'
+ifconfig en10 | grep -E 'status:|media:|inet '
 ```
 
 **Result:** `status: active`, `100baseTX <full-duplex>` (the camera's 100 Mbps
@@ -53,14 +53,28 @@ its IPv4 address.
 
 ## 4. Listen to what it says
 
-Without a router, a camera usually asks for an address and announces itself.
-Listening needs administrator rights, and sends nothing:
+Without a router, a camera usually asks for an address and announces itself. Use
+the dock's Ethernet interface (`en10` here). The following shell function waits
+up to ten seconds for one IPv4 packet to the specified UDP port. It uses GNU
+`gtimeout` (Homebrew `coreutils` on macOS) and prints a short numeric packet
+summary. A stalled capture gets one extra second to exit. Keep the function for
+step 5.
 
 ```sh
-sudo tcpdump -i en10 -n -e -c 30
+listen_udp() (
+  sudo gtimeout --foreground -k 1 10 \
+    tcpdump -i en10 -nntq -c 1 "ip and udp dst port $1" && exit 0
+  result=$?
+  case "$result" in
+    124|137) printf 'No announcements seen on UDP port %s in 10 seconds.\n' "$1" ;;
+  esac
+  exit "$result"
+)
+listen_udp 67
+listen_udp 3703
 ```
 
-**Result:**
+**Original observations:**
 
 - DHCP requests twice a second from its hardware address (a locally assigned
   one, not a registered maker's ID). It wants an address and gets no answer.
@@ -69,19 +83,20 @@ sudo tcpdump -i en10 -n -e -c 30
 
 ## 5. Read its announcement
 
-Give the computer an address on the camera's network, on that cable only (Wi-Fi
-is unaffected), then look inside the broadcasts:
+Give the computer an address on the camera's network, on that cable only. When
+finished, or if interrupted after adding the address, remove it with
+`sudo ifconfig en10 -alias 192.168.187.10`. Check for another discovery packet:
 
 ```sh
 sudo ifconfig en10 alias 192.168.187.10 255.255.255.0
-sudo tcpdump -i en10 -n -X -c 4 udp port 3703
+listen_udp 3703
 ```
 
-**Result:** a text message,
-`HelloRequest {_msysenv:{...}, Nick:"Camera-…", type:"IPC", sn:"…", XAddrs:"192.168.187.254", listen_port:0}`.
-That's the MIPC app's own discovery protocol (port 3703, next to ONVIF's 3702
-but not the same). It names the camera, its type (IPC, an IP camera) and its
-serial.
+**Result:** the packet summary shows source IPv4 address `192.168.187.254` and
+destination UDP port `3703`. The original inspection identified the message as a
+MIPC `HelloRequest` of type `IPC` (IP camera). Its payload also carries the
+camera's serial, so the repeat check above omits the payload. MIPC discovery
+uses the port next to ONVIF discovery (UDP 3702).
 
 ## 6. Which ports are open?
 
@@ -94,20 +109,36 @@ for p in 21 22 23 80 81 443 554 1935 3702 5000 6668 7070 8000 8001 8080 8081 808
 done
 ```
 
-**Result:** it answers ping (under 1.2 ms). **Port 80 and port 554 are open**,
-which the maker's FAQ says shouldn't be.
+**Result:** it answers ping (under 1.2 ms). **Port 80 and port 554 are open**.
+
+**Clarification (2026-12-17).** The maker's FAQ says local HTTP/RTSP video is
+unsupported. The open ports showed that TCP connections succeeded. Step 7 found
+a login page on port 80 and got no RTSP reply on port 554. The evidence for
+working local video came later, when a signed-in `ccm_play` request supplied the
+RTSP address that delivered H.264 video in step 13.
 
 ## 7. What answers on those ports?
 
-The web page's headers and title:
+Probe the web page directly over the camera's isolated Ethernet cable. Use the
+dock interface identified in step 2 in place of `en10` if it differs. A
+successful HTTP response lets us check the page title:
 
 ```sh
-curl -s -D - -o page.html http://192.168.187.254/
-grep -o -i 'title>[^<]*' page.html
+(
+  page=$(mktemp "${TMPDIR:-/tmp}/ghostjack-page.XXXXXXXX") || exit 1
+  trap 'rm -f "$page"' EXIT
+  trap 'exit 1' HUP INT TERM
+  http_code=$(curl -q --noproxy '*' --interface en10 --max-time 8 -sS \
+    -o "$page" -w '%{http_code}' http://192.168.187.254/) || exit 1
+  case "$http_code" in
+    2??) perl -0777 -ne 'print "$1\n" if m{<title\b[^>]*>([^<]*)</title\s*>}i' "$page" ;;
+    *) printf 'Camera probe returned HTTP %s\n' "$http_code" >&2; exit 1 ;;
+  esac
+)
 ```
 
-**Result:** `Server: MWS 0.01`, a login page titled "IPC" that loads
-`mipc.v2n.min.js?v2n.8.1.1508311025` (MIPC web app 8.1, built 2015-08-31).
+**Original observation:** `Server: MWS 0.01`, a login page titled "IPC" that
+loads `mipc.v2n.min.js?v2n.8.1.1508311025` (MIPC web app 8.1, built 2015-08-31).
 
 RTSP's list of supported commands, without logging in:
 
@@ -120,9 +151,9 @@ stream path or a login first, or it may not be RTSP at all.
 
 ## 8. The browser can't reach it, but curl can
 
-`curl http://192.168.187.254/` returned the page, yet Chrome just spun. A
-headless Chromium run from Terminal also loaded it fine: a dark login page with
-a language button, the user name already filled in (the camera's serial), a
+The HTTP probe in step 7 returned the page, yet Chrome just spun. A headless
+Chromium run from Terminal also loaded it fine: a dark login page with a
+language button, the user name already filled in (the camera's serial), a
 password box and "Stay signed in".
 
 **Cause:** macOS's Local Network privacy setting. Terminal (and anything run
@@ -149,6 +180,9 @@ helps if Chrome remembered the upgrade).
 
 ## 10. The printed password doesn't work
 
+Before trying the first login or a reset, identify the camera and make a full
+flash backup.
+
 The login page fills in the user ID (the serial) by itself, but the password on
 the label was rejected. A secondhand camera usually means the previous owner
 changed it. Don't guess passwords. Hold the rear RESET button for about 10
@@ -170,7 +204,8 @@ address without a session.
 The web app's script shows how it does it (it's served gzipped; unzip it first):
 
 ```sh
-curl -s -o mipc.js.gz "http://192.168.187.254/scripts/mipc.v2n.min.js?v2n.8.1.1508311025"
+curl -q --noproxy '*' --interface en10 --max-time 15 -fsS -o mipc.js.gz \
+  "http://192.168.187.254/scripts/mipc.v2n.min.js?v2n.8.1.1508311025"
 gunzip -c mipc.js.gz > mipc.js
 python3 -c "import re;d=open('mipc.js',encoding='latin-1').read();print(sorted(set(re.findall(r'ccm_[a-z_]+',d))))"
 grep -o '.\{200\}ccm_pic_get.jpg.\{200\}' mipc.js
@@ -395,9 +430,9 @@ sudo ifconfig en10 -alias 192.168.187.10
 
 ## Next (written at step 1; done since: steps 11 to 13, then the bridge in `docs/bridge.md`)
 
-Log in to the web page with the password printed on the camera, from the
-isolated cable, and look for a stream address and the firmware version. See the
-README for the steps after that.
+After identifying the camera and making a full flash backup, log in to its web
+page from the isolated cable and look for a stream address and the firmware
+version.
 
 ## 14. Published-page bugs found in 0.1.1 (2026-11-08)
 
