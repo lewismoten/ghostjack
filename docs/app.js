@@ -1129,14 +1129,14 @@ async function loadAim(request, current) {
     sp.clear();
     const key = `gm-sphere:${base}`;
     sp.calib = null;
-    await sphereKeep.use(key, current);
+    const storedLens = await sphereKeep.use(key, current);
     if (!current()) return;
     request.sphereKey = key;
-    if (sp.calib && !lens && limits)
+    if (storedLens && !lens && limits)
       lens = {
-        fovH: sp.calib.fovH,
-        fovV: sp.calib.fovV,
-        tiltDegPerUnit: sp.calib.tiltDegPerUnit,
+        fovH: storedLens.fovH,
+        fovV: storedLens.fovV,
+        tiltDegPerUnit: storedLens.tiltDegPerUnit,
       };
   } catch {
     /* keep the estimate as it is */
@@ -1485,8 +1485,7 @@ async function aimTo(tp, tt, fast) {
 // A travel move: one long step at full speed (re-center, saved shots). The
 // camera can't stop it once sent, so nothing else moves until it should have
 // arrived (the bridge's estimate of the trip).
-// Resolves true once the camera is known to have arrived, false when it did not
-// go (refused, failed, or stopped by a newer owner before it was accepted).
+// Report arrival separately from refusal or cancellation so a scan can count its stops.
 async function travel(
   dx,
   dy,
@@ -1499,11 +1498,11 @@ async function travel(
   const request = bridgeRequest;
   const belongs = current;
   current = () => request === bridgeRequest && connected && belongs();
-  if (!aimReady() || finding) return false;
-  if (!dx && !dy) return false; // already there (the bridge refuses an empty move)
+  if (!aimReady() || finding) return { reached: false };
+  if (!dx && !dy) return { reached: false }; // already there (the bridge refuses an empty move)
   while (current() && Date.now() - lastMove < 1100)
     await new Promise((r) => setTimeout(r, 100));
-  if (!current()) return false;
+  if (!current()) return { reached: false };
   // The bridge that took the trip owns its displacement even if the run that
   // asked for it is cancelled (a survey whose grid was closed): a trip the
   // bridge accepted still happens (Q757).
@@ -1558,19 +1557,40 @@ async function travel(
       travelId,
     } = await r.json();
     acceptMovement(request, acceptedDx, acceptedDy, ticket);
-    if (!current() && !mine()) return false;
+    if (!current() && !mine()) return { reached: false };
     const sentAt = Date.now();
     accepted = true;
-    ceiling = setTimeout(release, ms);
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      release();
+      if (request === bridgeRequest && connected && (!signal || current())) {
+        lastMove = Date.now();
+        api('/api/travel/done', {
+          method: 'POST',
+          body: JSON.stringify({ travelId }),
+        }).catch(() => {});
+      }
+    };
+    ceiling = setTimeout(settle, ms);
     lastMove = Date.now() + ms - 1100;
     trip.p = pan;
     trip.t = tilt;
     request.blocked = {};
     request.strikes = { l: 0, r: 0, u: 0, d: 0 };
-    if (!current()) {
+    // A Sweep stop cancels its next position. This connection still observes
+    // the accepted trip and tells the bridge when it settles. A survey with
+    // its own abort signal can stop probing and let the ceiling release it.
+    const tracking = () =>
+      request === bridgeRequest &&
+      connected &&
+      (request.trip === trip || (settled && !request.trip)) &&
+      (!signal || current());
+    if (!tracking()) {
       // Even a late acknowledgment keeps the moving guard until its ceiling.
       showPose();
-      return false;
+      return { reached: false };
     }
     const k = degPer(),
       kt = degPerTilt(),
@@ -1584,28 +1604,24 @@ async function travel(
     showPose();
     const settledAt = await waitArrival(
       ms,
-      current,
+      tracking,
       trip.controller.signal,
       expires,
     );
-    if (!current()) return false; // a newer trip owns the model now
-    release();
+    if (!settled && !tracking()) return { reached: false };
+    settle();
     learnSpeed(units, settledAt ? settledAt - sentAt : 0);
-    lastMove = Date.now();
-    api('/api/travel/done', {
-      method: 'POST',
-      body: JSON.stringify({ travelId }),
-    }).catch(() => {});
-    if (quiet) return true;
+    if (!current()) return { reached: false };
+    if (quiet) return { reached: true };
     if (!liveOn) await snapshot(true);
-    if (!current()) return;
+    if (!current()) return { reached: false };
     setStatus(glass.line('moveDone'));
-    return true;
+    return { reached: true };
   } catch (e) {
     if (current()) {
       setStatus(`Lost the angle. Move failed: ${e.message}`, true);
     }
-    return false;
+    return { reached: false, error: e.message };
   } finally {
     signal?.removeEventListener('abort', stop);
     if (!accepted) release();
@@ -2060,7 +2076,7 @@ async function survey() {
       expires = Date.now() + SURVEY_SHOT_MS;
     let why = request.trip ? 'the camera is still moving' : '';
     if (!why && (Math.abs(dx) >= 2 || Math.abs(dy) >= 2)) {
-      const reached = await travel(
+      const { reached } = await travel(
         dx,
         dy,
         me,
@@ -3296,7 +3312,8 @@ $('sayForm').addEventListener('submit', async (e) => {
 var sphereObj = null,
   sphereKeep = null,
   sphereView = null,
-  runFrames = [], // Find limits' small pictures, held until the final lens is known
+  sphereLoading = null,
+  sphereWanted = false,
   liveLens = null, // the newest picture's pose and provisional lens during a run
   sweeping = false;
 function sphereNow() {
@@ -3346,74 +3363,91 @@ function paintBlob(
     })
     .catch(() => {});
 }
-function runFrame(f, prov) {
-  runFrames.push(f);
+function runFrame(run, f, prov) {
   liveLens = {
     yaw: f.pan * prov.panDegPerUnit,
     pitch: f.tilt * prov.tiltDegPerUnit,
     fovH: prov.fovH,
     fovV: prov.fovV,
   };
-  sphereNow().paint(f.bmp, liveLens.yaw, liveLens.pitch, prov.fovH, prov.fovV);
+  run.sphere.paint(f.bmp, liveLens.yaw, liveLens.pitch, prov.fovH, prov.fovV);
+  sphereView?.setPreview(run.sphere);
 }
-// The final lens is known: paint the run's pictures again where they really point.
 // for tools/fake-room-test.mjs: how many pictures the sphere holds
 globalThis.gjSpherePainted = () => sphereObj?.painted ?? 0;
-function repaintRun(res) {
-  const sp = sphereNow(),
-    k = res.lens.panDegPerUnit,
-    kt = res.lens.tiltDegPerUnit;
+// Project offscreen, then replace the room only once every frame is readable.
+function repaintRun(sp, res) {
+  const { fovH, fovV, panDegPerUnit, tiltDegPerUnit } = res.lens;
   sp.clear();
-  sp.calib = { ...lens, panDegPerUnit: k };
-  for (const f of runFrames)
-    sp.paint(
-      f.bmp,
-      (f.pan - res.center.pan) * k,
-      (f.tilt - res.center.tilt) * kt,
-      lens.fovH,
-      lens.fovV,
-    );
-  for (const f of runFrames) f.bmp.close();
-  runFrames = [];
+  sp.calib = res.lens;
+  for (const f of res.frames) {
+    if (
+      !sp.paint(
+        f.bmp,
+        (f.pan - res.center.pan) * panDegPerUnit,
+        (f.tilt - res.center.tilt) * tiltDegPerUnit,
+        fovH,
+        fovV,
+      )
+    )
+      throw new Error('a calibration picture could not be painted');
+  }
+  if (!sp.painted) throw new Error('no calibration pictures were painted');
+  sphereNow().replaceWith(sp);
+}
+async function loadSphereView() {
+  const m = await import('./sphereView.js');
+  return m.createView($('stage'), {
+    sphere: sphereNow(),
+    reduced,
+    pose: () => {
+      if (stripping) return null; // its estimate is unreliable: leave the view where the person left it
+      if (liveLens) return liveLens;
+      if (!lens || !limits) return null;
+      return {
+        yaw: (aim ? aim.p : pan) * degPer(),
+        pitch: (aim ? aim.t : tilt) * degPerTilt(),
+        fovH: lens.fovH,
+        fovV: lens.fovV,
+      };
+    },
+    range: () =>
+      lens && limits
+        ? {
+            yaw0: limits.panMin * degPer(),
+            yaw1: limits.panMax * degPer(),
+            pitch0: limits.tiltMin * degPerTilt(),
+            pitch1: limits.tiltMax * degPerTilt(),
+          }
+        : null,
+    goto: gotoSphere,
+    sweep,
+    stopSweep: () => aimRun++,
+    stripScan: openStrips,
+    exportJpg: downloadPanorama,
+    close: closeSphere,
+  });
 }
 async function openSphere() {
-  if (!sphereView) {
-    const m = await import('./sphereView.js');
-    sphereView = m.createView($('stage'), {
-      sphere: sphereNow(),
-      reduced,
-      pose: () => {
-        if (stripping) return null; // its estimate is unreliable: leave the view where the person left it
-        if (liveLens) return liveLens;
-        if (!lens || !limits) return null;
-        return {
-          yaw: (aim ? aim.p : pan) * degPer(),
-          pitch: (aim ? aim.t : tilt) * degPerTilt(),
-          fovH: lens.fovH,
-          fovV: lens.fovV,
-        };
-      },
-      range: () =>
-        lens && limits
-          ? {
-              yaw0: limits.panMin * degPer(),
-              yaw1: limits.panMax * degPer(),
-              pitch0: limits.tiltMin * degPerTilt(),
-              pitch1: limits.tiltMax * degPerTilt(),
-            }
-          : null,
-      goto: gotoSphere,
-      sweep,
-      stopSweep: () => aimRun++,
-      stripScan: openStrips,
-      exportJpg: downloadPanorama,
-      close: closeSphere,
-    });
+  sphereWanted = true;
+  try {
+    sphereLoading ??= loadSphereView();
+    sphereView = await sphereLoading;
+  } catch (error) {
+    sphereLoading = null;
+    if (sphereWanted) {
+      closeSphere();
+      throw error;
+    }
+    return;
   }
-  await sphereView.show();
+  if (!sphereWanted || sphereView.isOpen) return;
+  sphereView.setPreview(findRun?.sphere);
+  sphereView.show();
   $('keySphere').setAttribute('aria-pressed', 'true');
 }
 function closeSphere() {
+  sphereWanted = false;
   if (sweeping) aimRun++;
   sphereView?.hide();
   $('keySphere').setAttribute('aria-pressed', 'false');
@@ -3428,9 +3462,9 @@ function gotoSphere(yaw, pitch) {
   aimTo(Math.round(yaw / degPer()), Math.round(pitch / degPerTilt()), true);
 }
 async function downloadPanorama(full) {
-  const sp = sphereNow();
+  const sp = findRun?.sphere ?? sphereNow();
   if (!sp.painted) return sphereView?.note('Nothing painted yet.');
-  sp.calib ??= calibNow();
+  if (!findRun) sp.calib ??= calibNow();
   try {
     const { blob, name } = await sph.exportPanorama(sp, limits, full);
     const a = document.createElement('a');
@@ -3481,9 +3515,15 @@ async function sweep() {
         if (!current() || pan !== at.p || tilt !== at.t) return;
         const dx = Math.round(p - pan),
           dy = Math.round(t - tilt);
-        if (Math.abs(dx) >= 2 || Math.abs(dy) >= 2) {
-          const reached = await travel(dx, dy, me, true, current);
-          if (!current() || !reached) return;
+        if (dx || dy) {
+          const trip = await travel(dx, dy, me, true, current);
+          if (!current()) return;
+          if (!trip.reached)
+            throw new Error(
+              trip.error ?? 'the camera did not reach the requested position',
+            );
+          if (pan !== at.p + dx || tilt !== at.t + dy)
+            throw new Error('the camera did not reach the requested position');
         }
         at = { p: pan, t: tilt };
         const r2 = await api('/api/snapshot.jpg?profile=p1');
@@ -3496,13 +3536,16 @@ async function sweep() {
           if (!current()) return;
           const sp = sphereNow();
           sp.calib = calibNow();
-          sp.paint(
-            bmp,
-            at.p * degPer(),
-            at.t * degPerTilt(),
-            lens.fovH,
-            lens.fovV,
-          );
+          if (
+            !sp.paint(
+              bmp,
+              at.p * degPer(),
+              at.t * degPerTilt(),
+              lens.fovH,
+              lens.fovV,
+            )
+          )
+            throw new Error('the picture could not be painted');
         } finally {
           bmp.close();
         }
@@ -3513,8 +3556,10 @@ async function sweep() {
     sphereView?.note('Sweep done: the sphere is filled.');
     setStatus('Sweep done. The sphere is filled.');
   } catch (e) {
-    if (current())
+    if (current()) {
+      sphereView?.note(`Sweep failed: ${e.message}`);
       setStatus(`Lost the angle. Sweep failed: ${e.message}`, true);
+    }
   } finally {
     if (sweeping === me) {
       sweeping = false;
@@ -3693,7 +3738,7 @@ function paintStrips(res, step, done = new Map()) {
   }
 }
 $('keySphere').onclick = () =>
-  sphereView?.isOpen
+  sphereWanted
     ? closeSphere()
     : openSphere().catch((e) => setStatus(e.message, true));
 document.addEventListener('keydown', (e) => {
@@ -3708,7 +3753,7 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     $('keySphere').click();
   } else if (e.key === 'Escape' && stripView?.isOpen) stripView.escape();
-  else if (e.key === 'Escape' && sphereView?.isOpen) closeSphere();
+  else if (e.key === 'Escape' && sphereWanted) closeSphere();
 });
 
 // Find limits: only on the button; steps to each end and back to the middle (limits.js).
@@ -3855,6 +3900,7 @@ $('limitsGo').onclick = async () => {
   closeGrid();
   const request = bridgeRequest;
   const run = (findRun = {
+    sphere: sph.createSphere(),
     controller: new AbortController(),
     expires: Date.now() + lim.CAP_MS,
     timedOut: false,
@@ -3873,7 +3919,7 @@ $('limitsGo').onclick = async () => {
   };
   finding = true;
   liveLens = null;
-  sphereNow().clear();
+  sphereView?.setPreview(run.sphere);
   openSphere().catch(() => {}); // watch the room come together
   holdStop();
   const scanOwner = scanTakesCamera(); // Find uses small snapshots
@@ -3883,6 +3929,8 @@ $('limitsGo').onclick = async () => {
   $('limitsBar').value = 0;
   setStatus(glass.line('limitsStart'));
   let res = null;
+  let problem;
+  const bitmaps = new Set();
   let stopped;
   // Wake even when an operation ignores its signal. Late continuations still
   // have to pass current() before they can move, paint or update the controls.
@@ -3895,12 +3943,22 @@ $('limitsGo').onclick = async () => {
     run.controller.abort();
   }, lim.CAP_MS);
   try {
-    res = await Promise.race([
+    const result = await Promise.race([
       lim.findLimits({
-        grab: () =>
-          owned(() => grabSmall(true, run.controller.signal, run.expires)),
+        grab: (keep = true) =>
+          owned(async () => {
+            const g = await grabSmall(keep, run.controller.signal, run.expires);
+            if (g.bmp) {
+              if (current()) bitmaps.add(g.bmp);
+              else g.bmp.close();
+            }
+            return g;
+          }),
+        discard: (bmp) => {
+          if (bitmaps.delete(bmp)) bmp.close();
+        },
         frame: (frame, calibration) => {
-          if (current()) runFrame(frame, calibration);
+          if (current()) runFrame(run, frame, calibration);
         },
         send: (axis, dir) => owned(() => sendStep(axis, dir, current)),
         travel: (axis, units) => travelFind(axis, units, current, run),
@@ -3915,23 +3973,25 @@ $('limitsGo').onclick = async () => {
       }),
       gone,
     ]);
+    if (current()) {
+      if (result?.lens) repaintRun(run.sphere, result);
+      res = result;
+    }
   } catch (e) {
-    if (current())
-      setStatus(`Lost the angle. Mapping failed: ${e.message}`, true);
+    problem = e.message;
   } finally {
     clearTimeout(timer);
     run.controller.signal.removeEventListener('abort', stopped);
+    for (const bmp of bitmaps) bmp.close();
+    bitmaps.clear();
   }
   if (findRun !== run) return;
   findRun = null;
   finding = false;
   scanReleasesCamera(request, scanOwner);
   liveLens = null;
-  // the run's pictures stay until repaintRun has painted them with the final lens
-  if (!res || !res.lens) {
-    for (const f of runFrames) f.bmp.close();
-    runFrames = [];
-  }
+  sphereView?.setPreview(null);
+  run.sphere = null;
   $('limitsGo').disabled = !aimReady();
   $('limitsStop').hidden = true;
   $('limitsBar').hidden = true;
@@ -3958,14 +4018,13 @@ $('limitsGo').onclick = async () => {
         fovV: res.lens.fovV,
         tiltDegPerUnit: res.lens.tiltDegPerUnit,
       };
-      repaintRun(res);
     }
     setStatus(`${glass.line('limitsDone')} Estimated range saved.`);
     // Find limits only looks along a cross (one row, one column); fill the
     // rest of the sphere with a sweep unless switched off.
     if (res.lens && $('limitsSweep').checked) {
       await sleep(1500);
-      if (connected && !finding) sweep();
+      if (sameBridge() && !finding) sweep();
     }
   } else if (run.controller.signal.aborted && !run.timedOut) {
     setStatus(
@@ -3973,7 +4032,9 @@ $('limitsGo').onclick = async () => {
     );
   } else {
     setStatus(
-      'Mapping gave up (a step or time cap, or it could not tell the ends). The estimate is unchanged.',
+      problem && !run.timedOut
+        ? `Lost the angle. Mapping failed: ${problem}. The estimate is unchanged.`
+        : 'Mapping gave up (a step or time cap, or it could not tell the ends). The estimate is unchanged.',
       true,
     );
   }

@@ -276,3 +276,6 @@ post-scan stage refresh and added browser regression tests.
 
 OpenAI Codex (GPT-6) contributed the Q934–Q941 bridge fixes, documentation, and
 regression tests.
+
+OpenAI Codex (gpt-6.2-astra) contributed the Q942–Q951 panorama, Sweep, and sphere
+view fixes and regression tests.

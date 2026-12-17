@@ -210,6 +210,38 @@ async function restoreOverPaintThenSaveFromOtherTab(page) {
 }
 const autosaveCases = [
   [
+    'Q945: a one-second capture during encoding reaches disk as soon as the encoder is free',
+    async (page) => {
+      await clockPainter(page);
+      await page.evaluate(() => {
+        const native = HTMLCanvasElement.prototype.toBlob;
+        HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+          HTMLCanvasElement.prototype.toBlob = native;
+          native.call(
+            this,
+            (blob) => {
+              globalThis.painter.release = () => callback(blob);
+            },
+            ...args,
+          );
+        };
+      });
+      await paintSeconds(page, 'red', 1, 10);
+      await page.waitForFunction(() => !!globalThis.painter.release);
+      await paintSeconds(page, 'blue', 11, 11);
+      assert.equal(await attemptCount(page), 1);
+      await page.evaluate(() => globalThis.painter.release());
+      // The clock stays paused before the next quiet period or ceiling.
+      await assertCheckpoint(page, 2, 'blue', 11);
+      await page.reload();
+      await openPainter(page);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.samples([1024])),
+        [['blue', 11]],
+      );
+    },
+  ],
+  [
     "Q817/Q822: restoring an old sphere never autosaves over another tab's newer capture",
     async (page) => {
       await restoreOverPaintThenSaveFromOtherTab(page);

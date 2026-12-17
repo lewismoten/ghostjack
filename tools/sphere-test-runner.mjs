@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
 
-export async function runSphereTests(cases) {
+export async function runSphereTests(cases, timeoutMs = 10000) {
   const moduleSource =
     (await readFile(new URL('../web/sphere.js', import.meta.url), 'utf8')) +
     '\nexport { saves as testPendingSaves };\n';
@@ -46,14 +46,14 @@ export async function runSphereTests(cases) {
       let timeout;
       try {
         const page = await context.newPage();
-        page.setDefaultTimeout(10000);
+        page.setDefaultTimeout(timeoutMs);
         await page.goto(`http://127.0.0.1:${server.address().port}/`);
         await Promise.race([
           test(page),
           new Promise((_, reject) => {
             timeout = setTimeout(
               () => reject(new Error('test timed out')),
-              10000,
+              timeoutMs,
             );
           }),
         ]);

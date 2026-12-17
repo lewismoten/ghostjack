@@ -320,7 +320,7 @@ export function startFakeRoom({
   return new Promise((resolve) =>
     server.listen(port, '127.0.0.1', () =>
       resolve({
-        port,
+        port: server.address().port,
         aim: () => aim,
         truth: () => ({ ...yawPitch(poseNow()), panU, tiltU }),
         close: () => new Promise((r) => server.close(r)),
