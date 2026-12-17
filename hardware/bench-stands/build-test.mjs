@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -14,7 +15,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runChecks } from './check.mjs';
 import { assemblySvg } from './diagram.mjs';
-import { bbox } from './geom.mjs';
+import { bbox, selfIntersects } from './geom.mjs';
 import { parseParams } from './params.mjs';
 import { buildParts } from './parts.mjs';
 import { pack, sheetSvg } from './sheets.mjs';
@@ -30,7 +31,7 @@ const build = (...args) =>
       outDir,
       ...args,
     ],
-    { encoding: 'utf8', timeout: 60_000 },
+    { encoding: 'utf8', stdio: 'pipe', timeout: 60_000 },
   );
 const readManifest = () => JSON.parse(readFileSync(manifest, 'utf8'));
 
@@ -53,10 +54,16 @@ try {
   );
 
   assert.throws(
-    () => buildParts(parseParams(['--pi.length', '60'])),
+    () => build('--pi.length', '60', '--no-png'),
     /pi\.length = 60 mm: ledge notch .*62\.6 mm.*61\.2 mm edge/,
   );
-  console.log('PASS: a 60 mm Pi reports the notch beyond its ledge');
+  assert.deepEqual(readdirSync(outDir), []);
+  console.log('PASS: a 60 mm Pi reports the notch and writes no cut sheets');
+
+  const shortPi = buildParts(parseParams(['--pi.length', '62']));
+  const ledge = shortPi.parts.find((part) => part.id === 'pi-ledge');
+  assert.equal(selfIntersects(ledge.outline), false);
+  console.log('PASS: a 62 mm Pi leaves room for the ledge notch');
 
   assert.throws(
     () => buildParts(parseParams(['--cyd28.width', '25'])),
