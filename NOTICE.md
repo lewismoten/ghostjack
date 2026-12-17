@@ -305,6 +305,10 @@ ordering regression tests.
 OpenAI Codex (`gpt-6.2-astra`) added Q995 browser regressions for delayed
 panorama clears and repaints across tabs, including reload timeout recovery.
 
-OpenAI Codex (`gpt-6.1-sol`) fixed Q997 restore-listener paint bookkeeping and added
-checkpoint, cross-tab autosave, and fallback recovery browser regressions, and
-stabilized the existing Q870 peer-update test wait.
+OpenAI Codex (`gpt-6.1-sol`) fixed Q997 restore-listener paint bookkeeping and
+added checkpoint, cross-tab autosave, and fallback recovery browser
+regressions, and stabilized the existing Q870 peer-update test wait.
+
+OpenAI Codex (`gpt-6.1-sol`) fixed Q998 capture recovery after explicitly
+refused nudges and added browser regressions for pending snapshots, held
+thumbnails, first-frame recovery, and accepted or uncertain movement fencing.

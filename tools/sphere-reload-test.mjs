@@ -416,9 +416,10 @@ async function openApp(
         (state.moveRequests ??= []).push([bridge, JSON.parse(options.body)]);
         if (state.holdMove)
           await new Promise((resolve) => (state.resumeMove = resolve));
+        if (state.failMove) throw new TypeError('move response lost');
         if (state.moveStatus)
           return Response.json(
-            { error: 'rate limited' },
+            { error: state.moveError ?? 'rate limited' },
             { status: state.moveStatus },
           );
       }
@@ -577,6 +578,20 @@ async function openRedSnapshot(page) {
   await connect('A');
   await page.waitForFunction(() => localStorage.getItem('lastFrame'));
   assert.equal(await stageColor(page), 'red');
+}
+
+async function mockLive(page) {
+  await page.evaluate(() => {
+    HTMLMediaElement.prototype.play = () => new Promise(() => {});
+    HTMLMediaElement.prototype.load = () => {};
+    Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+      set() {},
+      get() {
+        return '';
+      },
+      configurable: true,
+    });
+  });
 }
 
 async function disconnectedFrame(page) {
@@ -5089,6 +5104,245 @@ export const reloadCases = [
         expectedPic,
         'camera thumbnail after SET',
       );
+    },
+  ]),
+  ...[
+    'refused',
+    'late refusal',
+    'server error',
+    'network error',
+    'refused then accepted',
+    'refused then uncertain',
+  ].map((outcome) => [
+    `Q998: a pending snapshot survives only a definite nudge refusal (${outcome})`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await colorSnapshots(page, 'red');
+      await mockLive(page);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.evaluate((outcome) => {
+        const probe = globalThis.probe;
+        probe.holdSnapshot = true;
+        probe.pendingSnapshot = document.getElementById('shot').onclick();
+        probe.holdMove = outcome === 'late refusal';
+        probe.moveStatus = outcome === 'server error' ? 502 : 429;
+        probe.failMove = outcome === 'network error';
+      }, outcome);
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      await page.locator('#live').press('Enter');
+      await page.locator('.pad [data-dx="10"][data-dy="0"]').press('Enter');
+      await page.waitForFunction(() => globalThis.probe.moves === 1);
+      await trackFrameDecodes(page);
+      if (outcome === 'late refusal') {
+        await page.waitForFunction(() => globalThis.probe.resumeMove);
+        // The first frame finishes while dispatch is still uncertain. It must
+        // stay fenced, but a later refusal still owes a replacement (Q998).
+        await page.evaluate(async () => {
+          globalThis.probe.resumeSnapshot();
+          await globalThis.probe.pendingSnapshot;
+          globalThis.probe.holdSnapshot = false;
+        });
+        assert.equal(await page.locator('#snap').isHidden(), true);
+        assert.equal(await lastFrameColor(page), 'none');
+        await colorSnapshots(page, 'blue');
+        await page.locator('#live').press('Enter');
+        await page.evaluate(() => globalThis.probe.resumeMove());
+      }
+      await statusIs(page, /Lost the angle\. Move failed:/);
+      if (outcome !== 'late refusal') {
+        if (outcome.startsWith('refused then')) {
+          await page.evaluate((outcome) => {
+            globalThis.probe.moveStatus =
+              outcome === 'refused then accepted' ? 0 : 502;
+            globalThis.probe.moveError = 'later move uncertain';
+          }, outcome);
+          await page.clock.runFor(1150);
+          await page.locator('.pad [data-dx="10"][data-dy="0"]').press('Enter');
+          if (outcome === 'refused then accepted') {
+            await statusIs(page, /^Nudged one small step/);
+            await assertAim(page, 10, 0);
+            await page.clock.runFor(1150);
+            await page
+              .locator('.pad [data-dx="-10"][data-dy="0"]')
+              .press('Enter');
+            await statusIs(page, /^Nudged one small step/);
+            await assertAim(page, 0, 0);
+          } else await statusIs(page, /Move failed: later move uncertain/);
+        }
+        await page.locator('#live').press('Enter');
+        await page.evaluate(async () => {
+          globalThis.probe.resumeSnapshot();
+          await globalThis.probe.pendingSnapshot;
+        });
+      }
+      await page.clock.runFor(5000);
+      const refused = outcome === 'refused' || outcome === 'late refusal';
+      if (outcome === 'late refusal') await statusIs(page, /^Fresh frame/);
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.equal(await page.locator('#snap').isVisible(), refused);
+      assert.equal(await page.locator('#shotSave').isEnabled(), refused);
+      assert.equal(await page.locator('#shotDl').isEnabled(), refused);
+      assert.equal(
+        await lastFrameColor(page),
+        refused ? (outcome === 'refused' ? 'red' : '0,0,254') : 'none',
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshots),
+        outcome === 'late refusal' ? 2 : 1,
+      );
+      await assertAim(page, 0, 0);
+      if (refused)
+        assert.equal(
+          await stageColor(page),
+          outcome === 'refused' ? 'red' : 'blue',
+        );
+      await keyboardSetOne(page);
+      await statusIs(page, /^Shot 1 saved/);
+      await settleShotPics(page);
+      assert.equal(
+        (await shotPicRecords(page)).A?.[1],
+        refused ? (outcome === 'refused' ? 'red' : '0,0,254') : undefined,
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.shotPosts[0][1]),
+        { name: 'Shot 1', pan: 0, tilt: 0, crop: null },
+      );
+    },
+  ]),
+  [
+    'Q998: a snapshot requested during a pending nudge survives its definite refusal',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await colorSnapshots(page, 'red');
+      await mockLive(page);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shot').disabled,
+      );
+      await page.evaluate(() => {
+        globalThis.probe.holdMove = true;
+        globalThis.probe.moveStatus = 429;
+        globalThis.probe.holdSnapshot = true;
+      });
+      await page.locator('#live').press('Enter');
+      await page.locator('.pad [data-dx="10"][data-dy="0"]').press('Enter');
+      await page.waitForFunction(() => globalThis.probe.resumeMove);
+      await page.evaluate(() => {
+        globalThis.probe.pendingSnapshot = document
+          .getElementById('shot')
+          .onclick();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      await page.evaluate(() => globalThis.probe.resumeMove());
+      await statusIs(page, /Lost the angle\. Move failed:/);
+      await trackFrameDecodes(page);
+      await page.evaluate(async () => {
+        globalThis.probe.resumeSnapshot();
+        await globalThis.probe.pendingSnapshot;
+      });
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.equal(await page.locator('#snap').isVisible(), true);
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(await page.locator('#shotSave').isEnabled(), true);
+      assert.equal(await page.locator('#shotDl').isEnabled(), true);
+      assert.equal(await lastFrameColor(page), 'red');
+      await keyboardSetOne(page);
+      await statusIs(page, /^Shot 1 saved/);
+      await settleShotPics(page);
+      assert.equal((await shotPicRecords(page)).A[1], 'red');
+      await page.clock.runFor(5000);
+      assert.equal(await page.evaluate(() => globalThis.probe.snapshots), 1);
+      await assertAim(page, 0, 0);
+    },
+  ],
+  ...[
+    'refused',
+    'server error',
+    'network error',
+    'later movement',
+    'later uncertainty',
+  ].map((outcome) => [
+    `Q998: SET keeps a held thumbnail only after an isolated definite refusal (${outcome})`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await colorSnapshots(page, 'red');
+      await mockLive(page);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await trackFrameDecodes(page);
+      await page.locator('#shot').evaluate((button) => button.onclick());
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.equal((await shotPicRecords(page)).A[1], 'red');
+      await page.locator('#live').press('Enter');
+      const later = outcome.startsWith('later');
+      await page.evaluate(
+        ([outcome, later]) => {
+          globalThis.probe.holdMove = later;
+          globalThis.probe.moveStatus = outcome === 'server error' ? 502 : 429;
+          globalThis.probe.failMove = outcome === 'network error';
+        },
+        [outcome, later],
+      );
+      const nudge = (dx) =>
+        page.locator(`.pad [data-dx="${dx}"][data-dy="0"]`).press('Enter');
+      await nudge(10);
+      if (later) {
+        await page.waitForFunction(() => globalThis.probe.resumeMove);
+        await page.evaluate((outcome) => {
+          globalThis.probe.holdMove = false;
+          globalThis.probe.moveStatus =
+            outcome === 'later uncertainty' ? 502 : 0;
+        }, outcome);
+        await page.clock.runFor(1150);
+        await nudge(10);
+        if (outcome === 'later movement') {
+          await statusIs(page, /^Nudged one small step/);
+          await assertAim(page, 10, 0);
+          await page.clock.runFor(1150);
+          await nudge(-10);
+          await statusIs(page, /^Nudged one small step/);
+          await assertAim(page, 0, 0);
+        } else await statusIs(page, /Lost the angle\. Move failed:/);
+        await page.evaluate(() => {
+          globalThis.probe.moveStatus = 429;
+          globalThis.probe.moveError = 'earlier nudge refused';
+          globalThis.probe.resumeMove();
+        });
+      }
+      await statusIs(
+        page,
+        outcome === 'network error'
+          ? /Lost the angle\. Move failed:.*browser/
+          : later
+            ? /Lost the angle\. Move failed: earlier nudge refused/
+            : /Lost the angle\. Move failed: rate limited/,
+      );
+      await page.locator('#live').press('Enter');
+      await assertAim(page, 0, 0);
+      await keyboardSetOne(page);
+      await statusIs(page, /^Shot 1 saved/);
+      await settleShotPics(page);
+      assert.equal(
+        (await shotPicRecords(page)).A?.[1],
+        outcome === 'refused' ? 'red' : undefined,
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.shotPosts[0][1]),
+        { name: 'Shot 1', pan: 0, tilt: 0, crop: null },
+      );
+      await page.clock.runFor(5000);
+      assert.equal(await page.evaluate(() => globalThis.probe.snapshots), 1);
     },
   ]),
   ...['stop', 'video error', 'playback failure'].flatMap((ending) =>
