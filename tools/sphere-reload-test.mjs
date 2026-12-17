@@ -252,7 +252,7 @@ async function openApp(
         }
         if (state.failSnapshot)
           return Response.json({ error: 'failed' }, { status: 500 });
-        return new Response(responseFrame);
+        return state.snapshotResponse ?? new Response(responseFrame);
       }
       if (resource === 'aim') {
         if (options.method === 'POST') {
@@ -766,6 +766,9 @@ async function setSlot(page, slot, name) {
 
 const aimReady = (page) =>
   page.waitForFunction(() => !document.getElementById('shot').disabled);
+const emptySnapshotFailed = () =>
+  document.getElementById('status').textContent ===
+  'Lost the angle. Snapshot failed: empty snapshot response';
 const nudgeRight = (page) =>
   page.locator('.pad [data-dx="10"][data-dy="0"]').evaluate((b) => b.click());
 const cachedAim = (page, bridge) =>
@@ -3026,14 +3029,7 @@ export const reloadCases = [
       if (auto) await page.clock.runFor(300);
       else await page.evaluate(() => document.getElementById('shot').click());
       await page.waitForFunction(() => globalThis.probe.snapshotResponded);
-      await page.waitForFunction(() => {
-        const status = document.getElementById('status').textContent;
-        return /Snapshot failed:|Fresh frame\.|Snapshot taken\./.test(status);
-      });
-      assert.match(
-        await page.locator('#status').textContent(),
-        /^Lost the angle\. Snapshot failed:/,
-      );
+      await page.waitForFunction(emptySnapshotFailed);
       // A failed attempt consumes the initial capture without retrying, and
       // cannot expose Save/Download or persist a frame that never existed.
       await page.clock.runFor(1000);
@@ -3061,11 +3057,14 @@ export const reloadCases = [
       );
     },
   ]),
-  [
-    'Q743: an empty snapshot preserves the last valid frame and Save state',
+  ...[false, true].map((heldBody) => [
+    `Q743/Q838: an empty snapshot preserves the last valid frame and Save state (${heldBody ? 'held Stills body' : 'immediate manual capture'})`,
     async (page) => {
       const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
       await connect('A');
+      await aimReady(page);
+      await page.clock.runFor(300);
       await page.waitForFunction(() => {
         const img = document.getElementById('snap');
         return !img.hidden && img.complete && img.naturalWidth > 0;
@@ -3081,22 +3080,43 @@ export const reloadCases = [
           lastFrame: localStorage.getItem('lastFrame'),
         }));
       const before = await frameState();
-      await page.evaluate(() => {
-        globalThis.probe.snapshotFrame = new Blob([], { type: 'image/jpeg' });
-        document.getElementById('shot').click();
-      });
-      await page.waitForFunction(() =>
-        /Snapshot failed:|Fresh frame\.|Snapshot taken\./.test(
-          document.getElementById('status').textContent,
-        ),
-      );
-      assert.match(
-        await page.locator('#status').textContent(),
-        /^Lost the angle\. Snapshot failed:/,
-      );
+      if (heldBody) {
+        // A quiet Stills capture leaves the previous success on screen while
+        // blob() is pending. Exercise the completion check in that window.
+        await page.evaluate(() => {
+          const probe = globalThis.probe;
+          const body = new ReadableStream({
+            start(controller) {
+              probe.finishEmptyBody = () => controller.close();
+            },
+          });
+          probe.snapshotResponse = new Response(body, {
+            headers: { 'Content-Type': 'image/jpeg' },
+          });
+          const stills = document.getElementById('stills');
+          stills.value = '1';
+          stills.onchange();
+        });
+        await page.waitForFunction(
+          () => globalThis.probe.snapshotResponse.bodyUsed,
+        );
+        assert.equal(
+          await page.locator('#status').textContent(),
+          'Fresh frame.',
+        );
+        assert.equal(await page.evaluate(emptySnapshotFailed), false);
+        await page.evaluate(() => globalThis.probe.finishEmptyBody());
+      } else {
+        const result = await page.evaluate(() => {
+          globalThis.probe.snapshotFrame = new Blob([], { type: 'image/jpeg' });
+          return document.getElementById('shot').onclick();
+        });
+        assert.deepEqual(result, { current: true, captured: false });
+      }
+      await page.waitForFunction(emptySnapshotFailed);
       assert.deepEqual(await frameState(), before);
     },
-  ],
+  ]),
   ...[
     [
       'Q836: an undecodable 1100-byte snapshot cannot become an initial usable frame',
