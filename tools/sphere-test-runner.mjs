@@ -34,7 +34,7 @@ export async function runSphereTests(cases, timeoutMs = 10000) {
     });
     browser = await chromium.launch();
     let failed = 0;
-    for (const [name, test] of cases) {
+    for (const [name, test, caseTimeoutMs = timeoutMs] of cases) {
       if (
         process.env.SPHERE_TEST_FILTER &&
         !name.includes(process.env.SPHERE_TEST_FILTER)
@@ -46,14 +46,14 @@ export async function runSphereTests(cases, timeoutMs = 10000) {
       let timeout;
       try {
         const page = await context.newPage();
-        page.setDefaultTimeout(timeoutMs);
+        page.setDefaultTimeout(caseTimeoutMs);
         await page.goto(`http://127.0.0.1:${server.address().port}/`);
         await Promise.race([
           test(page),
           new Promise((_, reject) => {
             timeout = setTimeout(
               () => reject(new Error('test timed out')),
-              timeoutMs,
+              caseTimeoutMs,
             );
           }),
         ]);

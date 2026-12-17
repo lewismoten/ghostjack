@@ -1,0 +1,418 @@
+// Offline regression for ambiguous 640 x 360 frames and uneven image shifts.
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { chromium } from 'playwright-core';
+
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage();
+  await page.route('http://strip.test/**', async (route) => {
+    const name = new URL(route.request().url()).pathname.slice(1);
+    if (!name) return route.fulfill({ contentType: 'text/html', body: '' });
+    if (!['strips.js', 'limits.js'].includes(name)) return route.abort();
+    return route.fulfill({
+      contentType: 'text/javascript',
+      body: await readFile(new URL(`../web/${name}`, import.meta.url)),
+    });
+  });
+  await page.goto('http://strip.test/');
+  const result = await page.evaluate(async () => {
+    const { stripScan, refine, alignRows, compose } =
+      await import('/strips.js');
+    const canvas = globalThis.document.createElement('canvas');
+    canvas.width = 640;
+    canvas.height = 360;
+    const g = canvas.getContext('2d');
+    g.fillStyle = '#777';
+    g.fillRect(0, 0, 640, 360);
+    let moves = 0;
+    let observed = 0;
+    let error = '';
+    try {
+      await stripScan(
+        {
+          snap: () => globalThis.createImageBitmap(canvas),
+          step: async () => moves++,
+          moved: () => observed++,
+          pose: () => ({ pan: 0, tilt: 0 }),
+          cancelled: () => false,
+          note: () => {},
+          update: () => {},
+        },
+        { step: 4, waitMs: 0 },
+      );
+    } catch (e) {
+      error = e.message;
+    }
+    const w = 160,
+      h = 90;
+    const a = new Uint8Array(w * h),
+      b = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++)
+        a[y * w + x] = (x * 37 + y * 61 + x * y * 3) % 256;
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w - 13; x++) b[y * w + x] = a[y * w + x + 13];
+    // Full scan fixture: two reversal steps are swallowed, then uneven movement.
+    const source = globalThis.document.createElement('canvas');
+    source.width = 320;
+    source.height = 90;
+    const sg = source.getContext('2d');
+    const pixels = sg.createImageData(320, 90);
+    let seed = 17;
+    for (let i = 0; i < pixels.data.length; i += 4) {
+      seed = (seed * 16807) % 2147483647;
+      pixels.data[i] = pixels.data[i + 1] = pixels.data[i + 2] = seed % 256;
+      pixels.data[i + 3] = 255;
+    }
+    sg.putImageData(pixels, 0, 0);
+    const frame = globalThis.document.createElement('canvas');
+    frame.width = 160;
+    frame.height = 90;
+    let offset = 0,
+      forward = 0;
+    const increments = [0, 0, 8, 8, 8, 20, 8];
+    const scan = await stripScan(
+      {
+        snap: async () => {
+          frame
+            .getContext('2d')
+            .drawImage(source, offset, 0, 160, 90, 0, 0, 160, 90);
+          return globalThis.createImageBitmap(frame);
+        },
+        step: async (dx) => {
+          if (dx > 0) offset += increments[forward++] || 0;
+        },
+        moved: () => {},
+        pose: () => ({ pan: 0, tilt: 0 }),
+        cancelled: () => false,
+        note: () => {},
+        update: () => {},
+      },
+      { step: 4, waitMs: 0 },
+    );
+    let partial = [];
+    offset = 0;
+    forward = 0;
+    let failure = '';
+    try {
+      await stripScan(
+        {
+          snap: async () => {
+            if (offset >= 24) throw new Error('HTTP 503');
+            frame
+              .getContext('2d')
+              .drawImage(source, offset, 0, 160, 90, 0, 0, 160, 90);
+            return globalThis.createImageBitmap(frame);
+          },
+          step: async (dx) => {
+            if (dx > 0) offset += increments[forward++] || 0;
+          },
+          moved: () => {},
+          pose: () => ({ pan: 0, tilt: 0 }),
+          cancelled: () => false,
+          note: () => {},
+          update: (state) => {
+            partial = state.rows;
+          },
+        },
+        { step: 4, waitMs: 0 },
+      );
+    } catch (e) {
+      failure = e.message;
+    }
+    const partialWidth = partial[0]?.width || 0;
+    const room = globalThis.document.createElement('canvas');
+    room.width = 240;
+    room.height = 300;
+    const rg = room.getContext('2d'),
+      roomPixels = rg.createImageData(room.width, room.height);
+    for (let i = 0; i < roomPixels.data.length; i += 4) {
+      seed = (seed * 16807) % 2147483647;
+      roomPixels.data[i] =
+        roomPixels.data[i + 1] =
+        roomPixels.data[i + 2] =
+          seed % 256;
+      roomPixels.data[i + 3] = 255;
+    }
+    rg.putImageData(roomPixels, 0, 0);
+    let px = 0,
+      py = 180,
+      tilt = 0,
+      trips = 0,
+      tripError = '',
+      tripRows = [];
+    try {
+      await stripScan(
+        {
+          snap: async () => {
+            frame
+              .getContext('2d')
+              .drawImage(room, px, py, 160, 90, 0, 0, 160, 90);
+            return globalThis.createImageBitmap(frame);
+          },
+          step: async (dx, dy) => {
+            px = Math.max(0, Math.min(32, px + Math.sign(dx) * 8));
+            py = Math.max(60, Math.min(180, py - Math.sign(dy) * 15));
+          },
+          moved: (dx, dy) => {
+            tilt += dy;
+          },
+          pose: () => ({ pan: 0, tilt }),
+          travelBy: async () => {
+            trips++;
+            return false;
+          },
+          cancelled: () => false,
+          note: () => {},
+          update: (state) => {
+            tripRows = state.rows;
+          },
+        },
+        { step: 4, waitMs: 0, multi: true },
+      );
+    } catch (e) {
+      tripError = e.message;
+    }
+    // Q962: run the entire multi-row pipeline, including climb, return trip,
+    // anchor alignment and composition. Colored latitude bands distinguish rows.
+    for (let y = 0; y < room.height; y++)
+      for (let x = 0; x < room.width; x++) {
+        const i = (y * room.width + x) * 4;
+        const value = roomPixels.data[i];
+        const channel = y < 120 ? 2 : y < 180 ? 1 : 0;
+        for (let c = 0; c < 3; c++)
+          roomPixels.data[i + c] =
+            c === channel ? 140 + (value % 110) : value % 60;
+      }
+    rg.putImageData(roomPixels, 0, 0);
+    px = 0;
+    py = 180;
+    tilt = 0;
+    const multi = await stripScan(
+      {
+        snap: async () => {
+          frame
+            .getContext('2d')
+            .drawImage(room, px, py, 160, 90, 0, 0, 160, 90);
+          return globalThis.createImageBitmap(frame);
+        },
+        step: async (dx, dy) => {
+          px = Math.max(0, Math.min(48, px + Math.sign(dx) * 8));
+          py = Math.max(60, Math.min(180, py - Math.sign(dy) * 15));
+        },
+        moved: (_dx, dy) => {
+          tilt += dy;
+        },
+        pose: () => ({ pan: px / 2, tilt }),
+        travelBy: async (dx) => {
+          px = Math.max(0, px + dx * 2);
+          return true;
+        },
+        cancelled: () => false,
+        note: () => {},
+        update: () => {},
+      },
+      { step: 4, waitMs: 0, multi: true, maxRows: 3 },
+    );
+    const panorama = compose(multi.rows);
+    const multiPixels = [15, 90, panorama.height - 15].map((y) => [
+      ...panorama.getContext('2d').getImageData(panorama.width / 2, y, 1, 1)
+        .data,
+    ]);
+    // Large simulated units shorten the cap fixture; no camera is contacted.
+    offset = 64;
+    let capMoves = 0,
+      capError = '';
+    try {
+      await stripScan(
+        {
+          snap: async () => {
+            frame
+              .getContext('2d')
+              .drawImage(source, offset, 0, 160, 90, 0, 0, 160, 90);
+            return globalThis.createImageBitmap(frame);
+          },
+          step: async () => {
+            offset -= 8;
+            capMoves++;
+          },
+          moved: () => {},
+          pose: () => ({ pan: 0, tilt: 0 }),
+          cancelled: () => false,
+          note: () => {},
+          update: () => {},
+        },
+        { step: 500, waitMs: 0 },
+      );
+    } catch (e) {
+      capError = e.message;
+    }
+    // Q963: three complete, textured scan journeys. Each reaches a real row;
+    // only the first confirms the right wall. The others must retain partial
+    // strips and reject with different causes instead of claiming completion.
+    const outcomes = {};
+    for (const kind of ['wall', 'cap', 'imagery']) {
+      let x = 0,
+        sent = 0,
+        confirmed = 0,
+        rows = [],
+        note = '',
+        result = null,
+        error = '';
+      try {
+        result = await stripScan(
+          {
+            snap: async () => {
+              // Insufficient imagery is still textured, but jumps too far for
+              // a reliable overlap after the first useful strip was collected.
+              const crop = kind === 'imagery' && x >= 32 ? x + 80 : x;
+              frame
+                .getContext('2d')
+                .drawImage(source, crop, 0, 160, 90, 0, 0, 160, 90);
+              return globalThis.createImageBitmap(frame);
+            },
+            step: async (dx) => {
+              sent++;
+              x = Math.max(
+                0,
+                Math.min(kind === 'wall' ? 24 : 120, x + Math.sign(dx) * 8),
+              );
+            },
+            moved: () => confirmed++,
+            pose: () => ({ pan: x, tilt: 0 }),
+            cancelled: () => false,
+            note: (text) => {
+              note = text;
+            },
+            update: (state) => {
+              rows = state.rows;
+            },
+          },
+          { step: 200, waitMs: 0 },
+        );
+      } catch (e) {
+        error = e.message;
+      }
+      outcomes[kind] = {
+        error,
+        sent,
+        confirmed,
+        width: rows[0]?.width || 0,
+        rows: rows.length,
+        completed: result?.cancelled === false,
+        note,
+      };
+    }
+    const upper = new Uint8Array(a.length);
+    for (let i = 0; i < upper.length; i++) {
+      seed = (seed * 16807) % 2147483647;
+      upper[i] = seed % 256;
+    }
+    const alignment = alignRows(
+      { full: a, hi: a },
+      { full: upper, hi: upper, w, h },
+      -60,
+    );
+    const makeRow = (color, oy) => {
+      const c = globalThis.document.createElement('canvas');
+      c.width = 20;
+      c.height = h;
+      c.getContext('2d').fillStyle = color;
+      c.getContext('2d').fillRect(0, 0, 20, h);
+      return { c, width: 20, h, ox: 0, oy };
+    };
+    const combined = compose([
+      makeRow('red', 0),
+      makeRow('blue', alignment.sy),
+    ]);
+    const top = [...combined.getContext('2d').getImageData(10, 5, 1, 1).data];
+    return {
+      multi: {
+        rows: multi.rows.map((r) => ({ oy: r.oy, width: r.width })),
+        pixels: multiPixels,
+        height: panorama.height,
+        cancelled: multi.cancelled,
+      },
+      outcomes,
+      moves,
+      observed,
+      error,
+      alignment,
+      top,
+      failure,
+      partialWidth,
+      trips,
+      tripError,
+      capMoves,
+      capError,
+      rowCount: tripRows.length,
+      width: scan.rows[0].width,
+      shift: refine(a, b, w, h, 13, 0, 3, 1, 'x').sx,
+    };
+  });
+  assert.equal(result.multi.rows.length, 3);
+  assert.equal(result.multi.cancelled, false);
+  assert.ok(result.multi.rows.every((r) => r.width > 0));
+  assert.ok(result.multi.rows[2].oy < result.multi.rows[1].oy);
+  assert.ok(result.multi.rows[1].oy < result.multi.rows[0].oy);
+  assert.ok(Math.abs(result.multi.height - 210) <= 3);
+  for (const [i, channel] of [2, 1, 0].entries()) {
+    const pixel = result.multi.pixels[i];
+    assert.ok(pixel[channel] > 130 && pixel[3] === 255, `row ${i}: ${pixel}`);
+    assert.ok(pixel.every((v, c) => c === channel || c === 3 || v < 70));
+  }
+  for (const outcome of Object.values(result.outcomes)) {
+    assert.equal(outcome.rows, 1);
+    assert.ok(outcome.width > 0, 'all outcomes retain collected strips');
+    assert.ok(outcome.confirmed > 0, 'all fixtures observe actual motion');
+  }
+  assert.equal(result.outcomes.wall.completed, true);
+  assert.equal(result.outcomes.wall.error, '');
+  assert.equal(result.outcomes.wall.note, 'Strip scan done.');
+  assert.equal(result.outcomes.cap.completed, false);
+  assert.equal(result.outcomes.cap.sent, 12);
+  assert.match(result.outcomes.cap.error, /Right wall.*safety limit.*partial/i);
+  assert.equal(result.outcomes.imagery.completed, false);
+  assert.match(
+    result.outcomes.imagery.error,
+    /Too little image detail.*partial/i,
+  );
+  assert.notEqual(result.outcomes.cap.error, result.outcomes.imagery.error);
+  for (const kind of ['cap', 'imagery'])
+    assert.doesNotMatch(result.outcomes[kind].note, /done/i);
+  assert.equal(result.moves, 3);
+  assert.equal(result.observed, 0);
+  assert.match(result.error, /detail/i);
+  assert.ok(Math.abs(result.shift - 13) < 0.5);
+  assert.equal(result.width, 60);
+  assert.match(result.failure, /503/);
+  assert.ok(result.partialWidth > 0);
+  assert.equal(result.trips, 1);
+  assert.match(result.tripError, /next row/);
+  assert.equal(result.rowCount, 1);
+  assert.equal(result.capMoves, 3);
+  assert.match(result.capError, /safety limit/);
+  assert.equal(result.alignment.guess, true);
+  assert.equal(result.alignment.sy, -60);
+  assert.ok(result.top[2] > 200);
+  console.log(
+    'PASS: blank frames stop after three inconclusive moves without recording motion',
+  );
+  console.log('PASS: the uneven scan spans 60 pixels');
+  console.log('PASS: unrelated rows use the signed upper-row fallback');
+  console.log('PASS: a failed snapshot preserves a finalized partial row');
+  console.log('PASS: a refused trip prevents the second row from starting');
+  console.log(
+    'PASS Q962: full multi-row scan keeps blue, green, red in vertical order',
+  );
+  console.log('PASS Q963: textured scan confirms a wall and completes');
+  console.log(
+    'PASS Q963: textured scan reaches the step cap and retains partial strips',
+  );
+  console.log(
+    'PASS Q963: textured scan loses reliable imagery and retains partial strips',
+  );
+} finally {
+  await browser.close();
+}

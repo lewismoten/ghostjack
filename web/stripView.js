@@ -1,6 +1,6 @@
 // The strip scan's panel over the picture area: the panorama grows strip by strip, scrolled to keep the newest
 // strip in view, with Start/Stop (Esc), the options and Download panorama (strips.js makes the picture).
-// ctl: { start(opts), stop(), download(), close(), canPaint() }. Pictures stay in memory only.
+// ctl: { start(opts), stop(), download(), close() }. Optional sphere paint is saved in the browser.
 import { compose } from './strips.js';
 
 export function createStripView(host, ctl) {
@@ -44,9 +44,9 @@ export function createStripView(host, ctl) {
     scrollX = 0,
     follow = true,
     newestX = 0,
-    dirty = false,
     raf = 0,
-    open = false;
+    open = false,
+    opener = null;
   const go = btn(
     'Start',
     'Start the strip scan: the camera turns in small steps and thin slices of each picture are placed side by side',
@@ -54,7 +54,7 @@ export function createStripView(host, ctl) {
   );
   const dl = btn(
     'Save strips',
-    'Save the strip panorama (what has been scanned so far) as a JPEG',
+    'Save strips as a JPEG (what has been scanned so far)',
     () => ctl.download(),
   );
   dl.disabled = true;
@@ -70,8 +70,8 @@ export function createStripView(host, ctl) {
     false,
   );
   const paint = check(
-    'Paint the sphere',
-    'Also paint the strips onto the photo sphere (needs Find limits; off until the lens measurement is trustworthy)',
+    'Paint and save the sphere in this browser',
+    'Also paint the strips onto the photo sphere, which is saved in this browser (needs Find limits)',
     false,
   );
   const stepSel = document.createElement('select');
@@ -143,7 +143,6 @@ export function createStripView(host, ctl) {
     );
   }
   const want = () => {
-    dirty = true;
     if (!raf) raf = requestAnimationFrame(draw);
   };
   addEventListener('resize', () => open && want());
@@ -155,23 +154,35 @@ export function createStripView(host, ctl) {
   };
   let drag = null;
   canvas.parentElement.addEventListener('pointerdown', (e) => {
+    e.stopPropagation();
     if (e.target.closest('.stripbar')) return;
     drag = e.clientX;
     root.setPointerCapture(e.pointerId);
   });
   root.addEventListener('pointermove', (e) => {
     if (drag === null) return;
+    e.stopPropagation();
     by(-(e.clientX - drag) * (devicePixelRatio || 1));
     drag = e.clientX;
   });
-  root.addEventListener('pointerup', () => (drag = null));
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'])
+    root.addEventListener(type, (e) => {
+      if (drag !== null) e.stopPropagation();
+      drag = null;
+    });
   root.addEventListener('wheel', (e) => by(e.deltaX || e.deltaY), {
     passive: true,
   });
   root.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      view.escape();
+      return;
+    }
     if (e.key === 'ArrowLeft') by(-120);
     else if (e.key === 'ArrowRight') by(120);
-    else return;
+    else if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
     e.preventDefault();
   });
 
@@ -183,6 +194,7 @@ export function createStripView(host, ctl) {
       return running;
     },
     show() {
+      opener = document.activeElement;
       root.hidden = false;
       open = true;
       root.focus({ preventScroll: true });
@@ -191,6 +203,7 @@ export function createStripView(host, ctl) {
     hide() {
       root.hidden = true;
       open = false;
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
     },
     // Esc: stops a running scan first, then closes (the x button closes straight away)
     escape(closeNow) {
@@ -213,7 +226,11 @@ export function createStripView(host, ctl) {
       }
     },
     // the scan's state has changed: recompose and redraw (at most once a frame)
-    update(rowsNow, finished) {
+    update(rowsNow, finished, partial = false) {
+      dl.textContent = partial ? 'Save partial strips' : 'Save strips';
+      dl.ariaLabel = partial
+        ? 'Save partial strips as a JPEG'
+        : 'Save strips as a JPEG (what has been scanned so far)';
       rowsRef = rowsNow;
       dl.disabled = !rowsNow.some((r) => r.width > 0); // download any time
       const live = rowsNow.filter((r) => r.width > 0);
@@ -242,9 +259,6 @@ export function createStripView(host, ctl) {
         stale = false;
       }
       return pano;
-    },
-    get dirty() {
-      return dirty;
     },
   };
   return view;

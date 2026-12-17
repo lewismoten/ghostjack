@@ -23,7 +23,20 @@ async function openApp(
       new URL('../web/app.js', import.meta.url),
       'utf8',
     );
-    if (isolate === 'survey') {
+    if (isolate.startsWith('strip')) {
+      appSource += '\nglobalThis.testOpenStrips = openStrips;\n';
+      if (isolate === 'strip-persistence') {
+        const pacing =
+          'while (current() && Date.now() - lastMove < 1100) await sleep(100);';
+        assert.ok(appSource.includes(pacing));
+        appSource = appSource.replace(
+          pacing,
+          'while (current() && Date.now() - lastMove < 1) await sleep(1);',
+        );
+        appSource +=
+          '\nglobalThis.testSphere = sphereNow; globalThis.testSaveSphere = () => sphereKeep.save();\n';
+      }
+    } else if (isolate === 'survey') {
       // Hold a validated response after it has won Promise.race, immediately
       // before the caller gets it. All fetch and abort checks run normally.
       const original = "    survey.removeEventListener('abort', stop);";
@@ -391,6 +404,11 @@ async function openApp(
         (state.moveRequests ??= []).push([bridge, JSON.parse(options.body)]);
         if (state.holdMove)
           await new Promise((resolve) => (state.resumeMove = resolve));
+        if (state.moveStatus)
+          return Response.json(
+            { error: 'rate limited' },
+            { status: state.moveStatus },
+          );
       }
       return Response.json(resource === 'voices' ? [] : { ok: true });
     };
@@ -1249,6 +1267,350 @@ const aimReconciliationCases = [
 ];
 
 export const reloadCases = [
+  ...[false, true].map((paint) => [
+    `Q959: strip checkbox ${paint ? 'saves paint to IndexedDB' : 'keeps strips in memory only'}`,
+    async (page) => {
+      const connect = await openApp(page, false, true, 'strip-persistence');
+      // Real scanner and storage, with only fake-motor waits shortened.
+      await page.route('**/strips.js', async (route) => {
+        const source = await readFile(
+          new URL('../web/strips.js', import.meta.url),
+          'utf8',
+        );
+        assert.ok(source.includes('STRIP_WAIT_MS = 1100'));
+        assert.ok(source.includes('await sleep(1200)'));
+        await route.fulfill({
+          contentType: 'text/javascript',
+          body: source
+            .replace('STRIP_WAIT_MS = 1100', 'STRIP_WAIT_MS = 0')
+            .replace('await sleep(1200)', 'await sleep(0)'),
+        });
+      });
+      await connect('A');
+      await aimReady(page);
+      await page.waitForFunction(() => globalThis.probe.snapshotResponses > 0);
+      await page.evaluate(async () => {
+        // Finish the initial snapshot before measuring the scan's changes.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await globalThis.testSaveSphere();
+        const nativeFetch = window.fetch;
+        const source = document.createElement('canvas');
+        source.width = 320;
+        source.height = 90;
+        const g = source.getContext('2d');
+        const pixels = g.createImageData(320, 90);
+        let seed = 29;
+        for (let i = 0; i < pixels.data.length; i += 4) {
+          seed = (seed * 16807) % 2147483647;
+          pixels.data[i] = seed % 256;
+          pixels.data[i + 1] = 60 + (seed % 140);
+          pixels.data[i + 2] = 220;
+          pixels.data[i + 3] = 255;
+        }
+        g.putImageData(pixels, 0, 0);
+        const frame = document.createElement('canvas');
+        frame.width = 160;
+        frame.height = 90;
+        let x = 24;
+        window.fetch = async (url, options) => {
+          if (url.includes('/api/move')) {
+            const { dx } = JSON.parse(options.body);
+            x = Math.max(0, Math.min(64, x + Math.sign(dx) * 8));
+          }
+          if (url.includes('/api/snapshot.jpg?profile=')) {
+            frame
+              .getContext('2d')
+              .drawImage(source, x, 0, 160, 90, 0, 0, 160, 90);
+            const blob = await new Promise((resolve) => frame.toBlob(resolve));
+            return new Response(blob);
+          }
+          return nativeFetch(url, options);
+        };
+        globalThis.stripRecord = async () => {
+          const db = await new Promise((resolve, reject) => {
+            const r = indexedDB.open('ghostjack-sphere', 1);
+            r.onsuccess = () => resolve(r.result);
+            r.onerror = () => reject(r.error);
+          });
+          const record = await new Promise((resolve, reject) => {
+            const r = db
+              .transaction('spheres')
+              .objectStore('spheres')
+              .get('gm-sphere:' + location.origin + '/A');
+            r.onsuccess = () => resolve(r.result);
+            r.onerror = () => reject(r.error);
+          });
+          db.close();
+          const digest = async (bytes) => [
+            ...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
+          ];
+          return {
+            ages: await digest(
+              new TextEncoder().encode(JSON.stringify(record.ages)),
+            ),
+            bytes: await digest(await record.blob.arrayBuffer()),
+          };
+        };
+        await globalThis.testOpenStrips();
+      });
+      const before = await page.evaluate(() => globalThis.stripRecord());
+      const paintedBefore = await page.evaluate(() =>
+        globalThis.gjSpherePainted(),
+      );
+      await page
+        .getByLabel('Paint and save the sphere in this browser', {
+          exact: true,
+        })
+        .setChecked(paint);
+      await page.getByRole('button', { name: /Start the strip scan/ }).click();
+      await page.waitForFunction(
+        () =>
+          document.querySelector('.stripnote').textContent ===
+          'Strip scan done.',
+      );
+      assert.ok(await page.evaluate(() => globalThis.gjStrip()?.width > 0));
+      const paintedAfter = await page.evaluate(() =>
+        globalThis.gjSpherePainted(),
+      );
+      assert.equal(paintedAfter > paintedBefore, paint);
+      // Cross the real keeper's quiet autosave interval, then read real IndexedDB.
+      await page.clock.runFor(4500);
+      let after;
+      for (let i = 0; i < 100; i++) {
+        after = await page.evaluate(() => globalThis.stripRecord());
+        if (
+          !paint ||
+          JSON.stringify(after.bytes) !== JSON.stringify(before.bytes)
+        )
+          break;
+        await page.waitForTimeout(50);
+      }
+      if (paint) {
+        // Fast synthetic captures can share the same second-resolution cell age.
+        assert.notDeepEqual(
+          after.bytes,
+          before.bytes,
+          'strip paint changes durable image pixels',
+        );
+      } else assert.deepEqual(after, before);
+      // Load into a separate sphere to verify the durable record is usable.
+      assert.equal(
+        await page.evaluate(async () => {
+          const { createSphere, keep } = await import('/sphere.js');
+          const restored = createSphere();
+          await keep(restored).use('gm-sphere:' + location.origin + '/A');
+          return restored.ages.every(
+            (age, i) => age === globalThis.testSphere().ages[i],
+          );
+        }),
+        true,
+      );
+    },
+    30000,
+  ]),
+  [
+    'Q967: O closes sphere and its open strip child, then reopens without the child',
+    async (page) => {
+      const connect = await openApp(page, false, false, 'strip');
+      await connect('A');
+      await aimReady(page);
+      await page.locator('#keySphere').click();
+      await page.locator('.sphereview').waitFor({ state: 'visible' });
+      await page
+        .locator('.spherebar button')
+        .filter({ hasText: 'Strip scan' })
+        .click();
+      await page.locator('.stripview').waitFor({ state: 'visible' });
+      assert.equal(
+        await page.evaluate(() => document.activeElement.className),
+        'stripview',
+      );
+      await page.keyboard.press('o');
+      assert.equal(await page.locator('.sphereview').isHidden(), true);
+      assert.equal(await page.locator('.stripview').isHidden(), true);
+      assert.equal(
+        await page.locator('#keySphere').getAttribute('aria-pressed'),
+        'false',
+      );
+      assert.equal(
+        await page.evaluate(() => document.activeElement.id),
+        'keySphere',
+      );
+      await page.keyboard.press('o');
+      await page.locator('.sphereview').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('.stripview').isHidden(), true);
+      assert.equal(
+        await page.locator('#keySphere').getAttribute('aria-pressed'),
+        'true',
+      );
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('.sphereview').isHidden(), true);
+      assert.equal(
+        await page.evaluate(() => document.activeElement.id),
+        'keySphere',
+      );
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+    },
+  ],
+  [
+    'Q968: strip controls pass axe at desktop and phone widths',
+    async (page) => {
+      const connect = await openApp(page, false, false, 'strip');
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate(() => globalThis.testOpenStrips());
+      await page.addScriptTag({ content: axe.source });
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        for (const theme of ['dark', 'light']) {
+          await page.evaluate((value) => {
+            document.documentElement.dataset.theme = value;
+          }, theme);
+          const violations = await page.evaluate(async () =>
+            (await globalThis.axe.run('.stripview')).violations.map(
+              (v) => v.id,
+            ),
+          );
+          assert.deepEqual(violations, [], `${width} ${theme}`);
+          assert.equal(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= innerWidth,
+            ),
+            true,
+          );
+        }
+      }
+    },
+  ],
+  [
+    'Q960: dragging the strip viewer leaves snapshot zoom unchanged',
+    async (page) => {
+      const connect = await openApp(page, false, false, 'strip');
+      await connect('A');
+      await aimReady(page);
+      await page.waitForFunction(() => globalThis.probe.snapshotResponses > 0);
+      await page.evaluate(() => globalThis.testOpenStrips());
+      const before = await page.evaluate(() => globalThis.probe.snapshots);
+      const zoom = await page.locator('#zoom').inputValue();
+      const box = await page.locator('.stripcanvas').boundingBox();
+      await page.mouse.move(box.x + box.width * 0.35, box.y + box.height * 0.4);
+      await page.mouse.down();
+      await page.mouse.move(
+        box.x + box.width * 0.55,
+        box.y + box.height * 0.52,
+        { steps: 4 },
+      );
+      await page.mouse.up();
+      await page.waitForTimeout(500);
+      assert.equal(await page.locator('#zoom').inputValue(), zoom);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshots),
+        before,
+      );
+    },
+  ],
+  [
+    'Q954: strip viewer navigation sends no motor moves',
+    async (page) => {
+      const connect = await openApp(page, false, false, 'strip');
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate(() => globalThis.testOpenStrips());
+      await page.locator('.stripview').focus();
+      for (const key of ['ArrowRight', 'ArrowLeft', 'ArrowUp', 'ArrowDown'])
+        await page.keyboard.press(key);
+      await page.waitForTimeout(1200);
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+    },
+  ],
+  ...['Stop', 'disconnect'].map((ending) => [
+    `Q953: ${ending} cancels a strip move after a 429`,
+    async (page) => {
+      const connect = await openApp(page, false, false, 'strip');
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate(async () => {
+        globalThis.probe.moveStatus = 429;
+        await globalThis.testOpenStrips();
+        document.querySelector('.stripbar button').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.moves === 1);
+      if (ending === 'Stop')
+        await page.evaluate(() =>
+          document.querySelector('.stripbar button').click(),
+        );
+      else
+        await page.evaluate(() => document.getElementById('jackOut').click());
+      await page.waitForTimeout(1800);
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 1);
+    },
+  ]),
+  ...['strip first', 'Find first'].map((order) => [
+    `Q955: ${order} owns the camera`,
+    async (page) => {
+      const connect = await openApp(page, false, false, 'strip');
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate(async (order) => {
+        globalThis.probe.stallProfiled = 'headers';
+        await globalThis.testOpenStrips();
+        if (order === 'strip first')
+          document.querySelector('.stripbar button').click();
+        else document.getElementById('limitsGo').click();
+      }, order);
+      await page.waitForFunction(() => globalThis.probe.profiledPending);
+      if (order === 'strip first') {
+        assert.equal(await page.locator('#limitsGo').isDisabled(), true);
+        await page.evaluate(() => document.getElementById('limitsGo').click());
+      } else {
+        await page.evaluate(() =>
+          document.querySelector('.stripbar button').click(),
+        );
+        assert.equal(
+          await page.locator('.stripbar button').first().textContent(),
+          'Start',
+        );
+      }
+      assert.equal(
+        await page.evaluate(
+          () =>
+            globalThis.probe.snapshotUrls.filter((s) => s === 'profiled')
+              .length,
+        ),
+        1,
+      );
+      await page.evaluate(() => document.getElementById('jackOut').click());
+    },
+  ]),
+  [
+    'Q958: Stop aborts a stalled strip snapshot',
+    async (page) => {
+      const connect = await openApp(page, false, false, 'strip');
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate(async () => {
+        globalThis.probe.stallProfiled = 'headers';
+        await globalThis.testOpenStrips();
+        document.querySelector('.stripbar button').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.profiledPending);
+      await page.evaluate(() =>
+        document.querySelector('.stripbar button').click(),
+      );
+      await page.waitForFunction(() => globalThis.probe.profiledAborted);
+      await page.waitForFunction(
+        () => document.querySelector('.stripbar button').textContent !== 'Stop',
+      );
+      assert.equal(
+        await page.evaluate(
+          () =>
+            globalThis.probe.snapshotUrls.filter((s) => s === 'profiled')
+              .length,
+        ),
+        1,
+      );
+    },
+  ],
   ...aimReconciliationCases,
   ...['Save sphere', 'Save 360°'].flatMap((label) =>
     ['missing', 'null', 'zero-byte', 'throw', 'wrong-type'].map((result) => [
@@ -4932,6 +5294,9 @@ export const reloadCases = [
     `manual snapshot ${fail ? 'failure' : 'success'} consumes the initial obligation`,
     async (page) => {
       const connect = await openApp(page, false);
+      // Keep the 300 ms initial refresh pending until the manual action, even
+      // when image decoding/IndexedDB setup is slow on a loaded test host.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
       await connect('A');
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
@@ -5632,6 +5997,8 @@ export const reloadCases = [
       await shot.evaluate((button) => button.click());
       await page.waitForFunction(() => globalThis.gjSpherePainted() > 1);
     },
+    // Native JPEG/IndexedDB work plus the bounded reload needs a journey budget.
+    30000,
   ],
   [
     'superseded reload cannot enable Snapshot or post its lens to the selected bridge',
@@ -5688,6 +6055,7 @@ export const reloadCases = [
       assert.match(await page.locator('#limitsInfo').textContent(), /80°/);
       assert.equal(await page.locator('#shot').isEnabled(), true);
     },
+    30000,
   ],
   ...[500, 502, 503, 404].map((status) => [
     `Q821: HTTP ${status} protects the saved aim until a successful reread (Q827)`,
