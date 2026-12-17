@@ -1550,7 +1550,13 @@ async function travel(
       const { error } = await r.json();
       throw new Error(error);
     }
-    const { dx: acceptedDx, dy: acceptedDy, ms, ticket } = await r.json();
+    const {
+      dx: acceptedDx,
+      dy: acceptedDy,
+      ms,
+      ticket,
+      travelId,
+    } = await r.json();
     acceptMovement(request, acceptedDx, acceptedDy, ticket);
     if (!current() && !mine()) return false;
     const sentAt = Date.now();
@@ -1586,7 +1592,10 @@ async function travel(
     release();
     learnSpeed(units, settledAt ? settledAt - sentAt : 0);
     lastMove = Date.now();
-    api('/api/travel/done', { method: 'POST' }).catch(() => {});
+    api('/api/travel/done', {
+      method: 'POST',
+      body: JSON.stringify({ travelId }),
+    }).catch(() => {});
     if (quiet) return true;
     if (!liveOn) await snapshot(true);
     if (!current()) return;
@@ -3809,7 +3818,7 @@ async function travelFind(axis, units, current = () => true, run) {
   });
   check();
   if (!r.ok) throw new Error((await r.json()).error);
-  const { ms } = await r.json();
+  const { ms, travelId } = await r.json();
   check();
   const end = Date.now() + ms;
   await sleep(500);
@@ -3825,7 +3834,10 @@ async function travelFind(axis, units, current = () => true, run) {
     prev = cur;
   }
   lastMove = Date.now();
-  api('/api/travel/done', { method: 'POST' }).catch(() => {});
+  api('/api/travel/done', {
+    method: 'POST',
+    body: JSON.stringify({ travelId }),
+  }).catch(() => {});
 }
 let findRun = null;
 $('limitsSweep').checked = store.get('gm-limits-sweep', '1') === '1';

@@ -1,6 +1,7 @@
 // Pictures, clips and microphone audio for agents: scaling and cropping snapshots, telling when the
 // picture has settled after a move, and short recordings (MP4 clips, WAV or M4A audio) made from a
 // fresh RTSP address. One clip or listen at a time, and never while the page's recording runs.
+import { setTimeout as sleep } from 'node:timers/promises';
 import { spawn } from 'node:child_process';
 import { mkdirSync, rmSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -32,18 +33,24 @@ export function parseCrop(c) {
 }
 
 // Run ffmpeg with a buffer on stdin and collect stdout.
-function pipeFfmpeg(args, input) {
+function pipeFfmpeg(args, input, signal) {
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const p = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', ...args], {
       stdio: ['pipe', 'pipe', 'ignore'],
     });
+    const abort = () => p.kill('SIGKILL');
+    signal?.addEventListener('abort', abort, { once: true });
     children.add(p);
     const out = [];
     p.stdout.on('data', (d) => out.push(d));
     p.on('error', reject);
-    p.on('close', () => {
+    p.on('close', (code) => {
+      signal?.removeEventListener('abort', abort);
       children.delete(p);
-      resolve(Buffer.concat(out));
+      if (code !== 0 || !out.length)
+        reject(new Error('ffmpeg image conversion failed'));
+      else resolve(Buffer.concat(out));
     });
     p.stdin.on('error', () => {});
     p.stdin.end(input);
@@ -59,7 +66,7 @@ export async function reshapeJpeg(jpg, { crop, width } = {}) {
     vf.push(`crop=iw*${w}:ih*${h}:iw*${x}:ih*${y}`);
   }
   vf.push(`scale=${width || 1280}:-2`);
-  const out = await pipeFfmpeg(
+  return pipeFfmpeg(
     [
       '-f',
       'image2pipe',
@@ -77,11 +84,10 @@ export async function reshapeJpeg(jpg, { crop, width } = {}) {
     ],
     jpg,
   );
-  return out.length ? out : jpg;
 }
 
 // A 64x36 grayscale thumbnail of a JPEG (2304 bytes), to compare pictures cheaply.
-const thumb = (jpg) =>
+const thumb = (jpg, signal) =>
   pipeFfmpeg(
     [
       '-f',
@@ -97,6 +103,7 @@ const thumb = (jpg) =>
       'pipe:1',
     ],
     jpg,
+    signal,
   );
 export function meanAbsDiff(a, b) {
   if (!a.length || a.length !== b.length) return 255;
@@ -105,23 +112,52 @@ export function meanAbsDiff(a, b) {
   return s / a.length;
 }
 
-// After a move: wait for the picture to stop changing (two small p1 snapshots in a row that differ by
-// under `threshold` of 255), or give up at `maxMs`. Returns true when it settled.
+// A read already sent to the shared camera session can outlive its caller.
+// Keep at most one settling read outstanding, even for cameras that ignore abort.
+let readingSnapshot = false;
+
+// Two similar thumbnails indicate arrival. One deadline covers pauses, camera reads and ffmpeg.
 export async function waitSettled(
   maxMs,
   { startMs = 500, pollMs = 150, threshold = 2 } = {},
 ) {
-  const t0 = Date.now();
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  await sleep(Math.min(startMs, maxMs));
-  let prev = null;
-  while (Date.now() - t0 < maxMs) {
-    const t = await thumb(await camera.snapshot('p1'));
-    if (prev && meanAbsDiff(prev, t) < threshold) return true;
-    prev = t;
-    await sleep(pollMs);
+  const end = performance.now() + maxMs;
+  const controller = new AbortController();
+  const { signal } = controller;
+  async function poll() {
+    let prev = null;
+    await sleep(startMs, null, { signal });
+    while (performance.now() < end) {
+      if (!readingSnapshot) {
+        readingSnapshot = true;
+        let jpg;
+        try {
+          jpg = await camera.snapshot('p1', { signal });
+        } finally {
+          readingSnapshot = false;
+        }
+        if (signal.aborted || performance.now() >= end) return false;
+        const t = await thumb(jpg, signal);
+        if (prev && meanAbsDiff(prev, t) < threshold)
+          return performance.now() < end;
+        prev = t;
+      }
+      await sleep(pollMs, null, { signal });
+    }
+    return false;
   }
-  return false;
+  let timer;
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      resolve(false);
+      controller.abort();
+    }, maxMs);
+  });
+  try {
+    return await Promise.race([poll(), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ffmpeg input options for a camera address (rtsp:// gets TCP; anything else is a test file).
@@ -131,26 +167,41 @@ const inputArgs = (url) => [
   url,
 ];
 
-let busy = false;
+const captureFiles = new Set();
+let activeCapture = null;
 
-// Record `seconds` from a fresh stream address into a temp file. Returns { done, cancel }: `done`
-// resolves to the file path (the caller deletes it) and rejects with code 409/499/502.
+export function removeCapture(file) {
+  rmSync(file, { force: true });
+  captureFiles.delete(file);
+}
+
+export async function cleanup() {
+  await activeCapture?.cancel();
+  for (const file of captureFiles) removeCapture(file);
+}
+
+// The caller owns a successful file until it calls removeCapture; shutdown collects it too.
 function capture(seconds, ext, outArgs) {
-  if (busy || rec.active())
-    throw Object.assign(new Error('the camera is already recording'), {
-      code: 409,
-    });
-  busy = true;
-  rec.gate.busy = true;
-  mkdirSync(DIR, { recursive: true });
   const file = join(DIR, `agent-${randomBytes(6).toString('hex')}.${ext}`);
+  const release = rec.reserveCapture();
   let proc = null,
-    cancelled = false;
-  const stopped = () => Object.assign(new Error('cancelled'), { code: 499 });
+    canceled = false;
+  function cancel() {
+    canceled = true;
+    if (proc) {
+      proc.kill('SIGKILL');
+      return done.catch(() => {});
+    }
+    // A pending URL has no file or child. Its continuation checks canceled before spawning.
+  }
+  activeCapture = { cancel };
+  const stopped = () => Object.assign(new Error('canceled'), { code: 499 });
   const done = (async () => {
     try {
+      mkdirSync(DIR, { recursive: true });
       const url = await camera.streamUrl();
-      if (cancelled) throw stopped();
+      if (canceled) throw stopped();
+      captureFiles.add(file);
       await new Promise((resolve, reject) => {
         proc = spawn(
           FFMPEG,
@@ -173,29 +224,23 @@ function capture(seconds, ext, outArgs) {
         proc.on('close', (code) => {
           clearTimeout(t);
           children.delete(proc);
-          code === 0 || cancelled
+          code === 0 || canceled
             ? resolve()
             : reject(new Error('ffmpeg could not record'));
         });
       });
-      if (cancelled) throw stopped();
+      if (canceled) throw stopped();
       if (statSync(file).size < 500) throw new Error('nothing was recorded');
       return file;
     } catch (e) {
-      rmSync(file, { force: true });
+      removeCapture(file);
       throw e;
     } finally {
-      busy = false;
-      rec.gate.busy = false;
+      activeCapture = null;
+      release();
     }
   })();
-  return {
-    done,
-    cancel: () => {
-      cancelled = true;
-      proc?.kill('SIGKILL');
-    },
-  };
+  return { done, cancel };
 }
 
 // An MP4 clip. Re-encodes (H.264, scaled) only when width is under 1920; at 1920 the video is copied.

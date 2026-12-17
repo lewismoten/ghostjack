@@ -358,7 +358,9 @@ async function openApp(
         );
       }
       if (url.endsWith('/travel/done')) {
-        (state.done ??= []).push(bridge);
+        const { travelId } = JSON.parse(options.body || '{}');
+        if (travelId && travelId === state.travelIds?.[bridge])
+          (state.done ??= []).push(bridge);
         return Response.json({ ok: true });
       }
       if (resource === 'travel') {
@@ -374,8 +376,11 @@ async function openApp(
           );
         const clamp = (n, max) =>
           Math.max(-max, Math.min(max, Math.round(n ?? 0)));
+        const travelId = crypto.randomUUID();
+        (state.travelIds ??= {})[bridge] = travelId;
         return Response.json({
           ok: true,
+          travelId,
           dx: clamp(body.dx, 480),
           dy: clamp(body.dy, 190),
           ms: state.travelMs ?? 800,
@@ -4159,6 +4164,7 @@ export const reloadCases = [
         `,
           mediaSource: `
           export const children = new Set();
+          export async function cleanup() {}
           export const parseCrop = (values) => values;
           globalThis.processed = 0;
           export function reshapeJpeg() { globalThis.processed++; return Buffer.from('processed'); }

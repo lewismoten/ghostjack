@@ -7,7 +7,7 @@ import {
   rmSync,
   existsSync,
   writeFileSync,
-  statSync,
+  readFileSync,
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -314,6 +314,20 @@ export const sayStatus = (id) => {
 // Longest uploaded clip, after decoding.
 export const MAX_PLAY_SECONDS = 30;
 
+// ffmpeg writes 16 kHz mono signed 16-bit PCM. RIFF chunks can include
+// metadata before or after the samples, and odd-sized chunks have a pad byte.
+function decodedSeconds(wav) {
+  const bytes = readFileSync(wav);
+  for (let offset = 12; offset + 8 <= bytes.length;) {
+    const size = bytes.readUInt32LE(offset + 4);
+    if (offset + 8 + size > bytes.length) break;
+    if (bytes.toString('ascii', offset, offset + 4) === 'data')
+      return size / (16000 * 2);
+    offset += 8 + size + (size % 2);
+  }
+  throw Object.assign(new Error('invalid decoded WAV'), { code: 400 });
+}
+
 // Decode an uploaded audio body (any format ffmpeg reads) to a 16 kHz mono WAV in captures/.
 // Returns { file, seconds }; throws an error with code 400 when it is not audio or too long.
 export async function decodeUpload(buf) {
@@ -344,7 +358,7 @@ export async function decodeUpload(buf) {
     } catch {
       throw Object.assign(new Error('that body is not audio'), { code: 400 });
     }
-    const seconds = Math.max(0, (statSync(wav).size - 44) / 32000);
+    const seconds = decodedSeconds(wav);
     if (seconds < 0.05)
       throw Object.assign(new Error('the audio is empty'), { code: 400 });
     if (seconds > MAX_PLAY_SECONDS)

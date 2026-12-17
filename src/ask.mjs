@@ -1,10 +1,10 @@
-// Ask the room a question: say it (with the choices) through the camera, listen on the microphone for a
-// few seconds, transcribe locally with whisper-cli and map what was said to a choice. The page can answer
-// by button instead; whichever comes first wins. One ask at a time.
-// GJ_WHISPER and GJ_WHISPER_MODEL override the program and model; if either is missing the transcript
-// is null (the ask then times out unless a button answers).
+// Ask the room a question: say it (with the choices) through the camera, listen on the microphone for
+// a few seconds, transcribe locally with whisper-cli and map the words to a choice. Manual answers
+// are API-only. The first answer wins. One ask at a time.
+// GJ_WHISPER and GJ_WHISPER_MODEL override the program and model. Without them, a client can still
+// submit an answer while the ask is open.
 import { spawn } from 'node:child_process';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -111,7 +111,7 @@ function finish(a, patch) {
   return true;
 }
 
-// Answer from the page's button (or an agent): the first answer wins.
+// Answer submitted through the API. Keep the historical 'button' source value.
 export function answer(id, choice, text) {
   const a = asks.get(id);
   if (!a) throw Object.assign(new Error('no such ask'), { code: 404 });
@@ -196,7 +196,7 @@ export function ask({ question, choices, other, listen, voice, level, rate }) {
         error: String(e.message || e).slice(0, 120),
       });
     } finally {
-      if (wav) rmSync(wav, { force: true });
+      if (wav) media.removeCapture(wav);
     }
   })();
   return view(a);
