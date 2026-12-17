@@ -312,3 +312,6 @@ regressions, and stabilized the existing Q870 peer-update test wait.
 OpenAI Codex (`gpt-6.1-sol`) fixed Q998 capture recovery after explicitly
 refused nudges and added browser regressions for pending snapshots, held
 thumbnails, first-frame recovery, and accepted or uncertain movement fencing.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed Q999 movement after a failed aim read and
+added the saved-shot travel regression.
