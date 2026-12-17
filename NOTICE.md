@@ -285,3 +285,7 @@ partial fixes for the Q952–Q969 strip scan review.
 
 OpenAI Codex (GPT-6) contributed saved-shot reconciliation, survey recall and
 thumbnail fixes, sphere timestamp cleanup, and regression tests for Q980–Q988.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed saved-shot recall after readback, travel
+reply timeouts, and capture ordering on sphere merges (Q990–Q992), and added
+browser regression tests.

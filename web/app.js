@@ -189,6 +189,33 @@ const api = async (path, opts = {}) => {
     throw e instanceof TypeError ? new Error(BLOCKED) : e;
   }
 };
+// Bound headers and JSON together. Only the winning read reaches its caller.
+class BridgeTimeout extends Error {}
+async function bridgeJson(path, options, timeoutMs = 5000) {
+  const controller = new AbortController();
+  let timer;
+  async function read() {
+    const response = await api(path, { ...options, signal: controller.signal });
+    const body = await response.json();
+    if (!response.ok)
+      throw Object.assign(new Error(body.error), { status: response.status });
+    return body;
+  }
+  try {
+    return await Promise.race([
+      read(),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new BridgeTimeout('the bridge did not answer in time')),
+          timeoutMs,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
 const net = netpath($('radar'), reduced);
 
 async function connect(e) {
@@ -264,6 +291,23 @@ async function connect(e) {
       const s = await r.json();
       if (!current()) return;
       if (!r.ok) throw new Error(s.error);
+      const attempt = request.pose.travelUnconfirmed;
+      if (attempt) {
+        // Fence a late POST and wait for the physical guard before restoring
+        // aim. A receipt supplies the accepted (possibly clamped) displacement.
+        const result = await bridgeJson('/api/travel/reconcile', {
+          method: 'POST',
+          body: JSON.stringify({ attempt }),
+        });
+        if (!current()) return;
+        if (!result || !Object.hasOwn(result, 'receipt'))
+          throw new Error('the bridge could not confirm this travel attempt');
+        const { receipt } = result;
+        delete request.pose.travelUnconfirmed;
+        if (receipt)
+          acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
+        else cachePose(request.pose);
+      }
       const first = !connected;
       ok = true;
       setConnected(true);
@@ -272,7 +316,7 @@ async function connect(e) {
       showNight(s.night);
       setIR(s.inNightVision);
       setStatus(
-        `${lost ? 'Back in sight. ' : ''}${first ? glass.line('jackIn') : 'Jacked in.'} Night vision: ${s.night}${s.inNightVision ? ' (infrared on now)' : ''}.`,
+        `${attempt ? 'Travel checked. Verify the camera aim. ' : ''}${lost ? 'Back in sight. ' : ''}${first ? glass.line('jackIn') : 'Jacked in.'} Night vision: ${s.night}${s.inNightVision ? ' (infrared on now)' : ''}.`,
       );
       lost = false;
       loadDevice();
@@ -292,7 +336,14 @@ async function connect(e) {
       if (!current()) return;
       setConnected(false);
       lost = true;
-      setStatus(`Lost the angle. The rig did not answer: ${err.message}`, true);
+      setStatus(
+        request.pose.travelUnconfirmed
+          ? err.status === 404
+            ? 'Travel unconfirmed. Update the bridge, then Jack in to check the move.'
+            : `Travel unconfirmed: ${err.message}. Jack in again when the bridge is ready.`
+          : `Lost the angle. The rig did not answer: ${err.message}`,
+        true,
+      );
     }
   } finally {
     foley.clack();
@@ -881,6 +932,7 @@ function restoreLocalAim(request) {
       moves: mine?.moves ?? [],
       reset: mine?.reset,
       rejected: mine?.rejected,
+      travelUnconfirmed: mine?.travelUnconfirmed,
     });
   }
   const state = (request.pose = bridgePoses.get(key));
@@ -892,6 +944,8 @@ function cachePose(state) {
   if (moves.length) record.moves = moves;
   if (reset) record.reset = reset;
   if (state.rejected) record.rejected = state.rejected;
+  if (state.travelUnconfirmed)
+    record.travelUnconfirmed = state.travelUnconfirmed;
   store.set(state.key, JSON.stringify(record));
 }
 function acceptMovement(request, dx, dy, ticket) {
@@ -1485,6 +1539,29 @@ async function aimTo(tp, tt, fast, run) {
   showPose();
   setStatus(glass.line('moveDone'));
 }
+// Keep reading an acknowledgement across survey cancellation or a bridge switch:
+// an accepted displacement still belongs to the bridge that moved.
+class UnconfirmedTravel extends Error {}
+async function travelReply(dx, dy, attempt) {
+  try {
+    return await bridgeJson(
+      '/api/travel',
+      {
+        method: 'POST',
+        body: JSON.stringify({ dx, dy, trackAim: true, attempt }),
+      },
+      8000,
+    );
+  } catch (e) {
+    if (e.status >= 400 && e.status < 500) throw e;
+    throw new UnconfirmedTravel(
+      e instanceof BridgeTimeout
+        ? 'Travel reply timed out.'
+        : 'Travel reply lost.',
+      { cause: e },
+    );
+  }
+}
 // A travel move: one long step at full speed (re-center, saved shots). The
 // camera can't stop it once sent, so nothing else moves until it should have
 // arrived (the bridge's estimate of the trip).
@@ -1517,6 +1594,7 @@ async function travel(
     t: tilt,
     controller: new AbortController(),
   };
+  const attempt = crypto.getRandomValues(new Uint32Array(4)).join('-');
   let finishTrip;
   trip.finished = new Promise((resolve) => (finishTrip = resolve));
   request.trip = aim = trip;
@@ -1547,21 +1625,13 @@ async function travel(
   showPose();
   if (!quiet) setStatus(glass.line('moveStart'));
   try {
-    const r = await api('/api/travel', {
-      method: 'POST',
-      body: JSON.stringify({ dx, dy, trackAim: true }),
-    });
-    if (!r.ok) {
-      const { error } = await r.json();
-      throw new Error(error);
-    }
     const {
       dx: acceptedDx,
       dy: acceptedDy,
       ms,
       ticket,
       travelId,
-    } = await r.json();
+    } = await travelReply(dx, dy, attempt);
     acceptMovement(request, acceptedDx, acceptedDy, ticket);
     if (!current() && !mine()) return { reached: false };
     const sentAt = Date.now();
@@ -1624,7 +1694,20 @@ async function travel(
     setStatus(glass.line('moveDone'));
     return { reached: true };
   } catch (e) {
-    if (current()) {
+    if (e instanceof UnconfirmedTravel) {
+      // End the recall without guessing whether the camera accepted the move.
+      // Jack out before releasing the trip so no waiter can select a false pose.
+      request.pose.travelUnconfirmed = attempt;
+      cachePose(request.pose);
+      if (request.pose === bridgeRequest?.pose) {
+        atSlot = 0;
+        setConnected(false);
+        setStatus(
+          `${e.message} Wait for the camera to stop, then Jack in and verify its aim.`,
+          true,
+        );
+      }
+    } else if (current()) {
       setStatus(`Lost the angle. Move failed: ${e.message}`, true);
     }
     return { reached: false, error: e.message };
@@ -1799,33 +1882,10 @@ async function loadShots(request, retryDelay = 1000) {
   }
   renderKeys();
 }
-// Bound each write and readback. A write whose reply times out keeps its
-// place in the queue until the bridge confirms the result.
-const SHOT_SAVE_TIMEOUT_MS = 5000;
-class ShotSaveTimeout extends Error {}
-async function shotCall(path, options) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), SHOT_SAVE_TIMEOUT_MS);
-  try {
-    const r = await api(path, { ...options, signal: controller.signal });
-    const body = await r.json();
-    if (!r.ok) throw new Error(body.error);
-    return body;
-  } catch (e) {
-    if (controller.signal.aborted)
-      throw new ShotSaveTimeout('the bridge did not answer in time', {
-        cause: e,
-      });
-    throw e;
-  } finally {
-    clearTimeout(timeout);
-    controller.abort();
-  }
-}
 // Each slot write carries an id, so after a timeout the page can settle what
 // happened: the bridge either applied it already or will refuse it (Q875).
 async function saveShot(n, shot, write) {
-  return shotCall(`/api/shots/${n}?write=${write}`, {
+  return bridgeJson(`/api/shots/${n}?write=${write}`, {
     method: 'POST',
     body: JSON.stringify(shot),
   });
@@ -1833,7 +1893,7 @@ async function saveShot(n, shot, write) {
 async function abandonShotSave(write) {
   try {
     return (
-      await shotCall('/api/shots/abandon', {
+      await bridgeJson('/api/shots/abandon', {
         method: 'POST',
         body: JSON.stringify({ write }),
       })
@@ -1844,7 +1904,7 @@ async function abandonShotSave(write) {
 }
 async function readShots() {
   try {
-    const list = await shotCall('/api/shots');
+    const list = await bridgeJson('/api/shots');
     if (!Array.isArray(list) || list.length > MAX_SHOTS) return null;
     return Array.from({ length: MAX_SHOTS }, (_, i) => list[i] ?? null);
   } catch {
@@ -1856,6 +1916,19 @@ function setMode(on) {
   setting = on;
   renderKeys();
   if (on) setStatus('SET: press a number to save this view there.');
+}
+// A readback decodes fresh objects, including untouched slots. Compare the
+// saved definition exactly, keeping an empty slot distinct from a named center.
+function sameShot(a, b) {
+  return (
+    a === b ||
+    (!!a &&
+      !!b &&
+      a.name === b.name &&
+      a.pan === b.pan &&
+      a.tilt === b.tilt &&
+      JSON.stringify(a.crop ?? null) === JSON.stringify(b.crop ?? null))
+  );
 }
 async function pressSlot(n) {
   if (
@@ -1878,11 +1951,13 @@ async function pressSlot(n) {
     renderKeys();
     // A cancelled survey can still have a physical trip awaiting its reply
     // or arrival. Only the last recall on this connection may follow it.
+    setStatus(`Shot ${n} is waiting for the previous move.`);
     await request.trip.finished;
     if (me !== aimRun || request !== bridgeRequest || request.picsRefreshing)
       return;
   }
-  const s = shots[n - 1] ?? CENTER;
+  const recalled = shots[n - 1];
+  const s = recalled ?? CENTER;
   const here = () => Math.abs(s.pan - pan) < 2 && Math.abs(s.tilt - tilt) < 2;
   atSlot = here() ? n : 0;
   renderKeys();
@@ -1904,7 +1979,7 @@ async function pressSlot(n) {
   if (
     me === aimRun &&
     request === bridgeRequest &&
-    (shots[n - 1] ?? CENTER) === s &&
+    sameShot(shots[n - 1], recalled) &&
     here()
   ) {
     atSlot = n;
@@ -2743,7 +2818,7 @@ function storeShot(n, shot) {
       }
     } catch (e) {
       if (request !== bridgeRequest) return;
-      if (e instanceof ShotSaveTimeout) {
+      if (e instanceof BridgeTimeout) {
         // The bridge may have saved it and only the answer was lost (Q875).
         if (await settleTimeout(id, e, previousRecord))
           return finishQuietly(before);

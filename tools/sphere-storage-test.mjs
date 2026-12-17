@@ -1274,6 +1274,50 @@ const crossTabCases = [
     },
   ]),
   [
+    'Q992: a same-second peer merge protects adopted pixels and retains local capture times',
+    async (page) => {
+      await openPainter(page);
+      const peer = await secondPainter(page);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 120.1, true);
+        await painter.storage.save();
+      });
+      await peer.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 120.4, true);
+        await painter.storage.save();
+      });
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('red', 90, 120.1, true);
+        await painter.storage.save();
+      });
+      const samples = () =>
+        page.evaluate(() => globalThis.painter.samples([1024, 1536]));
+      assert.deepEqual(await samples(), [
+        ['blue', 120],
+        ['red', 120],
+      ]);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 120.2, true);
+        painter.paint('blue', 90, 120.2, true);
+      });
+      assert.deepEqual(await samples(), [
+        ['blue', 120],
+        ['blue', 120],
+      ]);
+      await page.evaluate(() =>
+        globalThis.painter.paint('red', 0, 120.6, true),
+      );
+      assert.deepEqual(await samples(), [
+        ['red', 121],
+        ['blue', 120],
+      ]);
+    },
+  ],
+  [
     'Q790: the next save after a merge preserves both tabs without another decode',
     async (page) => {
       await openPainter(page);

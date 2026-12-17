@@ -202,7 +202,9 @@ export const savedShotCases = [
             document.querySelector('#keys [data-slot="1"]').click(),
           );
           const route = await pending;
-          assert.deepEqual(route.request().postDataJSON(), {
+          const { attempt, ...movement } = route.request().postDataJSON();
+          assert.match(attempt, /^[\w-]{1,64}$/);
+          assert.deepEqual(movement, {
             dx: 600,
             dy: -240,
             trackAim: true,
@@ -433,6 +435,97 @@ export const savedShotCases = [
       });
     },
   ],
+  [
+    'Q991: reconnect fences a travel request that reaches the bridge after readback',
+    async () => {
+      await withBridge(async ({ request }) => {
+        const post = (path, body) =>
+          request(path, { method: 'POST', body: JSON.stringify(body) });
+        const attempt = 'late-travel';
+        const read = await post('/api/travel/reconcile', { attempt });
+        assert.equal(read.status, 200);
+        assert.deepEqual(await read.json(), { receipt: null });
+        const late = await post('/api/travel', {
+          attempt,
+          dx: 30,
+          dy: 0,
+          trackAim: true,
+        });
+        assert.equal(late.status, 409);
+        assert.deepEqual(
+          (await (await request('/api/aim')).json()).openMoves,
+          [],
+        );
+      });
+    },
+  ],
+  ...[false, true].map((renamed) => [
+    `Q990: an unrelated timeout readback during recall sees a ${renamed ? 'renamed' : 'matching'} destination`,
+    async (page) => {
+      const target = {
+        ...shot('Window'),
+        pan: 30,
+        crop: [0.25, 0.25, 0.5, 0.5],
+      };
+      await withBridge(
+        async ({ base, request }) => {
+          await openClient(page, base);
+          await ready(page);
+          // Let the real abandon fence win for slot 2. Hold the receipt for
+          // slot 1's accepted move until the page has reconciled that write.
+          await page.route('**/api/shots/2?*', () => {});
+          const write = page.waitForRequest('**/api/shots/2?*');
+          await submitEdit(page, 2, 'Desk');
+          await write;
+          let receive;
+          const travel = new Promise((resolve) => (receive = resolve));
+          await page.route('**/api/travel', async (route) => {
+            const response = await route.fetch();
+            receive({ route, response });
+          });
+          await page.locator('#keys [data-slot="1"]').press('1');
+          const { route, response } = await travel;
+          assert.equal(response.status(), 200);
+          if (renamed)
+            assert.equal(
+              (
+                await request('/api/shots/1', {
+                  method: 'POST',
+                  body: JSON.stringify({ ...target, name: 'Door' }),
+                })
+              ).status,
+              200,
+            );
+          await page.clock.runFor(5500);
+          await page.waitForFunction(() =>
+            document
+              .getElementById('status')
+              .textContent.startsWith('Shot 2 not saved:'),
+          );
+          assert.equal(
+            await page.locator('#keys [data-slot="1"]').getAttribute('title'),
+            renamed ? '1: Door' : '1: Window',
+          );
+          await route.fulfill({ response });
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.startsWith('Pan +30'),
+          );
+          await page.clock.runFor(3000);
+          await page.waitForFunction(() =>
+            document.getElementById('status').textContent.startsWith('There.'),
+          );
+          for (const selector of ['.at', '[aria-current="location"]'])
+            assert.deepEqual(
+              await page
+                .locator('#keys ' + selector)
+                .evaluateAll((keys) => keys.map((key) => key.dataset.slot)),
+              renamed ? [] : ['1'],
+            );
+        },
+        [target, shot('Second')],
+      );
+    },
+  ]),
   [
     'Q868: two independent clients clear different slots without restoring either',
     async (page) => {

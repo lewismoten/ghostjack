@@ -372,6 +372,19 @@ function checkMovement() {
     throw Object.assign(new Error('still moving'), { code: 429 });
 }
 
+// A timeout may precede the POST itself. Reserving its id on readback
+// fences that late request; an accepted trip keeps its actual displacement.
+const travelReplies = new Map();
+function reserveTravel(id) {
+  if (typeof id !== 'string' || !WRITE_ID.test(id))
+    throw Object.assign(new Error('attempt must be a short id'), { code: 400 });
+  if (travelReplies.has(id)) return false;
+  travelReplies.set(id, null);
+  if (travelReplies.size > 256)
+    travelReplies.delete(travelReplies.keys().next().value);
+  return true;
+}
+
 async function dispatchMove(dx, dy, speed, ms, travelId) {
   checkMovement();
   const owner = { until: Infinity, travelId };
@@ -696,17 +709,27 @@ const server = createServer(async (req, res) => {
       const dx = clamp(b.dx, 480),
         dy = clamp(b.dy, 190);
       if (!dx && !dy) return json(res, 400, { error: 'dx or dy needed' });
+      if (b.attempt !== undefined && !reserveTravel(b.attempt))
+        return json(res, 409, { error: 'travel attempt already closed' });
       const ms = travelMs(dx, dy);
       const travelId = randomBytes(6).toString('hex');
       await dispatchMove(dx, dy, 100, ms, travelId);
-      return json(res, 200, {
+      const receipt = {
         ok: true,
         dx,
         dy,
         ms,
         travelId,
         ...movementReceipt(b),
-      });
+      };
+      if (travelReplies.has(b.attempt)) travelReplies.set(b.attempt, receipt);
+      return json(res, 200, receipt);
+    }
+    if (route === 'POST /api/travel/reconcile') {
+      const { attempt } = await readBody(req);
+      reserveTravel(attempt);
+      checkMovement();
+      return json(res, 200, { receipt: travelReplies.get(attempt) });
     }
     if (route === 'POST /api/travel/done') {
       const { travelId } = await readBody(req);
