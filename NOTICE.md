@@ -323,3 +323,7 @@ restore autosave suppression, and Q840 aim timeouts after headers.
 OpenAI Codex (`gpt-6.2-astra`) fixed Q1008 bench stand output cleanup and added
 regression tests for preserving unrelated artwork and replacing tracked kit
 files.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed Q1001 self-crossing laser-cut notches in
+bench-stand ledges and rails, adding a nonadjacent-edge intersection check per
+part outline and a regression test for a shortened Pi board.

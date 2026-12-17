@@ -138,6 +138,16 @@ function plate(P, d, g, id) {
   return finish(id, 'BACK PLATE', d.id, rectPoly(0, 0, Bw, Bh), holes, specs);
 }
 
+// A notch must leave material at both ends of the edge it cuts into.
+function checkNotch(d, dimension, part, start, end, edgeLength) {
+  if (!(0 < start && start < end && end < edgeLength)) {
+    throw new Error(
+      `${d.id}.${dimension} = ${d[dimension]} mm: ${part} notch ` +
+        `${start} to ${end} mm must lie strictly inside the 0 to ${edgeLength} mm edge`,
+    );
+  }
+}
+
 function ledge(P, d, g, id) {
   const { t, D, Lw } = g;
   const tab = P.tabWidth;
@@ -159,6 +169,7 @@ function ledge(P, d, g, id) {
   ]);
   const nd = D - 4;
   for (const [a, b] of [...cuts].sort((p, q) => q[0] - p[0])) {
+    checkNotch(d, 'length', 'ledge', a, b, Lw);
     pts.push([b, D], [b, D - nd], [a, D - nd], [a, D]);
   }
   pts.push([0, D]);
@@ -191,6 +202,7 @@ function rail(P, d, g, id, notched) {
     const yc = t + n.center;
     const a = yc - n.width / 2;
     const b = yc + n.width / 2;
+    checkNotch(d, 'width', 'rail', a, b, Rh);
     pts.push([D, a], [5, a], [5, b], [D, b]);
     boxes.push([0, b, D, Rh], [0, 0, D, a]);
   } else {

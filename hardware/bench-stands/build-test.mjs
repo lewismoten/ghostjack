@@ -1,4 +1,4 @@
-// Q1008: rebuilds preserve unrelated artwork and only prune tracked kit output.
+// Bench-stand geometry and build output regressions.
 // Run with: node hardware/bench-stands/build-test.mjs
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -12,6 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runChecks } from './check.mjs';
 import { assemblySvg } from './diagram.mjs';
 import { parseParams } from './params.mjs';
 import { buildParts } from './parts.mjs';
@@ -33,6 +34,46 @@ const build = (...args) =>
 const readManifest = () => JSON.parse(readFileSync(manifest, 'utf8'));
 
 try {
+  assert.throws(
+    () => buildParts(parseParams(['--pi.length', '60'])),
+    /pi\.length = 60 mm: ledge notch .*62\.6 mm.*61\.2 mm edge/,
+  );
+  console.log('PASS: a 60 mm Pi reports the notch beyond its ledge');
+
+  assert.throws(
+    () => buildParts(parseParams(['--cyd28.width', '25'])),
+    /cyd28\.width = 25 mm: rail notch .*35 mm.*34 mm edge/,
+  );
+  console.log('PASS: a shortened CYD reports the notch beyond its rail');
+
+  // The old 60 mm Pi ledge, with the rear tabs omitted. The notch floor at
+  // y = 7 crosses the closing edge at x = 61.2.
+  const crossedLedge = {
+    id: 'pi-ledge',
+    group: 'pi',
+    outline: [
+      [61.2, 19],
+      [62.6, 19],
+      [62.6, 7],
+      [36.6, 7],
+      [36.6, 19],
+      [0, 19],
+      [0, 3],
+      [61.2, 3],
+    ],
+    w: 62.6,
+    h: 19,
+    holes: [],
+    labels: [],
+  };
+  assert.throws(
+    () => runChecks(pack([crossedLedge]), parseParams([]), {}),
+    /pi-1\/pi-ledge: part outline self-intersects/,
+  );
+  console.log(
+    'PASS: the outline self-check catches the crossing independently',
+  );
+
   const unrelated = ['unrelated.svg', 'unrelated.png', '99-shelf-1.svg'];
   for (const file of unrelated)
     writeFileSync(join(outDir, file), 'user artwork');
