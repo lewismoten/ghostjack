@@ -315,3 +315,7 @@ thumbnails, first-frame recovery, and accepted or uncertain movement fencing.
 
 OpenAI Codex (`gpt-6.2-astra`) fixed Q999 movement after a failed aim read and
 added the saved-shot travel regression.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed the Q838 empty-snapshot regression test,
+added held-body coverage, and verified Q816 cross-tab save ordering, Q817
+restore autosave suppression, and Q840 aim timeouts after headers.
