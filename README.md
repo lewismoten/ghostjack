@@ -29,6 +29,8 @@ and Deck as tabs. Every cryptic label has a plain-language sublabel.
 
 ## Quick start
 
+Before the first login, identify the camera and make a full flash backup.
+
 ```sh
 PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install   # uses an installed Chromium
 security add-generic-password -s tethys-camera -a <device id> -w   # once: stores the camera's password

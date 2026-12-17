@@ -14,7 +14,7 @@ can reach its web page. Only the bridge talks to it (see
 
 ## At a glance
 
-|              |                                                                                                                                                                                                              |
+| Property     | Observation                                                                                                                                                                                                  |
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Label        | TETHYS, Model 825-C, SKU TT000074, DC 5V 1.2A                                                                                                                                                                |
 | Ports        | 5 V input (USB cable, power only), reset button, microSD slot, RJ45 Ethernet (100 Mbps)                                                                                                                      |
