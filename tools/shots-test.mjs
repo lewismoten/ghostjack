@@ -433,6 +433,154 @@ export const savedShotCases = [
       });
     },
   ],
+  ...['pose', 'name', 'clear', 'different slot', 'unchanged'].map((change) => [
+    `Q989: a committed save with offline readback handles ${change === 'unchanged' ? 'an untouched normalized definition' : `a competing ${change} write`}`,
+    async (page) => {
+      await withBridge(
+        async ({ base, request, persisted }) => {
+          await openClient(page, base);
+          await ready(page);
+          await page
+            .locator('input[name="keylabel"][value="pics"]')
+            .evaluate((input) => input.click());
+          const frame = await page.evaluate(() => {
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 16;
+            const g = canvas.getContext('2d');
+            g.fillStyle = 'red';
+            g.fillRect(0, 0, 16, 16);
+            return canvas.toDataURL('image/png').split(',')[1];
+          });
+          await page.route('**/api/snapshot.jpg*', (route) =>
+            route.fulfill({
+              contentType: 'image/png',
+              body: Buffer.from(frame, 'base64'),
+            }),
+          );
+          await page.locator('#shot').evaluate((button) => button.click());
+          await page.waitForFunction(() =>
+            document
+              .getElementById('status')
+              .textContent.includes('Snapshot taken'),
+          );
+          let confirmSave;
+          const committed = new Promise((resolve) => (confirmSave = resolve));
+          await page.route('**/api/shots/1?*', async (route) => {
+            const reply = await route.fetch();
+            confirmSave(reply.status());
+            // Commit on the actual bridge, then lose only the HTTP response.
+          });
+          let offline = true;
+          await page.route('**/api/shots', (route) =>
+            offline ? route.abort() : route.fallback(),
+          );
+          const name = change === 'unchanged' ? 'Mine:!' : 'Mine';
+          await submitEdit(page, 1, name);
+          assert.equal(await committed, 200);
+          assert.deepEqual((await persisted())[0], shot('Mine'));
+          await page.clock.runFor(5500);
+          await page.waitForFunction(() =>
+            document
+              .getElementById('status')
+              .textContent.includes('unconfirmed'),
+          );
+          const replacement =
+            change === 'clear'
+              ? null
+              : { ...shot('Other client'), pan: change === 'name' ? 0 : 90 };
+          const slot = change === 'different slot' ? 2 : 1;
+          if (change !== 'unchanged')
+            assert.equal(
+              (
+                await request(`/api/shots/${slot}`, {
+                  method: 'POST',
+                  body: JSON.stringify(replacement),
+                })
+              ).status,
+              200,
+            );
+          // This API client shares no localStorage notification with the page.
+          offline = false;
+          await page.clock.runFor(1100);
+          const superseded = slot === 1 && change !== 'unchanged';
+          await page.waitForFunction(
+            () =>
+              !document
+                .getElementById('status')
+                .textContent.includes('unconfirmed'),
+          );
+          const status = await page.locator('#status').textContent();
+          if (superseded) assert.match(status, /superseded/);
+          else assert.equal(status, `Shot 1 saved: ${name}.`);
+          const expected = superseded ? replacement : shot('Mine');
+          assert.deepEqual((await persisted())[0], expected);
+          assert.deepEqual((await (await request()).json())[0], expected);
+          const key = page.locator('#keys [data-slot="1"]');
+          assert.equal(
+            await key.getAttribute('title'),
+            `1: ${expected?.name ?? 'center (empty)'}`,
+          );
+          assert.equal(
+            await key.getAttribute('aria-current'),
+            superseded ? null : 'location',
+          );
+          const cached = await page.evaluate(() => ({
+            pic: JSON.parse(
+              localStorage.getItem('gm-shotpics:' + location.origin),
+            )?.[1],
+            edit: localStorage.getItem(
+              'gm-shotedit:gm-shotpics:' + location.origin + ':1',
+            ),
+          }));
+          if (superseded) {
+            assert.equal(
+              cached.pic,
+              undefined,
+              'stale frame published for the competing write',
+            );
+            assert.equal(
+              cached.edit,
+              null,
+              'superseded save published a thumbnail edit',
+            );
+            assert.equal(
+              await key.evaluate((button) => button.style.backgroundImage),
+              '',
+            );
+          } else {
+            await page.waitForFunction(
+              () =>
+                JSON.parse(
+                  localStorage.getItem('gm-shotpics:' + location.origin),
+                )?.[1]?.u,
+            );
+            const picture = await page.evaluate(async () => {
+              const entry = JSON.parse(
+                localStorage.getItem('gm-shotpics:' + location.origin),
+              )[1];
+              const image = new Image();
+              image.src = entry.u;
+              await image.decode();
+              const canvas = document.createElement('canvas');
+              const g = canvas.getContext('2d');
+              g.drawImage(image, 0, 0);
+              return {
+                pose: entry.pose,
+                pixel: [...g.getImageData(0, 0, 1, 1).data],
+              };
+            });
+            assert.equal(picture.pose, '0,0,');
+            const [red, green, blue, alpha] = picture.pixel;
+            assert.ok(red > 240 && green < 10 && blue < 10 && alpha === 255);
+          }
+        },
+        [
+          { ...shot('Original'), pan: 30 },
+          { ...shot('Second'), pan: 60 },
+        ],
+      );
+    },
+  ]),
   [
     'Q868: two independent clients clear different slots without restoring either',
     async (page) => {
