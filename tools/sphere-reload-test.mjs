@@ -6385,6 +6385,10 @@ export const surveyRaceCases = [
         paused: true,
       });
       await settleFirstSnapshot(page);
+      const priorPaint = await page.evaluate(() =>
+        globalThis.gjSpherePainted(),
+      );
+      assert.ok(priorPaint > 0);
       await holdDecodes(page);
       await page.evaluate(() => {
         globalThis.probe.travelMs = 2000;
@@ -6437,7 +6441,12 @@ export const surveyRaceCases = [
       assert.equal((await cellState(page)).status, status);
       assert.equal((await cellState(page)).fresh, 0);
       assert.equal(await rawPics(page), null);
-      assert.equal(await page.evaluate(() => globalThis.gjSpherePainted()), 0);
+      // Find previews in a separate sphere. The original room must retain its
+      // first picture and receive nothing from the superseded survey.
+      assert.equal(
+        await page.evaluate(() => globalThis.gjSpherePainted()),
+        priorPaint,
+      );
       if (ending === 'Stop')
         await page.evaluate(() =>
           document.getElementById('limitsStop').click(),

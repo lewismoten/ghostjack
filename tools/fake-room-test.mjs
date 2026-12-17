@@ -6,12 +6,20 @@
 // Run: node tools/fake-room-test.mjs <outdir> [--slow]   (--slow waits the real 1.3 s per step)
 import { chromium } from 'playwright-core';
 import { mkdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { startFakeRoom, TRUE } from './fake-room.mjs';
 
-const out = process.argv[2] || 'captures/sphere-test';
-mkdirSync(out, { recursive: true });
-const room = await startFakeRoom({ fast: !process.argv.includes('--slow') });
+// --calibration-only exercises the immediate export and bitmap cleanup without a Sweep.
+const calibrationOnly = process.argv.includes('--calibration-only');
+const out =
+  process.argv.slice(2).find((arg) => !arg.startsWith('--')) ||
+  'captures/sphere-test';
+if (!calibrationOnly) mkdirSync(out, { recursive: true });
+const room = await startFakeRoom({
+  port: 0,
+  fast: !process.argv.includes('--slow'),
+});
 const url = `http://127.0.0.1:${room.port}/`;
 const browser = await chromium.launch({
   args: ['--enable-unsafe-swiftshader', '--use-angle=swiftshader'],
@@ -22,13 +30,15 @@ const check = (ok, msg) => {
   console.log(`${ok ? 'PASS' : 'FAIL'} ${msg}`);
   if (!ok) fails.push(msg);
 };
-try {
+async function testRoom() {
   const ctx = await browser.newContext({
     viewport: { width: 1440, height: 900 },
     acceptDownloads: true,
+    reducedMotion: calibrationOnly ? 'reduce' : 'no-preference',
   });
   await ctx.route('**/*', (r) => {
     const u = new URL(r.request().url());
+    if (calibrationOnly && u.pathname === '/scene.js') return r.abort();
     if (
       u.hostname === '127.0.0.1' ||
       u.protocol === 'data:' ||
@@ -61,19 +71,73 @@ try {
   await page.evaluate(() => {
     document.getElementById('limitsSweep').checked = false;
   });
-  await page.evaluate(() => document.getElementById('limitsGo').click());
-  await page.waitForTimeout(25000);
-  await page.screenshot({ path: join(out, 'find-limits-midway.png') });
+  await page.evaluate(() => {
+    const decode = window.createImageBitmap;
+    globalThis.calibrationPictures = [];
+    window.createImageBitmap = async (...args) => {
+      const bitmap = await decode(...args);
+      if (args[1]?.resizeWidth === 480)
+        globalThis.calibrationPictures.push(bitmap);
+      return bitmap;
+    };
+    document.getElementById('limitsGo').click();
+  });
+  if (calibrationOnly) {
+    await page.locator('.sphereview:visible').waitFor();
+    await page.keyboard.press('Escape');
+  } else {
+    await page.waitForTimeout(25000);
+    await page.screenshot({ path: join(out, 'find-limits-midway.png') });
+  }
   await page.waitForFunction(
-    () => /Lens about/.test(document.getElementById('limitsInfo').textContent),
+    () => document.getElementById('limitsStop').hidden,
     null,
     {
       timeout: 8 * 60 * 1000,
       polling: 1000,
     },
   );
-  const info = await page.evaluate(
-    () => document.getElementById('limitsInfo').textContent,
+  const info = await page.locator('#limitsInfo').textContent();
+  if (!info.includes('Lens about'))
+    throw new Error(
+      'Find limits did not measure a lens. ' +
+        (await page.locator('#status').textContent()),
+    );
+  if (calibrationOnly)
+    await page.evaluate(() => document.getElementById('keySphere').click());
+  const calibrationExport = page.waitForEvent('download');
+  await page
+    .getByRole('button', { name: /^Save the painted part/ })
+    .evaluate((b) => b.click());
+  // Decode the downloaded crop and look for the fake room's colored texture.
+  const rgb = execFileSync(process.env.FFMPEG || '/opt/homebrew/bin/ffmpeg', [
+    '-loglevel',
+    'error',
+    '-i',
+    await (await calibrationExport).path(),
+    '-vf',
+    'scale=32:16',
+    '-frames:v',
+    '1',
+    '-f',
+    'rawvideo',
+    '-pix_fmt',
+    'rgb24',
+    '-',
+  ]);
+  let colored = 0;
+  for (let i = 0; i < rgb.length; i += 3) {
+    const [r, g, b] = rgb.subarray(i, i + 3);
+    if (Math.max(r, g, b) - Math.min(r, g, b) > 25) colored++;
+  }
+  check(colored > 30, 'Q943: Find limits exports a painted JPEG before Sweep');
+  check(
+    await page.evaluate(
+      () =>
+        globalThis.calibrationPictures.length > 40 &&
+        globalThis.calibrationPictures.every((bitmap) => bitmap.width === 0),
+    ),
+    'Q943: Find limits closes retained and discarded bitmaps',
   );
   console.log(info);
   await page.waitForTimeout(1500);
@@ -98,6 +162,10 @@ try {
     painted > 40,
     `sphere repainted after Find limits (${painted} pictures)`,
   );
+  if (calibrationOnly) {
+    check(!errors.length, 'no calibration page errors');
+    return;
+  }
   await page.screenshot({ path: join(out, 'find-limits-done-1440-dark.png') });
   // Sweep
   await page.evaluate(() =>
@@ -170,6 +238,9 @@ try {
     errors.length === 0,
     `no page errors (${errors.slice(0, 2).join(' | ')})`,
   );
+}
+try {
+  await testRoom();
 } finally {
   await browser.close();
   await room.close();

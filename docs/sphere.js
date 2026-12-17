@@ -78,6 +78,23 @@ export function createSphere() {
       me.painted = 0;
       changed('clear');
     },
+    // A finished calibration replaces the entire room as one local edit. The
+    // clear revision also fences older saves that are still encoding.
+    replaceWith(projected) {
+      cx.globalCompositeOperation = 'copy';
+      try {
+        cx.drawImage(projected.canvas, 0, 0);
+      } finally {
+        cx.globalCompositeOperation = 'source-over';
+      }
+      cleared = ++edit;
+      ages.set(projected.ages);
+      takenMs.fill(0);
+      pixelMs?.fill(0);
+      me.calib = projected.calib;
+      me.painted = projected.painted;
+      changed('paint');
+    },
     adoptMerge({ image, apply, packed }, snapshot) {
       if (cleared > snapshot.edit) return;
       const live = cx.getImageData(0, 0, W, H);
@@ -669,6 +686,7 @@ export function keep(sphere) {
     }
     retryAvailable = true;
     if (waiting) return;
+    if (saves.has(room?.key)) return autosave();
     // Each paint restarts the quiet timer; continuous Stills (every second)
     // would postpone it forever, so the first unsaved paint also sets a ceiling.
     clearTimeout(timer);
@@ -775,6 +793,7 @@ export function keep(sphere) {
           );
         }
       }
+      return p?.calib ?? null;
     },
     save,
     // Save unsaved paint now, before the sphere is cleared for another room.

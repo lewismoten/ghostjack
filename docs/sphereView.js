@@ -13,7 +13,7 @@ const DARK = '#0b0f14';
 // host: the element to fill (the picture area). ctl: { sphere, pose(): {yaw, pitch, fovH, fovV} | null (degrees,
 // where the camera points), range(): {yaw0, yaw1, pitch0, pitch1} | null, goto(yaw, pitch), reduced,
 // sweep(), stopSweep(), exportJpg(full), close() }.
-export function createView(host, ctl) {
+export async function createView(host, ctl) {
   const root = document.createElement('div');
   root.className = 'sphereview';
   root.hidden = true;
@@ -58,7 +58,6 @@ export function createView(host, ctl) {
   note.className = 'spherenote';
   note.setAttribute('role', 'status');
   root.append(overlay, bar, note);
-  host.append(root);
 
   const viewCanvas = document.createElement('canvas');
   viewCanvas.width = W;
@@ -78,6 +77,8 @@ export function createView(host, ctl) {
     open = false,
     dirty = true,
     raf = 0,
+    preview = null,
+    nextAgeUpdate = 0,
     lastCompose = 0,
     lastHand = 0;
   const look = { yaw: 0, pitch: 0, fov: 60 }; // fov: vertical, degrees
@@ -101,9 +102,10 @@ export function createView(host, ctl) {
       vg.lineTo(W, y);
     }
     vg.stroke();
-    vg.drawImage(ctl.sphere.canvas, 0, 0);
+    const sphere = preview ?? ctl.sphere;
+    vg.drawImage(sphere.canvas, 0, 0);
     const now = Date.now() / 1000 - EPOCH,
-      a = ctl.sphere.ages,
+      a = sphere.ages,
       px = dimData.data;
     for (let i = 0; i < a.length; i++) {
       const age = a[i] ? now - a[i] : 0,
@@ -115,10 +117,10 @@ export function createView(host, ctl) {
     vg.imageSmoothingEnabled = true;
     vg.drawImage(dimCanvas, 0, 0, W, H);
     if (texture) texture.needsUpdate = true;
+    nextAgeUpdate = Date.now() + 60000;
     lastCompose = performance.now();
     dirty = false;
   }
-  ctl.sphere.onChange(() => (dirty = true));
 
   const dirOf = (yaw, pitch) => {
     const cp = Math.cos(pitch * rad);
@@ -261,7 +263,8 @@ export function createView(host, ctl) {
   function frame(t) {
     raf = open ? requestAnimationFrame(frame) : 0;
     if (!open) return;
-    if (dirty && t - lastCompose > 160) compose();
+    if ((dirty && t - lastCompose > 160) || Date.now() >= nextAgeUpdate)
+      compose();
     const p = ctl.pose();
     // follow the camera unless the person is looking around by hand
     if (p && performance.now() - lastHand > 3500) {
@@ -426,29 +429,35 @@ export function createView(host, ctl) {
     });
   }
 
+  try {
+    await boot();
+  } catch {
+    texture?.dispose();
+    renderer?.dispose();
+    throw new Error(
+      'the 3D view needs WebGL, which this browser would not start',
+    );
+  }
+  host.append(root);
+  ctl.sphere.onChange(() => (dirty = true));
   return {
     get isOpen() {
       return open;
     },
-    async show() {
+    setPreview(sphere) {
+      preview = sphere;
+      dirty = true;
+    },
+    show() {
       root.hidden = false;
       open = true;
-      try {
-        if (!T) await boot();
-      } catch {
-        open = false;
-        root.hidden = true;
-        throw new Error(
-          'the 3D view needs WebGL, which this browser would not start',
-        );
-      }
       const p = ctl.pose();
       if (p) {
         look.yaw = cross.yaw = p.yaw;
         look.pitch = cross.pitch = p.pitch;
       }
       lastHand = 0;
-      dirty = true;
+      compose();
       if (!raf) raf = requestAnimationFrame(frame);
       root.focus({ preventScroll: true });
     },

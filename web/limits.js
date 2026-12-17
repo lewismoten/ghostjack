@@ -146,10 +146,10 @@ const BACKLASH = 2; // steps after a turn-around that may move nothing
 export const CAP_STEPS = 220; // most steps in one walk
 export const CAP_MS = 20 * 60 * 1000; // most time for the whole search
 
-// deps: { grab(): Promise<Uint8Array> (32 x 18 gray; may carry .hi, the 160 x 90 gray, and .bmp, the small
+// deps: { grab(keepBitmap = true): Promise<Uint8Array> (32 x 18 gray; may carry .hi, the 160 x 90 gray, and .bmp, the small
 // picture), frame?(frame, lens): called with each settled picture { bmp, pan, tilt } (units from where the
 // run began) and a provisional lens { fovH, fovV, panDegPerUnit, tiltDegPerUnit } so the page can paint it
-// at once, send(axis, dir): Promise<void> (one step of STEP), travel?(axis, units):
+// at once, discard?(bitmap): release a stationary picture, send(axis, dir): Promise<void> (one step of STEP), travel?(axis, units):
 // Promise<void> (one fast trip that resolves once the picture settles), cancelled(): bool,
 // progress(text, fraction), line(event), wait(ms) }. Resolves { pan, tilt } ranges in units (each
 // { min, max }, centered on 0), center { pan, tilt } (where the middle is, in units from the run's start),
@@ -158,9 +158,9 @@ export async function findLimits(deps) {
   const t0 = Date.now();
   const over = () => deps.cancelled() || Date.now() - t0 > CAP_MS;
   deps.progress('Calibrating the noise.', 0);
-  const a = await deps.grab();
+  const a = await deps.grab(false);
   await deps.wait(1200);
-  const b = await deps.grab();
+  const b = await deps.grab(false);
   const noise = diff(a, b);
   const here = { pan: 0, tilt: 0 },
     shifts = { pan: [], tilt: [] },
@@ -205,6 +205,7 @@ export async function findLimits(deps) {
         px = m ? Math.abs(axis === 'pan' ? m.sx * HW : m.sy * HH) : null,
         isStill = px !== null ? px < STILL_PX : same(diff(prev, cur), noise);
       if (isStill) {
+        deps.discard?.(cur.bmp);
         // the first steps after a turn-around can move nothing (backlash): they never count
         if (taken > BACKLASH && ++still >= WALL_STILLS) return moved;
       } else {
