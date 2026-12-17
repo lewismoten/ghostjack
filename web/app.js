@@ -486,8 +486,18 @@ async function snapshot(auto = false, showOnStage = true) {
   const scanAt = scanGeneration;
   const cap = captureStamp();
   const capturePose = settledPose();
+  const captureView = poseKey({ pan, tilt, crop });
+  const poseGeneration = request.poseGeneration;
+  // Transit snapshots may be displayed, but cannot claim a settled pose for
+  // thumbnails or sphere paint (Q854). Any later movement still voids them.
+  const hasCurrentView = () =>
+    captureView === poseKey({ pan, tilt, crop }) &&
+    poseGeneration === request.poseGeneration;
   const isCurrent = () =>
-    request === bridgeRequest && generation === displayGeneration && !liveOn;
+    request === bridgeRequest &&
+    generation === displayGeneration &&
+    !liveOn &&
+    hasCurrentView();
   if (!auto && isCurrent()) {
     setStatus(glass.line('snapshot'));
     setTimeout(foley.shutter, 450);
@@ -514,7 +524,8 @@ async function snapshot(auto = false, showOnStage = true) {
     if (
       signal.aborted ||
       request !== bridgeRequest ||
-      scanAt !== scanGeneration
+      scanAt !== scanGeneration ||
+      !hasCurrentView()
     )
       return false;
     rememberFrame(blob, scanAt, request, frameOrderPromise, cap);
@@ -621,7 +632,8 @@ function liveStarted() {
 }
 async function startLive() {
   // Live owns the stage only while it is on. Keep a pending snapshot eligible
-  // if Live stops or fails before that picture arrives (Q820).
+  // if Live stops or fails before that picture arrives (Q820), provided its
+  // pose, crop and movement generation still match (Q993).
   const v = $('video'),
     me = ++liveToken;
   liveOn = true;
@@ -948,7 +960,13 @@ function cachePose(state) {
     record.travelUnconfirmed = state.travelUnconfirmed;
   store.set(state.key, JSON.stringify(record));
 }
+function invalidatePoseFrames(request) {
+  // Even a move away and back invalidates pending and held captures (Q993).
+  request.poseGeneration = (request.poseGeneration ?? 0) + 1;
+  delete request.poseFrame;
+}
 function acceptMovement(request, dx, dy, ticket) {
+  invalidatePoseFrames(request);
   const state = request.pose;
   state.moves.push({ dx, dy, ticket });
   if (state === poseRequest.pose) {
@@ -1288,6 +1306,8 @@ async function move(dx, dy, quiet) {
   lastMove = Date.now();
   const before = liveFrame();
   if (!quiet) setStatus('Nudging...');
+  // The camera can move before its acknowledgment reaches us.
+  invalidatePoseFrames(request);
   try {
     const r = await api('/api/move', {
       method: 'POST',

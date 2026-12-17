@@ -2937,6 +2937,7 @@ export const reloadCases = [
           .onclick();
       });
       await page.waitForFunction(() => globalThis.probe.releaseSurveyResult);
+      await trackFrameDecodes(page);
       await colorSnapshots(page, 'red');
       if (switchBridge) {
         await connect('B');
@@ -2950,6 +2951,9 @@ export const reloadCases = [
           .getElementById('status')
           .textContent.startsWith('All shots taken.'),
       );
+      // The status can precede the thumbnails' decode and storage writes.
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
       const bridge = switchBridge ? 'B' : 'A';
       await page.waitForFunction((name) => {
         const raw = localStorage.getItem(
@@ -5048,76 +5052,143 @@ export const reloadCases = [
       );
     },
   ]),
-  ...['stop', 'video error', 'playback failure'].map((ending) => [
-    `Q820: an in-flight snapshot displays after live ends (${ending})`,
-    async (page) => {
-      const connect = await openApp(page, false, false);
-      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
-      await colorSnapshots(page, 'red');
-      await page.evaluate(() => {
-        HTMLMediaElement.prototype.play = () =>
-          new Promise((resolve, reject) => {
-            globalThis.probe.failPlayback = () => reject(new Error('failed'));
+  ...['stop', 'video error', 'playback failure'].flatMap((ending) =>
+    [0, 1, 2, 'pending'].map((moves) => [
+      `${moves ? 'Q993' : 'Q820'}: an in-flight snapshot ${moves ? (moves === 'pending' ? 'is rejected before a Live move acknowledgment' : moves === 1 ? 'is rejected after a Live move' : 'is rejected after Live moves away and back') : 'displays after Live without movement'} (${ending})`,
+      async (page) => {
+        const connect = await openApp(page, false, false);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+        await colorSnapshots(page, 'red');
+        await page.evaluate(() => {
+          HTMLMediaElement.prototype.play = () =>
+            new Promise((resolve, reject) => {
+              globalThis.probe.failPlayback = () => reject(new Error('failed'));
+            });
+          HTMLMediaElement.prototype.load = () => {};
+          Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+            set() {},
+            get() {
+              return '';
+            },
+            configurable: true,
           });
-        HTMLMediaElement.prototype.load = () => {};
-        Object.defineProperty(HTMLMediaElement.prototype, 'src', {
-          set() {},
-          get() {
-            return '';
-          },
-          configurable: true,
+          globalThis.probe.holdSnapshot = true;
         });
-        globalThis.probe.holdSnapshot = true;
-      });
-      await connect('A');
-      await page.waitForFunction(
-        () => !document.getElementById('shot').disabled,
-      );
-      await page.evaluate(() => {
-        globalThis.probe.pendingSnapshot = document
-          .getElementById('shot')
-          .onclick();
-      });
-      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
-      await page.evaluate(() => document.getElementById('live').click());
-      await page.evaluate((how) => {
-        if (how === 'stop') document.getElementById('live').click();
-        else if (how === 'video error')
-          document.getElementById('video').onerror();
-        else globalThis.probe.failPlayback();
-      }, ending);
-      await page.waitForFunction(
-        () =>
-          document.getElementById('live').getAttribute('aria-pressed') ===
-          'false',
-      );
-      await page.evaluate(async () => {
-        globalThis.probe.resumeSnapshot();
-        await globalThis.probe.pendingSnapshot;
-      });
-      assert.equal(await page.locator('#snap').isVisible(), true);
-      assert.equal(await page.locator('#video').isHidden(), true);
-      assert.equal(await page.locator('#placeholder').isHidden(), true);
-      assert.equal(await page.locator('#shotSave').isEnabled(), true);
-      assert.equal(await page.locator('#shotDl').isEnabled(), true);
-      const { shown, expected } = await page
-        .locator('#snap')
-        .evaluate(async (img) => ({
-          shown: Array.from(
-            new Uint8Array(await (await fetch(img.src)).arrayBuffer()),
-          ),
-          expected: Array.from(
-            new Uint8Array(await globalThis.probe.snapshotFrame.arrayBuffer()),
-          ),
-        }));
-      assert.deepEqual(shown, expected);
-      await page.clock.fastForward(2000);
-      assert.deepEqual(
-        await page.evaluate(() => globalThis.probe.snapshotBridges),
-        ['A'],
-      );
-    },
-  ]),
+        await connect('A');
+        await page.waitForFunction(
+          () => !document.getElementById('shot').disabled,
+        );
+        await page.evaluate(() => {
+          globalThis.probe.pendingSnapshot = document
+            .getElementById('shot')
+            .onclick();
+        });
+        await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+        await page.evaluate(() => document.getElementById('live').click());
+        const pendingMove = moves === 'pending';
+        const moveCount = pendingMove ? 1 : moves;
+        if (pendingMove)
+          await page.evaluate(() => (globalThis.probe.holdMove = true));
+        // The red response was requested at pan 0. Move only while Live owns
+        // the stage, then deliver it strictly AFTER Live stops (Q993).
+        for (let step = 0; step < moveCount; step++) {
+          const dx = step === 0 ? 10 : -10;
+          await page
+            .locator(`.pad [data-dx="${dx}"][data-dy="0"]`)
+            .evaluate((button) => button.click());
+          await page.waitForFunction(
+            (count) => globalThis.probe.moves === count,
+            step + 1,
+          );
+          if (!pendingMove) await assertAim(page, step === 0 ? 10 : 0, 0);
+          await page.clock.runFor(1150);
+        }
+        await page.evaluate((how) => {
+          if (how === 'stop') document.getElementById('live').click();
+          else if (how === 'video error')
+            document.getElementById('video').onerror();
+          else globalThis.probe.failPlayback();
+        }, ending);
+        await page.waitForFunction(
+          () =>
+            document.getElementById('live').getAttribute('aria-pressed') ===
+            'false',
+        );
+        await trackFrameDecodes(page);
+        await page.evaluate(async () => {
+          globalThis.probe.resumeSnapshot();
+          await globalThis.probe.pendingSnapshot;
+        });
+        await settleFrameDecodes(page);
+        await settleShotPics(page);
+        if (moves) {
+          assert.equal(await page.locator('#snap').isHidden(), true);
+          assert.equal(await page.locator('#shotSave').isDisabled(), true);
+          assert.equal(await page.locator('#shotDl').isDisabled(), true);
+          assert.equal(await lastFrameColor(page), 'none');
+          assert.equal(
+            await page.evaluate(() => globalThis.gjSpherePainted()),
+            0,
+          );
+          if (pendingMove) {
+            await page.evaluate(() => globalThis.probe.resumeMove());
+            await page.waitForFunction(() =>
+              document.getElementById('pose').textContent.includes('Pan +10'),
+            );
+            await assertAim(page, 10, 0);
+          }
+          await keyboardSetOne(page);
+          await statusIs(page, /^Shot 1 saved/);
+          await settleShotPics(page);
+          assert.equal((await shotPicRecords(page)).A?.[1], undefined);
+          assert.equal(
+            await page.evaluate(() => globalThis.probe.shotPosts[0][1].pan),
+            moveCount === 1 ? 10 : 0,
+          );
+          // A new blue capture at the current position is displayable and can
+          // refresh the shot; only the obsolete red response was rejected.
+          await colorSnapshots(page, 'blue', 'image/jpeg');
+          await page.evaluate(() => (globalThis.probe.holdSnapshot = false));
+          await trackFrameDecodes(page);
+          await page.locator('#shot').evaluate((button) => button.onclick());
+          await settleFrameDecodes(page);
+          await settleShotPics(page);
+          assert.equal(await stageColor(page), 'blue');
+          assert.equal((await shotPicRecords(page)).A[1], '0,0,254');
+          return;
+        }
+        assert.equal(await page.locator('#snap').isVisible(), true);
+        assert.equal(await page.locator('#video').isHidden(), true);
+        assert.equal(await page.locator('#placeholder').isHidden(), true);
+        assert.equal(await page.locator('#shotSave').isEnabled(), true);
+        assert.equal(await page.locator('#shotDl').isEnabled(), true);
+        const { shown, expected } = await page
+          .locator('#snap')
+          .evaluate(async (img) => ({
+            shown: Array.from(
+              new Uint8Array(await (await fetch(img.src)).arrayBuffer()),
+            ),
+            expected: Array.from(
+              new Uint8Array(
+                await globalThis.probe.snapshotFrame.arrayBuffer(),
+              ),
+            ),
+          }));
+        assert.deepEqual(shown, expected);
+        // Same-position recovery must retain the camera thumbnail as well.
+        await keyboardSetOne(page);
+        await statusIs(page, /^Shot 1 saved/);
+        await settleFrameDecodes(page);
+        await settleShotPics(page);
+        assert.equal((await shotPicRecords(page)).A[1], 'red');
+        await page.clock.fastForward(2000);
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.snapshotBridges),
+          ['A'],
+        );
+      },
+    ]),
+  ),
   ...[false, true].flatMap((auto) =>
     [false, true].map((fail) => [
       `${auto ? 'initial' : 'manual'} snapshot ${fail ? 'failure' : 'success'} cannot replace live`,
@@ -6784,6 +6855,8 @@ export const surveyRaceCases = [
         paused: true,
       });
       await settleFirstSnapshot(page);
+      // HTTP completion precedes the initial sphere bitmap decode (Q854).
+      await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
       const priorPaint = await page.evaluate(() =>
         globalThis.gjSpherePainted(),
       );
