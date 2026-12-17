@@ -1273,6 +1273,70 @@ const crossTabCases = [
       assert.deepEqual(await liveSamples(page), samples);
     },
   ]),
+  ...[false, true].map((fallback) => [
+    `Q995: a delayed clear keeps its disjoint repaint ${fallback ? 'after a reload timeout and autosave' : 'when another tab commits first'}`,
+    async (page) => {
+      await clockPainter(page);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        await painter.storage.save();
+      });
+      const other = await secondPainter(page);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.sphere.clear();
+        painter.paint('red', 90, 15);
+        painter.holdSave();
+      });
+      assert.equal(
+        await page.evaluate(() => globalThis.painter.read(['A'])),
+        2,
+      );
+      if (fallback) {
+        await page.evaluate(() => {
+          const { painter } = globalThis;
+          painter.sphere.clear();
+          painter.restoring = painter.storage.use('A');
+        });
+        await page.clock.runFor(3000);
+        await page.evaluate(() => globalThis.painter.restoring);
+        assert.deepEqual(await liveSamples(page), [
+          ['empty', 0],
+          ['empty', 0],
+          ['red', 15],
+        ]);
+      }
+      await other.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 22);
+        return painter.storage.save();
+      });
+      if (fallback) {
+        await page.evaluate(() => globalThis.painter.paint('red', -90, 30));
+        // Autosave waits for the held encode. Expire it so only the restored
+        // fallback can supply the original red pixels to the new save.
+        await page.clock.fastForward(27000);
+        await waitForSequence(page, 4);
+      }
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.release();
+        return painter.saving;
+      });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
+        {
+          sequence: fallback ? 4 : 3,
+          samples: [
+            fallback ? ['red', 30] : ['empty', 0],
+            ['blue', 22],
+            ['red', 15],
+          ],
+        },
+      );
+    },
+  ]),
   [
     'Q992: a same-second peer merge protects adopted pixels and retains local capture times',
     async (page) => {
