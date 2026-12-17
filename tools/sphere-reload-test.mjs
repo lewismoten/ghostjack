@@ -2577,11 +2577,27 @@ export const reloadCases = [
     },
   ],
   [
-    'Q792: saving while a snapshot loads lets the newer frame replace the thumbnail',
+    'Q792/Q985: saving a new crop replaces its thumbnail, then a newer matching capture wins',
     async (page) => {
-      await surveyApp(page, { calibrated: true, paused: true });
+      const shots = nineShots(0);
+      shots[0].crop = [0.25, 0.25, 0.5, 0.5];
+      await surveyApp(page, { shots, paused: true });
       await settleFirstSnapshot(page);
+      await page.waitForFunction(
+        () => !document.getElementById('shotSave').disabled,
+      );
       await colorSnapshots(page, 'red');
+      await page.evaluate(() => document.getElementById('keyAll').click());
+      await statusIs(page, /^All shots taken/);
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )?.[1],
+      );
+      assert.equal((await shotPicRecords(page)).A[1], 'red');
+      await page.evaluate(() => document.getElementById('gridClose').click());
+      await colorSnapshots(page, 'blue');
       await page.evaluate(() => {
         globalThis.probe.holdSnapshot = true;
         document.getElementById('shot').click();
@@ -2592,18 +2608,18 @@ export const reloadCases = [
         const raw = localStorage.getItem(
           'gm-shotpics:' + location.origin + '/A',
         );
-        return raw && JSON.parse(raw)[1];
+        return raw && JSON.parse(raw)[1]?.pose === '0,0,';
       });
-      assert.notEqual((await shotPicRecords(page)).A[1], 'red');
+      assert.match((await shotPicRecords(page)).A[1], /^[0-3],[0-3],[0-3]$/);
       await page.evaluate(() => globalThis.probe.resumeSnapshot());
       await page.clock.runFor(100);
       // Real time: the thumbnail decode is outside the paused page clock.
       let color;
-      for (let i = 0; i < 30 && color !== 'red'; i++) {
+      for (let i = 0; i < 30 && color !== '0,0,254'; i++) {
         await new Promise((resolve) => setTimeout(resolve, 100));
         color = (await shotPicRecords(page)).A[1];
       }
-      assert.equal(color, 'red');
+      assert.equal(color, '0,0,254');
     },
   ],
   [
@@ -7049,16 +7065,6 @@ export const surveyRaceCases = [
       );
       assert.equal(await rawPics(page), pictures);
       assert.match((await cellState(page)).pose, /moving/);
-      // A same-pose shot press must not release the physical movement guard.
-      await page.evaluate(() =>
-        document.querySelector('#keys [data-slot="1"]').click(),
-      );
-      await page.clock.runFor(50);
-      assert.match((await cellState(page)).pose, /moving/);
-      assert.equal(
-        await page.evaluate(() => globalThis.gjSpherePainted()),
-        painted,
-      );
       // A transit capture that answers after the ceiling stays a transit
       // capture; its late response cannot acquire the destination's pose.
       await page.evaluate(() => {
@@ -7235,6 +7241,126 @@ export const surveyRaceCases = [
     },
   ]),
   [
+    'Q981: a recall after All shots taken preserves every validated thumbnail',
+    async (page) => {
+      const shots = nineShots(0);
+      for (const shot of shots.slice(1)) shot.crop = [0.25, 0.25, 0.5, 0.5];
+      await surveyApp(page, { shots, paused: true });
+      await settleFirstSnapshot(page);
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => {
+        const seen = new WeakSet();
+        const decode = window.createImageBitmap;
+        const gate = new Promise(
+          (resolve) => (globalThis.probe.releaseThumbs = resolve),
+        );
+        window.createImageBitmap = async (blob, ...args) => {
+          if (seen.has(blob)) await gate;
+          seen.add(blob);
+          return decode(blob, ...args);
+        };
+        document.getElementById('keyAll').click();
+      });
+      await statusIs(page, /^All shots taken/);
+      await colorSnapshots(page, 'blue');
+      await page.keyboard.press('1');
+      await statusIs(page, /^Fresh frame/);
+      await page.evaluate(() => globalThis.probe.releaseThumbs());
+      await page.waitForFunction(() => {
+        const pics = JSON.parse(
+          localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+        );
+        return (
+          pics && Object.keys(pics).length === 9 && pics[1].cap > pics[9].cap
+        );
+      });
+      assert.deepEqual(Object.values((await shotPicRecords(page)).A), [
+        '0,0,254',
+        ...Array(8).fill('red'),
+      ]);
+    },
+  ],
+  ...['accepted', 'refused', 'in transit'].map((outcome) => [
+    `Q982: recall waits for a survey trip (${outcome}) before selecting or taking its frame`,
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : 30)),
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdTravel = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      const release = () =>
+        page.evaluate((refuse) => {
+          globalThis.probe.holdTravel = false;
+          if (refuse) globalThis.probe.travelStatus = 429;
+          globalThis.probe.resumeTravel();
+        }, outcome === 'refused');
+      if (outcome === 'in transit') {
+        await release();
+        await page.waitForFunction(() =>
+          document.getElementById('pose').textContent.startsWith('Pan +30'),
+        );
+      }
+      await page.keyboard.press('1');
+      const full = () =>
+        page.evaluate(() => globalThis.probe.fullSignals.length);
+      assert.equal(await full(), 1);
+      assert.equal(await page.locator('#keys .at').count(), 0);
+      if (outcome !== 'in transit') await release();
+      if (outcome !== 'refused') {
+        await page.clock.runFor(600);
+        assert.equal(await full(), 1);
+        assert.equal(await page.locator('#keys .at').count(), 0);
+        await page.clock.runFor(2500);
+      }
+      await page.waitForFunction(() =>
+        document
+          .querySelector('#keys [data-slot="1"]')
+          .classList.contains('at'),
+      );
+      assert.equal(await full(), 2);
+      assert.match((await cellState(page)).pose, /^Pan 0 .*estimated/);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.travelRequests.map((r) => r.dx),
+        ),
+        outcome === 'refused' ? [30] : [30, -30],
+      );
+    },
+  ]),
+  ...['headers', 'body'].map((stage) => [
+    `Q983: the travel ceiling aborts stalled arrival ${stage} before the destination picture`,
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(30), paused: true });
+      await settleFirstSnapshot(page);
+      await page.evaluate((stage) => {
+        globalThis.probe.stallProfiled = stage;
+        document.getElementById('keyAll').click();
+      }, stage);
+      await page.waitForFunction(() =>
+        document.getElementById('pose').textContent.startsWith('Pan +30'),
+      );
+      await page.clock.runFor(510);
+      await page.waitForFunction(() => globalThis.probe.profiledPending);
+      await page.evaluate(() => delete globalThis.probe.stallProfiled);
+      await page.clock.runFor(300);
+      await statusIs(page, /^All shots taken/);
+      assert.deepEqual(
+        await page.evaluate(() => [
+          globalThis.probe.profiledAborted,
+          globalThis.probe.profiledSignals.length,
+          globalThis.probe.done,
+        ]),
+        [true, 2, ['A']],
+      );
+      assert.equal((await cellState(page)).fresh, 9);
+    },
+  ]),
+  [
     'Q805: pressing the shot the camera is already at stops a running survey',
     async (page) => {
       await surveyApp(page, { shots: nineShots((n) => (n === 1 ? 0 : 30)) });
@@ -7271,8 +7397,8 @@ export const surveyRaceCases = [
       );
     },
   ],
-  [
-    'Q876: pressing the shot the camera is already at stops a running sweep',
+  ...['fetch', 'decode'].map((stage) => [
+    `Q876/Q986: pressing the current shot stops a sweep during ${stage}`,
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.evaluate(() => {
@@ -7315,21 +7441,54 @@ export const surveyRaceCases = [
         button.onclick().then(() => (globalThis.probe.sweepEnded = true));
       });
       await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      if (stage === 'decode') {
+        await page.evaluate(() => {
+          const decode = window.createImageBitmap;
+          window.createImageBitmap = async (...args) => {
+            window.createImageBitmap = decode;
+            const bmp = await decode(...args);
+            globalThis.probe.sweepBitmap = bmp;
+            await new Promise(
+              (resolve) => (globalThis.probe.resumeDecode = resolve),
+            );
+            return bmp;
+          };
+          globalThis.probe.holdProfiled = false;
+          globalThis.probe.resumeProfiled();
+        });
+        await page.waitForFunction(() => globalThis.probe.resumeDecode);
+      }
       // Shot 1 is where the camera already is: no trip of its own, and the
       // survey stop alone would leave the sweep running.
       await page.evaluate(() =>
         document.querySelector('#keys [data-slot="1"]').click(),
       );
-      await page.evaluate(() => {
-        globalThis.probe.holdProfiled = false;
-        globalThis.probe.resumeProfiled();
-      });
+      await statusIs(page, /^Fresh frame/);
+      await page.waitForFunction(() => globalThis.gjSpherePainted() >= 2);
+      const painted = await page.evaluate(() => globalThis.gjSpherePainted());
+      await page.evaluate((stage) => {
+        if (stage === 'decode') globalThis.probe.resumeDecode();
+        else {
+          globalThis.probe.holdProfiled = false;
+          globalThis.probe.resumeProfiled();
+        }
+      }, stage);
       // The sphere view's frames are slow on the page clock, so wait in real
       // time for the sweep to end or reach for its next stop, then close it.
       await page.waitForFunction(
         () =>
           globalThis.probe.sweepEnded || globalThis.probe.travelRequests.length,
       );
+      assert.equal(
+        await page.evaluate(() => globalThis.gjSpherePainted()),
+        painted,
+      );
+      assert.match((await cellState(page)).status, /^Fresh frame/);
+      if (stage === 'decode')
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.sweepBitmap.width),
+          0,
+        );
       await page.evaluate(() => document.getElementById('keySphere').click());
       await page.clock.runFor(2000);
       assert.deepEqual(
@@ -7350,28 +7509,33 @@ export const surveyRaceCases = [
         1,
       );
     },
-  ],
-  [
-    'Q807: the you-are-here key follows the last stop reached, not the last picture',
+  ]),
+  ...[false, true].map((failedPicture) => [
+    `Q807/Q987: exactly one reached shot is current after a ${failedPicture ? 'failed' : 'successful'} picture`,
     async (page) => {
       await surveyApp(page, { shots: nineShots((n) => (n === 1 ? 0 : 30)) });
       await settleFirstSnapshot(page);
-      await page.evaluate(() => {
-        // Stop one's picture arrives; the camera reaches stop two but its picture fails.
-        globalThis.probe.failProfiledFrom = 1;
+      await page.evaluate((fail) => {
+        if (fail) globalThis.probe.failProfiledFrom = 1;
         document.getElementById('keyAll').click();
-      });
-      await statusIs(page, /^Only 1 of 9 shots taken/);
-      assert.deepEqual(
-        await page.evaluate(() =>
-          [...document.querySelectorAll('#keys .at')].map(
-            (b) => b.dataset.slot,
-          ),
-        ),
-        ['2'],
+      }, failedPicture);
+      await statusIs(
+        page,
+        failedPicture ? /^Only 1 of 9 shots taken/ : /^All shots taken/,
       );
+      const current = page.locator('#keys [aria-current]');
+      assert.equal(await current.count(), 1);
+      assert.equal(await current.getAttribute('aria-current'), 'location');
+      assert.equal(await current.getAttribute('data-slot'), '2');
+      assert.equal(
+        await page.locator('#keys .at').getAttribute('data-slot'),
+        '2',
+      );
+      await page.keyboard.press('3');
+      assert.equal(await current.count(), 1);
+      assert.equal(await current.getAttribute('data-slot'), '3');
     },
-  ],
+  ]),
   [
     'Q757: closing the grid on an accepted survey trip keeps the pan estimate',
     async (page) => {

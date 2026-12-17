@@ -2241,28 +2241,46 @@ async function runStorageTests() {
       'lime',
     ],
     [
-      'Q806: a late older picture leaves no transparent seam beside a newer one',
+      'Q806/Q984: late older coverage keeps newer edge pixels and their restored cell age',
       async () => {
-        const { createSphere } = await import('/sphere.js');
+        const { createSphere, EPOCH, AW } = await import('/sphere.js');
         const sphere = createSphere();
         const tile = document.createElement('canvas');
         const brush = tile.getContext('2d');
-        const paint = (color, fovH, fovV, takenAt) => {
+        const paint = (target, color, fovH, fovV, takenAt) => {
           brush.fillStyle = color;
           brush.fillRect(0, 0, tile.width, tile.height);
-          sphere.paint(tile, 0, 0, fovH, fovV, takenAt, true);
+          target.paint(tile, 0, 0, fovH, fovV, takenAt, true);
         };
-        const now = Date.now();
-        paint('blue', 7.3, 5.1, now); // newer and small: edges fall inside cells
-        paint('red', 60, 40, now - 60000); // older, arrives late
+        const now = (EPOCH + 120) * 1000;
+        paint(sphere, 'blue', 7.3, 5.1, now); // newer and small: edges fall inside cells
+        paint(sphere, 'red', 60, 40, now - 60000); // older, arrives late
         const cx = sphere.canvas.getContext('2d');
         const data = cx.getImageData(1024 - 150, 512 - 100, 300, 200).data;
         let clear = 0;
         for (let i = 3; i < data.length; i += 4) if (!data[i]) clear++;
         const mid = Array.from(cx.getImageData(1024, 512, 1, 1).data);
-        return [clear, mid];
+        const cell = (497 >> 2) * AW + (1014 >> 2);
+        const restored = createSphere();
+        await restored.unpack(await sphere.pack());
+        const pixel = (s, y) =>
+          Array.from(
+            s.canvas.getContext('2d').getImageData(1014, y, 1, 1).data,
+          );
+        const edge = pixel(restored, 497);
+        paint(restored, 'lime', 60, 40, now - 30000);
+        // The live sphere still knows that the adjacent red pixel is older.
+        paint(sphere, 'lime', 60, 40, now - 30000);
+        return [
+          clear,
+          mid,
+          sphere.ages[cell],
+          edge[2] > edge[1],
+          pixel(sphere, 496),
+          pixel(restored, 497).every((v, i) => v === edge[i]),
+        ];
       },
-      [0, [0, 0, 255, 255]],
+      [0, [0, 0, 255, 255], 120, true, [0, 255, 0, 255], true],
     ],
     [
       'a stalled autosave reloads its painted pixels after a bounded wait',

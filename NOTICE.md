@@ -282,3 +282,6 @@ sphere view fixes and regression tests.
 
 OpenAI Codex (GPT-6; exact model ID unavailable in this session) contributed
 partial fixes for the Q952–Q969 strip scan review.
+
+OpenAI Codex (GPT-6) contributed saved-shot reconciliation, survey recall and
+thumbnail fixes, sphere timestamp cleanup, and regression tests for Q980–Q988.
