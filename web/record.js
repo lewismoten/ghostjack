@@ -49,7 +49,11 @@ export function createRecorder({ api, video, isLive, on }) {
           const { id } = cur;
           clear();
           cur = null;
-          await fetchBridge(id, true);
+          try {
+            await fetchBridge(id, true);
+          } catch (e) {
+            on.error(`the recording did not come through (${e.message})`);
+          }
         }
       } catch {
         /* the next poll tries again */

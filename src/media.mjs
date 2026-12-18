@@ -21,16 +21,7 @@ export const clampWidth = (v, def) => {
   return Math.max(64, Math.min(1920, n)) & ~1;
 };
 
-// [x,y,w,h] as fractions of the picture, or null when missing or unusable.
-export function parseCrop(c) {
-  if (!Array.isArray(c) || c.length !== 4) return null;
-  const n = c.map(Number);
-  if (!n.every(Number.isFinite)) return null;
-  const [x, y, w, h] = n.map((v) => Math.max(0, Math.min(1, v)));
-  return w >= 0.02 && h >= 0.02 && x + w <= 1.001 && y + h <= 1.001
-    ? [x, y, w, h]
-    : null;
-}
+export { parseCrop } from '../web/saved-shots.js';
 
 // Run ffmpeg with a buffer on stdin and collect stdout.
 function pipeFfmpeg(args, input, signal) {
