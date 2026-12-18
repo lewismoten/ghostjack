@@ -7609,6 +7609,7 @@ export const surveyRaceCases = [
       // Snapshot HTTP completion precedes the initial sphere bitmap decode.
       // Count transit paints only after the stationary frame has landed.
       await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
+      await statusIs(page, /^Fresh frame\.$/);
       const painted = await page.evaluate(() => globalThis.gjSpherePainted());
       const pictures = await rawPics(page);
       await page.evaluate((hold) => {
@@ -7646,6 +7647,7 @@ export const surveyRaceCases = [
         document.getElementById('shot').click();
       });
       await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      await statusIs(page, /^(Hold on|Hold still|Easy now)\.$/);
       await page.clock.runFor(10000);
       assert.doesNotMatch((await cellState(page)).pose, /moving/);
       await page.evaluate(() => {
@@ -7936,6 +7938,45 @@ export const surveyRaceCases = [
         '0,0,254',
         ...Array(8).fill('red'),
       ]);
+    },
+  ],
+  [
+    'Q1051: keyboard recall during an accepted shot trip visits the second destination',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 30 : -30)),
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await page.keyboard.press('1');
+      await page.waitForFunction(() =>
+        /^Pan \+30 .*moving/.test(document.getElementById('pose').textContent),
+      );
+      // Hold the second receipt to inspect the selection before acceptance.
+      await page.evaluate(() => (globalThis.probe.holdTravel = true));
+      await page.keyboard.press('2');
+      await statusIs(page, /^Shot 2 is waiting for the previous move\./);
+      const selected = page.locator('#keys .at, #keys [aria-current]');
+      assert.equal(await selected.count(), 0);
+      const moves = () =>
+        page.evaluate(() => globalThis.probe.travelRequests.map((r) => r.dx));
+      assert.deepEqual(await moves(), [30]);
+
+      await page.clock.runFor(2200);
+      await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      assert.equal(await selected.count(), 0);
+      assert.deepEqual(await moves(), [30, -60]);
+      await page.evaluate(() => globalThis.probe.resumeTravel());
+      await page.clock.runFor(1200);
+      await page
+        .locator('#keys .at[aria-current="location"][data-slot="2"]')
+        .waitFor();
+      assert.equal(await selected.count(), 1);
+      assert.match(
+        (await cellState(page)).pose,
+        /^Pan -30 · Tilt 0 \(estimated\)/,
+      );
+      assert.deepEqual(await moves(), [30, -60]);
     },
   ],
   ...['accepted', 'refused', 'in transit'].map((outcome) => [
