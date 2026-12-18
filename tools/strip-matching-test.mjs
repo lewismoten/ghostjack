@@ -16,6 +16,75 @@ try {
     });
   });
   await page.goto('http://strip.test/');
+  const wobble = await page.evaluate(async () => {
+    const { stripScan } = await import('/strips.js');
+    // Q1026 replay: the slanted center band gives a displaced match the
+    // same score as zero pan when the crop moves vertically by two pixels.
+    const scene = globalThis.document.createElement('canvas');
+    scene.width = 640 + 48;
+    scene.height = 360 + 2;
+    const ctx = scene.getContext('2d');
+    const pixels = ctx.createImageData(scene.width, scene.height);
+    function gray(n) {
+      const u = (Math.imul(n, 747796405) + 2891336453) >>> 0;
+      const v = Math.imul(u ^ (u >>> ((u >>> 28) + 4)), 277803737);
+      return 60 + (((v ^ (v >>> 22)) >>> 0) % 120);
+    }
+    const stripe = [0, 17, 17, 0, -17, -17];
+    for (let j = 0; j < scene.height; j++) {
+      const y = j + 8;
+      for (let x = 0; x < scene.width; x++) {
+        let n = gray((x >> 2) + 343 * (y >> 2));
+        if (y >= 64 && y < 315) {
+          const t = 3 * x + y;
+          const a = t >> 4;
+          const f = (t % 16) / 16;
+          n = Math.round((1 - f) * gray(a) + f * gray(a + 1) + stripe[y % 6]);
+        }
+        const i = (scene.width * j + x) * 4;
+        pixels.data[i] = pixels.data[i + 1] = pixels.data[i + 2] = n;
+        pixels.data[i + 3] = 255;
+      }
+    }
+    ctx.putImageData(pixels, 0, 0);
+    async function replay(startX) {
+      let x = startX;
+      let left = 0;
+      const marked = [];
+      try {
+        await stripScan(
+          {
+            snap: () =>
+              globalThis.createImageBitmap(scene, x, 2 * (left % 2), 640, 360),
+            step(dx) {
+              if (dx < 0) {
+                left++;
+                x = Math.max(0, x - 24);
+              }
+            },
+            moved(dx) {
+              if (dx < 0) marked.push(left);
+            },
+            pose: () => ({ pan: 0, tilt: 0 }),
+            cancelled: () => false,
+            update() {},
+            note() {},
+          },
+          { step: 10, waitMs: 0 },
+        );
+      } catch (error) {
+        throw new Error(
+          `${left} left commands, ${marked.length} marked as movement: ${error.message}`,
+          { cause: error },
+        );
+      }
+      return { left, marked };
+    }
+    return { stationary: await replay(0), moving: await replay(48) };
+  });
+  assert.deepEqual(wobble.stationary, { left: 3, marked: [] });
+  assert.deepEqual(wobble.moving, { left: 5, marked: [1, 2] });
+  console.log('PASS Q1026: vertical wobble preserves wall and pan detection');
   const result = await page.evaluate(async () => {
     const { stripScan, refine, alignRows, compose } =
       await import('/strips.js');
