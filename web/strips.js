@@ -323,12 +323,11 @@ export async function stripScan(d, plan) {
     const rx = 6,
       ry = Math.round((VRANGE * prev.h) / 360),
       r = refine(prev.full, cur.full, prev.w, prev.h, est, 0, rx, ry, 'x'),
-      z = refine(prev.full, cur.full, prev.w, prev.h, 0, 0, 2, 1, 'x');
-    // no movement fits at least as well as the movement found: a wall (or a swallowed step)
-    if (z.score <= r.score) return z.sx;
-    let s = r.sx;
+      z = refine(prev.full, cur.full, prev.w, prev.h, 0, 0, 0, ry, 'x');
+    // Allow the same vertical wobble at a wall. A pan must beat zero pan.
+    if (z.score <= r.score) return 0;
     mvy = r.sy;
-    return s;
+    return r.sx;
   }
   // Step toward -pan until the picture stops sliding (3 near-zero measurements in a row).
   async function seekWall() {
