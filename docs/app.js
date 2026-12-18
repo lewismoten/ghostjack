@@ -231,6 +231,7 @@ const net = netpath($('radar'), reduced);
 
 async function connect(e) {
   e?.preventDefault();
+  hideAsk();
   closeGrid();
   closeName();
   shots = Array(MAX_SHOTS).fill(null);
@@ -2930,8 +2931,8 @@ async function pollAsk() {
       if (askShown) hideAsk();
       return;
     }
-    if (askShown === a.id) return;
-    showAsk(a);
+    if (askShown?.id === a.id && askShown.owner === request) return;
+    showAsk(a, request, base, token);
   } catch {
     /* next time */
   }
@@ -2939,9 +2940,12 @@ async function pollAsk() {
 function hideAsk() {
   askShown = null;
   $('askBar').hidden = true;
+  $('askChoices').replaceChildren();
+  $('askBar').onsubmit = (e) => e.preventDefault();
 }
-function showAsk(a) {
-  askShown = a.id;
+function showAsk(a, owner, address, credential) {
+  const question = { id: a.id, owner, address, credential };
+  askShown = question;
   $('askQ').textContent = a.question;
   const box = $('askChoices');
   box.replaceChildren();
@@ -2950,7 +2954,7 @@ function showAsk(a) {
     b.type = 'button';
     const letter = 'ABCD'[i];
     b.textContent = `${letter}: ${c}`;
-    b.onclick = () => answerAsk(a.id, letter.toLowerCase());
+    b.onclick = () => answerAsk(question, letter.toLowerCase());
     box.append(b);
   });
   if (a.other) {
@@ -2965,22 +2969,30 @@ function showAsk(a) {
     box.append(t, b);
     $('askBar').onsubmit = (e) => {
       e.preventDefault();
-      if (t.value.trim()) answerAsk(a.id, 'other', t.value.trim());
+      if (t.value.trim()) answerAsk(question, 'other', t.value.trim());
     };
   } else $('askBar').onsubmit = (e) => e.preventDefault();
   $('askBar').hidden = false;
   setStatus(`A question for you: ${a.question}`);
 }
-async function answerAsk(id, choice, text) {
+async function answerAsk(question, choice, text) {
+  if (question !== askShown || question.owner !== bridgeRequest) return;
   try {
-    const r = await api(`/api/ask/${id}/answer`, {
-      method: 'POST',
-      body: JSON.stringify(text ? { choice, text } : { choice }),
-    });
+    const r = await bridgeFetch(
+      question.address,
+      question.credential,
+      `/api/ask/${question.id}/answer`,
+      {
+        method: 'POST',
+        body: JSON.stringify(text ? { choice, text } : { choice }),
+      },
+    );
+    if (question !== askShown || question.owner !== bridgeRequest) return;
     setStatus(
       r.ok ? 'Answer sent.' : 'Already answered (by voice or another screen).',
     );
   } catch (e) {
+    if (question !== askShown || question.owner !== bridgeRequest) return;
     setStatus(`Answer not sent: ${e.message}`, true);
   }
   hideAsk();
