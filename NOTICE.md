@@ -331,3 +331,6 @@ part outline and a regression test for a shortened Pi board.
 OpenAI Codex (GPT-6) fixed deferred sphere autosave ordering (Q1021) and added
 two-tab browser regressions for deferred saves and failed write retries
 (Q1022).
+
+OpenAI Codex (GPT-6) fixed strip alignment on flat axis score curves (Q1027)
+and added synthetic pan, tilt, landmark, and JPEG edge regression tests.

@@ -55,6 +55,8 @@ export function analyze(bmp) {
 // difference over the overlap restricted to a central band (band 'x': the middle 60 percent of the rows,
 // 'y': the middle 60 percent of the columns). Same sign convention as imageShift: a (previous) at x pairs
 // with b (new) at x - dx. Returns { sx, sy } with a sub-pixel step along each axis.
+// A flat score curve leaves that axis at its estimate: an unsupported vertical correction must not
+// discard a measured pan or accumulate into a bend in a level row.
 export function refine(a, b, w, h, ex, ey, rx, ry, band) {
   const cx0 = Math.round(ex),
     cy0 = Math.round(ey),
@@ -99,9 +101,16 @@ export function refine(a, b, w, h, ex, ey, rx, ry, band) {
     return d > 1e-6 ? Math.max(-0.5, Math.min(0.5, (0.5 * (m - p)) / d)) : 0;
   };
   const g = (x, y) => at.get(y * 100000 + x) ?? best;
+  const axis = (value, center, radius, score) => {
+    let worst = best;
+    for (let i = center - radius; i <= center + radius; i++)
+      worst = Math.max(worst, score(i));
+    if (worst - best <= 1e-6) return center;
+    return value + sub(score(value - 1), best, score(value + 1));
+  };
   return {
-    sx: bx + sub(g(bx - 1, by), best, g(bx + 1, by)),
-    sy: by + sub(g(bx, by - 1), best, g(bx, by + 1)),
+    sx: axis(bx, cx0, rx, (x) => g(x, by)),
+    sy: axis(by, cy0, ry, (y) => g(bx, y)),
     score: best,
   };
 }
