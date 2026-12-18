@@ -100,9 +100,10 @@ async function secondPainter(page) {
 const liveSamples = (page) =>
   page.evaluate(() => globalThis.painter.samples([512, 1024, 1536]));
 // Q745: Stills every second keep restarting the four-second quiet timer.
-async function storedSequence(page) {
+async function storedSequence(page, key = 'A') {
   return page.evaluate(
-    async () => (await globalThis.painter.read('A'))?.sequence ?? 0,
+    async (key) => (await globalThis.painter.read(key))?.sequence ?? 0,
+    key,
   );
 }
 async function clockPainter(page) {
@@ -123,10 +124,10 @@ async function clockPainter(page) {
   });
 }
 // A save commits after its JPEG; poll in real time until the record lands.
-async function waitForSequence(page, expected) {
+async function waitForSequence(page, expected, key) {
   let sequence;
   for (let tries = 0; tries < 60; tries++) {
-    sequence = await storedSequence(page);
+    sequence = await storedSequence(page, key);
     if (sequence >= expected) break;
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
@@ -607,7 +608,10 @@ const autosaveCases = [
       assert.equal(await attemptCount(page), 1);
       await waitForAttempt(page);
       await assertCheckpoint(page, 1, 'blue', 1);
-      await page.clock.runFor(4000);
+      await page.clock.runFor(3999);
+      assert.equal(await attemptCount(page), 1);
+      await assertCheckpoint(page, 1, 'blue', 1);
+      await page.clock.runFor(1);
       await waitForAttempt(page);
       assert.equal(await attemptCount(page), 2);
       await page.clock.runFor(60000);
@@ -996,6 +1000,170 @@ const reservationReloadCases = [
 ];
 
 const crossTabCases = [
+  ...['reload', 'release'].map((outcome) => [
+    `Q1023: deferred paint survives a held JPEG until ${outcome}`,
+    async (page) => {
+      await seedCheckpoint(page);
+      const peer = outcome === 'reload' ? await secondPainter(page) : null;
+      await holdNextJpeg(page);
+      await page.evaluate(() => globalThis.painter.paint('red', -90, 5));
+      await page.clock.runFor(4000);
+      await page.evaluate(() => globalThis.painter.held);
+      await page.evaluate(() => globalThis.painter.paint('red', 0, 11));
+      const checkpointKey = ['A', 3];
+      await page.clock.runFor(3999);
+      assert.equal(await storedSequence(page, checkpointKey), 0);
+      await page.clock.runFor(1);
+      assert.equal(await attemptCount(page), 1);
+      await waitForSequence(page, 3, checkpointKey);
+      await assertCheckpoint(page, 1, 'blue', 1);
+
+      if (outcome === 'reload') {
+        await page.reload(); // Discard the encoder, watcher, and in-memory fallback.
+        await openPainter(page);
+        assert.deepEqual(await liveSamples(page), [
+          ['red', 5],
+          ['red', 11],
+          ['empty', 0],
+        ]);
+        await peer.evaluate(() => {
+          globalThis.painter.paint('blue', 0, 22);
+          return globalThis.painter.storage.save();
+        });
+        await page.evaluate(() => {
+          globalThis.painter.paint('red', 90, 33);
+          return globalThis.painter.storage.save();
+        });
+      } else {
+        // The first JPEG only covers the left. Hold the second JPEG to inspect
+        // the interval between their commits.
+        await holdNextJpeg(page);
+        await page.evaluate(() => globalThis.painter.release());
+        await page.evaluate(() => globalThis.painter.held);
+        await assertCheckpoint(page, 2, 'blue', 1);
+        assert.equal(await storedSequence(page, checkpointKey), 3);
+        await page.evaluate(() => globalThis.painter.release());
+        await waitForSequence(page, 3);
+        await waitForAttempt(page);
+      }
+      assert.equal(await storedSequence(page, checkpointKey), 0);
+      const samples =
+        outcome === 'release'
+          ? [
+              ['red', 5],
+              ['red', 11],
+              ['empty', 0],
+            ]
+          : [
+              ['red', 5],
+              ['blue', 22],
+              ['red', 33],
+            ];
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
+        {
+          sequence: outcome === 'release' ? 3 : 5,
+          samples,
+        },
+      );
+      await page.reload();
+      await openPainter(page);
+      assert.deepEqual(await liveSamples(page), samples);
+    },
+  ]),
+  [
+    'Q1023: two deferred checkpoints restore disjoint paint and the newer overlap before any JPEG exists',
+    async (page) => {
+      await clockPainter(page);
+      const peer = await secondPainter(page);
+      await peer.clock.install();
+      await peer.clock.pauseAt(await peer.evaluate(() => Date.now() + 1000));
+      for (const [tab, color, side, age, sequence] of [
+        [page, 'red', -90, 10, 2],
+        [peer, 'blue', 90, 20, 4],
+      ]) {
+        await tab.evaluate(
+          ([color, side, age]) => {
+            const { painter } = globalThis;
+            painter.paint(color, side, age);
+            painter.holdSave();
+            painter.paint(color, 0, age + 1);
+          },
+          [color, side, age],
+        );
+        await tab.clock.runFor(4000);
+        await waitForSequence(tab, sequence, ['A', sequence]);
+      }
+      await page.reload();
+      await openPainter(page);
+      const samples = [
+        ['red', 10],
+        ['blue', 21],
+        ['blue', 20],
+      ];
+      assert.deepEqual(await liveSamples(page), samples);
+      assert.equal(await storedSequence(page), 0);
+      await page.evaluate(() => globalThis.painter.storage.save());
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
+        { sequence: 5, samples },
+      );
+      assert.deepEqual(
+        await page.evaluate(async () => {
+          const { painter } = globalThis;
+          return [
+            !!(await painter.read(['A', 2])),
+            !!(await painter.read(['A', 4])),
+          ];
+        }),
+        [false, false],
+      );
+    },
+  ],
+  [
+    'Q1024: the save deadline drains queued paint while the old merge decode is still held',
+    async (page) => {
+      const other = await rebasePair(page);
+      await holdRebase(other, 'decode');
+      await other.evaluate(() => globalThis.painter.paint('blue', 0, 33));
+      await other.clock.runFor(29999);
+      assert.equal(await rebasePending(other), 1);
+      assert.equal(
+        await other.evaluate(() => !!globalThis.rebaseTest.settled),
+        false,
+      );
+      assert.equal(await storedSequence(page), 1);
+      await other.clock.runFor(1);
+      await waitForSequence(page, 3);
+      await waitForAttempt(other);
+      const durable = () =>
+        page.evaluate(async () => {
+          const { painter } = globalThis;
+          return [
+            (await painter.read('A')).revision,
+            await painter.stored([512, 1024, 1536]),
+          ];
+        });
+      const expected = [
+        2,
+        {
+          sequence: 3,
+          samples: [
+            ['red', 11],
+            ['blue', 33],
+            ['blue', 22],
+          ],
+        },
+      ];
+      assert.deepEqual(await durable(), expected);
+      await other.evaluate(() => globalThis.rebaseTest.release());
+      assert.equal(
+        await other.evaluate(() => globalThis.rebaseTest.closed),
+        true,
+      );
+      assert.deepEqual(await durable(), expected);
+    },
+  ],
   ...[false, true].map((paintRight) => [
     `Q1021: a center autosave deferred behind a held left JPEG keeps newer peer paint${paintRight ? ' alongside a later right edit' : ''}`,
     async (page) => {

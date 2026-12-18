@@ -334,3 +334,7 @@ two-tab browser regressions for deferred saves and failed write retries
 
 OpenAI Codex (GPT-6) fixed strip alignment on flat axis score curves (Q1027)
 and added synthetic pan, tilt, landmark, and JPEG edge regression tests.
+
+OpenAI Codex (GPT-6) added IndexedDB recovery for deferred sphere paint and
+browser regressions for reloads, stalled merge decodes, and retry timing
+(Q1023–Q1025).
