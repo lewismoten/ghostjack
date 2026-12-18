@@ -9,6 +9,17 @@ export function cleanShotName(name) {
     .slice(0, 24);
 }
 
+// Match the bridge's crop parser, including its boundary tolerance.
+export function parseCrop(c) {
+  if (!Array.isArray(c) || c.length !== 4) return null;
+  const n = c.map(Number);
+  if (!n.every(Number.isFinite)) return null;
+  const [x, y, w, h] = n.map((v) => Math.max(0, Math.min(1, v)));
+  return w >= 0.02 && h >= 0.02 && x + w <= 1.001 && y + h <= 1.001
+    ? [x, y, w, h]
+    : null;
+}
+
 export function validSavedShots(list) {
   const within = (n, limit) => Number.isFinite(n) && Math.abs(n) <= limit;
   return (
@@ -25,7 +36,8 @@ export function validSavedShots(list) {
           (s.crop == null ||
             (Array.isArray(s.crop) &&
               s.crop.length === 4 &&
-              s.crop.every((v) => within(v, 1))))),
+              s.crop.every((v) => within(v, 1) && v >= 0) &&
+              !!parseCrop(s.crop)))),
     )
   );
 }

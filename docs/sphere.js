@@ -1040,7 +1040,7 @@ export function keep(sphere) {
     deadline ||= setTimeout(autosave, MAX_DIRTY);
   });
   return {
-    async use(k, selected = () => true) {
+    async use(k, selected = () => true, onCalibration = () => {}) {
       cancel();
       retryAvailable = false;
       const selectedRoom = {
@@ -1157,7 +1157,10 @@ export function keep(sphere) {
           if (!result) continue; // A peer may have compacted a listed key.
           if (replayCurrent()) {
             available = result;
-            if (released) await show(result);
+            if (released) {
+              const calibration = await show(result);
+              if (unchanged() && calibration) onCalibration(calibration);
+            }
           }
           return;
         } while (replayCurrent());
