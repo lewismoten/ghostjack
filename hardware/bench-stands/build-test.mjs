@@ -4,10 +4,12 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
   existsSync,
+  linkSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -266,6 +268,29 @@ try {
   }
   console.log(
     'PASS: --no-png removes tracked previews and preserves unrelated artwork',
+  );
+
+  const snapshotDir = mkdtempSync(join(tmpdir(), 'bench-stands snapshot-'));
+  try {
+    const sheet = join(outDir, '02-pi-1.svg');
+    const snapshot = join(snapshotDir, '02-pi-1.svg');
+    linkSync(sheet, snapshot);
+    const bytes = readFileSync(snapshot);
+    const inode = statSync(snapshot).ino;
+
+    assert.match(build('--pi.length', '66', '--no-png'), /self-check passed/);
+    assert.ok(!readFileSync(sheet).equals(bytes), 'the rebuilt sheet changed');
+    assert.ok(
+      readFileSync(snapshot).equals(bytes),
+      'the snapshot kept its bytes',
+    );
+    assert.equal(statSync(snapshot).ino, inode);
+    assert.notEqual(statSync(sheet).ino, inode);
+  } finally {
+    rmSync(snapshotDir, { recursive: true, force: true });
+  }
+  console.log(
+    'PASS: a hard-linked Pi sheet keeps its bytes and inode after a rebuild',
   );
 } finally {
   rmSync(outDir, { recursive: true, force: true });

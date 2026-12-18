@@ -3,10 +3,14 @@
 //   node hardware/bench-stands/build.mjs [--thickness 3.1 --fitOffset 0.1 ...]
 // See README.md for every setting.
 
+import { randomUUID } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
@@ -21,6 +25,23 @@ import { assemblySvg } from './diagram.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const P = parseParams(process.argv.slice(2));
 const outDir = resolve(P.out ?? join(here, 'out'));
+
+// Replace the directory entry so hard-linked snapshots keep their original data.
+function replaceFile(target, data) {
+  const temp = join(dirname(target), `.bench-stands-${randomUUID()}.tmp`);
+  const fd = openSync(temp, 'wx');
+  try {
+    try {
+      writeFileSync(fd, data);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temp, target);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+}
 
 const { parts, geos } = buildParts(P);
 const sheets = pack(parts);
@@ -50,11 +71,8 @@ if (
 for (const file of previousFiles) {
   if (!outputFiles.has(file)) rmSync(join(outDir, file), { force: true });
 }
-for (const s of sheets) writeFileSync(join(outDir, s.file), sheetSvg(s, P));
-writeFileSync(
-  join(outDir, diagram),
-  assemblySvg(P, P.devices.cyd28, geos.cyd28),
-);
+for (const s of sheets) replaceFile(join(outDir, s.file), sheetSvg(s, P));
+replaceFile(join(outDir, diagram), assemblySvg(P, P.devices.cyd28, geos.cyd28));
 
 // Previews: load each SVG in the repo's playwright-core Chromium (the bundled
 // one, no channel) and screenshot it on white at 3 pixels per millimeter.
@@ -76,16 +94,15 @@ if (!P['no-png']) {
         svg.setAttribute('height', hh + 'px');
         svg.style.background = '#fff';
       }, h);
-      await page.screenshot({
-        path: join(outDir, file.replace('.svg', '.png')),
-      });
+      const png = await page.screenshot({ type: 'png' });
+      replaceFile(join(outDir, file.replace('.svg', '.png')), png);
     }
   } finally {
     await browser.close();
   }
 }
 
-writeFileSync(manifest, JSON.stringify([...outputFiles], null, 2) + '\n');
+replaceFile(manifest, JSON.stringify([...outputFiles], null, 2) + '\n');
 
 for (const s of sheets) {
   console.log(
