@@ -369,3 +369,6 @@ writer regressions.
 OpenAI Codex (GPT-6) fixed durable sphere capture ordering, failed-save
 reservation compaction, restore paint races, and sphere export labels, with
 offline regression coverage for Q1036–Q1044.
+
+OpenAI Codex (GPT-6) fixed survey cancellation, preset keyboard handling, and
+thumbnail retention on rename, with browser regressions for Q1067–Q1070.
