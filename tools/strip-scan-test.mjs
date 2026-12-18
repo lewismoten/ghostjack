@@ -11,21 +11,24 @@
 // (at most 2 px off its median) and a reference patch stays level across strip boundaries.
 // Run: node tools/strip-scan-test.mjs <outdir> [--rows [--quick]] [--jitter] [--screenshots]   (--quick skips the Find limits part)
 // GJ_ONLY=Q956 runs only the Stop/error fake-room pose journeys.
+// GJ_ONLY=Q1018 runs the mid-Rows reload with a pending confirmed tilt.
 // --rows first runs Find limits and checks its range and lens against the fake's truth (3 still steps = a wall),
 // then scans with Rows on (a bottom wall, rows stepped up by measured shifts, a top wall) and checks that the rows
-// line up: height and width near the expected, each landmark once, and the landmarks in the right vertical order.
+// line up: height and width near the expected, each landmark once, and landmarks at distinct longitudes in latitude order.
 import { chromium } from 'playwright-core';
 import axe from 'axe-core';
 import { seamStats } from './strip-seams.mjs';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { startFakeRoom, TRUE } from './fake-room.mjs';
+import { withBridge } from './shots-test.mjs';
 
 const rows = process.argv.includes('--rows');
 const jitter = process.argv.includes('--jitter');
 const screenshots = process.argv.includes('--screenshots');
 // Isolate the two interrupted pose journeys without repeating the long panorama.
 const poseOnly = process.env.GJ_ONLY === 'Q956';
+const reloadOnly = process.env.GJ_ONLY === 'Q1018';
 const out =
   process.argv.find((a, i) => i > 1 && !a.startsWith('--')) ||
   'captures/strip-test';
@@ -53,8 +56,7 @@ const check = (ok, msg) => {
 const clickBtn = (page, sel, text) =>
   page.locator(sel).filter({ hasText: text }).click();
 // count blobs of each landmark color in the panorama canvas (in the page)
-const countLandmarks = () => {
-  const c = globalThis.gjStrip();
+const countLandmarks = (c = globalThis.gjStrip()) => {
   if (!c) return null;
   const d = c
     .getContext('2d', { willReadFrequently: true })
@@ -136,6 +138,18 @@ const countLandmarks = () => {
   }
   return { w: c.width, h: c.height, found, cy, cx };
 };
+// The six visible landmarks are 45 degrees apart from west to east. Allow
+// for perspective at different tilts, but require their order and overall span.
+const westToEast = ['blue', 'magenta', 'red', 'orange', 'green', 'cyan'];
+const allSix = (stats) => westToEast.every((name) => stats.found[name] === 1);
+function longitudeSpread({ cx, w }) {
+  const xs = westToEast.map((name) => cx[name]);
+  const expectedSpan = ((45 * (xs.length - 1)) / TRUE.panDegrees) * w;
+  return (
+    xs.every((x, i) => Number.isFinite(x) && (!i || x > xs[i - 1])) &&
+    xs.at(-1) - xs[0] >= 0.75 * expectedSpan
+  );
+}
 try {
   const ctx = await browser.newContext({
     viewport: { width: 1440, height: 900 },
@@ -195,7 +209,45 @@ try {
     null,
     { timeout: 20000 },
   );
-  if (!poseOnly) {
+  if (rows) {
+    // Vary only longitude or presence. Preserve blob size and latitude order.
+    for (const [kind, spacing, count] of [
+      ['spread', 96, 6],
+      ['collapsed', 8, 6],
+      ['missing', 96, 5],
+    ]) {
+      const canvas = await page.evaluateHandle(
+        ([spacing, count]) => {
+          const c = document.createElement('canvas');
+          c.width = 800;
+          c.height = 384;
+          const g = c.getContext('2d');
+          const marks = [
+            ['#f07814', 3],
+            ['#28c846', 4],
+            ['#e62828', 2],
+            ['#325af0', 0],
+            ['#1ed2d2', 5],
+            ['#c83cdc', 1],
+          ];
+          marks.slice(0, count).forEach(([color, x], y) => {
+            g.fillStyle = color;
+            g.fillRect(376 + (x - 2.5) * spacing, y * 64, 48, 48);
+          });
+          return c;
+        },
+        [spacing, count],
+      );
+      const stats = await page.evaluate(countLandmarks, canvas);
+      await canvas.dispose();
+      check(
+        allSix(stats) === (count === 6) &&
+          longitudeSpread(stats) === (kind === 'spread'),
+        `Q1020 landmark checks classify the ${kind} panorama`,
+      );
+    }
+  }
+  if (!poseOnly && !reloadOnly) {
     if (rows && !process.argv.includes('--quick')) {
       // Find limits first: range and lens from real travel, against the fake's truth
       await page.evaluate(() => {
@@ -297,7 +349,7 @@ try {
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.waitForFunction(
       () =>
-        /Strip scan (done|stopped|failed)/.test(
+        /Strip scan (done|stopped|failed|partial)/.test(
           document.querySelector('.stripnote')?.textContent,
         ),
       null,
@@ -358,7 +410,7 @@ try {
           },
           got = Object.keys(lat).filter((c) => stats.cy[c] !== null);
         check(
-          got.length === 6 && got.every((name) => stats.found[name] === 1),
+          allSix(stats),
           `all six expected landmarks appear exactly once (${got.length} found)`,
         );
         const byY = [...got].sort((a, b) => stats.cy[a] - stats.cy[b]),
@@ -366,6 +418,10 @@ try {
         check(
           byY.join() === byLat.join(),
           `landmarks top to bottom ${byY.join(' ')} (expected ${byLat.join(' ')})`,
+        );
+        check(
+          longitudeSpread(stats),
+          `longitude order and spread across ${stats.w}px (west to east: ${westToEast.map((name) => Math.round(stats.cx[name])).join(', ')})`,
         );
       }
       if (!rows && !jitter) {
@@ -398,26 +454,26 @@ try {
       }
       const total = Object.values(stats.found).reduce((a, b) => a + b, 0);
       check(
-        total >= (rows ? 5 : 2) &&
+        total >= (rows ? 6 : 2) &&
           Object.values(stats.found).every((n) => n <= 1),
         `each landmark in the row appears at most once, ${total} found`,
       );
+      const dl = page.waitForEvent('download');
+      await clickBtn(page, '.stripbar button', /Save (partial )?strips/);
+      const d = await dl;
+      await d.saveAs(join(out, d.suggestedFilename()));
+      check(
+        /^ghostjack-strips-\d{8}-\d{6}\.jpg$/.test(d.suggestedFilename()),
+        `download named ${d.suggestedFilename()}`,
+      );
     }
-    const dl = page.waitForEvent('download');
-    await clickBtn(page, '.stripbar button', 'Save strips');
-    const d = await dl;
-    await d.saveAs(join(out, d.suggestedFilename()));
-    check(
-      /^ghostjack-strips-\d{8}-\d{6}\.jpg$/.test(d.suggestedFilename()),
-      `download named ${d.suggestedFilename()}`,
-    );
     await page.keyboard.press('Escape');
     check(
       await page.evaluate(() => document.querySelector('.stripview').hidden),
       'Escape closes the strip view',
     );
   }
-  if (!rows && !jitter) {
+  if (!rows && !jitter && !reloadOnly) {
     async function verifyPose(ending) {
       const pose = async () => {
         const text = await page.locator('#pose').textContent();
@@ -560,6 +616,112 @@ try {
     }
   }
 
+  if (rows || reloadOnly) {
+    // Use the real aim store and movement receipts with the synthetic room's
+    // pictures. Interrupt the bottom-wall search after one observed tilt step.
+    await withBridge(async ({ request }) => {
+      if (room.truth().tiltU < 4) {
+        // Even a previous scan that stopped at the bottom must leave this
+        // independent test a full downward step in the fake room.
+        await fetch(url + 'api/move', {
+          method: 'POST',
+          body: JSON.stringify({ dx: 0, dy: 4 }),
+        });
+      }
+      const read = async () => (await request('/api/aim')).json();
+      const seed = (pan) =>
+        request('/api/aim', {
+          method: 'POST',
+          body: JSON.stringify({ pan, tilt: 30 }),
+        });
+      await seed(10);
+      let saving = false,
+        dropReply = true,
+        steps = 0,
+        release;
+      const gate = new Promise((resolve) => (release = resolve));
+      await page.route('**/api/aim', async (route) => {
+        const req = route.request();
+        if (req.method() === 'POST' && !saving) return route.abort();
+        const r = await request('/api/aim', {
+          method: req.method(),
+          body: req.postData(),
+        });
+        if (req.method() === 'POST' && r.ok && dropReply) {
+          dropReply = false;
+          return route.abort();
+        }
+        return route.fulfill({ status: r.status, json: await r.json() });
+      });
+      await page.route('**/api/move', async (route) => {
+        if (++steps > 1) {
+          await gate;
+          return route.abort();
+        }
+        const r = await request('/api/move', {
+          method: 'POST',
+          body: route.request().postData(),
+        });
+        await route.fetch(); // advance the fake room's camera for the next frame
+        return route.fulfill({ status: r.status, json: await r.json() });
+      });
+      try {
+        await page.reload();
+        const ready = () =>
+          page.waitForFunction(
+            () => !document.getElementById('limitsGo').disabled,
+          );
+        await ready();
+        await page.evaluate(() => globalThis.testOpenStrips());
+        await page.getByRole('checkbox', { name: 'Rows', exact: true }).check();
+        await clickBtn(page, '.stripbar button', 'Start');
+        await page.waitForFunction(() =>
+          document.getElementById('pose').textContent.includes('Tilt +26'),
+        );
+        check(
+          (await read()).tilt === 30,
+          'Q1018 confirmed tilt is pending when the page reloads',
+        );
+        await seed(20); // another writer changes pan before reconnect
+        const lostReply = page.waitForEvent('requestfailed', {
+          predicate: (req) =>
+            !dropReply &&
+            req.url().endsWith('/api/aim') &&
+            req.method() === 'POST',
+        });
+        page.once('framenavigated', () => (saving = true));
+        await page.reload();
+        await ready();
+        check(
+          /Pan \+20 · Tilt \+26/.test(
+            await page.locator('#pose').textContent(),
+          ),
+          'Q1018 reload combines the newer shared pan with the confirmed strip tilt',
+        );
+        await lostReply;
+        const saved = await read();
+        check(
+          saved.pan === 20 &&
+            saved.tilt === 26 &&
+            saved.issued === 1 &&
+            saved.openMoves.length === 0,
+          'Q1018 the bridge settles the confirmed strip receipt exactly once',
+        );
+        await page.reload();
+        await ready();
+        check(
+          /Pan \+20 · Tilt \+26/.test(
+            await page.locator('#pose').textContent(),
+          ),
+          'Q1018 a lost save reply does not replay the tilt on the next reload',
+        );
+      } finally {
+        release();
+        await page.unroute('**/api/move');
+        await page.unroute('**/api/aim');
+      }
+    });
+  }
   check(
     blocked.length === 0,
     `no outside requests (${blocked.slice(0, 3).join(', ')})`,

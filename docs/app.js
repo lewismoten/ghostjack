@@ -3874,11 +3874,11 @@ async function sendMove(dx, dy, signal, belongs) {
     lastMove = Date.now();
     const r = await api('/api/move', {
       method: 'POST',
-      body: JSON.stringify({ dx, dy, speed: 100 }),
+      body: JSON.stringify({ dx, dy, speed: 100, trackAim: true }),
     });
     if (r.status !== 429) {
       if (!r.ok) throw new Error((await r.json()).error);
-      return;
+      return (await r.json()).ticket;
     }
     await sleep(400);
   }
@@ -3903,6 +3903,20 @@ async function stripScan(st, o) {
   const profile = o.hd ? 'p0' : 'p1';
   const painted = new Map(); // row -> strips already on the sphere
   let lastRows = [];
+  let stripTicket;
+  // Keep the receipt private while measuring. Another tab may already be
+  // flushing the shared cache and must not settle this step as a wall.
+  function retireUnmeasuredStep() {
+    if (!stripTicket) return;
+    request.pose.moves.push({ dx: 0, dy: 0, ticket: stripTicket });
+    stripTicket = undefined;
+    cachePose(request.pose);
+  }
+  function leaving() {
+    stopStrips();
+    retireUnmeasuredStep();
+  }
+  window.addEventListener('pagehide', leaving);
   try {
     const res = await st.stripScan(
       {
@@ -3931,15 +3945,14 @@ async function stripScan(st, o) {
         },
         step: async (dx, dy) => {
           if (!current()) throw new DOMException('Stopped', 'AbortError');
-          await sendMove(dx, dy, controller.signal, current);
+          retireUnmeasuredStep();
+          stripTicket = await sendMove(dx, dy, controller.signal, current);
         },
         pose: () => ({ pan, tilt }),
         moved: (dx, dy) => {
           if (!current()) return;
-          pan += dx; // only steps that were seen to move the picture count
-          tilt += dy;
-          Object.assign(request.pose, { pan, tilt });
-          cachePose(request.pose);
+          acceptMovement(request, dx, dy, stripTicket);
+          stripTicket = undefined;
           showPose();
         },
         travelBy: async (dx) => {
@@ -3980,7 +3993,7 @@ async function stripScan(st, o) {
             : null,
       },
     );
-    stripView.update(res.rows, true, res.cancelled);
+    stripView.update(res.rows, true, res.partial);
   } catch (e) {
     const message = current()
       ? `Strip scan failed: ${e.message} Partial coverage.`
@@ -3989,6 +4002,8 @@ async function stripScan(st, o) {
     stripView.note(message);
     stripView.update(lastRows, true, true); // keep what was scanned, ready to download
   } finally {
+    window.removeEventListener('pagehide', leaving);
+    retireUnmeasuredStep();
     stripping = false;
     if (stripController === controller) stripController = null;
     updateAimControls();

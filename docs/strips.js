@@ -348,7 +348,7 @@ export function paintStrips(rows, step, done, sp, calib) {
 // (one fast trip sideways by these units, resolves once the picture settles), cancelled(), note(text), update(state) }.
 // plan: { step (units), multi (several rows: bottom wall, then up by measured shifts), maxRows (8), hd, waitMs? }.
 // Rows never use the lens or limits: walls are found from measured shifts and rows are placed by them.
-// Resolves { rows, steps, cancelled }.
+// Resolves { rows, steps, cancelled, partial, approximate }.
 export async function stripScan(d, plan) {
   const wait = plan.waitMs ?? STRIP_WAIT_MS,
     state = { rows: [], steps: 0, note: '' };
@@ -364,7 +364,7 @@ export async function stripScan(d, plan) {
   {
     if (over()) {
       first.bmp.close();
-      return { rows: state.rows, steps: 0, cancelled: true };
+      return { rows: state.rows, steps: 0, cancelled: true, partial: true };
     }
     const b = analyze(await d.snap());
     noise = lim.diff(first.small, b.small);
@@ -643,7 +643,7 @@ export async function stripScan(d, plan) {
   let ref = null,
     master = { x: 0, y: 0 },
     climbed = 0,
-    last = false;
+    topReached = false;
   if (plan.multi) await bottomWall();
   for (let r = 0; r < maxRows && !over(); r++) {
     await seekWall();
@@ -661,17 +661,20 @@ export async function stripScan(d, plan) {
       row.oy = master.y;
     });
     d.update(state);
-    if (!plan.multi || last || r + 1 >= maxRows) break;
+    if (!plan.multi || topReached || r + 1 >= maxRows || over()) break;
     // up at the right wall by small measured steps, then one fast trip back to the left
     say(`Row ${r + 1} done: stepping up.`);
     const c = await climb();
     if (over()) break;
     const tiltDelta = d.pose().tilt - row.tilt;
-    climbed = plan.tiltPixelsPerUnit
-      ? -tiltDelta * plan.tiltPixelsPerUnit(first.h)
-      : -Math.abs(c.accum);
-    if (c.top && Math.abs(c.accum) < 0.25 * first.h) break; // nothing new above
-    last = c.top;
+    topReached = c.top;
+    // climb() excludes still frames. Any confirmed net shift upward exposes
+    // a new band, even when the wall clipped the last commanded step.
+    if (topReached && c.accum >= 0) break;
+    climbed =
+      !topReached && plan.tiltPixelsPerUnit
+        ? -tiltDelta * plan.tiltPixelsPerUnit(first.h)
+        : -Math.abs(c.accum);
     if (
       d.travelBy &&
       row.moves > 0 &&
@@ -679,17 +682,22 @@ export async function stripScan(d, plan) {
     )
       throw new Error('Could not reach the next row; coverage is partial.');
   }
+  const cancelled = over(),
+    capped = !!plan.multi && !topReached && !cancelled;
   say(
-    over()
+    cancelled
       ? 'Strip scan stopped. Partial coverage.'
-      : state.approximate
-        ? 'Strip scan done. Some row alignment is approximate.'
-        : 'Strip scan done.',
+      : capped
+        ? `Strip scan partial. Reached the ${maxRows}-row limit before confirming the top wall.`
+        : state.approximate
+          ? 'Strip scan done. Some row alignment is approximate.'
+          : 'Strip scan done.',
   );
   return {
     rows: state.rows,
     steps: state.steps,
-    cancelled: over(),
+    cancelled,
+    partial: cancelled || capped,
     approximate: state.approximate,
   };
 }
