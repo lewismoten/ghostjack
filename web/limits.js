@@ -66,6 +66,7 @@ export function imageShift(a, b, axis, opts = {}) {
     my = Math.round(HH * (axis === 'tilt' ? reach : 0.08)),
     scores = [];
   let best = Infinity,
+    tied = false,
     bx = 0,
     by = 0;
   const at = new Map();
@@ -91,12 +92,16 @@ export function imageShift(a, b, axis, opts = {}) {
       at.set(dy * 1000 + dx, sc);
       if (sc < best) {
         best = sc;
+        tied = false;
         bx = dx;
         by = dy;
-      }
+      } else if (sc === best) tied = true;
     }
   // a picture that slid by (bx, by): a point at x in the new frame was at x + bx... in the old one
   if (best > 0.6 * median(scores)) return null; // no clear winner
+  // A repeating texture can match just as well without moving. In that tie,
+  // report stillness before an arbitrary offset or its neighbors imply motion.
+  if (tied && at.get(0) === best) return { sx: 0, sy: 0 };
   const edge = Math.abs(bx) >= mx || Math.abs(by) >= my;
   if (edge) return null;
   // parabola through the neighbors for a sub-pixel answer along each axis
