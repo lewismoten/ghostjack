@@ -1272,6 +1272,270 @@ const aimReconciliationCases = [
 ];
 
 export const reloadCases = [
+  ...[false, true].map((locks) => [
+    `Q1072: denied order database ${locks ? 'with' : 'without'} Web Locks`,
+    async (page) => {
+      await page.addInitScript((locks) => {
+        const nativeOpen = indexedDB.open.bind(indexedDB);
+        indexedDB.open = (name, ...args) => {
+          if (name === 'ghostjack-shot-order')
+            throw new DOMException('Denied', 'SecurityError');
+          return nativeOpen(name, ...args);
+        };
+        if (!locks)
+          Object.defineProperty(navigator, 'locks', { value: undefined });
+      }, locks);
+      await surveyApp(page, { shots: nineShots(() => 0) });
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => document.getElementById('shot').click());
+      const key = 'gm-shotpics:' + new URL(page.url()).origin + '/A';
+      if (locks) {
+        await page.waitForFunction(
+          (key) => JSON.parse(globalThis.testStoredPictures(key) || '{}')[1]?.u,
+          key,
+        );
+        await page.reload();
+        assert.ok(
+          await page.evaluate(
+            (key) =>
+              JSON.parse(globalThis.testStoredPictures(key) || '{}')[1]?.u,
+            key,
+          ),
+        );
+      } else {
+        await page.waitForFunction(
+          () => !document.getElementById('pictureNotice').hidden,
+        );
+        await page.addScriptTag({ content: axe.source });
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          for (const theme of ['dark', 'light']) {
+            await page.evaluate((theme) => {
+              if (document.documentElement.dataset.theme !== theme)
+                document.getElementById('theme').click();
+            }, theme);
+            const violations = await page.evaluate(async () =>
+              (
+                await window.axe.run({
+                  runOnly: {
+                    type: 'tag',
+                    values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'],
+                  },
+                })
+              ).violations.map(({ id }) => id),
+            );
+            assert.deepEqual(violations, []);
+            assert.ok(
+              await page.evaluate(
+                () => document.documentElement.scrollWidth <= innerWidth,
+              ),
+            );
+          }
+        }
+
+        assert.equal(
+          await page.evaluate((key) => globalThis.testStoredPictures(key), key),
+          null,
+        );
+        await page.reload();
+        assert.equal(
+          await page.evaluate((key) => globalThis.testStoredPictures(key), key),
+          null,
+        );
+      }
+    },
+  ]),
+  [
+    'Q1073: a new same-pose capture replaces an old picture after order database deletion',
+    async (page) => {
+      const key = 'gm-shotpics:' + new URL(page.url()).origin + '/A';
+      await page.evaluate(async (key) => {
+        localStorage.setItem(
+          key + ':slot:1',
+          JSON.stringify({ u: 'old', pose: '0,0,', cap: 1, order: 500 }),
+        );
+        await new Promise((resolve, reject) => {
+          const r = indexedDB.open('ghostjack-shot-order', 1);
+          r.onupgradeneeded = () => r.result.createObjectStore('bridges');
+          r.onsuccess = () => {
+            r.result.close();
+            resolve();
+          };
+          r.onerror = () => reject(r.error);
+        });
+        await new Promise((resolve, reject) => {
+          const r = indexedDB.deleteDatabase('ghostjack-shot-order');
+          r.onsuccess = resolve;
+          r.onerror = () => reject(r.error);
+        });
+      }, key);
+      await surveyApp(page, { shots: nineShots(() => 0) });
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => document.getElementById('shot').click());
+      await page.waitForFunction(
+        (key) => JSON.parse(localStorage.getItem(key + ':slot:1'))?.order > 500,
+        key,
+      );
+      await page.reload();
+      const entry = await page.evaluate(
+        (key) => JSON.parse(localStorage.getItem(key + ':slot:1')),
+        key,
+      );
+      assert.ok(entry.order > 500);
+      assert.notEqual(entry.u, 'old');
+    },
+  ],
+  [
+    'Q1072: concurrent denied-database writes either persist under Web Locks or fail explicitly',
+    async (page) => {
+      await page.route('**/shot-pics.js', (route) =>
+        route.fulfill({
+          path: fileURLToPath(new URL('../web/shot-pics.js', import.meta.url)),
+          contentType: 'text/javascript',
+        }),
+      );
+      const result = await page.evaluate(async () => {
+        indexedDB.open = () => {
+          throw new DOMException('Denied', 'SecurityError');
+        };
+        const mod = await import('/shot-pics.js');
+        const write = (slot) => () =>
+          localStorage.setItem('test:slot:' + slot, slot);
+        const rejected = await Promise.allSettled(
+          [1, 2].map((slot) => mod.serializePictureWrite('test', write(slot))),
+        );
+        const before = [
+          localStorage.getItem('test:slot:1'),
+          localStorage.getItem('test:slot:2'),
+        ];
+        await Promise.all(
+          [1, 2].map((slot) =>
+            navigator.locks.request('gm-shotpics', () =>
+              mod.serializePictureWrite('test', write(slot), true),
+            ),
+          ),
+        );
+        return {
+          rejected: rejected.map((r) => r.status),
+          before,
+          after: [
+            localStorage.getItem('test:slot:1'),
+            localStorage.getItem('test:slot:2'),
+          ],
+        };
+      });
+      assert.deepEqual(result.rejected, ['rejected', 'rejected']);
+      assert.deepEqual(result.before, [null, null]);
+      assert.deepEqual(result.after, ['1', '2']);
+      await page.reload();
+      assert.deepEqual(
+        await page.evaluate(() => [
+          localStorage.getItem('test:slot:1'),
+          localStorage.getItem('test:slot:2'),
+        ]),
+        ['1', '2'],
+      );
+    },
+  ],
+  [
+    'Q1071: stalled transactions release the picture lock',
+    async (page) => {
+      await page.route('**/shot-pics.js', (route) =>
+        route.fulfill({
+          path: fileURLToPath(new URL('../web/shot-pics.js', import.meta.url)),
+          contentType: 'text/javascript',
+        }),
+      );
+      const result = await page.evaluate(async () => {
+        const mod = await import('/shot-pics.js');
+        await mod.reservePictureOrder('seed');
+        const db = await new Promise((resolve, reject) => {
+          const r = indexedDB.open('ghostjack-shot-order', 1);
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        const tx = db.transaction('bridges', 'readwrite');
+        let holding = true;
+        const keep = () => {
+          if (holding) tx.objectStore('bridges').get('hold').onsuccess = keep;
+        };
+        keep();
+        const controller = new AbortController();
+        const reservation = mod.reservePictureOrder('test');
+        const write = navigator.locks
+          .request('gm-shotpics', { signal: controller.signal }, () =>
+            mod.serializePictureWrite('test', () => true, true),
+          )
+          .catch(() => false);
+        setTimeout(() => controller.abort(), 100);
+        const values = await Promise.all([reservation, write]);
+        const released = await navigator.locks.request(
+          'gm-shotpics',
+          { ifAvailable: true },
+          (lock) => !!lock,
+        );
+        holding = false;
+        tx.abort();
+        db.close();
+        return { values, released };
+      });
+      assert.deepEqual(result.values, [null, false]);
+      assert.equal(result.released, true);
+    },
+  ],
+  [
+    'Q1071: a blocked database open times out and releases the lock',
+    async (page) => {
+      await page.route('**/shot-pics.js', (route) =>
+        route.fulfill({
+          path: fileURLToPath(new URL('../web/shot-pics.js', import.meta.url)),
+          contentType: 'text/javascript',
+        }),
+      );
+      const result = await page.evaluate(async () => {
+        indexedDB.open = () => ({});
+        const mod = await import('/shot-pics.js');
+        const reservation = mod.reservePictureOrder('test');
+        const write = navigator.locks
+          .request('gm-shotpics', () =>
+            mod.serializePictureWrite('test', () => true, true),
+          )
+          .catch(() => false);
+        const values = await Promise.all([reservation, write]);
+        const released = await navigator.locks.request(
+          'gm-shotpics',
+          { ifAvailable: true },
+          (lock) => !!lock,
+        );
+        return { values, released };
+      });
+      assert.deepEqual(result.values, [null, false]);
+      assert.equal(result.released, true);
+    },
+  ],
+  [
+    'Q1073: a recreated counter advances past durable thumbnails',
+    async (page) => {
+      await page.route('**/shot-pics.js', (route) =>
+        route.fulfill({
+          path: fileURLToPath(new URL('../web/shot-pics.js', import.meta.url)),
+          contentType: 'text/javascript',
+        }),
+      );
+      await page.evaluate(() =>
+        localStorage.setItem(
+          'test:slot:1',
+          JSON.stringify({ u: 'old', order: 500 }),
+        ),
+      );
+      await page.reload();
+      const value = await page.evaluate(async () =>
+        (await import('/shot-pics.js')).reservePictureOrder('test'),
+      );
+      assert.equal(value, 501);
+    },
+  ],
+
   ...[1440, 390].flatMap((width) =>
     ['dark', 'light'].map((theme) => [
       `Q1044: sphere export names include visible labels at ${width}px in ${theme}`,

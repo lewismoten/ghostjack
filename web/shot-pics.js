@@ -59,17 +59,49 @@ export function writePictureSlot(
 
 // The shared counter is independent of localStorage's thumbnail quota.
 // Opening early lets a capture enqueue its transaction when the request starts.
+const DB_DEADLINE = 2000;
 let db, opening;
+function unavailable(error) {
+  const failure = new Error('Picture database unavailable', { cause: error });
+  failure.name = 'PictureDatabaseUnavailable';
+  return failure;
+}
 function open() {
-  return (opening ??= new Promise((resolve, reject) => {
-    const request = indexedDB.open('ghostjack-shot-order', 1);
+  if (opening) return opening;
+  opening = new Promise((resolve, reject) => {
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      reject(new Error('Picture database open timed out'));
+    }, DB_DEADLINE);
+    let request;
+    try {
+      request = indexedDB.open('ghostjack-shot-order', 1);
+    } catch (error) {
+      clearTimeout(timer);
+      reject(unavailable(error));
+      return;
+    }
     request.onupgradeneeded = () => request.result.createObjectStore('bridges');
-    request.onsuccess = () => resolve((db = request.result));
-    request.onerror = () => reject(request.error);
+    request.onsuccess = () => {
+      if (expired) return request.result.close();
+      clearTimeout(timer);
+      db = request.result;
+      db.onversionchange = () => {
+        db.close();
+        db = opening = undefined;
+      };
+      resolve(db);
+    };
+    request.onerror = () => {
+      clearTimeout(timer);
+      reject(unavailable(request.error));
+    };
   }).catch((error) => {
     opening = undefined;
     throw error;
-  }));
+  });
+  return opening;
 }
 open().catch(() => {});
 
@@ -79,12 +111,21 @@ async function withPictureCounter(key, operation, withoutDatabase) {
     try {
       connection = await open();
     } catch (error) {
-      if (withoutDatabase) return withoutDatabase();
+      if (withoutDatabase && error.name === 'PictureDatabaseUnavailable')
+        return withoutDatabase();
       throw error;
     }
   }
   return new Promise((resolve, reject) => {
     const tx = connection.transaction('bridges', 'readwrite');
+    const timer = setTimeout(() => {
+      try {
+        tx.abort();
+      } catch {
+        // The transaction may have finished just as the deadline expired.
+      }
+      reject(new Error('Picture transaction timed out'));
+    }, DB_DEADLINE);
     const store = tx.objectStore('bridges');
     const get = store.get(key);
     let result;
@@ -96,13 +137,26 @@ async function withPictureCounter(key, operation, withoutDatabase) {
         reject(error);
       }
     };
-    tx.oncomplete = () => resolve(result);
-    tx.onabort = () => reject(tx.error);
+    tx.oncomplete = () => {
+      clearTimeout(timer);
+      resolve(result);
+    };
+    tx.onabort = () => {
+      clearTimeout(timer);
+      reject(tx.error ?? new Error('Picture transaction aborted'));
+    };
   });
 }
 
 export const reservePictureOrder = (key) =>
   withPictureCounter(key, (store, last) => {
+    // The order database can be cleared independently of the pictures.
+    // Rebase while holding the counter transaction before issuing a value.
+    const legacy = legacyPictures(key);
+    for (let n = 1; n <= 9; n++) {
+      const order = readPictureSlot(key, n, legacy)?.order;
+      if (Number.isSafeInteger(order)) last = Math.max(last, order);
+    }
     const next = last + 1;
     store.put(next, key);
     return next;

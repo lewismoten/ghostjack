@@ -2546,6 +2546,12 @@ function readEdit(key, n, stored) {
   }
   return edit;
 }
+function picturePersistenceUnavailable(error) {
+  if (error?.name !== 'PictureDatabaseUnavailable' || navigator.locks)
+    return false;
+  $('pictureNotice').hidden = false;
+  return true;
+}
 async function writeEdit(key, n, edit) {
   const name = editKey(key, n);
   const text = JSON.stringify(edit);
@@ -2557,12 +2563,30 @@ async function writeEdit(key, n, edit) {
     // even when the separate edit record cannot fit in the full store.
     try {
       if (!edit.clear) return false;
-      return await serializePictureWrite(key, () => {
+      const write = () => {
         if (!readPictureSlot(key, n)?.u) return false;
         writePictureSlot(key, n, { cleared: edit });
         return true;
-      });
-    } catch {
+      };
+      try {
+        return await serializePictureWrite(key, write);
+      } catch (error) {
+        if (error.name !== 'PictureDatabaseUnavailable' || !navigator.locks)
+          throw error;
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      try {
+        return await navigator.locks.request(
+          PICS_LOCK,
+          { signal: controller.signal },
+          () => serializePictureWrite(key, write, true),
+        );
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (error) {
+      picturePersistenceUnavailable(error);
       return false;
     }
   }
@@ -2747,8 +2771,11 @@ async function reconcileShotPics() {
         () => serializePictureWrite(key, merge, true),
       );
     } else await serializePictureWrite(key, merge);
-  } catch {
-    finish(false);
+  } catch (error) {
+    if (picturePersistenceUnavailable(error)) {
+      clearTimeout(deadline);
+      request.picsFlushing = false;
+    } else finish(false);
   }
 }
 addEventListener('storage', (e) => {
