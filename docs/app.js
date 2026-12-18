@@ -8,6 +8,13 @@ import * as tape from './tape.js';
 import { createRecorder } from './record.js';
 import * as lim from './limits.js';
 import * as sph from './sphere.js';
+import {
+  legacyPictures,
+  writePictureSlot,
+  readPictureSlot,
+  reservePictureOrder,
+  serializePictureWrite,
+} from './shot-pics.js';
 
 const $ = (id) => document.getElementById(id);
 const store = {
@@ -447,10 +454,17 @@ let displayGeneration = 0; // a newer snapshot or Tape View supersedes older pic
 // Capture order: a strictly rising millisecond stamp taken when a picture is
 // asked for. Writes to shot slots and the sphere carry it, so a slow decode of
 // an older picture cannot overwrite a newer one (Q757). Stamps are real times,
-// so they also order captures from different tabs.
+// while thumbnail request order is reserved across tabs separately.
 let captureClock = 0;
 const captureStamp = () =>
   (captureClock = Math.max(Date.now(), captureClock + 1));
+function shotCapture() {
+  return {
+    cap: captureStamp(),
+    takenAt: Date.now(),
+    order: reservePictureOrder(picsKey()),
+  };
+}
 // A scan taking the camera voids every snapshot already in flight (Q750).
 let scanGeneration = 0;
 // Each connection owes its own first frame once its aim is ready.
@@ -486,7 +500,8 @@ async function snapshot(auto = false, showOnStage = true) {
   // A queued capture may still owe the cache a frame after Tape takes the stage.
   const generation = showOnStage ? ++displayGeneration : null;
   const scanAt = scanGeneration;
-  const cap = captureStamp();
+  const capture = shotCapture();
+  const { cap } = capture;
   const capturePose = settledPose();
   const captureView = poseKey({ pan, tilt, crop });
   const poseGeneration = request.poseGeneration;
@@ -538,14 +553,14 @@ async function snapshot(auto = false, showOnStage = true) {
     if (poseCurrent()) {
       // Tape and live can take the stage while this camera capture is in flight.
       if (!request.poseFrame || cap > request.poseFrame.cap)
-        request.poseFrame = { blob, cap, pose: capturePose };
-      rememberPose(blob, request, cap, poseCurrent);
+        request.poseFrame = { blob, ...capture, pose: capturePose };
+      rememberPose(blob, request, capture, poseCurrent);
       if (!crop) paintBlob(blob, request, poseCurrent, cap);
     }
     // A valid background frame can update its caches while Live or Tape owns
     // the display. Only the current display owner may show it or report success.
     if (!isCurrent()) return false;
-    showImage(blob, snapshotAlt, sourceCrop, cap);
+    showImage(blob, snapshotAlt, sourceCrop, capture.takenAt);
     setStatus(
       auto
         ? 'Fresh frame.'
@@ -1709,6 +1724,8 @@ async function travel(
   current = () => request === bridgeRequest && connected && belongs();
   if (!aimReady() || finding) return { reached: false };
   if (!dx && !dy) return { reached: false }; // already there (the bridge refuses an empty move)
+  const targetPan = pan + dx,
+    targetTilt = tilt + dy;
   while (current() && Date.now() - lastMove < 1100)
     await new Promise((r) => setTimeout(r, 100));
   if (!current()) return { reached: false };
@@ -1818,6 +1835,11 @@ async function travel(
     settle();
     learnSpeed(units, settledAt ? settledAt - sentAt : 0);
     if (!current()) return { reached: false };
+    if (pan !== targetPan || tilt !== targetTilt) {
+      const error = 'the camera stopped short of the requested position';
+      if (!quiet) setStatus(`Move incomplete: ${error}.`, true);
+      return { reached: false, error };
+    }
     if (quiet) return { reached: true };
     if (!liveOn) await snapshot(true);
     if (!current()) return { reached: false };
@@ -2111,10 +2133,11 @@ async function pressSlot(n) {
     if (!liveOn) snapshot(true);
     return;
   }
-  await aimTo(s.pan, s.tilt, true, me);
+  const trip = await aimTo(s.pan, s.tilt, true, me);
   if (
     me === aimRun &&
     request === bridgeRequest &&
+    trip?.reached !== false &&
     sameShot(shots[n - 1], recalled) &&
     here()
   ) {
@@ -2316,7 +2339,7 @@ async function survey() {
       dy = Math.round(st.tilt - tilt);
     let expires = Date.now() + SURVEY_SHOT_MS;
     let why = request.trip ? 'the camera is still moving' : '';
-    if (!why && (Math.abs(dx) >= 2 || Math.abs(dy) >= 2)) {
+    if (!why && (dx || dy)) {
       const { reached, error } = await travel(
         dx,
         dy,
@@ -2337,7 +2360,8 @@ async function survey() {
     }
     if (!why) lastReached = st; // the camera is here, picture or not (Q807)
     if (!why) {
-      const cap = captureStamp();
+      const capture = shotCapture();
+      const { cap } = capture;
       try {
         const q = st.crop
           ? `&crop=${st.crop.map((v) => v.toFixed(4)).join(',')}`
@@ -2370,7 +2394,7 @@ async function survey() {
           st.slots.map((n) => targets[n - 1]),
           blob,
           request,
-          cap,
+          capture,
         );
       } catch (e) {
         if (!current()) return;
@@ -2395,7 +2419,10 @@ async function survey() {
     // The keeper freezes this connection's pixels and storage key together.
     const saved = painted ? await sphereKeep.checkpoint() : undefined;
     if (!current()) return;
-    atSlot = lastReached?.slots[0] ?? 0;
+    atSlot =
+      lastReached?.pan === pan && lastReached.tilt === tilt
+        ? lastReached.slots[0]
+        : 0;
     renderKeys();
     const result = failed.length
       ? `${taken.length ? `Only ${taken.length} of 9 shots taken` : 'No shots taken'}. ${failed.length} failed (shot${failed.length > 1 ? 's' : ''} ${failed.sort((x, y) => x - y).join(', ')}): ${lastWhy}.`
@@ -2430,16 +2457,6 @@ const picsKey = () => `gm-shotpics:${base}`;
 // Only changes that have yet to reach storage overlay the shared map. Keep
 // them by bridge so a reconnect can retry them without crossing connections.
 const pendingPics = new Map();
-// Decoded storage is untrusted: only a plain object of object entries is a slot
-// map. Anything else (a string, number, array, null) is dropped (Q872).
-function slotMap(value) {
-  const map = {};
-  if (value && typeof value === 'object' && !Array.isArray(value))
-    for (const [n, entry] of Object.entries(value))
-      if (entry && typeof entry === 'object' && !Array.isArray(entry))
-        map[n] = entry;
-  return map;
-}
 function loadShotPics() {
   if (!mergeShotPics(picsKey(), false)) reconcileShotPics();
 }
@@ -2503,7 +2520,9 @@ function compareShotPics(a, b) {
   if (!a?.u || (a.pose !== undefined && a.pose !== b.pose)) return -1;
   const order = (x, y) => (x > y ? 1 : x < y ? -1 : 0);
   return (
+    (a.order && b.order ? a.order - b.order : 0) ||
     (a.cap ?? 0) - (b.cap ?? 0) ||
+    (a.order ?? 0) - (b.order ?? 0) ||
     order(a.u, b.u) ||
     order(JSON.stringify(a), JSON.stringify(b))
   );
@@ -2513,8 +2532,8 @@ function readEdit(key, n, stored) {
   let edit;
   try {
     edit = JSON.parse(localStorage.getItem(name));
-    const pictures = stored ?? slotMap(JSON.parse(localStorage.getItem(key)));
-    const tombstone = pictures[n]?.cleared;
+    const picture = stored ? stored[n] : readPictureSlot(key, n);
+    const tombstone = picture?.cleared;
     if (tombstone && (!edit || tombstone.at >= edit.at)) edit = tombstone;
   } catch {
     /* The tab may still have a record from a failed shared write. */
@@ -2527,7 +2546,7 @@ function readEdit(key, n, stored) {
   }
   return edit;
 }
-function writeEdit(key, n, edit) {
+async function writeEdit(key, n, edit) {
   const name = editKey(key, n);
   const text = JSON.stringify(edit);
   try {
@@ -2537,11 +2556,12 @@ function writeEdit(key, n, edit) {
     // Replace the larger picture in one storage write. Peers can see the edit
     // even when the separate edit record cannot fit in the full store.
     try {
-      const map = slotMap(JSON.parse(localStorage.getItem(key)));
-      if (!edit.clear || !map[n]?.u) return false;
-      map[n] = { cleared: edit };
-      localStorage.setItem(key, JSON.stringify(map));
-      return true;
+      if (!edit.clear) return false;
+      return await serializePictureWrite(key, () => {
+        if (!readPictureSlot(key, n)?.u) return false;
+        writePictureSlot(key, n, { cleared: edit });
+        return true;
+      });
     } catch {
       return false;
     }
@@ -2576,21 +2596,23 @@ function staleShotPic(edit, entry, n) {
   return edit.withoutFrame && !(entry.at > edit.at);
 }
 function readPicCache(key) {
-  let raw, stored;
+  let stored = {},
+    legacy,
+    readable = true;
   try {
-    raw = localStorage.getItem(key);
-    stored = slotMap(JSON.parse(raw));
+    legacy = legacyPictures(key);
+    for (let n = 1; n <= MAX_SHOTS; n++) {
+      const entry = readPictureSlot(key, n, legacy);
+      if (entry) stored[n] = entry;
+    }
   } catch {
-    // If reads are blocked, keep the last view and overlay any pending edits.
-    // A readable but malformed map can be rebuilt from captures.
-    if (raw === undefined) stored = { ...shotPics };
+    readable = false;
+    stored = { ...shotPics };
   }
-  if (!stored || typeof stored !== 'object' || Array.isArray(stored))
-    stored = {};
   const records = Array.from({ length: MAX_SHOTS }, (_, i) =>
     readEdit(key, i + 1, stored),
   );
-  return { raw, stored, records };
+  return { readable, stored, records, legacy };
 }
 // Edit records notify peers that a slot changed. Only the bridge can say
 // which POST won, since HTTP acknowledgments can arrive in any order.
@@ -2608,7 +2630,8 @@ function peerShotEdits(records) {
   return edits;
 }
 function mergeShotPics(key, persist, verified) {
-  const { raw, stored, records } = readPicCache(key);
+  const { readable, stored, records, legacy } = readPicCache(key);
+  const before = { ...stored };
   const request = bridgeRequest;
   const edits = peerShotEdits(records);
   if (edits.size) {
@@ -2650,27 +2673,33 @@ function mergeShotPics(key, persist, verified) {
   }
   shotPics = stored;
   // Quota can delay storing a picture, but the reconciled keys are usable.
-  if (raw !== undefined && request) request.picsRefreshing = false;
+  if (readable && request) request.picsRefreshing = false;
   renderKeys();
-  if (raw === undefined) return false;
-  const text = JSON.stringify(stored);
-  // An explicit edit writes an empty map too. Merely opening a bridge with
-  // no pictures leaves its storage key absent.
-  const previous = !pending && raw === null ? '{}' : raw;
-  if (text !== previous) {
-    if (!persist) return false;
-    try {
-      localStorage.setItem(key, text);
-    } catch {
-      return false;
+  if (!readable) return false;
+  let saved = true;
+  for (let n = 1; n <= MAX_SHOTS; n++) {
+    // An explicit frame-less edit shadows any legacy image for this slot.
+    const clear = pending?.[n] && !pending[n].u && !stored[n];
+    if (
+      clear ||
+      (stored[n] !== before[n] &&
+        JSON.stringify(stored[n]) !== JSON.stringify(before[n]))
+    ) {
+      if (!persist) return false;
+      try {
+        writePictureSlot(key, n, stored[n] ?? null, legacy);
+      } catch {
+        saved = false;
+        continue; // Another slot's clear may still fit and free space.
+      }
     }
+    if (pending) delete pending[n];
   }
-  pendingPics.delete(key);
-  return true;
+  if (saved) pendingPics.delete(key);
+  return saved;
 }
-// Each attempt reads the latest map under the origin lock. With no Web Locks,
-// changes to either the map or a slot's separate edit record trigger another
-// merge, so concurrent clears converge (Q871).
+// Re-read before applying dirty slots. The exclusive transaction also covers
+// pages without Web Locks and clear records published under quota pressure.
 async function reconcileShotPics() {
   const request = bridgeRequest;
   if (!request || request.picsFlushing) return;
@@ -2715,16 +2744,20 @@ async function reconcileShotPics() {
       await navigator.locks.request(
         PICS_LOCK,
         { signal: controller.signal },
-        merge,
+        () => serializePictureWrite(key, merge, true),
       );
-    } else merge();
+    } else await serializePictureWrite(key, merge);
   } catch {
     finish(false);
   }
 }
 addEventListener('storage', (e) => {
   const key = picsKey();
-  if (e.key === key || e.key?.startsWith(`gm-shotedit:${key}:`)) {
+  if (
+    e.key === key ||
+    e.key?.startsWith(`${key}:slot:`) ||
+    e.key?.startsWith(`gm-shotedit:${key}:`)
+  ) {
     if (bridgeRequest) bridgeRequest.picsRefreshing = true;
     renderKeys();
     reconcileShotPics();
@@ -2744,14 +2777,15 @@ async function rememberShotPic(
   targets,
   blob,
   request,
-  cap,
+  capture,
   current = () => true,
 ) {
   try {
     if (request.trip) return;
-    const u = await thumbOf(blob);
+    const { cap, takenAt } = capture;
+    const [u, order] = await Promise.all([thumbOf(blob), capture.order]);
     if (request !== bridgeRequest || request.trip || !current()) return;
-    const pic = { u, at: captureStamp(), cap, ir };
+    const pic = { u, at: captureStamp(), cap, takenAt, order, ir };
     for (const { n, pose, edit } of targets) {
       if (
         (edit && request.slotEdits[n - 1] !== edit) ||
@@ -2772,7 +2806,7 @@ async function rememberShotPic(
 const sameCrop = (a, b) =>
   (!a && !b) || (a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.002));
 // After a snapshot: if the camera is at one or more shots, refresh them.
-function rememberPose(blob, request, cap, current) {
+function rememberPose(blob, request, capture, current) {
   const slots = [];
   for (let n = 1; n <= 9; n++) {
     const s = shots[n - 1] ?? CENTER;
@@ -2783,7 +2817,7 @@ function rememberPose(blob, request, cap, current) {
     )
       slots.push(shotPicTarget(n));
   }
-  if (slots.length) rememberShotPic(slots, blob, request, cap, current);
+  if (slots.length) rememberShotPic(slots, blob, request, capture, current);
 }
 // What the shot keys show: numbers (compact), names, or pictures.
 var keyLabel = store.get('gm-keylabel', 'numbers');
@@ -3063,7 +3097,8 @@ function storeShot(n, shot) {
       withoutFrame: !frame && !sameSavedPose,
       ...(shot && !frame && { target, since: cap }),
     };
-    const persisted = writeEdit(picsKey(), n, pictureEdit);
+    const persisted = await writeEdit(picsKey(), n, pictureEdit);
+    if (!current()) return;
     if (persisted) request.knownShotEdits[index] = JSON.stringify(pictureEdit);
     // The bridge has acknowledged this edit. Let the next POST proceed while
     // the picture waits for its own lock or for space in browser storage.
@@ -3075,7 +3110,7 @@ function storeShot(n, shot) {
         [{ n, pose: frame.pose, edit: null }],
         frame.blob,
         request,
-        cap,
+        frame,
         current,
       );
     } else {

@@ -263,7 +263,9 @@ export const savedShotCases = [
           const pictures = () =>
             page.evaluate(() =>
               JSON.parse(
-                localStorage.getItem('gm-shotpics:' + location.origin) || '{}',
+                globalThis.testStoredPictures(
+                  'gm-shotpics:' + location.origin,
+                ) || '{}',
               ),
             );
           // An explicit transit snapshot may be displayed, but may not fill slots.
@@ -297,8 +299,9 @@ export const savedShotCases = [
             () =>
               Object.keys(
                 JSON.parse(
-                  localStorage.getItem('gm-shotpics:' + location.origin) ||
-                    '{}',
+                  globalThis.testStoredPictures(
+                    'gm-shotpics:' + location.origin,
+                  ) || '{}',
                 ),
               ).length === 9,
           );
@@ -312,17 +315,15 @@ export const savedShotCases = [
           // hidden by the subsequent settled destination capture.
           const colors = await page.evaluate(async () => {
             const colors = [];
-            for (const record of globalThis.slotWrites) {
-              for (const picture of Object.values(record)) {
-                if (!picture.u) continue;
-                const image = new Image();
-                image.src = picture.u;
-                await image.decode();
-                const canvas = document.createElement('canvas');
-                const context = canvas.getContext('2d');
-                context.drawImage(image, 0, 0, 1, 1);
-                colors.push(Array.from(context.getImageData(0, 0, 1, 1).data));
-              }
+            for (const picture of globalThis.slotWrites) {
+              if (!picture.u) continue;
+              const image = new Image();
+              image.src = picture.u;
+              await image.decode();
+              const canvas = document.createElement('canvas');
+              const context = canvas.getContext('2d');
+              context.drawImage(image, 0, 0, 1, 1);
+              colors.push(Array.from(context.getImageData(0, 0, 1, 1).data));
             }
             return colors;
           });
@@ -697,7 +698,7 @@ export const savedShotCases = [
           );
           const cached = await page.evaluate(() => ({
             pic: JSON.parse(
-              localStorage.getItem('gm-shotpics:' + location.origin),
+              globalThis.testStoredPictures('gm-shotpics:' + location.origin),
             )?.[1],
             edit: localStorage.getItem(
               'gm-shotedit:gm-shotpics:' + location.origin + ':1',
@@ -722,12 +723,14 @@ export const savedShotCases = [
             await page.waitForFunction(
               () =>
                 JSON.parse(
-                  localStorage.getItem('gm-shotpics:' + location.origin),
+                  globalThis.testStoredPictures(
+                    'gm-shotpics:' + location.origin,
+                  ),
                 )?.[1]?.u,
             );
             const picture = await page.evaluate(async () => {
               const entry = JSON.parse(
-                localStorage.getItem('gm-shotpics:' + location.origin),
+                globalThis.testStoredPictures('gm-shotpics:' + location.origin),
               )[1];
               const image = new Image();
               image.src = entry.u;
