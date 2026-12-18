@@ -501,18 +501,19 @@ const autosaveCases = [
     },
   ],
   [
-    'Q745: one-second stills reach a durable checkpoint before they stop',
+    'Q745/Q1043: another tab sees checkpoints while one-second stills continue',
     async (page) => {
       await clockPainter(page);
+      const reader = await secondPainter(page);
       await paintSeconds(page, 'red', 1, 9);
       assert.equal(await attemptCount(page), 0);
       await paintSeconds(page, 'red', 10, 10);
-      await assertCheckpoint(page, 1, 'red', 10);
+      await assertCheckpoint(reader, 1, 'red', 10);
 
       await paintSeconds(page, 'blue', 11, 19);
       assert.equal(await attemptCount(page), 1);
       await paintSeconds(page, 'blue', 20, 20);
-      await assertCheckpoint(page, 2, 'blue', 20);
+      await assertCheckpoint(reader, 2, 'blue', 20);
       await paintSeconds(page, 'blue', 21, 25);
       assert.equal(await attemptCount(page), 2);
     },
@@ -2091,21 +2092,23 @@ const crossTabCases = [
     },
   ],
   ...['null', 'zero-byte'].map((result) => [
-    `Q746: a ${result} JPEG encode keeps the last readable sphere`,
+    `Q746/Q1044: a ${result} JPEG keeps the previous sphere readable until retry`,
     async (page) => {
       await openPainter(page);
       await page.evaluate(() => {
-        globalThis.painter.paint('red', 0, 11);
-        return globalThis.painter.storage.save();
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        painter.goodAges = new Uint32Array(painter.sphere.ages);
+        return painter.storage.save();
       });
       const good = { sequence: 1, samples: [['red', 11]] };
       assert.deepEqual(
         await page.evaluate(() => globalThis.painter.stored([1024])),
         good,
       );
-      const failed = await page.evaluate(async (result) => {
+      const writer = await secondPainter(page);
+      const failed = await writer.evaluate(async (result) => {
         const { painter } = globalThis;
-        painter.goodAges = new Uint32Array(painter.sphere.ages);
         painter.paint('blue', 0, 22);
         const toBlob = HTMLCanvasElement.prototype.toBlob;
         const warn = console.warn;
@@ -2162,6 +2165,9 @@ const crossTabCases = [
         red: true,
         alpha: 255,
       });
+      // Retry the dirty blue paint without supplying another frame.
+      await writer.evaluate(() => globalThis.painter.storage.checkpoint());
+      await assertCheckpoint(page, 2, 'blue', 22);
     },
   ]),
   ...['null', 'zero-byte'].map((result) => [
