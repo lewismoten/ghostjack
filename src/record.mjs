@@ -136,12 +136,16 @@ async function startRecording() {
 }
 
 // 'q' on ffmpeg's stdin lets it finish the file properly (faststart needs a clean end).
-export async function stop() {
-  const r = active();
-  if (!r) throw Object.assign(new Error('not recording'), { code: 409 });
-  r.stopping = true;
-  r.proc.stdin.end('q');
-  const t = setTimeout(() => r.proc?.kill('SIGINT'), 8000);
+export async function stop(id) {
+  const r = recs.get(id);
+  if (!r) throw Object.assign(new Error('no such recording'), { code: 404 });
+  if (r.status !== 'recording') return view(r);
+  let t;
+  if (!r.stopping) {
+    r.stopping = true;
+    r.proc.stdin.end('q');
+    t = setTimeout(() => r.proc?.kill('SIGINT'), 8000);
+  }
   await r.done;
   clearTimeout(t);
   return view(r);

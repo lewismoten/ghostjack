@@ -891,9 +891,12 @@ const server = createServer(async (req, res) => {
     }
     if (route === 'POST /api/record/stop') {
       try {
-        return json(res, 200, await rec.stop());
+        const id = (await readBody(req))?.id;
+        if (typeof id !== 'string' || !/^[0-9a-f]{12}$/.test(id))
+          return json(res, 400, { error: 'recording id needed' });
+        return json(res, 200, await rec.stop(id));
       } catch (e) {
-        if (e.code === 409) return json(res, 409, { error: e.message });
+        if (e.code === 404) return json(res, 404, { error: e.message });
         throw e;
       }
     }

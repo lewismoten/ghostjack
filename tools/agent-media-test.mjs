@@ -79,7 +79,7 @@ esac
     { mode: 0o755 },
   );
   const env = { GJ_FAKE_CAMERA: path('camera.mjs'), FFMPEG: fakeFfmpeg };
-  async function bridge(bin = fakeFfmpeg) {
+  async function bridge(bin = fakeFfmpeg, overrides = {}) {
     const probe = createServer().listen(0, '127.0.0.1');
     await once(probe, 'listening');
     const port = probe.address().port;
@@ -95,6 +95,7 @@ esac
           PORT: String(port),
           HOST: '127.0.0.1',
           FFMPEG: bin,
+          ...overrides,
         },
         stdio: ['ignore', 'pipe', 'inherit'],
       },
@@ -217,6 +218,27 @@ test('Q936 recording startup reserves the stream and releases it on failure and 
   assert.equal((await api('record/start', {})).status, 202);
   await until(async () => !(await (await api('record')).json()).recording);
   assert.equal((await api('listen', { seconds: 1 })).status, 200);
+});
+
+test('Q1086 a delayed stop retrieves its finished clip without stopping the next clip', async (t) => {
+  const f = fixture(t);
+  f.write('recording', '');
+  const { api } = await f.bridge(undefined, { GJ_REC_MAX: '5' });
+  const first = await (await api('record/start', {})).json();
+  // The first synthetic encoder exits naturally, as it does at the cap.
+  await sleep(5200);
+  assert.equal((await (await api('record')).json()).recording, null);
+  const second = await (await api('record/start', {})).json();
+  assert.notEqual(first.id, second.id);
+  assert.equal((await api('record/stop', {})).status, 400);
+  const stale = await api('record/stop', { id: first.id });
+  assert.equal(stale.status, 200);
+  const finished = await stale.json();
+  assert.equal(finished.id, first.id);
+  assert.equal(finished.capped, true);
+  assert.equal((await (await api('record')).json()).recording.id, second.id);
+  assert.equal((await api(`record/${first.id}`)).status, 200);
+  assert.equal((await api('record/stop', { id: 'abcdef123456' })).status, 404);
 });
 
 test('Q937 manual ask answers are documented as API-only', () => {

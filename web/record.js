@@ -71,14 +71,15 @@ export function createRecorder({ api, video, isLive, on }) {
       video.captureStream(),
       mime ? { mimeType: mime } : {},
     );
+    const chunks = [];
     cur = {
       mode: 'browser',
       t0: Date.now(),
       rec,
-      chunks: [],
+      chunks,
       max: CAP_FALLBACK,
     };
-    rec.ondataavailable = (e) => e.data.size && cur?.chunks.push(e.data);
+    rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
     rec.start(1000);
   }
 
@@ -117,7 +118,10 @@ export function createRecorder({ api, video, isLive, on }) {
       cur = null;
       try {
         if (c.mode === 'bridge') {
-          const r = await api('/api/record/stop', { method: 'POST' });
+          const r = await api('/api/record/stop', {
+            method: 'POST',
+            body: JSON.stringify({ id: c.id }),
+          });
           const j = await r.json();
           if (!r.ok) throw new Error(j.error);
           await fetchBridge(c.id, capped || j.capped);
