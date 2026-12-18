@@ -8074,6 +8074,151 @@ export const surveyRaceCases = [
     },
   ],
   [
+    'Q1067: relocating a slot during the first ALL capture cancels its old stop',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 2 ? 30 : 0)),
+        paused: true,
+      });
+      await colorSnapshots(page, 'red');
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await colorSnapshots(page, 'blue');
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      assert.equal(await page.locator('#grid').isVisible(), true);
+
+      await page.keyboard.press('s');
+      await page.keyboard.press('2');
+      await page.locator('#shotName').fill('New center');
+      await page.keyboard.press('Enter');
+      await statusIs(page, /^Shot 2 saved: New center/);
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )?.[2]?.u,
+      );
+      const replacement = JSON.parse(await rawPics(page))[2];
+      assert.equal((await shotPicRecords(page)).A[2], 'red');
+
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = false;
+        globalThis.probe.resumeProfiled();
+      });
+      await page.clock.runFor(3000);
+      await settleShotPics(page);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travelRequests),
+        [],
+      );
+      assert.equal(await page.locator('#grid').isHidden(), true);
+      assert.deepEqual(JSON.parse(await rawPics(page))[2], replacement);
+    },
+  ],
+  ...[false, true].map((repeat) => [
+    `Q1068: ${repeat ? 'holding' : 'pressing'} S then a digit opens naming without travel`,
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(30), paused: true });
+      await page.keyboard.down('s');
+      if (repeat) await page.keyboard.down('s');
+      await page.keyboard.up('s');
+      await page.keyboard.press('1');
+      await page.clock.runFor(1200);
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          naming: !document.getElementById('shotForm').hidden,
+          travels: globalThis.probe.travelRequests.length,
+        })),
+        { naming: true, travels: 0 },
+      );
+      assert.equal(await page.locator('#shotName').inputValue(), 's1');
+    },
+  ]),
+  ...[false, true].map((relocate) => [
+    `Q1069: a frame-less SET ${relocate ? 'clears a relocated' : 'keeps a renamed'} slot's cached picture`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        globalThis.probe.shots = {
+          B: [{ name: 'Old', pan: 0, tilt: 0, crop: null }],
+        };
+      });
+      await colorSnapshots(page, 'blue');
+      await connect('B');
+      await aimReady(page);
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/B'),
+          )?.[1]?.u,
+      );
+      const original = JSON.parse(await rawPics(page, 'B'));
+      await page.evaluate(
+        (pan) => {
+          globalThis.probe.aimResponses = {
+            B: {
+              panMin: -100,
+              panMax: 100,
+              tiltMin: -20,
+              tiltMax: 20,
+              pan,
+              tilt: 0,
+            },
+          };
+        },
+        relocate ? 20 : 0,
+      );
+      const before = await switchToBBeforeFirstFrame(page, connect);
+      assert.equal(before.B[1], '0,0,254');
+      await setSlot(page, 1, 'New name');
+      await statusIs(page, /^Shot 1 saved: New name/);
+      await settleShotPics(page);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['B', 'A'],
+      );
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.shotPosts), [
+        [
+          'B',
+          { name: 'New name', pan: relocate ? 20 : 0, tilt: 0, crop: null },
+          1,
+        ],
+      ]);
+      if (relocate) delete original[1];
+      assert.deepEqual(JSON.parse(await rawPics(page, 'B')), original);
+      assert.deepEqual((await shotPicRecords(page)).A, before.A);
+    },
+  ]),
+  [
+    'Q1070: Escape on the focused Save button cancels naming without a shot POST',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(30), paused: true });
+      await page.keyboard.press('s');
+      await page.keyboard.press('1');
+      await page.locator('#shotName').fill('Canceled name');
+      await page.keyboard.press('Tab');
+      assert.equal(
+        await page
+          .locator('#shotForm button[type=submit]')
+          .evaluate((b) => b === document.activeElement),
+        true,
+      );
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('#shotForm').isHidden(), true);
+      assert.equal(await page.locator('#keys').isVisible(), true);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.shotPosts),
+        [],
+      );
+    },
+  ],
+  [
     'Q1051: keyboard recall during an accepted shot trip visits the second destination',
     async (page) => {
       await surveyApp(page, {

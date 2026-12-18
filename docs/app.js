@@ -2927,6 +2927,11 @@ function storeShot(n, shot) {
       : null;
   // Without a frame, keep the submit time for the conditional cleanup.
   const cap = frame?.cap ?? captureStamp();
+  // ALL planned its route from the old slots, including empty slots at center.
+  if (poseKey(shots[index] ?? CENTER) !== poseKey(shot ?? CENTER)) {
+    stopSurvey();
+    closeGrid();
+  }
   shots[index] = shot;
   // Count queued edits per slot, so a reload from the bridge leaves the
   // slots still waiting to be written showing their edits.
@@ -3036,13 +3041,15 @@ function storeShot(n, shot) {
     // Tell other tabs which view this slot no longer means, before its
     // picture changes (Q869). Saving the pose a slot already had keeps it.
     const old = poseKey(before ?? CENTER);
+    const target = poseKey(shot ?? CENTER);
+    const sameSavedPose = before && shot && old === target;
     const pictureEdit = {
       at: captureStamp(),
       shot,
-      pose: old === poseKey(shot ?? CENTER) ? null : old,
+      pose: old === target ? null : old,
       clear: !shot,
-      withoutFrame: !frame,
-      ...(shot && !frame && { target: poseKey(shot), since: cap }),
+      withoutFrame: !frame && !sameSavedPose,
+      ...(shot && !frame && { target, since: cap }),
     };
     const persisted = writeEdit(picsKey(), n, pictureEdit);
     if (persisted) request.knownShotEdits[index] = JSON.stringify(pictureEdit);
@@ -3105,8 +3112,11 @@ $('shotCancel').onclick = () => {
   closeName();
   setStatus('Nothing saved.');
 };
-$('shotName').onkeydown = (e) => {
-  if (e.key === 'Escape') $('shotCancel').click();
+$('shotForm').onkeydown = (e) => {
+  if (e.key !== 'Escape') return;
+  e.preventDefault();
+  e.stopPropagation();
+  $('shotCancel').click();
 };
 for (const b of document.querySelectorAll('#keys [data-slot]'))
   b.onclick = () => pressSlot(+b.dataset.slot);
@@ -3131,7 +3141,7 @@ document.addEventListener('keydown', (e) => {
     $('gridClose').click();
   } else if (e.code === 'KeyS') {
     e.preventDefault();
-    setMode(!setting);
+    if (!e.repeat) setMode(!setting);
   } else if (e.key === 'Escape' && setting) setMode(false);
 });
 {
