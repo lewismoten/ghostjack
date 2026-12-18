@@ -197,7 +197,7 @@ async function bridgeFetch(address, credential, path, opts = {}) {
       },
     });
   } catch (e) {
-    throw e instanceof TypeError ? new Error(BLOCKED) : e;
+    throw e instanceof TypeError ? new Error(BLOCKED, { cause: e }) : e;
   }
 }
 // Bound headers and JSON together. Only the winning read reaches its caller.
@@ -333,6 +333,7 @@ async function connect(e) {
         `${attempt ? 'Travel checked. Verify the camera aim. ' : ''}${lost ? 'Back in sight. ' : ''}${first ? glass.line('jackIn') : 'Jacked in.'} Night vision: ${s.night}${s.inNightVision ? ' (infrared on now)' : ''}.`,
       );
       lost = false;
+      attachRecorder();
       loadDevice();
       loadAim(request, current).then(() => {
         if (!current()) return;
@@ -764,22 +765,24 @@ function detachRecorder() {
   const previous = recorder;
   recorder = null;
   if (previous) {
-    void previous.stop();
+    previous.detach();
+    $('retrieveRec').hidden = true;
     endRec();
   }
 }
-function startRecording() {
+function attachRecorder() {
   const owner = bridgeRequest;
   const address = base;
   const credential = token;
   const current = () => owner === bridgeRequest && recorder === recording;
   const recording = createRecorder({
+    address,
     api: (path, opts) => bridgeFetch(address, credential, path, opts),
     video: $('video'),
     isLive: () => current() && liveOn,
     on: {
       start: (mode) => {
-        if (!current()) return recording.stop();
+        if (!current()) return;
         $('rec').setAttribute('aria-pressed', 'true');
         $('rec').textContent = 'Stop REC';
         $('hRec').hidden = false;
@@ -796,22 +799,29 @@ function startRecording() {
       end: ({ capped, kept, size }) => {
         renderTape(); // Saved clips belong to this browser across connections.
         if (!current()) return;
-        recorder = null;
-        endRec();
+        if (!recording.active) endRec();
+        if (recording.active)
+          return setStatus(
+            'Bridge clip saved. Your current recording is still running.',
+          );
         setStatus(
           `${glass.line(capped ? 'recCap' : 'recStop')} ${kept ? `Saved to the Tape (${tape.bytes(size)}), kept only in this browser.` : 'Downloaded (this browser would not keep it).'}`,
         );
       },
+      controls: ({ retrieve, busy }) => {
+        if (!current()) return;
+        $('retrieveRec').hidden = !retrieve;
+        $('rec').disabled = busy;
+      },
       error: (m) => {
         if (!current()) return;
-        recorder = null;
-        endRec();
+        if (!recording.active) endRec();
         setStatus(`Lost the angle. Recording: ${m}.`, true);
       },
     },
   });
   recorder = recording;
-  return recording.start();
+  void recording.restore({ reconnect: true });
 }
 function endRec() {
   foley.reel(false);
@@ -819,7 +829,9 @@ function endRec() {
   $('rec').textContent = 'REC';
   $('hRec').hidden = true;
 }
-$('rec').onclick = () => (recorder ? recorder.stop() : startRecording());
+$('rec').onclick = () =>
+  recorder?.active ? recorder.stop() : recorder?.start();
+$('retrieveRec').onclick = () => recorder?.restore({ manual: true });
 
 // The Tape tab: everything saved, with thumbnails, view/play, Download and Delete.
 async function renderTape() {
@@ -2924,16 +2936,22 @@ new ResizeObserver(() => {
 // Questions from agents (POST /api/ask): the open one shows over the picture
 // with a key per choice and, when allowed, a box for another answer.
 var askShown = null;
+let askPoll = 0,
+  latestAsk = 0;
 async function pollAsk() {
   if (!connected || document.hidden) return;
   try {
     const request = bridgeRequest;
-    const r = await api('/api/ask/pending');
+    const poll = ++askPoll;
+    const r = await api('/api/ask/pending', {
+      signal: AbortSignal.timeout(8000),
+    });
     if (!r.ok) return;
     const a = await r.json();
-    if (request !== bridgeRequest) return;
+    if (request !== bridgeRequest || poll < latestAsk) return;
+    latestAsk = poll;
     if (!a.id) {
-      if (askShown) hideAsk();
+      if (askShown) hideAsk(false);
       return;
     }
     if (askShown?.id === a.id && askShown.owner === request) return;
@@ -2942,7 +2960,8 @@ async function pollAsk() {
     /* next time */
   }
 }
-function hideAsk() {
+function hideAsk(invalidate = true) {
+  if (invalidate) latestAsk = ++askPoll;
   askShown = null;
   $('askBar').hidden = true;
   $('askChoices').replaceChildren();

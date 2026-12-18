@@ -56,26 +56,59 @@ export function sweep() {
 export const active = () =>
   [...recs.values()].find((r) => r.status === 'recording');
 
-export async function start() {
+// A page journals a start attempt before starting. A readback for a missing
+// attempt closes it, even if the start POST or the camera URL is still in flight.
+const closedStarts = new Set();
+let starting;
+function closeAttempt(attempt) {
+  closedStarts.add(attempt);
+  if (closedStarts.size > 256)
+    closedStarts.delete(closedStarts.values().next().value);
+}
+export function reconcile(attempt) {
+  const r = [...recs.values()].find((r) => r.attempt === attempt);
+  if (r) return view(r);
+  if (starting?.attempt === attempt) starting.closed = true;
+  closeAttempt(attempt);
+  return null;
+}
+
+export async function start(attempt) {
+  if (
+    attempt &&
+    (closedStarts.has(attempt) ||
+      [...recs.values()].some((r) => r.attempt === attempt))
+  )
+    throw Object.assign(new Error('recording attempt already used'), {
+      code: 409,
+    });
   const release = reserveCapture();
+  if (attempt) closeAttempt(attempt);
+  const request = { attempt, closed: false };
+  starting = request;
   try {
-    const r = await startRecording();
+    const r = await startRecording(request);
     r.done.then(release);
     return view(r);
   } catch (error) {
     release();
     throw error;
+  } finally {
+    starting = null;
   }
 }
 
-async function startRecording() {
+async function startRecording(request) {
   mkdirSync(DIR, { recursive: true });
   const url = await camera.streamUrl(); // never logged or sent to the client
   if (stopping) throw new Error('bridge is stopping');
+  if (request.closed)
+    throw Object.assign(new Error('recording start cancelled'), { code: 409 });
   const id = randomBytes(6).toString('hex');
   const file = join(DIR, `rec-${id}.mp4`);
   const r = {
     id,
+    attempt: request.attempt,
     status: 'recording',
     started: Date.now(),
     file,

@@ -241,6 +241,30 @@ test('Q1086 a delayed stop retrieves its finished clip without stopping the next
   assert.equal((await api('record/stop', { id: 'abcdef123456' })).status, 404);
 });
 
+test('Q1101 a start receipt identifies the accepted clip and fences a late start', async (t) => {
+  const f = fixture(t);
+  f.write('stream-delay', '300');
+  const { api } = await f.bridge();
+  const reconcile = async (attempt) =>
+    (await api('record/reconcile', { attempt })).json();
+  assert.equal((await reconcile('late')).clip, null);
+  assert.equal((await api('record/start', { attempt: 'late' })).status, 409);
+  const pending = api('record/start', { attempt: 'pending' });
+  await until(() => existsSync(f.path('stream-request')));
+  assert.equal((await reconcile('pending')).clip, null);
+  assert.equal((await pending).status, 409);
+  assert.deepEqual(readdirSync(f.path('captures')), []);
+  const accepted = await (
+    await api('record/start', { attempt: 'accepted' })
+  ).json();
+  assert.equal((await reconcile('accepted')).clip.id, accepted.id);
+  assert.equal((await reconcile('unrelated')).clip, null);
+  await until(
+    async () => (await reconcile('accepted')).clip.status === 'ready',
+  );
+  assert.equal((await api(`record/${accepted.id}`)).status, 200);
+});
+
 test('Q937 manual ask answers are documented as API-only', () => {
   for (const name of ['docs/agent-api.md', 'src/ask.mjs'])
     assert.match(read(name), /API-only/i, name);

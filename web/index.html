@@ -121,16 +121,6 @@
                 draggable="false"
               />
               <div class="tint" aria-hidden="true"></div>
-              <form
-                id="askBar"
-                class="askbar"
-                hidden
-                aria-labelledby="askQ"
-                autocomplete="off"
-              >
-                <p id="askQ"></p>
-                <div id="askChoices" class="askchoices"></div>
-              </form>
               <div id="lastBar" class="lastbar" hidden role="note">
                 <strong>SIGNAL LOST</strong> &middot; last known frame
                 <span id="lastAge"></span>
@@ -253,6 +243,16 @@
                 role="img"
               ></canvas>
             </div>
+            <form
+              id="askBar"
+              class="askbar"
+              hidden
+              aria-labelledby="askQ"
+              autocomplete="off"
+            >
+              <p id="askQ"></p>
+              <div id="askChoices" class="askchoices"></div>
+            </form>
           </div>
           <div
             id="keys"
@@ -355,6 +355,7 @@
             <button id="rec" type="button" disabled aria-pressed="false">
               REC
             </button>
+            <button id="retrieveRec" type="button" hidden>Retrieve clip</button>
             <label class="check"
               ><input id="night" type="checkbox" role="switch" disabled />
               <span title="Off means automatic">Night vision</span></label

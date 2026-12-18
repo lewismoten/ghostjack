@@ -392,3 +392,6 @@ regressions for Q1076–Q1079.
 OpenAI Codex (GPT-6) fixed recording and authentication handling across bridge
 sessions, bounded saved-shot fixture waits, and validated saved-shot files and
 responses, with offline regressions for Q1080–Q1084.
+
+OpenAI Codex (GPT-6) fixed recording recovery and question polling and layout
+for Q1097–Q1101 and added browser and bridge regression tests.

@@ -1,10 +1,420 @@
 // Offline regressions for question ownership and browser recording completion.
-/* global document, window, probe */
+/* global document, window, probe, location */
+import axe from 'axe-core';
 import assert from 'node:assert/strict';
 import { openApp } from './sphere-reload-test.mjs';
 import { runSphereTests } from './sphere-test-runner.mjs';
 
+const owned = 'aaaaaaaaaaaa',
+  other = 'bbbbbbbbbbbb';
+const active = (id) => ({ id, status: 'recording', seconds: 12, max: 600 });
+const button = (page, label) =>
+  page.getByRole('button', { name: label, exact: true });
+
+// Keep bridge state outside the page so an ordinary reload really drops all
+// page memory while the encoder and its download URL survive.
+async function recordFixture(page, failure) {
+  await openApp(page, false, false);
+  const bridge = {
+    active: null,
+    calls: [],
+    files: new Set(),
+    receipts: new Map(),
+  };
+  await page.route('**/api/**', async (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname.split('/api/')[1];
+    const json = (body, status = 200) => route.fulfill({ json: body, status });
+    if (!path.startsWith('record'))
+      return json(path === 'voices' ? [] : { ok: true });
+    const body = req.postDataJSON();
+    bridge.calls.push([req.method(), path, body]);
+    if (path === 'record/start') {
+      if (bridge.active) return json({}, 409);
+      if (failure !== 'offline' && failure !== '503') {
+        bridge.active = owned;
+        bridge.files.add(owned);
+        bridge.receipts.set(body.attempt, owned);
+      }
+      if (failure === '503') return json({}, 503);
+      if (failure === 'reload pending') {
+        await new Promise((resolve) => (bridge.releaseReply = resolve));
+      } else if (failure) return route.abort('failed');
+      return json(active(owned), 202);
+    }
+    if (path === 'record/reconcile') {
+      if (failure === 'offline' || bridge.unreachable)
+        return route.abort('failed');
+      const id = bridge.receipts.get(body.attempt);
+      return json({ clip: id ? active(id) : null });
+    }
+    if (path === 'record')
+      return json({ recording: bridge.active && active(bridge.active) });
+    if (path === 'record/stop') {
+      if (body.id === bridge.active) bridge.active = null;
+      return json({ id: body.id });
+    }
+    const id = path.split('/')[1];
+    if (id === bridge.active) return json({}, 409);
+    if (!bridge.files.has(id)) return json({}, 404);
+    if (bridge.failRead) return json({}, 503);
+    if (req.method() === 'DELETE') {
+      bridge.files.delete(id);
+      return json({});
+    }
+    return route.fulfill({ contentType: 'video/mp4', body: id });
+  });
+  await page.evaluate(() => {
+    localStorage.setItem('token', 'test');
+    localStorage.setItem('bridge', location.origin + '/A');
+  });
+  await page.reload();
+  await button(page, 'REC').waitFor();
+  return bridge;
+}
+async function assertSaved(page, text) {
+  await page
+    .locator('#tapeList video[aria-label$=".mp4"]')
+    .waitFor({ state: 'attached' });
+  const clips = await page.evaluate(async () => {
+    const { list } = await import('/tape.js');
+    return Promise.all(
+      (await list())
+        .filter((v) => v.blob.type === 'video/mp4')
+        .map((v) => v.blob.text()),
+    );
+  });
+  assert.deepEqual(clips, [text]);
+}
+async function playTestVideo(page) {
+  await page.clock.resume();
+  await page.evaluate(() => {
+    const video = document.querySelector('#video');
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    let n = 0;
+    setInterval(() => {
+      ctx.fillStyle = `rgb(${n++ % 255},80,30)`;
+      ctx.fillRect(0, 0, 64, 64);
+    }, 25);
+    // Substitute only the video source. Live, REC, captureStream and
+    // MediaRecorder all run through their production paths.
+    Object.defineProperty(video, 'src', {
+      set() {
+        video.srcObject = canvas.captureStream(25);
+      },
+    });
+    document.getElementById('live').click();
+  });
+  await page.waitForFunction(
+    () => document.getElementById('video').currentTime > 0,
+  );
+}
+
 const cases = [
+  ...['active', 'ready', 'retry', 'unrelated'].map((state) => [
+    `Q1097 reload with ${state} bridge clip`,
+    async (page) => {
+      const b = await recordFixture(page);
+      if (state !== 'unrelated') {
+        await button(page, 'REC').click();
+        await button(page, 'Stop REC').waitFor();
+      }
+      if (state === 'unrelated') b.active = other;
+      if (state === 'ready') b.active = null;
+      if (state === 'retry') {
+        b.active = other;
+        b.failRead = true;
+      }
+      await page.reload();
+      if (state === 'active') {
+        await button(page, 'Stop REC').click();
+        await assertSaved(page, owned);
+        assert.equal(
+          b.calls.filter(([, path]) => path === 'record/start').length,
+          1,
+        );
+        assert.equal(b.active, null);
+      } else if (state === 'ready' || state === 'retry') {
+        await button(page, 'Retrieve clip').waitFor();
+        b.failRead = false;
+        await button(page, 'Retrieve clip').click();
+        await assertSaved(page, owned);
+        assert.equal(b.active, state === 'ready' ? null : other);
+      } else {
+        await button(page, 'REC').click();
+        await page.waitForFunction(() =>
+          document
+            .getElementById('status')
+            .textContent.includes('already recording'),
+        );
+        assert.equal(b.active, other);
+      }
+      assert.ok(
+        !b.calls.some(
+          ([, path, body]) => path.endsWith(other) || body?.id === other,
+        ),
+      );
+    },
+  ]),
+  [
+    'Q1097 a different bridge with the same active ID inherits no Stop or Retrieve',
+    async (page) => {
+      const b = await recordFixture(page);
+      await button(page, 'REC').click();
+      await button(page, 'Stop REC').waitFor();
+      await page.evaluate(() =>
+        localStorage.setItem('bridge', location.origin + '/B'),
+      );
+      await page.reload();
+      await page.waitForFunction(
+        () => document.getElementById('hConn').textContent === 'JACKED IN',
+      );
+      await page.clock.runFor(3100);
+      assert.ok(await button(page, 'REC').isEnabled());
+      assert.equal(b.calls.length, 1);
+      assert.ok(await button(page, 'Retrieve clip').isHidden());
+      await page.evaluate(() => {
+        document.getElementById('addr').value = location.origin + '/A';
+        document.getElementById('conn').requestSubmit();
+      });
+      await button(page, 'Stop REC').click();
+      await assertSaved(page, owned);
+    },
+  ],
+  [
+    'Q1101 reload before the start acknowledgement recovers only the accepted attempt',
+    async (page) => {
+      const b = await recordFixture(page, 'reload pending');
+      const sent = page.waitForRequest('**/api/record/start');
+      await button(page, 'REC').click();
+      await sent;
+      await page.reload();
+      await button(page, 'Stop REC').waitFor();
+      b.releaseReply();
+      await button(page, 'Stop REC').click();
+      await assertSaved(page, owned);
+      assert.equal(
+        b.calls.filter(([, path]) => path === 'record/start').length,
+        1,
+      );
+    },
+  ],
+  [
+    'Q1098 automatically collects the original while a replacement is recording',
+    async (page) => {
+      const b = await recordFixture(page);
+      await button(page, 'REC').click();
+      await button(page, 'Stop REC').waitFor();
+      b.active = other;
+      await page.clock.runFor(3100);
+      await assertSaved(page, owned);
+      await page.waitForFunction(
+        () =>
+          !Object.keys(sessionStorage).some((k) => k.startsWith('gm-record:')),
+      );
+      assert.equal(b.active, other);
+      assert.ok(
+        !b.calls.some(
+          ([, path]) => path === 'record/stop' || path.endsWith(other),
+        ),
+      );
+      assert.equal(
+        b.calls.filter(
+          ([method, path]) => method === 'GET' && path.endsWith(owned),
+        ).length,
+        1,
+      );
+    },
+  ],
+  ...[
+    'offline',
+    '503',
+    'accepted',
+    'accepted while offline',
+    'recovered after Stop',
+  ].map((failure) => [
+    `Q1101 real REC with ${failure} start response`,
+    async (page) => {
+      const b = await recordFixture(page, failure);
+      b.unreachable =
+        failure === 'accepted while offline' ||
+        failure === 'recovered after Stop';
+      await playTestVideo(page);
+      await button(page, 'REC').click();
+      await button(page, 'Stop REC').waitFor();
+      const bridgeMode = failure === 'accepted';
+      assert.match(
+        await page.locator('#status').textContent(),
+        bridgeMode ? /bridge \(MP4\)/ : /browser \(WebM\)/,
+      );
+      if (failure === 'accepted while offline') {
+        b.unreachable = false;
+        await assertSaved(page, owned);
+      }
+      await button(page, 'Stop REC').click();
+      if (bridgeMode) await assertSaved(page, owned);
+      else {
+        await page
+          .locator('#tapeList video[aria-label$=".webm"]')
+          .waitFor({ state: 'attached' });
+        const bytes = await page.evaluate(
+          async () =>
+            (await (await import('/tape.js')).list()).find((v) =>
+              v.blob.type.startsWith('video/webm'),
+            )?.size,
+        );
+        assert.ok(bytes > 0);
+      }
+      if (failure === 'recovered after Stop') {
+        b.unreachable = false;
+        await page.reload();
+        await assertSaved(page, owned);
+      }
+      assert.equal(
+        b.calls.filter(([, path]) => path === 'record/start').length,
+        1,
+      );
+      assert.equal(b.active, null);
+    },
+  ]),
+  [
+    'Q1099 a delayed empty poll preserves the newer focused draft',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        const original = window.fetch;
+        window.fetch = async (url, options) => {
+          if (!url.endsWith('/ask/pending')) return original(url, options);
+          if (!probe.releaseOld) {
+            await new Promise((r) => (probe.releaseOld = r));
+            return Response.json({ id: null });
+          }
+          return Response.json({
+            id: 'question',
+            question: 'Which view?',
+            other: true,
+          });
+        };
+      });
+      await connect('A');
+      await page.clock.runFor(4100);
+      const draft = page.getByRole('textbox', { name: 'Another answer' });
+      await draft.fill('my draft');
+      await page.evaluate(() => probe.releaseOld());
+      await page.clock.runFor(2100);
+      assert.equal(await draft.inputValue(), 'my draft');
+      assert.ok(await draft.evaluate((el) => el === document.activeElement));
+    },
+  ],
+  ...[
+    [320, 'dark'],
+    [390, 'dark'],
+    [390, 'light'],
+    [1440, 'dark'],
+    [1440, 'light'],
+  ].map(([width, theme]) => [
+    `Q1100 maximum question at ${width}px in ${theme}`,
+    async (page) => {
+      await page.setViewportSize({ width, height: width === 320 ? 568 : 900 });
+      const connect = await openApp(page, false, false);
+      await page.evaluate(
+        ({ theme, owned }) => {
+          // Display the restored clip control alongside the pending question.
+          sessionStorage.setItem(
+            'gm-record:' + location.origin + '/A',
+            JSON.stringify([{ id: owned }]),
+          );
+          if (document.documentElement.dataset.theme !== theme)
+            document.getElementById('theme').click();
+          const original = window.fetch;
+          probe.answers = [];
+          window.fetch = async (url, options) => {
+            if (url.endsWith('/api/record'))
+              return Response.json({ recording: null });
+            if (url.endsWith('/pending'))
+              return Response.json({
+                id: 'question-' + probe.answers.length,
+                question: 'Which picture do you want to keep today?',
+                choices: Array(4).fill('W'.repeat(60)),
+                other: true,
+              });
+            if (url.endsWith('/answer')) {
+              probe.answers.push(JSON.parse(options.body).choice);
+              return Response.json({});
+            }
+            return original(url, options);
+          };
+        },
+        { theme, owned },
+      );
+      await connect('A');
+      await page.clock.runFor(2100);
+      const prompt = page.locator('#askQ');
+      await prompt.waitFor();
+      await button(page, 'Retrieve clip').waitFor();
+      assert.equal((await prompt.textContent()).length + 4 * 60, 280);
+      assert.ok(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= window.innerWidth,
+        ),
+      );
+      if (width === 320) {
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+        await prompt.scrollIntoViewIfNeeded();
+        assert.ok(
+          await prompt.evaluate((el) => {
+            const r = el.getBoundingClientRect();
+            return [r.top + 1, r.bottom - 1].every(
+              (y) => document.elementFromPoint(r.x + r.width / 2, y) === el,
+            );
+          }),
+        );
+        for (let i = 0; i < 4; i++) {
+          const choice = page.locator('#askChoices button').nth(i);
+          await choice.scrollIntoViewIfNeeded();
+          const box = await choice.boundingBox();
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchStart',
+            touchPoints: [
+              { x: box.x + box.width / 2, y: box.y + box.height / 2 },
+            ],
+          });
+          await cdp.send('Input.dispatchTouchEvent', {
+            type: 'touchEnd',
+            touchPoints: [],
+          });
+          await page.waitForFunction((n) => probe.answers.length === n, i + 1);
+          await page.clock.runFor(2100);
+        }
+        assert.deepEqual(await page.evaluate(() => probe.answers), [
+          'a',
+          'b',
+          'c',
+          'd',
+        ]);
+      } else {
+        await page.clock.resume();
+        await page.addScriptTag({ content: axe.source });
+        assert.deepEqual(
+          await page.evaluate(async () =>
+            (
+              await window.axe.run({
+                runOnly: {
+                  type: 'tag',
+                  values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'],
+                },
+              })
+            ).violations.map((v) => v.id),
+          ),
+          [],
+        );
+      }
+    },
+  ]),
+
   [
     'Q1089 capped download failure resets REC and permits a fresh start',
     async (page) => {
