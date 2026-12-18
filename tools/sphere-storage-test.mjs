@@ -1304,6 +1304,271 @@ const reservationReloadCases = [
   ]),
 ];
 
+async function deferCenter(page, color = 'red', age = 11) {
+  await page.evaluate(
+    ([color, age]) => {
+      const { painter } = globalThis;
+      painter.paint(color, -90, age - 1);
+      painter.holdSave();
+      painter.paint(color, 0, age);
+    },
+    [color, age],
+  );
+  await page.clock.runFor(4000);
+}
+
+const journalCases = [
+  [
+    'Q1076: a valid journal backlog yields to the heartbeat and keeps the JPEG visible across the restore deadline',
+    async (page) => {
+      await openPainter(page);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        const timer = window.setTimeout;
+        window.setTimeout = (fn, delay, ...args) =>
+          timer(fn, delay === 4000 ? 75 : delay, ...args);
+        painter.paint('blue', 90, 1);
+        await painter.storage.save();
+        painter.paint('red', -90, 10);
+        painter.holdSave();
+        painter.paint('red', 0, 11);
+      });
+      await waitForSequence(page, 3, ['A', 3]);
+      // Expand a real writer's cumulative patch into independent reservations.
+      // Each has a later center capture and the same disjoint left footprint.
+      await page.evaluate(async () => {
+        const template = await globalThis.painter.read(['A', 3]);
+        const db = await new Promise((resolve) => {
+          const open = indexedDB.open('ghostjack-sphere');
+          open.onsuccess = () => resolve(open.result);
+        });
+        const tx = db.transaction('spheres', 'readwrite');
+        const store = tx.objectStore('spheres');
+        const center = template.edit;
+        for (let n = 1; n < 20; n++) {
+          const ages = template.ages.map((age) => (age === 11 ? age + n : age));
+          const sequence = template.sequence + 2 * n;
+          const reservations = template.reservations.map((r) => ({
+            ...r,
+            sequence: r.sequence + 2 * n,
+          }));
+          const captureTimes = {
+            ...template.captureTimes,
+            [center]: template.captureTimes[center] + n * 1000,
+          };
+          store.put(
+            { ...template, ages, sequence, captureTimes, reservations },
+            ['A', sequence],
+          );
+          store.put(sequence, ['A']);
+        }
+        await new Promise((resolve, reject) => {
+          tx.oncomplete = resolve;
+          tx.onabort = () => reject(tx.error);
+        });
+        db.close();
+      });
+      const reader = await page.context().newPage();
+      await reader.goto(page.url());
+      await page.close();
+      const cdp = await reader.context().newCDPSession(reader);
+      await cdp.send('Emulation.setCPUThrottlingRate', { rate: 6 });
+      const result = await reader.evaluate(async () => {
+        const { createSphere, keep } = await import('/sphere.js');
+        const s = createSphere();
+        const start = performance.now();
+        let last = start,
+          longest = 0,
+          baseAt,
+          finish;
+        const recovered = new Promise((resolve) => (finish = resolve));
+        const pixel = (x) =>
+          Array.from(s.canvas.getContext('2d').getImageData(x, 512, 1, 1).data);
+        const center = () => s.ages[128 * 512 + 256];
+        s.onChange(() => {
+          if (baseAt === undefined && pixel(1536)[2] > 240) {
+            last = performance.now();
+            baseAt = last - start;
+          }
+          if (center() === 30) finish();
+        });
+        const tick = () => {
+          const now = performance.now();
+          if (baseAt !== undefined) longest = Math.max(longest, now - last);
+          last = now;
+        };
+        const heartbeat = setInterval(tick, 20);
+        await keep(s).use('A');
+        const elapsed = performance.now() - start;
+        const atReturn = [s.painted, pixel(1536), center()];
+        await recovered;
+        tick();
+        clearInterval(heartbeat);
+        return {
+          baseAt,
+          elapsed,
+          atReturn,
+          longest,
+          final: [pixel(1024), center()],
+        };
+      });
+      assert.ok(result.baseAt < 3000, JSON.stringify(result));
+      assert.ok(result.elapsed < 3500, JSON.stringify(result));
+      assert.ok(result.longest < 450, JSON.stringify(result));
+      assert.ok(result.atReturn[0] > 0);
+      assert.ok(result.atReturn[1][2] > 240 && result.atReturn[1][3] === 255);
+      assert.ok(result.atReturn[2] < 30);
+      assert.deepEqual(result.final, [[255, 0, 0, 255], 30]);
+    },
+    90000,
+  ],
+  ...[1, 2].map((failures) => [
+    `Q1077: deferred paint gets one quiet checkpoint retry after ${failures} aborted journal puts`,
+    async (page) => {
+      await seedCheckpoint(page);
+      await page.evaluate((failures) => {
+        const put = IDBObjectStore.prototype.put;
+        globalThis.painter.attempts = 0;
+        IDBObjectStore.prototype.put = function (value, key) {
+          const req = put.call(this, value, key);
+          if (
+            Array.isArray(key) &&
+            key[0] === 'A' &&
+            key[1] === 3 &&
+            ++globalThis.painter.attempts <= failures
+          )
+            this.transaction.abort();
+          return req;
+        };
+      }, failures);
+      const attempts = () => page.evaluate(() => globalThis.painter.attempts);
+      await deferCenter(page);
+      // Read behind the put transaction before advancing the quiet clock.
+      await page.waitForFunction(() => globalThis.painter.attempts === 1);
+      assert.equal(await storedSequence(page, ['A', 3]), 0);
+      await page.clock.runFor(3999);
+      assert.equal(await attempts(), 1);
+      await page.clock.runFor(1);
+      await page.waitForFunction(() => globalThis.painter.attempts === 2);
+      assert.equal(
+        await storedSequence(page, ['A', 3]),
+        failures === 1 ? 3 : 0,
+      );
+      await page.clock.runFor(8000);
+      assert.equal(await attempts(), 2);
+      assert.equal(await storedSequence(page), 1);
+      await page.reload();
+      await openPainter(page);
+      assert.deepEqual(
+        (await liveSamples(page))[1],
+        failures === 1 ? ['red', 11] : ['blue', 1],
+      );
+    },
+  ]),
+  [
+    'Q1078: a whole-room replacement retires a departed writer and preserves a newer peer checkpoint',
+    async (page) => {
+      await seedCheckpoint(page);
+      const replacement = await secondPainter(page);
+      const peer = await secondPainter(page);
+      await peer.clock.install();
+      await peer.clock.pauseAt(await peer.evaluate(() => Date.now() + 1000));
+      await deferCenter(page);
+      await waitForSequence(page, 3, ['A', 3]);
+      await page.close();
+      await replacement.evaluate(async () => {
+        const { createSphere } = await import('/sphere.js');
+        const { painter } = globalThis;
+        const projected = createSphere();
+        projected.replaceWith(painter.sphere);
+        painter.sphere.replaceWith(projected);
+        painter.holdSave();
+      });
+      await peer.waitForFunction(
+        async () => (await globalThis.painter.read(['A'])) === 4,
+      );
+      await deferCenter(peer, 'blue', 25);
+      await waitForSequence(peer, 6, ['A', 6]);
+      await replacement.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.release();
+        await painter.saving;
+      });
+      assert.equal(await storedSequence(peer), 4);
+      assert.equal(await storedSequence(peer, ['A', 3]), 0);
+      assert.equal(await storedSequence(peer, ['A', 6]), 6);
+      await replacement.reload();
+      await openPainter(replacement);
+      assert.deepEqual(await liveSamples(replacement), [
+        ['blue', 24],
+        ['blue', 25],
+        ['empty', 0],
+      ]);
+    },
+  ],
+  [
+    'Q1079: a blocked store keeps one journal writer and commits the latest cumulative edit on unlock',
+    async (page) => {
+      await seedCheckpoint(page);
+      await holdSphereStore(page);
+      await page.evaluate(() => {
+        const all = Promise.allSettled;
+        const stats = (globalThis.groups = {
+          pending: 0,
+          entries: 0,
+          peak: 0,
+          peakEntries: 0,
+        });
+        Promise.allSettled = function (items) {
+          stats.peak = Math.max(stats.peak, ++stats.pending);
+          stats.entries += items.length;
+          stats.peakEntries = Math.max(stats.peakEntries, stats.entries);
+          return all.call(this, items).finally(() => {
+            stats.pending--;
+            stats.entries -= items.length;
+          });
+        };
+        const { painter } = globalThis;
+        const pack = painter.sphere.pack;
+        stats.snapshotCanvases = 0;
+        painter.sphere.pack = (onSnapshot, expires) =>
+          pack((data) => {
+            stats.snapshotCanvases++;
+            onSnapshot(data);
+          }, expires);
+        painter.paint('red', -90, 5);
+        painter.holdSave();
+      });
+      for (let age = 11; age <= 16; age++) {
+        await page.evaluate(
+          (age) => globalThis.painter.paint('red', 0, age),
+          age,
+        );
+        await page.clock.runFor(4000);
+      }
+      const stats = await page.evaluate(() => globalThis.groups);
+      assert.equal(stats.snapshotCanvases, 1);
+      assert.ok(
+        stats.peak <= 2 && stats.peakEntries <= 9,
+        JSON.stringify(stats),
+      );
+      await page.evaluate(() => globalThis.rebaseTest.unblock());
+      await waitForSequence(page, 8, ['A', 8]);
+      await page.evaluate(() => globalThis.painter.release());
+      await waitForSequence(page, 8);
+      assert.deepEqual(
+        (await page.evaluate(() => globalThis.painter.stored([512, 1024])))
+          .samples,
+        [
+          ['red', 5],
+          ['red', 16],
+        ],
+      );
+      assert.equal(await storedSequence(page, ['A', 8]), 0);
+    },
+  ],
+];
+
 const crossTabCases = [
   ...['reload', 'release'].map((outcome) => [
     `Q1023: deferred paint survives a held JPEG until ${outcome}`,
@@ -3566,6 +3831,7 @@ async function runStorageTests() {
       assert.deepEqual(await page.evaluate(test, input), expected),
   ]);
   await runSphereTests([
+    ...journalCases,
     ...queuedCases,
     ...aimCases,
     ...savedShotCases,
