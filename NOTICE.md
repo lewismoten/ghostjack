@@ -380,3 +380,7 @@ OpenAI Codex (GPT-6) fixed clamped-trip arrival reporting, cross-tab thumbnail
 storage and capture ordering, and empty test selections. It verified quota
 recovery, panorama seam coverage, preset highlighting, and keypad accessibility
 for Q1059–Q1066, and ported the fixes onto the Q1054–Q1058 survey structure.
+
+OpenAI Codex (GPT-6) bounded thumbnail database operations, added a
+browser-session fallback, and repaired ordering after counter database deletion
+(Q1071–Q1073).
