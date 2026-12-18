@@ -371,6 +371,16 @@ function checkMovement() {
   if (movement && performance.now() < movement.until)
     throw Object.assign(new Error('still moving'), { code: 429 });
 }
+function activeTrip() {
+  if (!movement?.travelId || performance.now() >= movement.until) return null;
+  return {
+    travelId: movement.travelId,
+    // A move still awaiting camera acknowledgment has no finite deadline yet.
+    remainingMs: Number.isFinite(movement.until)
+      ? Math.ceil(movement.until - performance.now())
+      : null,
+  };
+}
 
 // A timeout may precede the POST itself. Reserving its id on readback
 // fences that late request; an accepted trip keeps its actual displacement.
@@ -837,7 +847,8 @@ const server = createServer(async (req, res) => {
         res,
         url.searchParams.get('profile') === 'p1' ? 'p1' : 'p0',
       );
-    if (route === 'GET /api/aim') return json(res, 200, aim);
+    if (route === 'GET /api/aim')
+      return json(res, 200, { ...aim, trip: activeTrip() });
     if (route === 'POST /api/aim') {
       try {
         return json(res, 200, setAim(await readBody(req)));

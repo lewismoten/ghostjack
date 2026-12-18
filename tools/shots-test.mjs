@@ -171,6 +171,175 @@ async function edit(page, slot, name = null) {
 }
 
 export const savedShotCases = [
+  ...['reload', 'same-address form reconnect'].map((path) => [
+    `Q1045: ${path} keeps transit frames out of all nine destination slots`,
+    async (page) => {
+      await page.addInitScript(() => {
+        globalThis.slotWrites = [];
+        const setItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+          if (key.startsWith('gm-shotpics:'))
+            globalThis.slotWrites.push(JSON.parse(value));
+          return setItem.call(this, key, value);
+        };
+      });
+      await withBridge(
+        async ({ base, request }) => {
+          assert.equal(
+            (
+              await request('/api/aim', {
+                method: 'POST',
+                body: JSON.stringify({ pan: -100, tilt: 0 }),
+              })
+            ).status,
+            200,
+          );
+          await openClient(page, base);
+          await ready(page);
+          const frames = await page.evaluate(async () => {
+            const canvas = document.createElement('canvas');
+            const context = canvas.getContext('2d');
+            const frames = [];
+            for (const color of ['red', 'blue']) {
+              context.fillStyle = color;
+              context.fillRect(0, 0, canvas.width, canvas.height);
+              const blob = await new Promise((resolve) =>
+                canvas.toBlob(resolve),
+              );
+              frames.push(Array.from(new Uint8Array(await blob.arrayBuffer())));
+            }
+            return frames;
+          });
+          let frame = frames[0],
+            holdTransit = false,
+            releaseTransit,
+            held;
+          let fullSnapshots = 0;
+          const transitHeld = new Promise((resolve) => (held = resolve));
+          await page.route('**/api/snapshot.jpg*', async (route) => {
+            const captured = frame;
+            if (!new URL(route.request().url()).searchParams.has('profile'))
+              fullSnapshots++;
+            if (holdTransit) {
+              holdTransit = false;
+              await new Promise((resolve) => {
+                releaseTransit = resolve;
+                held();
+              });
+            }
+            await route.fulfill({
+              contentType: 'image/png',
+              body: Buffer.from(captured),
+            });
+          });
+          await page.route('**/api/travel', (route) => route.continue());
+          const accepted = page.waitForResponse('**/api/travel');
+          await page.locator('#keys [data-slot="1"]').press('1');
+          const response = await accepted;
+          assert.equal(response.status(), 200);
+          const receipt = await response.json();
+          await page.waitForFunction(() =>
+            /Pan 0 .*moving/.test(document.getElementById('pose').textContent),
+          );
+          const active = (await (await request('/api/aim')).json()).trip;
+          assert.equal(active.travelId, receipt.travelId);
+          assert.ok(active.remainingMs > 0 && active.remainingMs <= receipt.ms);
+          if (path === 'reload') await page.reload();
+          else
+            await page
+              .locator('#conn')
+              .evaluate((form) => form.requestSubmit());
+          await page.waitForFunction(
+            () => !document.getElementById('shot').disabled,
+          );
+          await page.clock.runFor(350);
+          assert.match(await page.locator('#pose').textContent(), /moving/);
+          assert.equal(await page.locator('.pad button:enabled').count(), 0);
+          assert.equal(
+            fullSnapshots,
+            0,
+            'startup must defer its destination frame',
+          );
+          const pictures = () =>
+            page.evaluate(() =>
+              JSON.parse(
+                localStorage.getItem('gm-shotpics:' + location.origin) || '{}',
+              ),
+            );
+          // An explicit transit snapshot may be displayed, but may not fill slots.
+          await page.locator('#shot').evaluate((button) => button.onclick());
+          assert.deepEqual(await pictures(), {});
+          holdTransit = true;
+          const lateTransit = page
+            .locator('#shot')
+            .evaluate((button) => button.onclick());
+          await transitHeld;
+          frame = frames[1];
+          // Only the disposable bridge's synthetic move is shortened here.
+          assert.equal(
+            (
+              await request('/api/travel/done', {
+                method: 'POST',
+                body: JSON.stringify({ travelId: receipt.travelId }),
+              })
+            ).status,
+            200,
+          );
+          while ((await (await request('/api/aim')).json()).trip)
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          await page.clock.runFor(receipt.ms + 1000);
+          await page.waitForFunction(
+            () =>
+              !document.getElementById('pose').textContent.includes('moving'),
+          );
+          await page.clock.runFor(350);
+          await page.waitForFunction(
+            () =>
+              Object.keys(
+                JSON.parse(
+                  localStorage.getItem('gm-shotpics:' + location.origin) ||
+                    '{}',
+                ),
+              ).length === 9,
+          );
+          releaseTransit();
+          await lateTransit;
+          await page.evaluate(() =>
+            navigator.locks.request('gm-shotpics', () => {}),
+          );
+          assert.equal(Object.keys(await pictures()).length, 9);
+          // Inspect every persisted version, so a transient bad write cannot be
+          // hidden by the subsequent settled destination capture.
+          const colors = await page.evaluate(async () => {
+            const colors = [];
+            for (const record of globalThis.slotWrites) {
+              for (const picture of Object.values(record)) {
+                if (!picture.u) continue;
+                const image = new Image();
+                image.src = picture.u;
+                await image.decode();
+                const canvas = document.createElement('canvas');
+                const context = canvas.getContext('2d');
+                context.drawImage(image, 0, 0, 1, 1);
+                colors.push(Array.from(context.getImageData(0, 0, 1, 1).data));
+              }
+            }
+            return colors;
+          });
+          assert.ok(colors.length >= 9);
+          for (const [red, green, blue, alpha] of colors)
+            assert.ok(
+              red < 10 && green < 10 && blue > 240 && alpha === 255,
+              `destination stored transit pixels: ${red},${green},${blue},${alpha}`,
+            );
+        },
+        Array.from({ length: 9 }, (_, index) =>
+          shot(`Destination ${index + 1}`),
+        ),
+      );
+    },
+    15000,
+  ]),
   ...['before', 'after'].map((order) => [
     `Q862: clamped travel acknowledgment ${order} Jack out preserves both accepted axes`,
     async (page) => {

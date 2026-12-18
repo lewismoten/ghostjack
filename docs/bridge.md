@@ -84,6 +84,13 @@ enabled in this build").
 
 ### Saving aim after a move
 
+`GET /api/aim` also returns a transient `trip`: `null` when no travel guard is
+active, otherwise `{travelId, remainingMs}`. `remainingMs` is the bridge's
+remaining guard time in milliseconds, or `null` while camera acknowledgment is
+pending. This field is not saved to disk. On reconnect, the page defers
+pose-tagged captures until a fresh aim read confirms the trip has settled, then
+requests a new destination frame.
+
 The page sends `trackAim: true` with a nudge or travel request. On success the
 bridge returns the accepted displacement and a numbered `ticket`. The aim record
 includes its pose `revision`, the last ticket `issued`, and the `openMoves`

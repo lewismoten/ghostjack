@@ -1213,7 +1213,10 @@ async function loadAim(request, current) {
     request.aimController = null;
   }
   if (!current()) return;
-  if (theirs) reconcileAim(request, theirs);
+  if (theirs) {
+    reconcileAim(request, theirs);
+    if (theirs.trip) resumeTrip(request, theirs.trip);
+  }
   try {
     const sp = sphereNow();
     // Paint the previous bridge's keeper has not saved yet (its autosave timer
@@ -1637,6 +1640,53 @@ async function travelReply(dx, dy, attempt) {
     );
   }
 }
+// Reconnects inherit the bridge's physical guard, including trips whose original
+// page no longer exists. Only a fresh bridge read can release this guard.
+function resumeTrip(request, active) {
+  const trip = {
+    p: pan,
+    t: tilt,
+    controller: new AbortController(),
+  };
+  let finishTrip, timer;
+  trip.finished = new Promise((resolve) => (finishTrip = resolve));
+  request.trip = aim = trip;
+  const current = () =>
+    request === bridgeRequest && !trip.controller.signal.aborted;
+  trip.controller.signal.addEventListener('abort', () => {
+    clearTimeout(timer);
+    finishTrip();
+  });
+  const wait = (remainingMs) => {
+    timer = setTimeout(check, remainingMs ?? 250);
+  };
+  const check = async () => {
+    if (!current()) return;
+    try {
+      const shared = await bridgeJson('/api/aim');
+      if (!current()) return;
+      if (shared.trip) {
+        wait(shared.trip.remainingMs);
+        return;
+      }
+      reconcileAim(request, shared);
+      delete request.trip;
+      if (aim === trip) aim = null;
+      finishTrip();
+      scene?.arrive();
+      scene?.setMoving(false);
+      showPose(true);
+      updateAimControls();
+      // A manual transit snapshot can consume the startup obligation. Always
+      // request a fresh destination frame once the recovered trip settles.
+      if (request.snapshotReady) scheduleSnapshot(300);
+    } catch {
+      if (current()) wait(1000);
+    }
+  };
+  wait(active.remainingMs);
+}
+
 // A travel move: one long step at full speed (re-center, saved shots). The
 // camera can't stop it once sent, so nothing else moves until it should have
 // arrived (the bridge's estimate of the trip).
@@ -2683,8 +2733,9 @@ async function rememberShotPic(
   current = () => true,
 ) {
   try {
+    if (request.trip) return;
     const u = await thumbOf(blob);
-    if (request !== bridgeRequest || !current()) return;
+    if (request !== bridgeRequest || request.trip || !current()) return;
     const pic = { u, at: captureStamp(), cap, ir };
     for (const { n, pose, edit } of targets) {
       if (
