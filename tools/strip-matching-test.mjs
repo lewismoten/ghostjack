@@ -434,7 +434,7 @@ try {
     const partialWidth = partial[0]?.width || 0;
     const room = globalThis.document.createElement('canvas');
     room.width = 240;
-    room.height = 300;
+    room.height = 600;
     const rg = room.getContext('2d'),
       roomPixels = rg.createImageData(room.width, room.height);
     for (let i = 0; i < roomPixels.data.length; i += 4) {
@@ -496,35 +496,50 @@ try {
             c === channel ? 140 + (value % 110) : value % 60;
       }
     rg.putImageData(roomPixels, 0, 0);
-    px = 0;
-    py = 180;
-    tilt = 0;
-    const multi = await stripScan(
-      {
-        snap: async () => {
-          frame
-            .getContext('2d')
-            .drawImage(room, px, py, 160, 90, 0, 0, 160, 90);
-          return globalThis.createImageBitmap(frame);
+    // Only the final twelve pixels above y=60 contain the yellow landmark.
+    rg.fillStyle = 'yellow';
+    rg.fillRect(0, 48, room.width, 12);
+    async function scanRows(topY, bottomY) {
+      px = 0;
+      py = bottomY;
+      tilt = 0;
+      let note;
+      const result = await stripScan(
+        {
+          snap: async () => {
+            frame
+              .getContext('2d')
+              .drawImage(room, px, py, 160, 90, 0, 0, 160, 90);
+            return globalThis.createImageBitmap(frame);
+          },
+          step: async (dx, dy) => {
+            px = Math.max(0, Math.min(48, px + Math.sign(dx) * 8));
+            py = Math.max(topY, Math.min(bottomY, py - Math.sign(dy) * 15));
+          },
+          moved: (_dx, dy) => {
+            tilt += dy;
+          },
+          pose: () => ({ pan: px / 2, tilt }),
+          travelBy: async (dx) => {
+            px = Math.max(0, px + dx * 2);
+            return true;
+          },
+          cancelled: () => false,
+          note: (t) => {
+            note = t;
+          },
+          update: () => {},
         },
-        step: async (dx, dy) => {
-          px = Math.max(0, Math.min(48, px + Math.sign(dx) * 8));
-          py = Math.max(60, Math.min(180, py - Math.sign(dy) * 15));
-        },
-        moved: (_dx, dy) => {
-          tilt += dy;
-        },
-        pose: () => ({ pan: px / 2, tilt }),
-        travelBy: async (dx) => {
-          px = Math.max(0, px + dx * 2);
-          return true;
-        },
-        cancelled: () => false,
-        note: () => {},
-        update: () => {},
-      },
-      { step: 4, waitMs: 0, multi: true, maxRows: 3 },
-    );
+        { step: 4, waitMs: 0, multi: true },
+      );
+      return { ...result, note };
+    }
+    const multi = await scanRows(60, 180);
+    // Both longer rooms use the production eight-row cap. One clips the
+    // seventh climb to twelve pixels; the other still has room above row eight.
+    const full = await scanRows(48, 420);
+    const fullImage = compose(full.rows);
+    const capped = await scanRows(48, 480);
     const panorama = compose(multi.rows);
     const multiPixels = [15, 90, panorama.height - 15].map((y) => [
       ...panorama.getContext('2d').getImageData(panorama.width / 2, y, 1, 1)
@@ -643,6 +658,24 @@ try {
         pixels: multiPixels,
         height: panorama.height,
         cancelled: multi.cancelled,
+        partial: multi.partial,
+        note: multi.note,
+      },
+      full: {
+        rows: full.rows.length,
+        height: fullImage.height,
+        topPixel: [
+          ...fullImage
+            .getContext('2d')
+            .getImageData(fullImage.width / 2, 5, 1, 1).data,
+        ],
+        partial: full.partial,
+        note: full.note,
+      },
+      capped: {
+        rows: capped.rows.length,
+        partial: capped.partial,
+        note: capped.note,
       },
       outcomes,
       moves,
@@ -663,6 +696,16 @@ try {
   });
   assert.equal(result.multi.rows.length, 3);
   assert.equal(result.multi.cancelled, false);
+  assert.equal(result.multi.partial, false);
+  assert.match(result.multi.note, /^Strip scan done\./);
+  assert.equal(result.full.rows, 8);
+  assert.ok(Math.abs(result.full.height - (90 + 6 * 60 + 12)) <= 3);
+  assert.deepEqual(result.full.topPixel, [255, 255, 0, 255]);
+  assert.equal(result.full.partial, false);
+  assert.match(result.full.note, /^Strip scan done\./);
+  assert.equal(result.capped.rows, 8);
+  assert.equal(result.capped.partial, true);
+  assert.match(result.capped.note, /partial.*8-row limit.*top wall/i);
   assert.ok(result.multi.rows.every((r) => r.width > 0));
   assert.ok(result.multi.rows[2].oy < result.multi.rows[1].oy);
   assert.ok(result.multi.rows[1].oy < result.multi.rows[0].oy);
@@ -715,6 +758,10 @@ try {
   console.log('PASS: a refused trip prevents the second row from starting');
   console.log(
     'PASS Q962: full multi-row scan keeps blue, green, red in vertical order',
+  );
+  console.log('PASS Q1017: the final 12-pixel climb adds the yellow band');
+  console.log(
+    'PASS Q1019: eight rows distinguish top-wall and capped coverage',
   );
   console.log('PASS Q963: textured scan confirms a wall and completes');
   console.log(
