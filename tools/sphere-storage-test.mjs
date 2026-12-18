@@ -162,6 +162,35 @@ async function seedCheckpoint(page) {
     painter.saves = [];
   });
 }
+async function holdNextJpeg(page) {
+  await page.evaluate(() => {
+    const { painter } = globalThis;
+    const native = HTMLCanvasElement.prototype.toBlob;
+    painter.held = new Promise((ready) => {
+      HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+        HTMLCanvasElement.prototype.toBlob = native;
+        native.call(
+          this,
+          (blob) => {
+            painter.release = () => callback(blob);
+            ready();
+          },
+          ...args,
+        );
+      };
+    });
+  });
+}
+async function abortSphereWrites(page, failures) {
+  await page.evaluate((failures) => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (record, key) {
+      const request = put.call(this, record, key);
+      if (key === 'A' && --failures >= 0) this.transaction.abort();
+      return request;
+    };
+  }, failures);
+}
 async function waitForAttempt(page) {
   await page.evaluate(async () => {
     const { testPendingSaves } = await import('/sphere.js');
@@ -507,41 +536,25 @@ const autosaveCases = [
     `Q841: paints coalesce across deadlines until the held JPEG is ${outcome}`,
     async (page) => {
       await seedCheckpoint(page);
-      await page.evaluate(() => {
-        const { painter } = globalThis;
-        const native = HTMLCanvasElement.prototype.toBlob;
-        painter.held = new Promise((ready) => {
-          HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
-            HTMLCanvasElement.prototype.toBlob = native;
-            native.call(
-              this,
-              (blob) => {
-                painter.release = () => callback(blob);
-                ready();
-              },
-              ...args,
-            );
-          };
-        });
-      });
+      await holdNextJpeg(page);
       await paintSeconds(page, 'red', 2, 11);
       await page.evaluate(() => globalThis.painter.held);
       await paintSeconds(page, 'blue', 12, 31);
       assert.equal(await attemptCount(page), 1);
       await assertCheckpoint(page, 1, 'blue', 1);
 
-      // Both the last quiet period and two ceilings passed during the stall.
+      // Two ceilings reserved the waiting paint (3 and 4) during one encode.
       // Expiry must drain the waiting paint even if the encoder never calls back.
       await page.clock.runFor(4000);
       if (outcome === 'released')
         await page.evaluate(() => globalThis.painter.release());
       else await page.clock.runFor(6000);
-      await assertCheckpoint(page, 3, 'blue', 31);
+      await assertCheckpoint(page, 4, 'blue', 31);
       if (outcome === 'expired')
         await page.evaluate(() => globalThis.painter.release());
       await page.clock.runFor(30000);
       assert.equal(await attemptCount(page), 2);
-      await assertCheckpoint(page, 3, 'blue', 31);
+      await assertCheckpoint(page, 4, 'blue', 31);
     },
   ]),
   ...['null', 'zero-byte'].map((result) => [
@@ -589,14 +602,7 @@ const autosaveCases = [
     `Q843: aborting ${failures} deadline write(s) permits one quiet retry`,
     async (page) => {
       await seedCheckpoint(page);
-      await page.evaluate((failures) => {
-        const put = IDBObjectStore.prototype.put;
-        IDBObjectStore.prototype.put = function (record, key) {
-          const request = put.call(this, record, key);
-          if (key === 'A' && --failures >= 0) this.transaction.abort();
-          return request;
-        };
-      }, failures);
+      await abortSphereWrites(page, failures);
       await paintSeconds(page, 'red', 2, 11);
       assert.equal(await attemptCount(page), 1);
       await waitForAttempt(page);
@@ -990,6 +996,105 @@ const reservationReloadCases = [
 ];
 
 const crossTabCases = [
+  ...[false, true].map((paintRight) => [
+    `Q1021: a center autosave deferred behind a held left JPEG keeps newer peer paint${paintRight ? ' alongside a later right edit' : ''}`,
+    async (page) => {
+      await seedCheckpoint(page);
+      const other = await secondPainter(page);
+      await holdNextJpeg(page);
+      await page.evaluate(() => globalThis.painter.paint('red', -90, 5));
+      await page.clock.runFor(4000);
+      await page.evaluate(() => globalThis.painter.held);
+      await page.evaluate(() => globalThis.painter.paint('red', 0, 11));
+      await page.clock.runFor(3999);
+      assert.equal(
+        await page.evaluate(() => globalThis.painter.read(['A'])),
+        2,
+      );
+      await page.clock.runFor(1);
+      assert.equal(await attemptCount(page), 1);
+
+      await other.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 22);
+        return painter.storage.save();
+      });
+      const durable = () =>
+        other.evaluate(() => globalThis.painter.stored([512, 1024, 1536]));
+      const before = await durable();
+      assert.deepEqual(before.samples, [
+        ['empty', 0],
+        ['blue', 22],
+        ['empty', 0],
+      ]);
+      if (paintRight)
+        await page.evaluate(() => globalThis.painter.paint('red', 90, 33));
+
+      await page.evaluate(async () => {
+        const { testPendingSaves } = await import('/sphere.js');
+        const [held] = testPendingSaves.get('A');
+        globalThis.painter.release();
+        await held.done;
+      });
+      await waitForAttempt(page);
+      assert.equal(await attemptCount(page), 2);
+      const samples = [
+        ['red', 5],
+        ['blue', 22],
+        paintRight ? ['red', 33] : ['empty', 0],
+      ];
+      assert.deepEqual(await durable(), {
+        sequence: paintRight ? 5 : 4,
+        samples,
+      });
+      assert.equal(before.sequence, 4);
+      assert.deepEqual(await liveSamples(page), samples);
+    },
+  ]),
+  [
+    'Q1022: a quiet retry keeps the newer center and writes the disjoint part of the failed edit',
+    async (page) => {
+      await seedCheckpoint(page);
+      const other = await secondPainter(page);
+      await abortSphereWrites(page, 1);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', -90, 5);
+        painter.paint('red', 0, 11);
+      });
+      await page.clock.runFor(4000);
+      await waitForAttempt(page);
+      assert.equal(await attemptCount(page), 1);
+      await assertCheckpoint(page, 1, 'blue', 1);
+
+      await other.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 22);
+        return painter.storage.save();
+      });
+      const durable = () =>
+        other.evaluate(() => globalThis.painter.stored([512, 1024]));
+      assert.deepEqual(await durable(), {
+        sequence: 3,
+        samples: [
+          ['empty', 0],
+          ['blue', 22],
+        ],
+      });
+
+      // No new paint in the first tab. Its quiet retry still owns the left.
+      await page.clock.runFor(4000);
+      await waitForAttempt(page);
+      assert.equal(await attemptCount(page), 2);
+      assert.deepEqual(await durable(), {
+        sequence: 3,
+        samples: [
+          ['red', 5],
+          ['blue', 22],
+        ],
+      });
+    },
+  ],
   ...['manual', 'automatic', 'same-edit', 'fallback'].map((retry) => [
     `Q848: expired rebase ${retry} retry retains dirty pixel reservations`,
     async (page) => {
