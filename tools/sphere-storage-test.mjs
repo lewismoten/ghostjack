@@ -3074,38 +3074,48 @@ async function runStorageTests() {
       [['new', true, 1], 'new'],
     ],
     [
-      'Q855: reversed overlapping captures preserve the full coverage union and newer cell ages',
+      'Q855/Q1063: reversed overlapping captures preserve the full coverage union and newer cell ages',
       async () => {
         const { createSphere, W, H } = await import('/sphere.js');
         const tile = document.createElement('canvas');
         const brush = tile.getContext('2d');
         brush.fillStyle = 'red';
         brush.fillRect(0, 0, tile.width, tile.height);
-        const older = Date.now() - 1000,
-          newer = older + 1000;
+        const older = Math.floor(Date.now() / 1000) * 1000 + 495,
+          newer = older + 10;
         const ordered = createSphere(),
           reversed = createSphere();
-        ordered.paint(tile, 30, 0, 60, 40, older, true);
+        ordered.paint(tile, 15, 0, 60, 40, older, true);
+        brush.fillStyle = 'blue';
+        brush.fillRect(0, 0, tile.width, tile.height);
         ordered.paint(tile, 0, 0, 60, 40, newer, true);
         reversed.paint(tile, 0, 0, 60, 40, newer, true);
         const newestAges = reversed.ages.slice();
-        reversed.paint(tile, 30, 0, 60, 40, older, true);
+        const newestPixels = reversed.canvas
+          .getContext('2d')
+          .getImageData(0, 0, W, H).data;
+        brush.fillStyle = 'red';
+        brush.fillRect(0, 0, tile.width, tile.height);
+        reversed.paint(tile, 15, 0, 60, 40, older, true);
         const alpha = (sphere) =>
           sphere.canvas.getContext('2d').getImageData(0, 0, W, H).data;
         const forward = alpha(ordered),
           backward = alpha(reversed);
         let differences = 0,
           covered = 0,
+          overwritten = 0,
           lowered = 0;
         for (let i = 3; i < forward.length; i += 4) {
+          if (newestPixels[i] && backward[i - 1] !== newestPixels[i - 1])
+            overwritten++;
           if (forward[i]) covered++;
           if (forward[i] !== backward[i]) differences++;
         }
         for (let i = 0; i < newestAges.length; i++)
           if (reversed.ages[i] < newestAges[i]) lowered++;
-        return [covered > 0, differences, lowered];
+        return [covered > 0, differences, lowered, overwritten];
       },
-      [true, 0, 0],
+      [true, 0, 0, 0],
     ],
     ...[false, true].map((reused) => [
       reused

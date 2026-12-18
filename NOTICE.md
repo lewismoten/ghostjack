@@ -375,3 +375,8 @@ thumbnail retention on rename, with browser regressions for Q1067–Q1070.
 
 OpenAI Codex (GPT-6) fixed survey panorama persistence and unknown-position
 feedback, and added synthetic camera regressions for Q1054–Q1058.
+
+OpenAI Codex (GPT-6) fixed clamped-trip arrival reporting, cross-tab thumbnail
+storage and capture ordering, and empty test selections. It verified quota
+recovery, panorama seam coverage, preset highlighting, and keypad accessibility
+for Q1059–Q1066, and ported the fixes onto the Q1054–Q1058 survey structure.

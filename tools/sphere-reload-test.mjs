@@ -467,7 +467,7 @@ async function shotPicRecords(page) {
     };
     const out = {};
     for (const bridge of ['A', 'B']) {
-      const raw = localStorage.getItem(
+      const raw = globalThis.testStoredPictures(
         'gm-shotpics:' + location.origin + '/' + bridge,
       );
       const record = raw ? JSON.parse(raw) : null;
@@ -477,7 +477,7 @@ async function shotPicRecords(page) {
       }
       out[bridge] = {};
       for (const [n, pic] of Object.entries(record))
-        out[bridge][n] = await color(pic.u);
+        if (pic?.u) out[bridge][n] = await color(pic.u);
     }
     return out;
   });
@@ -702,7 +702,7 @@ async function switchToBBeforeFirstFrame(page, connect) {
       !image.hidden &&
       image.complete &&
       image.naturalWidth > 0 &&
-      localStorage.getItem('gm-shotpics:' + location.origin + '/A')
+      globalThis.testStoredPictures('gm-shotpics:' + location.origin + '/A')
     );
   });
   const before = await shotPicRecords(page);
@@ -2632,7 +2632,9 @@ export const reloadCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )?.[1],
       );
       assert.equal((await shotPicRecords(page)).A[1], 'red');
@@ -2645,7 +2647,7 @@ export const reloadCases = [
       await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
       await setSlot(page, 1, 'mid');
       await page.waitForFunction(() => {
-        const raw = localStorage.getItem(
+        const raw = globalThis.testStoredPictures(
           'gm-shotpics:' + location.origin + '/A',
         );
         return raw && JSON.parse(raw)[1]?.pose === '0,0,';
@@ -2747,7 +2749,9 @@ export const reloadCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/B'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/B',
+            ),
           )?.[1],
       );
       assert.equal((await shotPicRecords(page)).B[1], '0,0,254');
@@ -2986,7 +2990,7 @@ export const reloadCases = [
       await settleShotPics(page);
       const bridge = switchBridge ? 'B' : 'A';
       await page.waitForFunction((name) => {
-        const raw = localStorage.getItem(
+        const raw = globalThis.testStoredPictures(
           'gm-shotpics:' + location.origin + '/' + name,
         );
         return raw && Object.keys(JSON.parse(raw)).length === 9;
@@ -3151,7 +3155,7 @@ export const reloadCases = [
           saveDisabled: document.getElementById('shotSave').disabled,
           downloadDisabled: document.getElementById('shotDl').disabled,
           lastFrame: localStorage.getItem('lastFrame'),
-          shotPics: localStorage.getItem(
+          shotPics: globalThis.testStoredPictures(
             'gm-shotpics:' + location.origin + '/A',
           ),
           painted: globalThis.gjSpherePainted(),
@@ -3168,7 +3172,9 @@ export const reloadCases = [
             img.complete &&
             img.naturalWidth > 0 &&
             localStorage.getItem('lastFrame') &&
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A')
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            )
           );
         });
         expected = await page.evaluate(async () =>
@@ -3289,7 +3295,9 @@ export const reloadCases = [
               .pathname;
             return (
               localStorage.getItem('lastFrame') &&
-              localStorage.getItem('gm-shotpics:' + location.origin + bridge)
+              globalThis.testStoredPictures(
+                'gm-shotpics:' + location.origin + bridge,
+              )
             );
           });
           assert.equal(await lastFrameColor(page), 'red');
@@ -3308,7 +3316,7 @@ export const reloadCases = [
                 : {
                     lastFrame: localStorage.getItem('lastFrame'),
                     shotPics: ['A', 'B'].map((bridge) =>
-                      localStorage.getItem(
+                      globalThis.testStoredPictures(
                         'gm-shotpics:' + location.origin + '/' + bridge,
                       ),
                     ),
@@ -3416,7 +3424,9 @@ export const reloadCases = [
           await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
           await page.waitForFunction(() => {
             const pics = JSON.parse(
-              localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+              globalThis.testStoredPictures(
+                'gm-shotpics:' + location.origin + '/A',
+              ),
             );
             return pics?.[9];
           });
@@ -3427,7 +3437,9 @@ export const reloadCases = [
         }
         const state = () =>
           page.evaluate(() => ({
-            pics: localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            pics: globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
             painted: globalThis.gjSpherePainted(),
             status: document.getElementById('status').textContent,
             stage: document.getElementById('snap').getAttribute('src'),
@@ -3454,7 +3466,9 @@ export const reloadCases = [
           await page.locator('#shot').evaluate((b) => b.onclick());
           await page.waitForFunction(() => {
             const pics = JSON.parse(
-              localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+              globalThis.testStoredPictures(
+                'gm-shotpics:' + location.origin + '/A',
+              ),
             );
             return pics?.[1];
           });
@@ -3982,7 +3996,7 @@ export const reloadCases = [
       );
       await page.clock.runFor(305);
       await page.waitForFunction(() => {
-        const raw = localStorage.getItem(
+        const raw = globalThis.testStoredPictures(
           'gm-shotpics:' + location.origin + '/A',
         );
         return raw && Object.keys(JSON.parse(raw)).length === 9;
@@ -4119,7 +4133,9 @@ export const reloadCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/B'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/B',
+            ),
           )?.[2],
       );
       if (order !== 'reply first') {
@@ -4198,7 +4214,9 @@ export const reloadCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )?.[2],
       );
       await setSlot(page, 1, 'second');
@@ -4244,7 +4262,9 @@ export const reloadCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )?.[2],
       );
       const { A } = await shotPicRecords(page);
@@ -4278,7 +4298,9 @@ export const reloadCases = [
       await other.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )?.[1],
       );
       const before = await rawPics(other);
@@ -4315,7 +4337,7 @@ export const reloadCases = [
         await Promise.all(globalThis.probe.decodes);
       });
       await page.waitForFunction(() =>
-        localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+        globalThis.testStoredPictures('gm-shotpics:' + location.origin + '/A'),
       );
       const records = await shotPicRecords(page);
       assert.equal(records.B, null);
@@ -5812,7 +5834,7 @@ export const reloadCases = [
           .textContent.startsWith('All shots taken.'),
       );
       await page.waitForFunction(() => {
-        const raw = localStorage.getItem(
+        const raw = globalThis.testStoredPictures(
           'gm-shotpics:' + location.origin + '/A',
         );
         return raw && Object.keys(JSON.parse(raw)).length === 9;
@@ -6291,7 +6313,7 @@ export const reloadCases = [
       );
       // The thumbnails are written after an async downscale.
       await page.waitForFunction(() => {
-        const raw = localStorage.getItem(
+        const raw = globalThis.testStoredPictures(
           'gm-shotpics:' + location.origin + '/A',
         );
         return raw && Object.keys(JSON.parse(raw)).length === 9;
@@ -6888,7 +6910,9 @@ async function savedSphere(page, bridge) {
 const rawPics = (page, bridge = 'A') =>
   page.evaluate(
     (bridge) =>
-      localStorage.getItem('gm-shotpics:' + location.origin + '/' + bridge),
+      globalThis.testStoredPictures(
+        'gm-shotpics:' + location.origin + '/' + bridge,
+      ),
     bridge,
   );
 const cellState = (page) =>
@@ -6898,7 +6922,9 @@ const cellState = (page) =>
     status: document.getElementById('status').textContent,
     pics: Object.keys(
       JSON.parse(
-        localStorage.getItem('gm-shotpics:' + location.origin + '/A') || '{}',
+        globalThis.testStoredPictures(
+          'gm-shotpics:' + location.origin + '/A',
+        ) || '{}',
       ),
     ),
     pose: document.getElementById('pose').textContent,
@@ -6998,24 +7024,24 @@ async function fillShotQuota(page) {
 }
 
 export const surveyRaceCases = [
-  ...['red', 'blue'].map((first) => [
-    `Q899/Q915: equal-time pending captures converge with ${first} decoded first`,
+  ...[false, true].map((newerFirst) => [
+    `Q899/Q915/Q1062: equal-time pending captures converge with ${newerFirst ? 'newer' : 'older'} request decoded first`,
     async (page) => {
       const second = await shotPeers(page);
       const holder = await holdPictureLock(page);
       const tabs = [page, second];
       const stamp = new Date('2035-01-01T00:00:00Z');
       for (const [tab, color] of [
-        [page, 'red'],
-        [second, 'blue'],
+        [page, newerFirst ? 'blue' : 'red'],
+        [second, newerFirst ? 'red' : 'blue'],
       ]) {
         await tab.evaluate(() => {
           const set = Storage.prototype.setItem;
           globalThis.probe.picWrites = 0;
           Storage.prototype.setItem = function (key, value) {
-            if (key === 'gm-shotpics:' + location.origin + '/A') {
+            if (key === 'gm-shotpics:' + location.origin + '/A:slot:1') {
               globalThis.probe.picWrites++;
-              globalThis.probe.firstPictureWrite ??= JSON.parse(value)[1];
+              globalThis.probe.firstPictureWrite ??= JSON.parse(value);
             }
             return set.call(this, key, value);
           };
@@ -7028,8 +7054,9 @@ export const surveyRaceCases = [
       }
       const slot = '#keys [data-slot="1"]';
       const before = await rawPics(page);
-      const urls = [];
-      for (const tab of first === 'red' ? tabs : [second, page]) {
+      const urls = new Map();
+      const decodeOrder = newerFirst ? [second, page] : tabs;
+      for (const tab of decodeOrder) {
         const previous = await tab
           .locator(slot)
           .evaluate((b) => b.style.backgroundImage);
@@ -7044,24 +7071,26 @@ export const surveyRaceCases = [
         const css = await tab
           .locator(slot)
           .evaluate((b) => b.style.backgroundImage);
-        urls.push(/^url\("(.+)"\)$/.exec(css)[1]);
+        urls.set(tab, /^url\("(.+)"\)$/.exec(css)[1]);
       }
-      assert.notEqual(urls[0], urls[1]);
+      assert.notEqual(urls.get(page), urls.get(second));
       assert.ok((await rawPics(page)) === before, 'both images are pending');
-      const winner = [...urls].sort()[1]; // The larger JPEG URL wins an equal cap.
+      const winner = urls.get(second); // The second request wins with either JPEG.
       await holder.evaluate(() => globalThis.releasePictures());
       await Promise.all(tabs.map(settleShotPics));
-      const firstTab = first === 'red' ? page : second;
+      const firstTab = decodeOrder[0];
       const firstWrite = await firstTab.evaluate(
         () => globalThis.probe.firstPictureWrite,
       );
       assert.equal(firstWrite.cap, +stamp);
       assert.ok(
-        firstWrite.u === urls[0],
+        firstWrite.u === urls.get(firstTab),
         'the requested first flush ran first',
       );
       const saved = JSON.parse(await rawPics(page))[1];
       assert.equal(saved.cap, +stamp);
+      assert.equal(saved.takenAt, +stamp);
+      assert.ok(Number.isSafeInteger(saved.order) && saved.order > 0);
       assert.ok(
         saved.u === winner,
         'the exact winning JPEG must survive either flush order',
@@ -7115,7 +7144,9 @@ export const surveyRaceCases = [
       await second.waitForFunction(() => {
         const button = document.querySelector('#keys [data-slot="1"]');
         const pic = JSON.parse(
-          localStorage.getItem('gm-shotpics:' + location.origin + '/A') || '{}',
+          globalThis.testStoredPictures(
+            'gm-shotpics:' + location.origin + '/A',
+          ) || '{}',
         )[1];
         return (
           !button.disabled &&
@@ -7209,8 +7240,9 @@ export const surveyRaceCases = [
       await second.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A') ||
-              '{}',
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ) || '{}',
           )[1]?.pose === '30,0,',
       );
       await settleShotPics(second);
@@ -7260,9 +7292,12 @@ export const surveyRaceCases = [
           .querySelector('#keys [data-slot="2"]')
           .title.includes('abcdefghijklmnopqrstuvwx'),
       );
-      await page.evaluate(() =>
-        localStorage.removeItem('gm-shotpics:' + location.origin + '/A'),
-      );
+      await page.evaluate(() => {
+        for (let n = 1; n <= 9; n++)
+          localStorage.removeItem(
+            'gm-shotpics:' + location.origin + '/A:slot:' + n,
+          );
+      });
       await fillShotQuota(page);
       const before = await page
         .locator('#keys [data-slot="1"]')
@@ -7297,15 +7332,16 @@ export const surveyRaceCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A') ||
-              '{}',
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ) || '{}',
           )[1]?.u,
       );
       assert.equal((await shotPicRecords(page)).A[1], 'red');
     },
   ],
-  [
-    'Q901: a quota-limited clear survives a peer pending capture',
+  ...['per-slot', 'legacy'].map((format) => [
+    `Q901: a quota-limited ${format} clear survives a peer pending capture`,
     async (page) => {
       const second = await shotPeers(page);
       await colorSnapshots(page, 'red');
@@ -7313,10 +7349,21 @@ export const surveyRaceCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A') ||
-              '{}',
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ) || '{}',
           )[1]?.u,
       );
+      let survivingPicture;
+      if (format === 'legacy') {
+        survivingPicture = await page.evaluate(() => {
+          const key = 'gm-shotpics:' + location.origin + '/A';
+          const picture = JSON.parse(localStorage.getItem(key + ':slot:1'));
+          localStorage.setItem(key, JSON.stringify({ 1: picture, 2: picture }));
+          localStorage.removeItem(key + ':slot:1');
+          return picture;
+        });
+      }
       await second.waitForFunction(
         () =>
           document.querySelector('#keys [data-slot="1"]').style.backgroundImage,
@@ -7335,7 +7382,9 @@ export const surveyRaceCases = [
       const cleared = await page.evaluate(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )[1],
       );
       assert.equal(cleared.cleared.clear, true);
@@ -7346,10 +7395,14 @@ export const surveyRaceCases = [
       const after = await page.evaluate(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )[1],
       );
       assert.ok(!after?.u, 'the stale peer must not restore a picture');
+      if (format === 'legacy')
+        assert.deepEqual(JSON.parse(await rawPics(page))[2], survivingPicture);
       assert.equal(
         await second
           .locator('#keys [data-slot="1"]')
@@ -7357,7 +7410,7 @@ export const surveyRaceCases = [
         '',
       );
     },
-  ],
+  ]),
   ...['Stop', 'completion', 'search cap'].map((ending) => [
     `Q852/Q853: Find limits ${ending} settles a travelling survey with a held decode`,
     async (page) => {
@@ -7464,7 +7517,9 @@ export const surveyRaceCases = [
       await statusIs(page, /^Hold that frame\. Snapshot taken\./);
       await page.waitForFunction(() => {
         const pics = JSON.parse(
-          localStorage.getItem('gm-shotpics:' + location.origin + '/A') || '{}',
+          globalThis.testStoredPictures(
+            'gm-shotpics:' + location.origin + '/A',
+          ) || '{}',
         );
         return Object.keys(pics).length === 9;
       });
@@ -7486,7 +7541,9 @@ export const surveyRaceCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )?.[1],
       );
       const original = JSON.parse(await rawPics(page));
@@ -7553,7 +7610,9 @@ export const surveyRaceCases = [
       await page.waitForFunction(
         () =>
           !JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )[1],
       );
       assert.deepEqual(JSON.parse(await rawPics(page)), { 9: original[9] });
@@ -7608,7 +7667,9 @@ export const surveyRaceCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )?.[1],
       );
       const saved = JSON.parse(await rawPics(page));
@@ -7617,7 +7678,7 @@ export const surveyRaceCases = [
       const other = await page.context().newPage();
       await other.goto(new URL(page.url()).origin);
       await other.evaluate(() =>
-        localStorage.setItem('gm-shotpics:' + location.origin + '/A', '{}'),
+        localStorage.removeItem('gm-shotpics:' + location.origin + '/A:slot:1'),
       );
       // The peer storage event temporarily gates the slots during reconciliation.
       // Wait for its removal to land before clicking another slot.
@@ -7629,7 +7690,7 @@ export const surveyRaceCases = [
       await clearShotSlot(page, 4);
       await statusIs(page, /^Shot 4 cleared/);
       await settleShotPics(page);
-      assert.deepEqual(Object.keys(JSON.parse(await rawPics(page))), []);
+      assert.deepEqual(Object.keys(JSON.parse(await rawPics(page)) ?? {}), []);
       assert.equal(await first.evaluate((b) => b.style.backgroundImage), '');
     },
   ],
@@ -7674,7 +7735,9 @@ export const surveyRaceCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )?.[5]?.u,
       );
       assert.equal((await shotPicRecords(page)).A[5], '0,0,254');
@@ -7751,7 +7814,9 @@ export const surveyRaceCases = [
       );
       await page.waitForFunction(() => {
         const pics = JSON.parse(
-          localStorage.getItem('gm-shotpics:' + location.origin + '/A') || '{}',
+          globalThis.testStoredPictures(
+            'gm-shotpics:' + location.origin + '/A',
+          ) || '{}',
         );
         return Object.keys(pics).length === 9;
       });
@@ -7913,7 +7978,9 @@ export const surveyRaceCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )?.[1]?.u,
       );
       assert.deepEqual((await shotPicRecords(page)).A, { 1: 'red' });
@@ -7945,7 +8012,9 @@ export const surveyRaceCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )?.[9]?.u,
       );
       const destination = Object.fromEntries(
@@ -7976,7 +8045,7 @@ export const surveyRaceCases = [
         }
         const nativeSet = Storage.prototype.setItem;
         Storage.prototype.setItem = function (key, value) {
-          if (key.startsWith('gm-shotpics:'))
+          if (!globalThis.probe.quotaRestored && key.startsWith('gm-shotpics:'))
             throw new DOMException('full', 'QuotaExceededError');
           return nativeSet.call(this, key, value);
         };
@@ -8032,6 +8101,19 @@ export const surveyRaceCases = [
         ),
         firstImage,
       );
+      await page.evaluate(() => (globalThis.probe.quotaRestored = true));
+      await page.clock.fastForward(31000);
+      await page.waitForFunction(
+        () =>
+          Object.keys(
+            JSON.parse(
+              globalThis.testStoredPictures(
+                'gm-shotpics:' + location.origin + '/A',
+              ),
+            ) ?? {},
+          ).length === 9,
+      );
+      assert.ok(firstImage.includes(JSON.parse(await rawPics(page))[1].u));
     },
   ]),
   [
@@ -8062,7 +8144,9 @@ export const surveyRaceCases = [
       await page.evaluate(() => globalThis.probe.releaseThumbs());
       await page.waitForFunction(() => {
         const pics = JSON.parse(
-          localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          globalThis.testStoredPictures(
+            'gm-shotpics:' + location.origin + '/A',
+          ),
         );
         return (
           pics && Object.keys(pics).length === 9 && pics[1].cap > pics[9].cap
@@ -8100,7 +8184,9 @@ export const surveyRaceCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ),
           )?.[2]?.u,
       );
       const replacement = JSON.parse(await rawPics(page))[2];
@@ -8156,7 +8242,9 @@ export const surveyRaceCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/B'),
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/B',
+            ),
           )?.[1]?.u,
       );
       const original = JSON.parse(await rawPics(page, 'B'));
@@ -8638,13 +8726,77 @@ export const surveyRaceCases = [
       );
     },
   ]),
-  ...[false, true].map((failedPicture) => [
-    `Q807/Q987: exactly one reached shot is current after a ${failedPicture ? 'failed' : 'successful'} picture`,
+  ...[
+    [-300, 0, 300, 0, 180, 0],
+    [-240, 0, 241, 0, 240, 0],
+    [240, 0, -241, 0, -240, 0],
+    [0, -95, 0, 96, 0, 95],
+    [0, 95, 0, -96, 0, -95],
+  ].map(([pan, tilt, targetPan, targetTilt, endPan, endTilt]) => [
+    `Q1059: a survey requesting (${targetPan - pan}, ${targetTilt - tilt}) stops at the acknowledged endpoint`,
     async (page) => {
-      await surveyApp(page, { shots: nineShots((n) => (n === 1 ? 0 : 30)) });
+      await withAimBridge(
+        page,
+        { pan, tilt, panMin: -400, panMax: 400, tiltMin: -150, tiltMax: 150 },
+        async (client) => {
+          await page.evaluate(
+            ([pan, tilt]) => {
+              globalThis.probe.shots = Array.from({ length: 9 }, () => ({
+                name: 'Target',
+                pan,
+                tilt,
+                crop: null,
+              }));
+            },
+            [targetPan, targetTilt],
+          );
+          await client.connect();
+          await page.waitForFunction(
+            () => !document.getElementById('keyAll').disabled,
+          );
+          const reply = page.waitForResponse((response) =>
+            response.url().endsWith('/A/api/travel'),
+          );
+          await page.locator('#keyAll').click();
+          const response = await reply;
+          const requested = response.request().postDataJSON();
+          assert.deepEqual(
+            [requested.dx, requested.dy],
+            [targetPan - pan, targetTilt - tilt],
+          );
+          const receipt = await response.json();
+          assert.deepEqual(
+            [pan + receipt.dx, tilt + receipt.dy],
+            [endPan, endTilt],
+          );
+          await page.clock.resume();
+          await statusIs(page, /^No shots taken/);
+          await assertAim(page, endPan, endTilt);
+          assert.equal((await cellState(page)).fresh, 0);
+          assert.equal(await page.locator('#keys [aria-current]').count(), 0);
+          assert.deepEqual(client.movements, [['/api/travel', 200]]);
+        },
+      );
+    },
+  ]),
+  ...[false, true].map((failedPicture) => [
+    `Q807/Q987/Q1064: exactly one reached shot is current after a ${failedPicture ? 'failed' : 'successful'} picture`,
+    async (page) => {
+      const shots = nineShots((n) => (n === 1 ? 0 : 30));
+      for (const shot of shots.slice(1)) shot.crop = [0.25, 0.25, 0.5, 0.5];
+      await surveyApp(page, { shots });
       await settleFirstSnapshot(page);
       await page.evaluate((fail) => {
-        if (fail) globalThis.probe.failProfiledFrom = 1;
+        const fetch = window.fetch;
+        window.fetch = (url, options) =>
+          fail && url.includes('/api/snapshot.jpg?profile=p1&crop=')
+            ? Promise.resolve(
+                Response.json(
+                  { error: 'final picture unavailable' },
+                  { status: 503 },
+                ),
+              )
+            : fetch(url, options);
         document.getElementById('keyAll').click();
       }, failedPicture);
       await statusIs(
@@ -8723,7 +8875,7 @@ export const surveyRaceCases = [
       await surveyApp(page);
       await settleFirstSnapshot(page);
       await page.waitForFunction(() =>
-        localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+        globalThis.testStoredPictures('gm-shotpics:' + location.origin + '/A'),
       );
       const before = await rawPics(page);
       await page.evaluate(() => {
@@ -8775,7 +8927,7 @@ export const surveyRaceCases = [
       await page.evaluate(() => document.getElementById('shot').click());
       await page.waitForFunction(() => globalThis.gjSpherePainted() >= 1);
       await page.waitForFunction(() => {
-        const raw = localStorage.getItem(
+        const raw = globalThis.testStoredPictures(
           'gm-shotpics:' + location.origin + '/A',
         );
         return raw && Object.keys(JSON.parse(raw)).length === 9;
@@ -8808,7 +8960,9 @@ export const surveyRaceCases = [
       await settleFirstSnapshot(page);
       if (kind !== 'travel')
         await page.waitForFunction(() =>
-          localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          globalThis.testStoredPictures(
+            'gm-shotpics:' + location.origin + '/A',
+          ),
         );
       const before = await rawPics(page);
       await page.evaluate((kind) => {
@@ -8844,8 +8998,9 @@ export const surveyRaceCases = [
       await page.waitForFunction(
         () =>
           JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A') ||
-              '{}',
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ) || '{}',
           )[1],
       );
       const state = await cellState(page);
@@ -8892,12 +9047,11 @@ export const surveyRaceCases = [
   ],
   ...[false, true].map((clear) => [
     clear
-      ? "Q804: clearing a slot preserves another tab's pictures"
-      : 'Q757: two tabs capturing different slots of one bridge keep both',
+      ? "Q804/Q1060: a stale clear preserves another tab's picture"
+      : 'Q757/Q1060: two tabs capturing disjoint slots without Web Locks keep both after null reads',
     async (page) => {
       const shots = nineShots((n) => n * 10);
-      // Give slot 9 a picture too, so clearing it must remove a real entry.
-      if (clear) shots[8].pan = 10;
+
       const second = await page.context().newPage();
       second.setDefaultTimeout(10000);
       await second.goto(page.url());
@@ -8936,46 +9090,58 @@ export const surveyRaceCases = [
         );
       }
       await shareShots([page, second], shots);
+      const observer = await page.context().newPage();
+      await observer.goto(new URL(page.url()).origin);
+      const key = 'gm-shotpics:' + new URL(page.url()).origin + '/A';
+      for (const tab of [page, second]) {
+        await tab.evaluate(
+          ({ key, clear, peerSlot }) => {
+            if (!clear)
+              Object.defineProperty(navigator, 'locks', { value: undefined });
+            const read = Storage.prototype.getItem;
+            // Freeze this writer's view of the old aggregate at its initial null.
+            const cached = read.call(localStorage, key);
+            if (cached !== null) throw new Error('expected a cold cache');
+            Storage.prototype.getItem = function (name) {
+              // This tab cannot see the peer's slot, even if a storage event arrives.
+              if (name === key + ':slot:' + peerSlot) return null;
+              return name === key ? cached : read.call(this, name);
+            };
+          },
+          { key, clear, peerSlot: tab === page ? 2 : 1 },
+        );
+      }
       // Both tabs loaded an empty slot map before either captured. (The two
       // pages share one fake clock, so it stays paused: pictures are taken
       // with the Snapshot button.)
-      await page.evaluate(() => document.getElementById('shot').click());
-      await page.waitForFunction(
-        () =>
-          JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A') ||
-              '{}',
-          )[1],
-      );
       await colorSnapshots(second, 'red');
-      await second.evaluate(() => document.getElementById('shot').click());
-      await second.waitForFunction(
-        () =>
-          JSON.parse(
-            localStorage.getItem('gm-shotpics:' + location.origin + '/A') ||
-              '{}',
-          )[2],
+      await Promise.all(
+        [page, second].map((tab) =>
+          tab.evaluate(() => document.getElementById('shot').click()),
+        ),
       );
-      const stored = (await shotPicRecords(page)).A;
-      assert.deepEqual(
-        Object.keys(stored),
-        clear ? ['1', '2', '9'] : ['1', '2'],
-      );
+      await observer.waitForFunction((key) => {
+        const pictures = JSON.parse(globalThis.testStoredPictures(key));
+        return pictures?.[1]?.u && pictures?.[2]?.u;
+      }, key);
+      const stored = (await shotPicRecords(observer)).A;
+      assert.deepEqual(Object.keys(stored), ['1', '2']);
       assert.equal(stored[2], 'red');
       assert.notEqual(stored[1], 'red');
 
       if (clear) {
-        // The first tab still has only slots 1 and 9 in memory. Its clear
-        // must read the shared map again to preserve the second tab's slot 2.
+        // The first tab only sees slot 1. Slot 2 must survive its clear.
         await page.evaluate(() => {
           document.getElementById('keySet').click();
-          document.querySelector('#keys [data-slot="9"]').click();
+          document.querySelector('#keys [data-slot="1"]').click();
           document.getElementById('shotClear').click();
         });
-        await statusIs(page, /^Shot 9 cleared\./);
-        await settleShotPics(page);
-        assert.deepEqual((await shotPicRecords(page)).A, {
-          1: stored[1],
+        await statusIs(page, /^Shot 1 cleared\./);
+        await observer.waitForFunction(
+          (key) => !JSON.parse(globalThis.testStoredPictures(key))[1],
+          key,
+        );
+        assert.deepEqual((await shotPicRecords(observer)).A, {
           2: stored[2],
         });
       }
@@ -9106,9 +9272,11 @@ export const surveyRaceCases = [
       await shareShots(tabs, shots);
       // A synchronous request the test answers only once both tabs have read
       // the stored map holds both writers at the read boundary.
-      let waiting = [];
+      let waiting = [],
+        arrivals = 0;
       for (const tab of tabs)
         await tab.route('**/__barrier', (route) => {
+          arrivals++;
           waiting.push(route);
           if (waiting.length < 2) return;
           for (const r of waiting)
@@ -9124,7 +9292,7 @@ export const surveyRaceCases = [
             if (
               armed &&
               key === 'gm-shotpics:' + location.origin + '/A' &&
-              new Error().stack.includes('readPicCache')
+              !new Error().stack.includes('readPicCache')
             ) {
               armed = false;
               const x = new XMLHttpRequest();
@@ -9145,12 +9313,16 @@ export const surveyRaceCases = [
       );
       await statusIs(page, /^Shot 1 cleared\./);
       await statusIs(second, /^Shot 2 cleared\./);
-      // Each tab applies the other's clear record to the map when it hears of
-      // the write, so the stale copy that landed last cannot stand.
+      assert.equal(
+        arrivals,
+        2,
+        'both tabs read the legacy map before either clear',
+      );
       await page.waitForFunction(
         () =>
-          localStorage.getItem('gm-shotpics:' + location.origin + '/A') ===
-          '{}',
+          globalThis.testStoredPictures(
+            'gm-shotpics:' + location.origin + '/A',
+          ) === '{}',
       );
       assert.deepEqual((await shotPicRecords(page)).A, {});
     },

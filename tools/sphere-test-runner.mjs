@@ -4,6 +4,18 @@ import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
 
 export async function runSphereTests(cases, timeoutMs = 10000) {
+  // GJ_ONLY selects a substring of the case name. SPHERE_TEST_FILTER is
+  // its older alias. An explicit GJ_ONLY takes precedence when both are set.
+  const filter = process.env.GJ_ONLY || process.env.SPHERE_TEST_FILTER;
+  const selected = filter
+    ? cases.filter(([name]) => name.includes(filter))
+    : cases;
+  console.log(`Selected ${selected.length} of ${cases.length} cases.`);
+  if (filter && !selected.length) {
+    console.error(`No cases match ${JSON.stringify(filter)}.`);
+    process.exitCode = 1;
+    return;
+  }
   const moduleSource =
     (await readFile(new URL('../web/sphere.js', import.meta.url), 'utf8')) +
     '\nexport { saves as testPendingSaves };\n';
@@ -34,15 +46,26 @@ export async function runSphereTests(cases, timeoutMs = 10000) {
     });
     browser = await chromium.launch();
     let failed = 0;
-    for (const [name, test, caseTimeoutMs = timeoutMs] of cases) {
-      if (
-        process.env.SPHERE_TEST_FILTER &&
-        !name.includes(process.env.SPHERE_TEST_FILTER)
-      )
-        continue;
-      // GJ_ONLY=text runs only the cases whose names contain it.
-      if (process.env.GJ_ONLY && !name.includes(process.env.GJ_ONLY)) continue;
+    for (const [name, test, caseTimeoutMs = timeoutMs] of selected) {
       const context = await browser.newContext();
+      await context.addInitScript(() => {
+        // Inspect the durable cache independently of the app, including older
+        // installations whose untouched slots still live in the original map.
+        globalThis.testStoredPictures = (key) => {
+          const legacy = localStorage.getItem(key);
+          const pictures = JSON.parse(legacy) ?? {};
+          let present = legacy !== null;
+          for (let slot = 1; slot <= 9; slot++) {
+            const raw = localStorage.getItem(`${key}:slot:${slot}`);
+            if (raw === null) continue;
+            present = true;
+            const entry = JSON.parse(raw);
+            if (entry) pictures[slot] = entry;
+            else delete pictures[slot];
+          }
+          return present ? JSON.stringify(pictures) : null;
+        };
+      });
       let timeout;
       try {
         const page = await context.newPage();
@@ -66,6 +89,7 @@ export async function runSphereTests(cases, timeoutMs = 10000) {
         await context.close();
       }
     }
+    console.log(`Passed ${selected.length - failed}, failed ${failed}.`);
     if (failed) process.exitCode = 1;
   } finally {
     await browser?.close();
