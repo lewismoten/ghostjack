@@ -7597,6 +7597,53 @@ export const surveyRaceCases = [
       assert.equal(await first.evaluate((b) => b.style.backgroundImage), '');
     },
   ],
+  [
+    'Q1049: SET after the trip ceiling saves the pose and waits for a settled thumbnail',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(30), paused: true });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.evaluate(() => {
+        globalThis.probe.travelMs = 10000;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() =>
+        /^Pan \+30 .*moving/.test(document.getElementById('pose').textContent),
+      );
+      await page.evaluate(() => document.getElementById('gridClose').click());
+      await colorSnapshots(page, 'red');
+      await page.locator('#shot').evaluate((b) => b.onclick());
+      assert.match((await cellState(page)).pose, /moving/);
+      await page.clock.fastForward(10000);
+      assert.doesNotMatch((await cellState(page)).pose, /moving/);
+      assert.equal(await stageColor(page), 'red');
+      assert.deepEqual((await cellState(page)).pics, []);
+
+      await trackFrameDecodes(page);
+      await setSlot(page, 5, 'arrival');
+      await statusIs(page, /^Shot 5 saved: arrival/);
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.shotPosts), [
+        ['A', { name: 'arrival', pan: 30, tilt: 0, crop: null }, 5],
+      ]);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.fullSignals.length),
+        2,
+      );
+      assert.deepEqual((await cellState(page)).pics, []);
+
+      await colorSnapshots(page, 'blue');
+      await page.locator('#shot').evaluate((b) => b.onclick());
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )?.[5]?.u,
+      );
+      assert.equal((await shotPicRecords(page)).A[5], '0,0,254');
+    },
+  ],
   ...[false, true].map((beforeAck) => [
     `Q854: cancellation ${beforeAck ? 'before' : 'after'} trip acknowledgment guards transit captures until the ceiling`,
     async (page) => {
@@ -7818,6 +7865,57 @@ export const surveyRaceCases = [
       },
     ]),
   ),
+  [
+    'Q1050: recalling another shot cannot restore a thumbnail cleared by a peer',
+    async (page) => {
+      const shots = nineShots((n) => (n === 1 ? 0 : 30));
+      await surveyApp(page, { shots, paused: true });
+      await colorSnapshots(page, 'red');
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )?.[1]?.u,
+      );
+      assert.deepEqual((await shotPicRecords(page)).A, { 1: 'red' });
+
+      const second = await page.context().newPage();
+      await second.goto(page.url());
+      await surveyApp(second, { shots, paused: true });
+      await shareShots([page, second], shots);
+      // Finish both startup captures before the clear. A later center
+      // snapshot would legitimately give the empty (center) slot a picture.
+      await colorSnapshots(second, 'red');
+      await trackFrameDecodes(second);
+      await settleFirstSnapshot(second);
+      await statusIs(second, /^Fresh frame/);
+      await settleFrameDecodes(second);
+      await settleShotPics(second);
+      await clearShotSlot(second, 1);
+      await statusIs(second, /^Shot 1 cleared\./);
+      await settleShotPics(second);
+      assert.equal(shots[0], null);
+      assert.deepEqual((await cellState(page)).pics, []);
+
+      await colorSnapshots(page, 'blue');
+      await page.locator('#keys [data-slot="2"]').click();
+      await page.waitForFunction(() =>
+        /^Pan \+30 .*moving/.test(document.getElementById('pose').textContent),
+      );
+      await page.clock.runFor(1200);
+      await page.waitForFunction(
+        () =>
+          JSON.parse(
+            localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+          )?.[9]?.u,
+      );
+      const destination = Object.fromEntries(
+        Array.from({ length: 8 }, (_, i) => [i + 2, '0,0,254']),
+      );
+      assert.deepEqual((await shotPicRecords(second)).A, destination);
+    },
+  ],
   ...[false, true].map((persisted) => [
     `Q856: readable ${persisted ? 'stale' : 'empty'} storage preserves consecutive in-memory thumbnails after quota failures`,
     async (page) => {
