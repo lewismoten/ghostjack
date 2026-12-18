@@ -2490,7 +2490,7 @@ export const reloadCases = [
               opts.headers.Authorization,
             ]);
             if (pathname.endsWith('/start'))
-              return Response.json({ id: 'test-clip', max: 600 });
+              return Response.json({ id: 'aa0000000001', max: 600 });
             if (pathname.endsWith('/stop')) {
               const status = await new Promise(
                 (resolve) => (globalThis.probe.finishStop = resolve),
@@ -2547,8 +2547,8 @@ export const reloadCases = [
           assert.deepEqual(
             await page.evaluate(() => globalThis.probe.recordCalls.slice(2)),
             [
-              ['/A/api/record/test-clip', 'GET', 'Bearer first-session'],
-              ['/A/api/record/test-clip', 'DELETE', 'Bearer first-session'],
+              ['/A/api/record/aa0000000001', 'GET', 'Bearer first-session'],
+              ['/A/api/record/aa0000000001', 'DELETE', 'Bearer first-session'],
             ],
           );
         }
@@ -9987,7 +9987,14 @@ export const surveyRaceCases = [
 ];
 
 // Shared browser fixtures for the storage suite.
-export { openApp, aimReady, cachedAim, nudgeRight, withAimBridge };
+export {
+  openApp,
+  playBlueVideo,
+  aimReady,
+  cachedAim,
+  nudgeRight,
+  withAimBridge,
+};
 
 if (process.argv[1] === fileURLToPath(import.meta.url))
   await runSphereTests([...reloadCases, ...surveyRaceCases]);
