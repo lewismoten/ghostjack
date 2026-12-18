@@ -4,6 +4,9 @@ import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
+  closeSync,
+  openSync,
+  readSync,
   existsSync,
   mkdirSync,
   readFileSync,
@@ -15,6 +18,11 @@ import {
 import { homedir } from 'node:os';
 import { dirname, extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  cleanShotName,
+  MAX_SHOTS,
+  validSavedShots,
+} from '../web/saved-shots.js';
 import { camera } from './camera-select.mjs';
 import * as speech from './say.mjs';
 import * as rec from './record.mjs';
@@ -186,7 +194,8 @@ function setAim(b) {
 // Saved shots: nine numbered slots of pan, tilt and zoom, like the preset
 // keypad on a camera controller (null = an empty slot). Positions are in the same estimated units as the aim.
 const SHOTS_FILE = join(homedir(), '.config', 'ghostjack', 'shots.json');
-const MAX_SHOTS = 9;
+// Room for whitespace and escaped Unicode even in a full nine-slot list.
+const SHOTS_FILE_LIMIT = 16 * 1024;
 let shots = [];
 // A missing file is a new, legitimately empty list. Any other failure (a
 // permission error, a half-written file) leaves the saved list unknown, so
@@ -196,12 +205,28 @@ let shotsRetry = null;
 let shotsDelay = 500;
 function loadShots() {
   try {
-    const list = JSON.parse(readFileSync(SHOTS_FILE, 'utf8'));
-    if (!Array.isArray(list)) throw new Error('shots file is not a list');
-    if (list.length > MAX_SHOTS)
+    const fd = openSync(SHOTS_FILE, 'r');
+    const bytes = Buffer.alloc(SHOTS_FILE_LIMIT + 1);
+    let size = 0;
+    try {
+      while (size < bytes.length) {
+        const n = readSync(fd, bytes, size, bytes.length - size, null);
+        if (!n) break;
+        size += n;
+      }
+    } finally {
+      closeSync(fd);
+    }
+    if (size > SHOTS_FILE_LIMIT)
+      throw Object.assign(
+        new Error('Repair shots.json on the bridge: file too large.'),
+        { code: 409 },
+      );
+    const list = JSON.parse(bytes.toString('utf8', 0, size));
+    if (!validSavedShots(list))
       throw Object.assign(
         new Error(
-          `Repair shots.json on the bridge to contain at most ${MAX_SHOTS} slots.`,
+          'Repair shots.json on the bridge: expected up to nine valid saved shots.',
         ),
         { code: 409 },
       );
@@ -250,10 +275,7 @@ function setShots(list) {
   };
   const next = list.map((s) => {
     if (s === null) return null; // an empty slot
-    const name = String(s?.name ?? '')
-      .replace(/[^\p{L}\p{N} .,'&()-]/gu, '')
-      .trim()
-      .slice(0, 24);
+    const name = cleanShotName(s?.name);
     if (!name)
       throw Object.assign(new Error('each shot needs a name'), { code: 400 });
     const crop =

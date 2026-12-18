@@ -462,6 +462,40 @@ export const savedShotCases = [
     },
   ],
   [
+    'Q1083: an oversized or malformed shots file is preserved until repaired',
+    async () => {
+      const damaged = Array(10000).fill(null);
+      damaged[0] = shot('x'.repeat(64000));
+      damaged[1] = {};
+      await withBridge(async ({ request, file }) => {
+        // The whitespace-only excess isolates the byte limit from the schema.
+        for (const raw of [
+          JSON.stringify(damaged),
+          ' '.repeat(64000) + '[]',
+          '[{}]',
+          JSON.stringify([shot('x'.repeat(25))]),
+        ]) {
+          await writeFile(file, raw);
+          assert.equal((await request()).status, 409);
+          assert.equal(
+            (
+              await request('/api/shots/3', {
+                method: 'POST',
+                body: JSON.stringify(shot('Valid edit')),
+              })
+            ).status,
+            409,
+          );
+          assert.equal(await readFile(file, 'utf8'), raw);
+        }
+        await writeFile(file, '[]');
+        const empty = await request();
+        assert.equal(empty.status, 200);
+        assert.deepEqual(await empty.json(), []);
+      }, damaged);
+    },
+  ],
+  [
     'Q860/Q868: slot writes validate edits, serialize concurrent saves and preserve whole-list support',
     async () => {
       await withBridge(async ({ request, persisted }) => {

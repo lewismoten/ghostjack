@@ -149,6 +149,17 @@ async function openApp(
     window.fetch = async (url, options) => {
       if (url.startsWith('blob:')) return nativeFetch(url);
       const [, bridge, , resource] = new URL(url).pathname.split('/');
+      if (state.auth && resource !== 'hello') {
+        const bearer = options?.headers?.Authorization;
+        const initial =
+          resource === 'status' &&
+          !state.auth.length &&
+          bearer === 'Bearer expired-test-token';
+        const allowed = initial || bearer === 'Bearer replacement-test-token';
+        state.auth.push({ resource, bearer, allowed });
+        if (!allowed)
+          return Response.json({ error: 'unauthorized' }, { status: 401 });
+      }
       if (
         state.realAimBridge === bridge &&
         ['aim', 'move', 'travel'].includes(resource)
@@ -342,8 +353,6 @@ async function openApp(
           throw new TypeError('Failed to fetch');
         if (state.shotFailure === 'http')
           return Response.json({ error: 'unavailable' }, { status: 503 });
-        if (state.shotFailure === 'auth')
-          return Response.json({ error: 'unauthorized' }, { status: 401 });
         if (state.shotFailure === 'json') return new Response('{');
         return Response.json(
           Array.isArray(state.shots)
@@ -818,7 +827,12 @@ async function withHeldCrop(page, test) {
   }
 }
 
-async function withStalledShots(page, partialBody, test) {
+async function withStalledShots(
+  page,
+  partialBody,
+  test,
+  routeShots = (route) => route.continue(),
+) {
   const fixture = { reads: [], recover: false };
   const server = createServer((req, res) => {
     if (req.url !== '/A/api/shots')
@@ -855,13 +869,21 @@ async function withStalledShots(page, partialBody, test) {
     const connect = await openApp(page, false, false);
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
     const url = origin + '/A/api/shots';
-    await page.route(url, (route) => route.continue());
+    await page.route(url, routeShots);
     await page.evaluate((url) => {
       globalThis.probe.nativeShots = { A: url };
+      document.getElementById('token').value = 'first-session';
     }, url);
-    const pending = once(server, 'shot-read');
-    await connect('A');
-    const [read] = await pending;
+    // Arm the listener before the action, and let a missed request unwind
+    // this fixture while the outer test still owns its page.
+    const waitForShot = async (action) => {
+      const [[read]] = await Promise.all([
+        once(server, 'shot-read', { signal: AbortSignal.timeout(2000) }),
+        action(),
+      ]);
+      return read;
+    };
+    const read = await waitForShot(() => connect('A'));
     await aimReady(page);
     if (partialBody) {
       await page.waitForFunction(() => globalThis.probe.shotRead?.bodyStarted);
@@ -877,7 +899,7 @@ async function withStalledShots(page, partialBody, test) {
       );
     }
     assert.equal(await page.locator('#keySet').isDisabled(), true);
-    await test({ connect, fixture, server, read });
+    await test({ connect, fixture, waitForShot, read });
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
@@ -2340,7 +2362,7 @@ export const reloadCases = [
         await withStalledShots(
           page,
           partialBody,
-          async ({ fixture, server, read }) => {
+          async ({ fixture, waitForShot, read }) => {
             await page.clock.runFor(4999);
             assert.equal(read.closed, false);
             assert.equal(fixture.reads.length, 1);
@@ -2356,9 +2378,7 @@ export const reloadCases = [
             assert.equal(await page.locator('#keySet').isDisabled(), true);
             await page.clock.runFor(999);
             assert.equal(fixture.reads.length, 1);
-            const pending = once(server, 'shot-read');
-            await page.clock.runFor(1);
-            const [second] = await pending;
+            const second = await waitForShot(() => page.clock.runFor(1));
             await page.clock.runFor(5000);
             await assertShotReadClosed(second);
             await page.waitForFunction(() =>
@@ -2397,12 +2417,13 @@ export const reloadCases = [
         await withStalledShots(
           page,
           partialBody,
-          async ({ connect, fixture, server, read }) => {
+          async ({ connect, fixture, waitForShot, read }) => {
             // No clock advance: connection teardown must abort immediately.
-            const next =
-              action === 'reconnect' ? once(server, 'shot-read') : null;
+            let second;
             if (action === 'reconnect' || action === 'switch') {
-              await connect(action === 'reconnect' ? 'A' : 'B');
+              if (action === 'reconnect')
+                second = await waitForShot(() => connect('A'));
+              else await connect('B');
               await aimReady(page);
             } else {
               await page.evaluate(
@@ -2411,8 +2432,7 @@ export const reloadCases = [
               );
             }
             await assertShotReadClosed(read);
-            if (next) {
-              const [second] = await next;
+            if (second) {
               assert.equal(second.closed, false);
               await page.evaluate(() =>
                 document.getElementById('jackOut').click(),
@@ -2432,6 +2452,115 @@ export const reloadCases = [
       },
     ]),
   ]),
+  [
+    'Q863/Q1082: a missing initial saved-shot request fails and releases its listener',
+    async (page) => {
+      await assert.rejects(
+        withStalledShots(
+          page,
+          false,
+          () => assert.fail('unexpected saved-shot read'),
+          (route) => route.abort(),
+        ),
+        { name: 'AbortError' },
+      );
+      const port = Number(new URL(page.url()).port);
+      const probe = createServer();
+      try {
+        probe.listen(port, '127.0.0.1');
+        await once(probe, 'listening');
+      } finally {
+        await new Promise((resolve) => probe.close(resolve));
+      }
+    },
+  ],
+  ...[503, 200].map((status) => [
+    `Q863/Q1080: Jack out cancels reads while recording stop returns ${status} after reconnect`,
+    async (page) => {
+      await withStalledShots(page, true, async ({ read, connect, fixture }) => {
+        await page.evaluate(() => {
+          const fetch = window.fetch;
+          const calls = (globalThis.probe.recordCalls = []);
+          window.fetch = async (url, opts) => {
+            const { pathname } = new URL(url);
+            if (!pathname.includes('/api/record')) return fetch(url, opts);
+            calls.push([
+              pathname,
+              opts.method ?? 'GET',
+              opts.headers.Authorization,
+            ]);
+            if (pathname.endsWith('/start'))
+              return Response.json({ id: 'test-clip', max: 600 });
+            if (pathname.endsWith('/stop')) {
+              const status = await new Promise(
+                (resolve) => (globalThis.probe.finishStop = resolve),
+              );
+              const response = Response.json(
+                status === 200
+                  ? { capped: false }
+                  : { error: 'old stop failed' },
+                { status },
+              );
+              const json = response.json.bind(response);
+              response.json = async () => {
+                const result = await json();
+                globalThis.probe.stopRead = true;
+                return result;
+              };
+              return response;
+            }
+            return new Response('synthetic clip');
+          };
+          document.getElementById('rec').click();
+        });
+        await page.waitForFunction(
+          () => document.getElementById('rec').textContent === 'Stop REC',
+        );
+        await page.evaluate(() => document.getElementById('jackOut').click());
+        await assertShotReadClosed(read);
+        assert.equal(
+          await page.locator('#uplinkState').textContent(),
+          'Flatline',
+        );
+        await page.clock.runFor(6000);
+        assert.equal(fixture.reads.length, 1);
+        await page.evaluate(() => {
+          globalThis.probe.nativeShots = {};
+          document.getElementById('token').value = 'second-session';
+        });
+        await connect(status === 503 ? 'A' : 'B');
+        await page.waitForFunction(
+          () => !document.getElementById('keySet').disabled,
+        );
+        const message = await page.locator('#status').textContent();
+        await page.evaluate(
+          (status) => globalThis.probe.finishStop(status),
+          status,
+        );
+        await page.waitForFunction(() => globalThis.probe.stopRead);
+        if (status === 200) {
+          await page.waitForFunction(
+            () =>
+              globalThis.probe.recordCalls.length === 4 &&
+              document.querySelector('#tapeList video'),
+          );
+          assert.deepEqual(
+            await page.evaluate(() => globalThis.probe.recordCalls.slice(2)),
+            [
+              ['/A/api/record/test-clip', 'GET', 'Bearer first-session'],
+              ['/A/api/record/test-clip', 'DELETE', 'Bearer first-session'],
+            ],
+          );
+        }
+        assert.equal(await page.locator('#status').textContent(), message);
+        assert.equal(
+          await page.locator('#uplinkState').textContent(),
+          'Jacked in',
+        );
+        assert.ok(await page.locator('#keySet').isEnabled());
+      });
+    },
+  ]),
   ...[1440, 390].flatMap((width) =>
     ['dark', 'light'].map((theme) => [
       `Q866: 401 stops saved-shot retries and requests Uplink authentication at ${width}px in ${theme}`,
@@ -2440,27 +2569,42 @@ export const reloadCases = [
         const connect = await openApp(page, false, false);
         await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
         await page.evaluate((theme) => {
-          globalThis.probe.shotFailure = 'auth';
+          globalThis.probe.auth = [];
           document.getElementById('token').value = 'expired-test-token';
           if (document.documentElement.dataset.theme !== theme)
             document.getElementById('theme').click();
         }, theme);
         await connect('A');
-        await aimReady(page);
-        await page.waitForFunction(
-          () => !document.getElementById('shotsLoadStatus').hidden,
+        await page.waitForFunction(() =>
+          document
+            .getElementById('status')
+            .textContent.includes('Reauthenticate'),
         );
-        const status = page.locator('#shotsLoadStatus');
+        const status = page.locator('#status');
         assert.match(await status.textContent(), /reauthenticate.*Uplink/i);
-        assert.doesNotMatch(await status.textContent(), /retrying/i);
-        assert.equal(await page.locator('#keySet').isDisabled(), true);
-        // Advance through all backoff intervals, including the 30-second cap.
+        assert.equal(
+          await page.locator('#uplinkState').textContent(),
+          'Flatline',
+        );
+        assert.ok(await page.locator('#keySet').isDisabled());
+        assert.ok(await page.locator('#shot').isDisabled());
+        const requests = await page.evaluate(() => globalThis.probe.auth);
+        assert.deepEqual(
+          requests.filter((r) => r.resource === 'shots'),
+          [
+            {
+              resource: 'shots',
+              bearer: 'Bearer expired-test-token',
+              allowed: false,
+            },
+          ],
+        );
         await page.clock.runFor(121000);
         assert.deepEqual(
-          await page.evaluate(() => globalThis.probe.shotReads),
-          ['A'],
+          await page.evaluate(() => globalThis.probe.auth),
+          requests,
         );
-        assert.equal(await status.isVisible(), true);
+        assert.ok(await status.isVisible());
         await page.clock.resume();
         await page.addScriptTag({ content: axe.source });
         const violations = await page.evaluate(async () =>
@@ -2479,20 +2623,39 @@ export const reloadCases = [
             () => document.documentElement.scrollWidth <= window.innerWidth,
           ),
         );
-        // A corrected credential and explicit reconnect can load the list again.
+        // The stale credential still fails after an explicit form submission.
+        await connect('A');
+        await page.waitForFunction(() =>
+          document.getElementById('status').textContent.includes('Wrong token'),
+        );
+        assert.ok(await page.locator('#keySet').isDisabled());
+        assert.equal(
+          await page.locator('#uplinkState').textContent(),
+          'Flatline',
+        );
         await page.evaluate(() => {
-          globalThis.probe.shotFailure = null;
           document.getElementById('token').value = 'replacement-test-token';
         });
         await connect('A');
         await page.waitForFunction(
           () => !document.getElementById('keySet').disabled,
         );
-        assert.deepEqual(
-          await page.evaluate(() => globalThis.probe.shotReads),
-          ['A', 'A'],
+        assert.equal(
+          await page.locator('#uplinkState').textContent(),
+          'Jacked in',
         );
-        assert.equal(await status.isHidden(), true);
+        const auth = await page.evaluate(() => globalThis.probe.auth);
+        assert.deepEqual(
+          auth.filter((r) => r.resource === 'status').map((r) => r.allowed),
+          [true, false, true],
+        );
+        assert.deepEqual(auth.filter((r) => r.resource === 'shots').slice(1), [
+          {
+            resource: 'shots',
+            bearer: 'Bearer replacement-test-token',
+            allowed: true,
+          },
+        ]);
       },
     ]),
   ),
@@ -2561,6 +2724,85 @@ export const reloadCases = [
         await page.evaluate(() => globalThis.probe.shotPosts),
         [],
       );
+    },
+  ],
+  [
+    'Q1083: damaged responses from an older bridge keep all shot edits gated',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        const list = Array(10000).fill(null);
+        list[0] = { name: 'x'.repeat(64000), pan: 0, tilt: 0 };
+        list[1] = {};
+        globalThis.probe.shots = list;
+      });
+      await connect('A');
+      await aimReady(page);
+      for (const next of [
+        [{}],
+        [{ name: 'Invalid pose', pan: 10001, tilt: 0 }],
+        [],
+      ]) {
+        await page.waitForFunction(
+          () => !document.getElementById('shotsLoadStatus').hidden,
+        );
+        assert.ok(await page.locator('#keySet').isDisabled());
+        assert.equal(
+          await page.locator('#keys [data-slot]:disabled').count(),
+          9,
+        );
+        assert.ok((await page.locator('#keys').textContent()).length < 1000);
+        await page.evaluate((next) => (globalThis.probe.shots = next), next);
+        const reads = await page.evaluate(
+          () => globalThis.probe.shotReads.length,
+        );
+        await page.clock.runFor(1000 * 2 ** (reads - 1));
+        await page.waitForFunction(
+          (before) => globalThis.probe.shotReads.length > before,
+          reads,
+        );
+      }
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      assert.ok(await page.locator('#shotsLoadStatus').isHidden());
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.shotPosts),
+        [],
+      );
+    },
+  ],
+  [
+    'Q1081: a late unauthorized saved-shot response belongs only to its original session',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        const fetch = window.fetch;
+        let first = true;
+        window.fetch = async (url, opts) => {
+          if (url.endsWith('/api/shots') && first) {
+            first = false;
+            await new Promise(
+              (resolve) => (globalThis.probe.release401 = resolve),
+            );
+            return Response.json({}, { status: 401 });
+          }
+          return fetch(url, opts);
+        };
+      });
+      await connect('A');
+      await page.waitForFunction(() => !!globalThis.probe.release401);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await page.evaluate(() => globalThis.probe.release401());
+      assert.equal(
+        await page.locator('#uplinkState').textContent(),
+        'Jacked in',
+      );
+      assert.ok(await page.locator('#keySet').isEnabled());
     },
   ],
   ...['network', 'http', 'json'].map((failure) => [

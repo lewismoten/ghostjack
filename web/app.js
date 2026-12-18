@@ -5,6 +5,7 @@ import * as glass from './glass.js';
 import * as live from './live.js';
 import { netpath } from './netpath.js';
 import * as tape from './tape.js';
+import { cleanShotName, MAX_SHOTS, validSavedShots } from './saved-shots.js';
 import { createRecorder } from './record.js';
 import * as lim from './limits.js';
 import * as sph from './sphere.js';
@@ -137,6 +138,8 @@ function setConnected(on) {
   $('light').classList.toggle('on', on);
   $('hConn').textContent = on ? 'JACKED IN' : 'FLATLINE';
   if (!on) {
+    detachRecorder();
+    hideAsk();
     discardDrag();
     leaveAimSession();
     clearTimeout(bridgeRequest?.aimSaveTimer);
@@ -182,12 +185,13 @@ function setConnected(on) {
 // A fetch that fails outright (TypeError) means the browser blocked it or nothing answered: say so.
 const BLOCKED =
   'the browser could not reach the bridge (is it running? from a public page, allow "local network access" for this site)';
-const api = async (path, opts = {}) => {
+const api = (path, opts) => bridgeFetch(base, token, path, opts);
+async function bridgeFetch(address, credential, path, opts = {}) {
   try {
-    return await fetch(base + path, {
+    return await fetch(address + path, {
       ...opts,
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${credential}`,
         'Content-Type': 'application/json',
         ...opts.headers,
       },
@@ -195,7 +199,7 @@ const api = async (path, opts = {}) => {
   } catch (e) {
     throw e instanceof TypeError ? new Error(BLOCKED) : e;
   }
-};
+}
 // Bound headers and JSON together. Only the winning read reaches its caller.
 class BridgeTimeout extends Error {}
 async function bridgeJson(path, options, timeoutMs = 5000) {
@@ -241,6 +245,7 @@ async function connect(e) {
   // End the previous bridge's trip ring and tether, whatever the aim state.
   scene?.arrive();
   scene?.setMoving(false);
+  detachRecorder();
   // Reconnecting to the same address also supersedes its previous reload.
   bridgeRequest?.snapshotController.abort();
   bridgeRequest?.aimController?.abort();
@@ -753,44 +758,67 @@ $('shotSave').onclick = async () => {
 
 // Recording: REC button, red blinking dot and timer in the video HUD, lines from Glassmouth.
 const clock = (n) => `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
-const recorder = createRecorder({
-  api,
-  video: $('video'),
-  isLive: () => liveOn,
-  on: {
-    start: (mode) => {
-      $('rec').setAttribute('aria-pressed', 'true');
-      $('rec').textContent = 'Stop REC';
-      $('hRec').hidden = false;
-      $('hRecT').textContent = '0:00';
-      foley.reel(true);
-      setStatus(
-        `${glass.line('recStart')} Recording ${mode === 'bridge' ? 'on the bridge (MP4)' : 'in this browser (WebM)'}. Press Stop REC when done.`,
-      );
+let recorder = null;
+function detachRecorder() {
+  const previous = recorder;
+  recorder = null;
+  if (previous) {
+    void previous.stop();
+    endRec();
+  }
+}
+function startRecording() {
+  const owner = bridgeRequest;
+  const address = base;
+  const credential = token;
+  const current = () => owner === bridgeRequest && recorder === recording;
+  const recording = createRecorder({
+    api: (path, opts) => bridgeFetch(address, credential, path, opts),
+    video: $('video'),
+    isLive: () => current() && liveOn,
+    on: {
+      start: (mode) => {
+        if (!current()) return recording.stop();
+        $('rec').setAttribute('aria-pressed', 'true');
+        $('rec').textContent = 'Stop REC';
+        $('hRec').hidden = false;
+        $('hRecT').textContent = '0:00';
+        foley.reel(true);
+        setStatus(
+          `${glass.line('recStart')} Recording ${mode === 'bridge' ? 'on the bridge (MP4)' : 'in this browser (WebM)'}. Press Stop REC when done.`,
+        );
+      },
+      tick: (n) => {
+        if (!current()) return;
+        $('hRecT').textContent = clock(n);
+      },
+      end: ({ capped, kept, size }) => {
+        renderTape(); // Saved clips belong to this browser across connections.
+        if (!current()) return;
+        recorder = null;
+        endRec();
+        setStatus(
+          `${glass.line(capped ? 'recCap' : 'recStop')} ${kept ? `Saved to the Tape (${tape.bytes(size)}), kept only in this browser.` : 'Downloaded (this browser would not keep it).'}`,
+        );
+      },
+      error: (m) => {
+        if (!current()) return;
+        recorder = null;
+        endRec();
+        setStatus(`Lost the angle. Recording: ${m}.`, true);
+      },
     },
-    tick: (n) => {
-      $('hRecT').textContent = clock(n);
-    },
-    end: ({ capped, kept, size }) => {
-      endRec();
-      foley.reel(false);
-      setStatus(
-        `${glass.line(capped ? 'recCap' : 'recStop')} ${kept ? `Saved to the Tape (${tape.bytes(size)}), kept only in this browser.` : 'Downloaded (this browser would not keep it).'}`,
-      );
-      renderTape();
-    },
-    error: (m) => {
-      endRec();
-      setStatus(`Lost the angle. Recording: ${m}.`, true);
-    },
-  },
-});
+  });
+  recorder = recording;
+  return recording.start();
+}
 function endRec() {
+  foley.reel(false);
   $('rec').setAttribute('aria-pressed', 'false');
   $('rec').textContent = 'REC';
   $('hRec').hidden = true;
 }
-$('rec').onclick = () => (recorder.active ? recorder.stop() : recorder.start());
+$('rec').onclick = () => (recorder ? recorder.stop() : startRecording());
 
 // The Tape tab: everything saved, with thumbnails, view/play, Download and Delete.
 async function renderTape() {
@@ -1950,7 +1978,6 @@ function learnSpeed(units, took) {
 // A number goes to that shot (pan, tilt and zoom); SET, then a number, saves
 // the current view there. Keys: 1 to 9 (number row or numpad), S for SET.
 // Kept on the bridge so agents and other browsers share them.
-const MAX_SHOTS = 9;
 var shots = Array(MAX_SHOTS).fill(null);
 var setting = false;
 var atSlot = 0;
@@ -1996,20 +2023,25 @@ async function loadShots(request, retryDelay = 1000) {
   // headers. Expiry aborts the HTTP request and follows the usual backoff.
   const controller = (request.shotsController = new AbortController());
   const timeout = setTimeout(() => controller.abort(), SHOT_READ_TIMEOUT_MS);
-  let unauthorized = false;
   let problem = 'Saved shots could not be loaded.';
   const repair =
-    'Repair shots.json on the bridge to contain at most nine slots.';
+    'Repair shots.json on the bridge to contain at most nine valid saved shots.';
   try {
     const r = await api('/api/shots', { signal: controller.signal });
     if (request !== bridgeRequest) return;
-    unauthorized = r.status === 401;
+    if (r.status === 401) {
+      setConnected(false);
+      setStatus(
+        'Bridge token expired. Reauthenticate in Uplink, then Jack in again.',
+        true,
+      );
+      return;
+    }
     if (r.status === 409) problem = repair;
     if (!r.ok) throw new Error('saved shots unavailable');
     const list = await r.json();
     if (request !== bridgeRequest) return;
-    if (!Array.isArray(list)) throw new Error('invalid saved shots');
-    if (list.length > MAX_SHOTS) {
+    if (!validSavedShots(list)) {
       problem = repair;
       throw new Error(problem);
     }
@@ -2023,15 +2055,13 @@ async function loadShots(request, retryDelay = 1000) {
     // Keep edits gated until the shared list is known: saving an empty
     // fallback would overwrite other slots. Retry transient failures without
     // requiring a reconnect; explain failures beside the disabled keys.
-    $('shotsLoadStatus').textContent = unauthorized
-      ? 'Saved shots need authentication. Reauthenticate in Uplink, then Jack in again.'
-      : `${problem} Retrying in ${retryDelay / 1000} second${retryDelay === 1000 ? '' : 's'}.`;
+    $('shotsLoadStatus').textContent =
+      `${problem} Retrying in ${retryDelay / 1000} second${retryDelay === 1000 ? '' : 's'}.`;
     $('shotsLoadStatus').hidden = false;
-    if (!unauthorized)
-      request.shotsRetryTimer = setTimeout(
-        () => loadShots(request, Math.min(retryDelay * 2, 30000)),
-        retryDelay,
-      );
+    request.shotsRetryTimer = setTimeout(
+      () => loadShots(request, Math.min(retryDelay * 2, 30000)),
+      retryDelay,
+    );
   } finally {
     clearTimeout(timeout);
     // Release unread error bodies too, including an unauthorized response.
@@ -2891,9 +2921,11 @@ var askShown = null;
 async function pollAsk() {
   if (!connected || document.hidden) return;
   try {
+    const request = bridgeRequest;
     const r = await api('/api/ask/pending');
     if (!r.ok) return;
     const a = await r.json();
+    if (request !== bridgeRequest) return;
     if (!a.id) {
       if (askShown) hideAsk();
       return;
@@ -2984,10 +3016,7 @@ function storeShot(n, shot) {
   // Compare readback with what the bridge stores, including its name cleanup
   // and coordinate rounding, so normalization alone is not supersession.
   const definition = shot && {
-    name: shot.name
-      .replace(/[^\p{L}\p{N} .,'&()-]/gu, '')
-      .trim()
-      .slice(0, 24),
+    name: cleanShotName(shot.name),
     pan: Math.round(shot.pan),
     tilt: Math.round(shot.tilt),
     crop: shot.crop?.map((v) => Math.round(v * 1000) / 1000) ?? null,
@@ -4436,8 +4465,7 @@ else setTimeout(loadScene, 1500);
 
 // Jack out: drop the line without forgetting anything; Forget the ICE: remove
 // the saved token from this browser (for shared computers or a wrong paste).
-$('jackOut').onclick = async () => {
-  if (recorder.active) await recorder.stop();
+$('jackOut').onclick = () => {
   setConnected(false);
   setStatus('Jacked out. Line closed.');
 };
