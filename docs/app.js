@@ -540,7 +540,7 @@ async function snapshot(auto = false, showOnStage = true) {
       if (!request.poseFrame || cap > request.poseFrame.cap)
         request.poseFrame = { blob, cap, pose: capturePose };
       rememberPose(blob, request, cap, poseCurrent);
-      if (!crop) paintBlob(blob, scanAt, request, poseCurrent, cap);
+      if (!crop) paintBlob(blob, request, poseCurrent, cap);
     }
     // A valid background frame can update its caches while Live or Tape owns
     // the display. Only the current display owner may show it or report success.
@@ -1832,8 +1832,10 @@ async function travel(
       if (request.pose === bridgeRequest?.pose) {
         atSlot = 0;
         setConnected(false);
+        closeGrid();
+        $('pose').textContent = 'Position unknown';
         setStatus(
-          `${e.message} Wait for the camera to stop, then Jack in and verify its aim.`,
+          `${e.message} Position unknown. Wait for the camera to stop, then Jack in and verify its aim.`,
           true,
         );
       }
@@ -2300,7 +2302,8 @@ async function survey() {
   // answered with a readable picture counts as taken.
   const taken = [],
     failed = [];
-  let lastWhy = '',
+  let painted = false,
+    lastWhy = '',
     lastReached = null;
   for (const [k, st] of route.entries()) {
     if (!current()) return;
@@ -2344,6 +2347,12 @@ async function survey() {
           ctl.signal,
           expires,
           current,
+          (bmp, blob) => {
+            // Paint the validated bitmap at this stop, before its read releases it.
+            if (!st.crop && canPaintFrame(request))
+              painted = paintFrame(bmp, cap) || painted;
+            return blob;
+          },
         );
         if (!current()) return;
         for (const n of st.slots) {
@@ -2363,7 +2372,6 @@ async function survey() {
           request,
           cap,
         );
-        if (!st.crop) paintBlob(blob, scanAt, request, current, cap);
       } catch (e) {
         if (!current()) return;
         why = e.message;
@@ -2384,14 +2392,18 @@ async function survey() {
     }
   }
   if (current()) {
+    // The keeper freezes this connection's pixels and storage key together.
+    const saved = painted ? await sphereKeep.checkpoint() : undefined;
+    if (!current()) return;
     atSlot = lastReached?.slots[0] ?? 0;
     renderKeys();
-    if (!failed.length) setStatus('All shots taken. Press one to go there.');
-    else
-      setStatus(
-        `${taken.length ? `Only ${taken.length} of 9 shots taken` : 'No shots taken'}. ${failed.length} failed (shot${failed.length > 1 ? 's' : ''} ${failed.sort((x, y) => x - y).join(', ')}): ${lastWhy}.`,
-        true,
-      );
+    const result = failed.length
+      ? `${taken.length ? `Only ${taken.length} of 9 shots taken` : 'No shots taken'}. ${failed.length} failed (shot${failed.length > 1 ? 's' : ''} ${failed.sort((x, y) => x - y).join(', ')}): ${lastWhy}.`
+      : 'All shots taken. Press one to go there.';
+    setStatus(
+      saved === false ? `${result} Panorama could not be saved.` : result,
+      failed.length > 0 || saved === false,
+    );
     surveyController = null;
     scanReleasesCamera(request, ctl.scanOwner);
   }
@@ -3574,40 +3586,40 @@ function sphereNow() {
 const calibNow = () =>
   lens && limits ? { ...lens, panDegPerUnit: degPer() } : null;
 // Paint a picture the camera just took at the estimated pose (not while it is moving, and not zoomed).
-function paintBlob(
-  blob,
-  scanAt = scanGeneration,
-  request = bridgeRequest,
-  current = () => true,
-  cap = captureStamp(),
-) {
-  if (!request?.ready || request.trip || aim || finding || !lens || !limits)
-    return;
-  // Only into the sphere this bridge selected (Q737).
-  if (request.sphereKey !== `gm-sphere:${base}`) return;
-  const at = { p: pan, t: tilt };
+function canPaintFrame(request) {
+  return (
+    request === bridgeRequest &&
+    request.ready &&
+    request.sphereKey === `gm-sphere:${base}` &&
+    !request.trip &&
+    !aim &&
+    !finding &&
+    lens &&
+    limits
+  );
+}
+function paintFrame(bmp, cap) {
+  const sp = sphereNow();
+  sp.calib = calibNow();
+  return sp.paint(
+    bmp,
+    pan * degPer(),
+    tilt * degPerTilt(),
+    lens.fovH,
+    lens.fovV,
+    cap,
+    true,
+  );
+}
+function paintBlob(blob, request, poseCurrent, cap) {
+  if (!canPaintFrame(request)) return;
   createImageBitmap(blob)
     .then((bmp) => {
-      if (
-        request !== bridgeRequest ||
-        scanAt !== scanGeneration ||
-        !current()
-      ) {
+      try {
+        if (poseCurrent() && canPaintFrame(request)) paintFrame(bmp, cap);
+      } finally {
         bmp.close();
-        return;
       }
-      const sp = sphereNow();
-      sp.calib = calibNow();
-      sp.paint(
-        bmp,
-        at.p * degPer(),
-        at.t * degPerTilt(),
-        lens.fovH,
-        lens.fovV,
-        cap,
-        true,
-      );
-      bmp.close();
     })
     .catch(() => {});
 }

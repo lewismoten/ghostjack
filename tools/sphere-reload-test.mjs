@@ -139,36 +139,6 @@ async function openApp(
         state.saving = storage.save();
         sphere.pack = pack;
       },
-      // A bridge's saved sphere, read fresh from storage: null, or how many
-      // cells it remembers and its center pixel.
-      async sphereStored(bridge) {
-        const db = await new Promise((resolve, reject) => {
-          const r = indexedDB.open('ghostjack-sphere', 1);
-          r.onsuccess = () => resolve(r.result);
-          r.onerror = () => reject(r.error);
-        });
-        const record = await new Promise((resolve, reject) => {
-          const r = db
-            .transaction('spheres')
-            .objectStore('spheres')
-            .get(key(bridge));
-          r.onsuccess = () => resolve(r.result);
-          r.onerror = () => reject(r.error);
-        });
-        db.close();
-        if (!record) return null;
-        const bmp = await createImageBitmap(record.blob);
-        const c = document.createElement('canvas');
-        c.width = bmp.width;
-        c.height = bmp.height;
-        const g = c.getContext('2d');
-        g.drawImage(bmp, 0, 0);
-        const [r, gr, b] = g.getImageData(c.width / 2, c.height / 2, 1, 1).data;
-        return {
-          cells: record.ages.filter(Boolean).length,
-          center: r > 200 && gr < 60 && b < 60 ? 'red' : `${r},${gr},${b}`,
-        };
-      },
       async storedCorner() {
         const restored = createSphere();
         await keep(restored).use(key('A'));
@@ -2719,9 +2689,10 @@ export const reloadCases = [
     },
   ],
   [
-    "Q786: saving before B's first frame cannot use A's displayed photograph",
+    "Q786/Q1056: saving before B's first frame cannot use A's displayed photograph",
     async (page) => {
       const connect = await openApp(page, false, false);
+      await colorSnapshots(page, 'red');
       await connect('A');
       await page.waitForFunction(
         () => !document.getElementById('shotSave').disabled,
@@ -2729,8 +2700,9 @@ export const reloadCases = [
       const snap = page.locator('#snap');
       const a = await snap.getAttribute('src');
       assert.match(a, /^blob:/);
+      assert.equal(await stageColor(page), 'red');
       await page.locator('#shotSave').evaluate((button) => button.onclick());
-      await colorSnapshots(page, 'red');
+      await colorSnapshots(page, 'blue');
       await page.evaluate(() => (globalThis.probe.holdSnapshot = true));
       await connect('B');
       await page.waitForFunction(
@@ -2778,7 +2750,7 @@ export const reloadCases = [
             localStorage.getItem('gm-shotpics:' + location.origin + '/B'),
           )?.[1],
       );
-      assert.equal((await shotPicRecords(page)).B[1], 'red');
+      assert.equal((await shotPicRecords(page)).B[1], '0,0,254');
       assert.notEqual(await snap.getAttribute('src'), a);
       assert.equal(await page.locator('#shotSave').isEnabled(), true);
       assert.equal(await page.locator('#shotDl').isEnabled(), true);
@@ -6871,14 +6843,43 @@ const statusIs = (page, pattern) =>
       new RegExp(source).test(document.getElementById('status').textContent),
     [pattern.source],
   );
+// Read the durable panorama independently of the page that painted it.
+function readSphere(page, bridge) {
+  return page.evaluate(async (bridge) => {
+    const db = await new Promise((resolve, reject) => {
+      const r = indexedDB.open('ghostjack-sphere', 1);
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    const record = await new Promise((resolve, reject) => {
+      const r = db
+        .transaction('spheres')
+        .objectStore('spheres')
+        .get('gm-sphere:' + location.origin + '/' + bridge);
+      r.onsuccess = () => resolve(r.result);
+      r.onerror = () => reject(r.error);
+    });
+    db.close();
+    if (!record) return null;
+    const bmp = await createImageBitmap(record.blob);
+    const c = document.createElement('canvas');
+    c.width = bmp.width;
+    c.height = bmp.height;
+    const g = c.getContext('2d');
+    g.drawImage(bmp, 0, 0);
+    const [r, gr, b] = g.getImageData(c.width / 2, c.height / 2, 1, 1).data;
+    bmp.close();
+    return {
+      cells: record.ages.filter(Boolean).length,
+      center: r > 200 && gr < 60 && b < 60 ? 'red' : `${r},${gr},${b}`,
+    };
+  }, bridge);
+}
 // A bridge's saved sphere once it reaches storage (real time: the save is an
 // encode and a transaction, which the paused page clock does not drive).
 async function savedSphere(page, bridge) {
   for (let i = 0; i < 40; i++) {
-    const stored = await page.evaluate(
-      (name) => globalThis.probe.sphereStored(name),
-      bridge,
-    );
+    const stored = await readSphere(page, bridge);
     if (stored) return stored;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
@@ -7842,7 +7843,7 @@ export const surveyRaceCases = [
   ],
   ...['headers', 'body', 'decode'].flatMap((stage) =>
     [false, true].map((cancel) => [
-      `Q857: a travel arrival probe stalled during ${stage} is ${cancel ? 'aborted on cancellation' : 'bounded by the survey deadline'}`,
+      `Q857/Q1057: a travel arrival probe stalled during ${stage} is ${cancel ? 'aborted on cancellation' : 'bounded by the survey deadline'}`,
       async (page) => {
         await surveyApp(page, { shots: nineShots(30), paused: true });
         await settleFirstSnapshot(page);
@@ -8164,6 +8165,38 @@ export const surveyRaceCases = [
       );
     },
   ]),
+  [
+    'Q1057: an unanswered travel POST ends ALL with unknown position and no retry',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(30), paused: true });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdTravel = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      assert.equal((await cellState(page)).now, 9);
+      await page.clock.fastForward(8001);
+      await statusIs(page, /Travel reply timed out.*Position unknown.*Jack in/);
+      assert.equal(await page.locator('#keyAll').isDisabled(), true);
+      assert.equal(await page.locator('#grid').isHidden(), true);
+      const state = await cellState(page);
+      assert.equal(state.pose, 'Position unknown');
+      assert.equal(state.now, 0);
+      assert.equal(state.fresh, 0);
+      await page.evaluate(() => globalThis.probe.resumeTravel());
+      await page.clock.fastForward(120000);
+      assert.deepEqual(await cellState(page), state);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.travelRequests.length),
+        1,
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotUrls),
+        ['full'],
+      );
+    },
+  ],
   ...['headers', 'body', 'bridge switch'].map((stage) => [
     `Q991: a deferred recall settles safely after a lost travel reply (${stage})`,
     async (page) => {
@@ -8300,8 +8333,8 @@ export const surveyRaceCases = [
       assert.equal((await cellState(page)).fresh, 9);
     },
   ]),
-  [
-    'Q805: pressing the shot the camera is already at stops a running survey',
+  ...['preset button', 'grid cell', 'numeric key'].map((input) => [
+    `Q805/Q1055: recalling the current shot by ${input} stops the survey`,
     async (page) => {
       await surveyApp(page, { shots: nineShots((n) => (n === 1 ? 0 : 30)) });
       await settleFirstSnapshot(page);
@@ -8314,8 +8347,18 @@ export const surveyRaceCases = [
         () => globalThis.probe.travelRequests.length,
       );
       // Shot 1 is where the camera already is.
-      await page.evaluate(() =>
-        document.querySelector('#keys [data-slot="1"]').click(),
+      if (input === 'numeric key') await page.keyboard.press('1');
+      else {
+        const selector =
+          input === 'grid cell'
+            ? '#grid [data-cell="1"]'
+            : '#keys [data-slot="1"]';
+        await page.locator(selector).evaluate((b) => b.click());
+      }
+      assert.equal(await page.locator('#grid').isHidden(), true);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.profiledSignals[0].aborted),
+        true,
       );
       await page.evaluate(() => {
         globalThis.probe.holdProfiled = false;
@@ -8336,7 +8379,7 @@ export const surveyRaceCases = [
         1,
       );
     },
-  ],
+  ]),
   ...['fetch', 'decode'].map((stage) => [
     `Q876/Q986: pressing the current shot stops a sweep during ${stage}`,
     async (page) => {
@@ -8477,35 +8520,56 @@ export const surveyRaceCases = [
     },
   ]),
   [
-    'Q757: closing the grid on an accepted survey trip keeps the pan estimate',
+    'Q757/Q1054: restarting ALL and taking a snapshot after a held acknowledgment respects the trip ceiling',
     async (page) => {
-      await surveyApp(page, { shots: nineShots(30) });
+      await surveyApp(page, {
+        shots: nineShots(30),
+        calibrated: true,
+        paused: true,
+      });
       await settleFirstSnapshot(page);
+      await page.waitForFunction(() => globalThis.gjSpherePainted() === 1);
       await page.evaluate(() => {
+        globalThis.probe.travelMs = 2600;
         globalThis.probe.holdTravel = true;
         document.getElementById('keyAll').click();
       });
       await page.waitForFunction(() => globalThis.probe.resumeTravel);
-      await page.evaluate(() => document.getElementById('gridClose').click());
-      await page.evaluate(() => globalThis.probe.resumeTravel());
+      await page.evaluate(() => {
+        document.getElementById('gridClose').click();
+        globalThis.probe.resumeTravel();
+      });
       await page.waitForFunction(() =>
-        /^Pan \+30 /.test(document.getElementById('pose').textContent),
+        /^Pan \+30 .*moving/.test(document.getElementById('pose').textContent),
       );
-      // Arrival updates the moving label and restarts the aim-save debounce.
-      await page.clock.runFor(1800);
-      const after = await page.evaluate(() => ({
-        pose: document.getElementById('pose').textContent,
-        posted: globalThis.probe.aimPosts.at(-1)?.[1].pan,
-        grid: document.getElementById('grid').hidden,
-        status: document.getElementById('status').textContent,
-        snapshots: globalThis.probe.snapshots,
-      }));
-      assert.doesNotMatch(after.pose, /moving/);
-      assert.equal(after.posted, 30);
-      assert.equal(after.grid, true);
-      assert.equal(after.status, 'Grid closed.');
-      // Nothing resumed for the cancelled survey: no picture was asked for.
-      assert.equal(after.snapshots, 1);
+      await page.evaluate(() => {
+        document.getElementById('keyAll').click();
+        document.getElementById('shot').click();
+      });
+      await statusIs(page, /^Hold that frame/);
+      await page.clock.runFor(2599);
+      const state = await cellState(page);
+      assert.match(state.pose, /moving/);
+      assert.equal(state.fresh, 0);
+      assert.deepEqual(state.pics, []);
+      assert.equal(await page.evaluate(() => globalThis.gjSpherePainted()), 1);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotUrls),
+        ['full', 'full'],
+      );
+      await page.clock.runFor(1001);
+      assert.doesNotMatch((await cellState(page)).pose, /moving/);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.aimPosts.at(-1)?.[1].pan),
+        30,
+      );
+      await page.evaluate(() => document.getElementById('keyAll').click());
+      await statusIs(page, /^All shots taken/);
+      assert.equal((await cellState(page)).fresh, 9);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.travelRequests.length),
+        1,
+      );
     },
   ],
   ...['ArrowRight key', 'arrow button'].map((how) => [
@@ -8991,26 +9055,61 @@ export const surveyRaceCases = [
       await statusIs(page, /^Shot 2 cleared\./);
     },
   ],
-  [
-    'Q757: switching bridges right after a survey keeps its sphere paint',
+  ...['bridge switch', 'page reload'].map((action) => [
+    `Q757/Q1058: the survey panorama survives an immediate ${action}`,
     async (page) => {
       const connect = await surveyApp(page, { calibrated: true, paused: true });
-      await settleFirstSnapshot(page);
-      await page.clock.fastForward(100);
-      await page.evaluate(() => document.getElementById('keyAll').click());
+      if (action === 'bridge switch') {
+        await settleFirstSnapshot(page);
+        await page.waitForFunction(() => globalThis.gjSpherePainted() === 1);
+        assert.deepEqual(await stageColor(page), [0, 0, 0]);
+      }
+      // On reload the survey runs before the startup capture. Neither case
+      // advances the clock far enough for an autosave.
+      assert.equal(await readSphere(page, 'A'), null);
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => {
+        const encode = HTMLCanvasElement.prototype.toBlob;
+        HTMLCanvasElement.prototype.toBlob = function (...args) {
+          if (this.width !== 2048) return encode.apply(this, args);
+          HTMLCanvasElement.prototype.toBlob = encode;
+          globalThis.probe.releasePanorama = () => encode.apply(this, args);
+        };
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.releasePanorama);
+      assert.doesNotMatch((await cellState(page)).status, /All shots taken/);
+      await page.evaluate(() => globalThis.probe.releasePanorama());
       await statusIs(page, /^All shots taken/);
-      await page.waitForFunction(() => globalThis.gjSpherePainted() >= 1);
-      // before the four-second autosave timer: nothing stored yet
-      assert.equal(
-        await page.evaluate(() => globalThis.probe.sphereStored('A')),
-        null,
-      );
-      await connect('B');
-      await page.waitForFunction(
-        () => !document.getElementById('shot').disabled,
-      );
-      await page.clock.fastForward(5000);
-      assert.ok((await savedSphere(page, 'A')).cells > 0);
+      if (action === 'page reload') await page.reload();
+      else {
+        await connect('B');
+        await aimReady(page);
+        assert.equal(await readSphere(page, 'B'), null);
+      }
+      const stored = await readSphere(page, 'A');
+      assert.equal(stored?.center, 'red');
+      assert.ok(stored.cells > 0);
+    },
+  ]),
+  [
+    'Q1058: a failed panorama checkpoint reports the storage failure and retries',
+    async (page) => {
+      await surveyApp(page, { calibrated: true, paused: true });
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => {
+        const encode = HTMLCanvasElement.prototype.toBlob;
+        HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+          if (this.width !== 2048) return encode.call(this, callback, ...args);
+          HTMLCanvasElement.prototype.toBlob = encode;
+          callback(null);
+        };
+        document.getElementById('keyAll').click();
+      });
+      await statusIs(page, /Panorama could not be saved/);
+      assert.equal(await readSphere(page, 'A'), null);
+      await page.clock.fastForward(4100);
+      assert.equal((await savedSphere(page, 'A')).center, 'red');
     },
   ],
   [

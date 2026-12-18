@@ -917,6 +917,7 @@ export function keep(sphere) {
       }
       if (snapshot.sequence >= fallbacks.get(savedKey)?.sequence)
         fallbacks.delete(savedKey);
+      return true;
     } catch (error) {
       console.warn('Sphere save skipped:', error?.message ?? error);
       // New paint already has a timer or a coalesced save. For the last quiet
@@ -931,6 +932,7 @@ export function keep(sphere) {
         retryAvailable = false;
         timer = setTimeout(autosave, QUIET);
       }
+      return false;
     } finally {
       pending.delete(entry);
       if (!pending.size) saves.delete(savedKey);
@@ -1066,7 +1068,7 @@ export function keep(sphere) {
     // The snapshot is taken before this returns, so the clear can follow at once.
     checkpoint() {
       if (room?.key && sphere.painted && sphere.edit > room.savedEdit)
-        return save();
+        return save(true);
     },
   };
 }
