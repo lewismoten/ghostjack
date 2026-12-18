@@ -189,7 +189,9 @@ export function startFakeRoom({
       shot++;
       pitch += (rnd() * 2 * TRUE.fovV) / 360; // up to +-2 px at 360 high
       const g = (1 + 0.08 * Math.sin(shot * 0.37)).toFixed(4);
-      post = `,lutrgb=r='clip(val*${g},0,255)':g='clip(val*${g},0,255)':b='clip(val*${g},0,255)'`;
+      // A neutral patch below the matching band gives the seam check a
+      // known brightness across every strip, before simulated autoexposure.
+      post = `,drawbox=x=0:y=ih-50:w=iw:h=40:color=0x878787:t=fill,lutrgb=r='clip(val*${g},0,255)':g='clip(val*${g},0,255)':b='clip(val*${g},0,255)'`;
     }
     const ff = spawn(
       FFMPEG,

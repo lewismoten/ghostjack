@@ -3828,7 +3828,7 @@ async function sendMove(dx, dy, signal, belongs) {
 }
 async function stripScan(st, o) {
   if (!aimReady() || finding || sweeping || stripping) return;
-  const ready = lens && limits; // only for painting the sphere
+  const calib = calibNow(); // only for painting the sphere
   const me = ++aimRun;
   stripping = true;
   const controller = (stripController = new AbortController());
@@ -3905,7 +3905,8 @@ async function stripScan(st, o) {
           lastRows = s.rows;
           stripView.update(s.rows, false);
           // the sphere above the band fills in slice by slice
-          if (o.paint && ready) paintStrips(s, o.step || 4, painted);
+          if (o.paint && calib && request === bridgeRequest)
+            st.paintStrips(s.rows, o.step || 4, painted, sphereNow(), calib);
         },
       },
       {
@@ -3922,7 +3923,6 @@ async function stripScan(st, o) {
       },
     );
     stripView.update(res.rows, true, res.cancelled);
-    if (o.paint && ready) paintStrips(res, o.step || 4, painted);
   } catch (e) {
     const message = current()
       ? `Strip scan failed: ${e.message} Partial coverage.`
@@ -3937,45 +3937,6 @@ async function stripScan(st, o) {
     stripView.setRunning(false);
     if (request === bridgeRequest && request.ready) saveAim(true);
     scanReleasesCamera(request, scanOwner);
-  }
-}
-// Best effort: each strip is the center meridian of a pinhole picture at its step's pan, so it goes on the
-// sphere as a thin picture that many degrees wide, with rows mapped to latitude through the lens.
-function paintStrips(res, step, done = new Map()) {
-  const rad = Math.PI / 180,
-    sp = sphereNow(),
-    th = Math.tan((lens.fovH * rad) / 2);
-  sp.calib = calibNow();
-  for (const row of res.rows) {
-    if (!row.strips.length || row.firstPanUnits === undefined) continue;
-    const from = done.get(row) || 0;
-    done.set(row, row.strips.length);
-    for (const s of row.strips.slice(from)) {
-      const t = document.createElement('canvas');
-      t.width = s.w;
-      t.height = row.h;
-      t.getContext('2d').drawImage(
-        row.c,
-        s.x,
-        row.pad ?? 0,
-        s.w,
-        row.h,
-        0,
-        0,
-        s.w,
-        row.h,
-      );
-      const cx = s.srcX + s.w / 2, // where in its picture the strip's middle was
-        yaw = (row.firstPanUnits + s.step * step) * degPer(),
-        off = Math.atan(((cx - row.picW / 2) / (row.picW / 2)) * th) / rad;
-      sp.paint(
-        t,
-        yaw + off,
-        row.tilt * degPerTilt(),
-        (2 * Math.atan((th * s.w) / (row.picW / 1))) / rad,
-        lens.fovV,
-      );
-    }
   }
 }
 $('keySphere').onclick = () =>
