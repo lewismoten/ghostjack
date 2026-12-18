@@ -1,10 +1,11 @@
 // Bench-stand geometry and build output regressions.
 // Run with: node hardware/bench-stands/build-test.mjs
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import {
   existsSync,
   linkSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -14,7 +15,9 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { setTimeout } from 'node:timers/promises';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { chromium } from 'playwright-core';
 import { runChecks } from './check.mjs';
 import { assemblySvg } from './diagram.mjs';
@@ -25,17 +28,15 @@ import { pack, sheetSvg } from './sheets.mjs';
 
 const outDir = mkdtempSync(join(tmpdir(), 'bench-stands kit #2-'));
 const manifest = join(outDir, '.bench-stands-manifest.json');
+const buildArgs = (dir, args) => [
+  fileURLToPath(new URL('./build.mjs', import.meta.url)),
+  '--out',
+  dir,
+  ...args,
+];
+const buildOptions = { encoding: 'utf8', stdio: 'pipe', timeout: 60_000 };
 const build = (...args) =>
-  execFileSync(
-    process.execPath,
-    [
-      fileURLToPath(new URL('./build.mjs', import.meta.url)),
-      '--out',
-      outDir,
-      ...args,
-    ],
-    { encoding: 'utf8', stdio: 'pipe', timeout: 60_000 },
-  );
+  execFileSync(process.execPath, buildArgs(outDir, args), buildOptions);
 const readManifest = () => JSON.parse(readFileSync(manifest, 'utf8'));
 
 try {
@@ -310,6 +311,219 @@ try {
   console.log(
     'PASS: a hard-linked Pi sheet keeps its bytes and inode after a rebuild',
   );
+
+  const regressionDir = mkdtempSync(join(tmpdir(), 'bench-stands publish-'));
+  try {
+    // Q1034: a missing browser must leave the published kit untouched, and a
+    // default retry must not strand the larger kit's extra shelf sheet.
+    build('--no-png');
+    const beforeFailure = new Map(
+      readdirSync(outDir).map((file) => [
+        file,
+        readFileSync(join(outDir, file)),
+      ]),
+    );
+    const emptyBrowsers = join(regressionDir, 'empty-browsers');
+    mkdirSync(emptyBrowsers);
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          buildArgs(outDir, ['--shelfBase', '110']),
+          {
+            ...buildOptions,
+            env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: emptyBrowsers },
+          },
+        ),
+      /Executable doesn't exist/,
+    );
+    assert.deepEqual(readdirSync(outDir), [...beforeFailure.keys()]);
+    for (const [file, bytes] of beforeFailure) {
+      assert.deepEqual(readFileSync(join(outDir, file)), bytes);
+    }
+    build('--no-png');
+    assert.deepEqual(readdirSync(outDir), [...beforeFailure.keys()]);
+    assert.deepEqual(readManifest(), [...expectedSvg.keys()]);
+    assert.equal(existsSync(join(outDir, '07-shelf-3.svg')), false);
+    checkUnrelated();
+    console.log(
+      'PASS: Q1034 preview failure preserves the kit and default retry leaves no extra shelf',
+    );
+
+    // A subprocess-only hook gives deterministic publication barriers and a
+    // real abrupt interruption without adding test switches to the builder.
+    const hook = join(regressionDir, 'publish-hook.mjs');
+    writeFileSync(
+      hook,
+      `import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { join } from 'node:path';
+const { BENCH_TEST_OUT: out, BENCH_TEST_MODE: mode,
+  BENCH_TEST_MARKER: marker, BENCH_TEST_RELEASE: release } = process.env;
+const rename = fs.renameSync;
+fs.renameSync = (source, target) => {
+  if (mode === 'pause' && target === join(out, 'assembly.svg')) {
+    fs.writeFileSync(marker, '');
+    while (!fs.existsSync(release)) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+  if (mode === 'contend' &&
+      target === join(out, '.bench-stands-publish-lock')) {
+    fs.writeFileSync(marker, '');
+  }
+  const result = rename(source, target);
+  if (mode === 'contend' &&
+      target === join(out, '.bench-stands-manifest.json')) {
+    fs.writeFileSync(marker, '');
+  }
+  if (mode === 'crash' && target === join(out, '07-shelf-3.svg')) {
+    process.kill(process.pid, 'SIGKILL');
+  }
+  return result;
+};
+syncBuiltinESMExports();
+`,
+    );
+    const hookArgs = (dir, args) => [
+      '--import',
+      pathToFileURL(hook).href,
+      ...buildArgs(dir, args),
+    ];
+    const hookEnv = (dir, mode, marker, release) => ({
+      ...process.env,
+      BENCH_TEST_OUT: dir,
+      BENCH_TEST_MODE: mode,
+      BENCH_TEST_MARKER: marker,
+      BENCH_TEST_RELEASE: release,
+    });
+    const kitFiles = (dir) =>
+      readdirSync(dir).filter((file) => /\.(svg|png)$/.test(file));
+    const compareKit = (actual, expected) => {
+      assert.deepEqual(kitFiles(actual), kitFiles(expected));
+      for (const file of [
+        ...kitFiles(expected),
+        '.bench-stands-manifest.json',
+      ]) {
+        assert.deepEqual(
+          readFileSync(join(actual, file)),
+          readFileSync(join(expected, file)),
+          file,
+        );
+      }
+    };
+    const isolatedDefault = join(regressionDir, 'isolated-default');
+    execFileSync(
+      process.execPath,
+      buildArgs(isolatedDefault, ['--no-png']),
+      buildOptions,
+    );
+    const interrupted = join(regressionDir, 'interrupted');
+    execFileSync(
+      process.execPath,
+      buildArgs(interrupted, ['--no-png']),
+      buildOptions,
+    );
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          hookArgs(interrupted, ['--shelfBase', '110', '--no-png']),
+          {
+            ...buildOptions,
+            env: hookEnv(interrupted, 'crash'),
+          },
+        ),
+      (error) => error.signal === 'SIGKILL',
+    );
+    assert.ok(existsSync(join(interrupted, '07-shelf-3.svg')));
+    assert.ok(
+      JSON.parse(
+        readFileSync(join(interrupted, '.bench-stands-manifest.json'), 'utf8'),
+      ).includes('07-shelf-3.svg'),
+      'ownership is recorded before introducing the extra shelf',
+    );
+    execFileSync(
+      process.execPath,
+      buildArgs(interrupted, ['--no-png']),
+      buildOptions,
+    );
+    compareKit(interrupted, isolatedDefault);
+    console.log(
+      'PASS: Q1034 killed publication retains ownership and default retry recovers automatically',
+    );
+
+    // Q1035: pause the preview writer while it publishes, then make the second
+    // writer reach publication before releasing the first. On the old builder,
+    // the second writer finishes first and the resumed writer strands its sheet.
+    const isolatedShelf = join(regressionDir, 'isolated-shelf');
+    execFileSync(
+      process.execPath,
+      buildArgs(isolatedShelf, ['--shelfBase', '110', '--no-png']),
+      buildOptions,
+    );
+    const shared = join(regressionDir, 'two-writers');
+    const paused = join(regressionDir, 'paused');
+    const ready = join(regressionDir, 'ready');
+    const release = join(regressionDir, 'release');
+    const execAsync = promisify(execFile);
+    const first = execAsync(process.execPath, hookArgs(shared, []), {
+      ...buildOptions,
+      env: hookEnv(shared, 'pause', paused, release),
+    });
+    // Attach handlers immediately so a failed child cannot reject unobserved
+    // while the parent is waiting for a publication barrier.
+    const firstResult = first.then(
+      (result) => result,
+      (error) => ({ error }),
+    );
+    let second;
+    let secondResult;
+    const waitFor = async (file) => {
+      const deadline = Date.now() + 30_000;
+      while (!existsSync(file)) {
+        assert.ok(Date.now() < deadline, `timed out waiting for ${file}`);
+        await setTimeout(10);
+      }
+    };
+    try {
+      await waitFor(paused);
+      second = execAsync(
+        process.execPath,
+        hookArgs(shared, ['--shelfBase', '110', '--no-png']),
+        {
+          ...buildOptions,
+          env: hookEnv(shared, 'contend', ready),
+        },
+      );
+      secondResult = second.then(
+        (result) => result,
+        (error) => ({ error }),
+      );
+      await waitFor(ready);
+      writeFileSync(release, '');
+      for (const result of await Promise.all([firstResult, secondResult])) {
+        if (result.error) throw result.error;
+        assert.match(result.stdout, /self-check passed/);
+      }
+      compareKit(shared, isolatedShelf);
+      execFileSync(
+        process.execPath,
+        buildArgs(shared, ['--no-png']),
+        buildOptions,
+      );
+      compareKit(shared, isolatedDefault);
+    } finally {
+      first.child.kill('SIGKILL');
+      second?.child.kill('SIGKILL');
+      await Promise.all([firstResult, secondResult]);
+    }
+    console.log(
+      'PASS: Q1035 overlapping writers match one isolated kit, and a default retry leaves no stranded files',
+    );
+  } finally {
+    rmSync(regressionDir, { recursive: true, force: true });
+  }
 } finally {
   rmSync(outDir, { recursive: true, force: true });
 }
