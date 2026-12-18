@@ -63,14 +63,29 @@ export function createSphere() {
         if (footprint[i] <= since) footprint[i] = 0;
       return footprint;
     },
+    captureTimes(footprint) {
+      const times = {};
+      if (pixelMs && footprint)
+        for (let i = 0; i < footprint.length; i++)
+          if (footprint[i] && pixelMs[i] > 0) times[footprint[i]] = pixelMs[i];
+      return times;
+    },
     markFootprint(snapshot, offset) {
       const { footprint } = snapshot;
       edit = snapshot.edit + offset;
       if (snapshot.cleared) cleared = snapshot.cleared + offset;
       if (!footprint) return;
       edits ??= new Uint32Array(W * H);
+      if (!pixelMs && snapshot.captureTimes) {
+        pixelMs = new Float64Array(W * H);
+        resetPixelTimes();
+      }
       for (let i = 0; i < footprint.length; i++)
-        if (footprint[i]) edits[i] = footprint[i] + offset;
+        if (footprint[i]) {
+          edits[i] = footprint[i] + offset;
+          if (pixelMs && snapshot.captureTimes?.[footprint[i]])
+            pixelMs[i] = snapshot.captureTimes[footprint[i]];
+        }
     },
     clear() {
       cleared = ++edit;
@@ -389,6 +404,22 @@ function reserveEdit(selected, edit) {
   if (edit > selected.savedEdit) selected.reservations.push(reservation);
   return reservation;
 }
+// Failed encodes need ordering boundaries only while those boundaries still
+// own dirty paint, a clear, or a journal awaiting retirement. In-flight saves
+// keep their own frozen arrays, so compacting this list cannot reorder them.
+function compactReservations(selected, footprint, cleared) {
+  const edits = new Set(footprint);
+  if (cleared) edits.add(cleared);
+  edits.delete(0);
+  const owners = new Set();
+  for (const edit of edits) {
+    const owner = selected.reservations.find((r) => r.edit >= edit);
+    if (owner) owners.add(owner);
+  }
+  selected.reservations = selected.reservations.filter(
+    (r) => owners.has(r) || r.checkpointed,
+  );
+}
 function translateReservation(original, offset) {
   return {
     edit: original.edit + offset,
@@ -413,51 +444,96 @@ function orderFootprint(record, snapshot, stale) {
       ?.sequence ?? sequence;
   const reset = cleared && sequenceFor(cleared);
   const storedSequence = record?.sequence ?? 0;
-  // If this reservation cleared and repainted over every stored writer, the
-  // packed JPEG already holds the result and every pixel has the same writer.
-  if (reset === sequence && reset > storedSequence)
-    return { writers: Float64Array.of(W * H, reset) };
+  const storedReset = record?.reset ?? 0;
   if (!footprint && !reset) {
     if (!stale && sequence > storedSequence)
-      return { writers: Float64Array.of(W * H, sequence) };
-    return null;
+      return { order: { writers: Float64Array.of(W * H, sequence) } };
+    return { order: null };
   }
   const previous = record?.writers ?? [W * H, storedSequence];
-  const writers = [];
-  const apply = stale && reset <= storedSequence ? new Uint8Array(W * H) : null;
-  const ages = apply ? new Uint32Array(record?.ages ?? AW * AH) : null;
+  const previousCaptures = record?.captures;
+  const writers = [],
+    captures = [];
+  const apply = record ? new Uint8Array(W * H) : null;
+  const ages = apply ? new Uint32Array(AW * AH) : null;
   const ageWriters = apply ? new Float64Array(AW * AH) : null;
-  let any = false,
+  const ageCaptures = apply ? new Float64Array(AW * AH) : null;
+  let needsMerge = stale,
+    superseded = false,
+    any = false,
     run = 0,
+    captureRun = 0,
     lastEdit = -1,
-    localWriter;
+    localWriter,
+    localTime;
   for (let i = 0; i < W * H; i++) {
     if (i === previous[run]) run += 2;
+    if (i === previousCaptures?.[captureRun]) captureRun += 2;
     let writer = previous[run + 1];
+    // Older records retain only rounded cell ages. New records keep exact
+    // capture milliseconds independently of save reservation/completion order.
+    let captured =
+      previousCaptures?.[captureRun + 1] ??
+      (record?.ages?.[ageCell(i)]
+        ? (EPOCH + record.ages[ageCell(i)]) * 1000
+        : 0);
     const edit = footprint?.[i] ?? 0;
     if (edit !== lastEdit) {
-      // The clear wrote every pixel. Its repaint can share that reservation,
-      // and paint captured by a later save keeps its own reservation.
       localWriter = edit ? sequenceFor(edit) : reset;
+      localTime = snapshot.captureTimes?.[edit] ?? 0;
       lastEdit = edit;
     }
-    const take = localWriter > writer;
+    // Clears fence older reservations. Paint otherwise follows capture time;
+    // the shared reservation sequence breaks equal-time ties deterministically.
+    const take =
+      localWriter &&
+      (reset > writer ||
+        (localWriter > storedReset &&
+          (localTime && captured
+            ? localTime > captured ||
+              (localTime === captured && localWriter > writer)
+            : localWriter > writer)));
+    if (localWriter && !take) {
+      needsMerge = true;
+      if (writer !== localWriter || captured !== localTime) superseded = true;
+    }
     if (take) {
       writer = localWriter;
+      captured = localTime;
       any = true;
       if (apply) apply[i] = 1;
     }
     if (ages && writer) {
       const cell = ageCell(i);
-      if (writer > ageWriters[cell]) {
+      const age = take ? snapshot.ages[cell] : record.ages[cell];
+      const time = captured || (age ? (EPOCH + age) * 1000 : 0);
+      if (
+        time > ageCaptures[cell] ||
+        (time === ageCaptures[cell] && writer > ageWriters[cell])
+      ) {
+        ageCaptures[cell] = time;
         ageWriters[cell] = writer;
-        ages[cell] = take ? snapshot.ages[cell] : record.ages[cell];
+        ages[cell] = age;
       }
     }
     if (writers[writers.length - 1] !== writer) writers.push(i + 1, writer);
     else writers[writers.length - 2] = i + 1;
+    if (captures[captures.length - 1] !== captured)
+      captures.push(i + 1, captured);
+    else captures[captures.length - 2] = i + 1;
   }
-  return any ? { writers: Float64Array.from(writers), apply, ages } : null;
+  return {
+    order: any
+      ? {
+          writers: Float64Array.from(writers),
+          captures: Float64Array.from(captures),
+          reset: Math.max(reset, storedReset),
+          apply: needsMerge ? apply : null,
+          ages,
+        }
+      : null,
+    superseded,
+  };
 }
 
 async function rebase(record, snapshot, order, sequence, expires, decoded) {
@@ -513,6 +589,7 @@ function captureRuns(sphere, savedEdit) {
   }
   return {
     runs,
+    captureTimes: sphere.captureTimes(footprint),
     ages: sphere.ages.slice(),
     calib: sphere.calib,
     cleared,
@@ -526,6 +603,11 @@ async function checkpointPaint(sphere, selected) {
   // If the store is blocked across several deadlines, retain only the latest
   // cumulative patch. Reservation waiters carry only small ordering records.
   selected.deferred = captureRuns(sphere, selected.savedEdit);
+  compactReservations(
+    selected,
+    selected.deferred.runs.map(([, edit]) => edit),
+    selected.deferred.cleared,
+  );
   return persistDeferred(selected, reservation, selected.reservations.slice());
 }
 
@@ -553,6 +635,7 @@ async function persistDeferred(selected, latest, reservations) {
         [key, latest.sequence],
       );
     });
+    for (const r of reservations) if (r !== latest) r.checkpointed = false;
   } finally {
     if (latest.edit === selected.deferred?.edit) selected.deferred = null;
   }
@@ -581,7 +664,7 @@ async function decodeRoom({ stored, checkpoints }, current) {
     const footprint = new Uint32Array(W * H);
     for (const [start, writer, pixels] of patch.runs)
       footprint.fill(writer, start, start + pixels.length);
-    const order = orderFootprint(stored, { ...patch, footprint }, true);
+    const { order } = orderFootprint(stored, { ...patch, footprint }, true);
     if (!order) continue;
     const cx = decoded.canvas.getContext('2d');
     const image = cx.getImageData(0, 0, W, H);
@@ -601,6 +684,8 @@ async function decodeRoom({ stored, checkpoints }, current) {
       calib: decoded.calib,
       sequence: Math.max(stored?.sequence ?? 0, patch.sequence),
       writers: order.writers,
+      captures: order.captures,
+      reset: order.reset,
       revision,
     };
   }
@@ -684,7 +769,7 @@ async function commitSnapshot(key, snapshot, packed, expires) {
     // A preceding local merge can advance the base while leaving later paint
     // on the canvas. Its deadline may predate a writer already in that base.
     const olderEdits = snapshot.reservations[0]?.sequence < stored?.sequence;
-    const order = orderFootprint(
+    const { order, superseded } = orderFootprint(
       stored,
       snapshot,
       revision !== base || olderEdits || !!recovery,
@@ -694,7 +779,7 @@ async function commitSnapshot(key, snapshot, packed, expires) {
       ...records.checkpoints,
     ];
     const writeJpeg = !!(order || recovery);
-    if (!writeJpeg && !olderEdits && !retire.length) return null;
+    if (!writeJpeg && !olderEdits && !retire.length && !superseded) return null;
     const merged =
       !order || order.apply
         ? await rebase(
@@ -722,6 +807,8 @@ async function commitSnapshot(key, snapshot, packed, expires) {
                 sequence: Math.max(sequence, stored?.sequence ?? 0),
                 revision: revision + 1,
                 writers: order?.writers ?? stored.writers,
+                captures: order?.captures ?? stored?.captures,
+                reset: order?.reset ?? stored?.reset,
               },
               key,
             );
@@ -782,6 +869,7 @@ export function keep(sphere) {
     // An edit keeps its first reservation across pending saves and failed
     // attempts, including an expired rebase. Keep boundaries, not failed canvases.
     const reservation = reserveEdit(selected, edit);
+    compactReservations(selected, footprint, cleared);
     const snapshot = {
       get sequence() {
         return reservation.sequence;
@@ -790,6 +878,7 @@ export function keep(sphere) {
       recovered: selected.recovered,
       savedEdit,
       footprint,
+      captureTimes: sphere.captureTimes(footprint),
       edit,
       cleared,
       reservations: selected.reservations.slice(),
@@ -876,13 +965,17 @@ export function keep(sphere) {
         reservations: [],
       };
       room = selectedRoom;
+      const restoreEdit = sphere.edit;
       const current = () => room === selectedRoom && selected();
       const expires = performance.now() + SAVE_WAIT_MS;
       let available = null,
         restoring = true,
         timeout;
       const active = () =>
-        restoring && performance.now() < expires && current();
+        restoring &&
+        performance.now() < expires &&
+        current() &&
+        sphere.edit === restoreEdit;
       const load = async () => {
         const records = await readRoom(k, true);
         if ((!records.stored && !records.checkpoints.length) || !active())
@@ -919,7 +1012,7 @@ export function keep(sphere) {
         restoring = false;
         clearTimeout(timeout);
       }
-      if (!current()) return;
+      if (!current() || sphere.edit !== restoreEdit) return;
       const snapshot = fallbacks.get(k);
       const stored = available?.stored;
       let p = available && {
@@ -928,7 +1021,7 @@ export function keep(sphere) {
       };
       let restoredSnapshot = false;
       if (snapshot) {
-        const order = orderFootprint(stored, snapshot, true);
+        const { order } = orderFootprint(stored, snapshot, true);
         if (!stored || order) {
           restoredSnapshot = true;
           if (stored && order.apply) {

@@ -45,12 +45,14 @@ export async function createView(host, ctl) {
   btn('Strip scan', 'Strip scan: a panorama from thin slices', () =>
     ctl.stripScan(),
   );
-  btn('Save sphere', 'Save the painted part of the sphere as a picture', () =>
-    ctl.exportJpg(false),
+  btn(
+    'Save sphere',
+    'Save sphere: save the painted part of the sphere as a picture',
+    () => ctl.exportJpg(false),
   );
   btn(
     'Save 360°',
-    'Save the whole sphere as a 2 to 1 picture that opens as a 360 degree photo in viewers',
+    'Save 360°: save the whole sphere as a 2 to 1 picture that opens as a 360 degree photo in viewers',
     () => ctl.exportJpg(true),
   );
   btn('×', 'Close the sphere view', () => ctl.close());

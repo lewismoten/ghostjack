@@ -365,3 +365,7 @@ travel, restored sphere capture order, and manual Snapshot feedback
 OpenAI Codex (GPT-6) staged bench-stand output and serialized publication
 (Q1034–Q1035), adding preview-failure, interrupted-publication, and concurrent
 writer regressions.
+
+OpenAI Codex (GPT-6) fixed durable sphere capture ordering, failed-save
+reservation compaction, restore paint races, and sphere export labels, with
+offline regression coverage for Q1036–Q1044.
