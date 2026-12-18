@@ -106,7 +106,7 @@ export function createSphere() {
         if (edits?.[i] > snapshot.edit) {
           const cell = ageCell(i);
           mergedAges[cell] = ages[cell];
-        } else if (!apply[i]) {
+        } else if (!apply?.[i]) {
           pixels[i] = merged[i];
           if (pixelMs) pixelMs[i] = 0;
         }
@@ -367,9 +367,11 @@ async function reserveSequence(key) {
 }
 // This scope must contain only ordering metadata. A blocked reservation can
 // outlive many save attempts; its callbacks must never retain their snapshots.
-function reserveEdit(selected, key, edit) {
+function reserveEdit(selected, edit) {
+  const previous = selected.reservations.at(-1);
+  if (previous?.edit === edit) return previous;
   const reservation = { edit };
-  reservation.ready = reserveSequence(key).then(
+  reservation.ready = reserveSequence(selected.key).then(
     (sequence) => (reservation.sequence = sequence),
     (error) => {
       selected.reservations = selected.reservations.filter(
@@ -378,6 +380,7 @@ function reserveEdit(selected, key, edit) {
       throw error;
     },
   );
+  if (edit > selected.savedEdit) selected.reservations.push(reservation);
   return reservation;
 }
 function translateReservation(original, offset) {
@@ -458,6 +461,13 @@ async function rebase(record, snapshot, order, sequence, expires) {
       expires,
     );
   checkDeadline(expires);
+  // All dirty pixels can lose to a peer. Adopt its image without another put,
+  // so the next disjoint local save starts from the winning colors and ages.
+  if (!order)
+    return {
+      packed: record,
+      image: merged.canvas.getContext('2d').getImageData(0, 0, W, H),
+    };
   const image = applySnapshot(merged, record, snapshot, order, sequence);
   const packed = await merged.pack(undefined, expires);
   return { packed, image, apply: order.apply };
@@ -546,12 +556,20 @@ async function commitSnapshot(key, snapshot, packed, expires) {
       expires,
     );
     const revision = revisionOf(stored);
-    const stale = revision !== base;
-    const order = orderFootprint(stored, snapshot, stale);
-    if (!order) return null; // All captured pixels already have equal or newer writers.
-    const merged = order.apply
-      ? await rebase(stored, snapshot, order, sequence, expires)
-      : null;
+    // A preceding local merge can advance the base while leaving later paint
+    // on the canvas. Its deadline may predate a writer already in that base.
+    const olderEdits = snapshot.reservations[0]?.sequence < stored?.sequence;
+    const order = orderFootprint(
+      stored,
+      snapshot,
+      revision !== base || olderEdits,
+    );
+    if (!order && !olderEdits) return null; // Duplicate of an accepted save.
+    const merged =
+      !order || order.apply
+        ? await rebase(stored, snapshot, order, sequence, expires)
+        : null;
+    if (!order) return { revision, merged };
     let committed = false;
     await withDeadline(
       run('readwrite', (store) => {
@@ -590,14 +608,21 @@ export function keep(sphere) {
     waiting?.afterSave.delete(autosave);
     waiting = null;
   };
+  function waitForEncoder() {
+    waiting = saves.get(room?.key)?.values().next().value;
+    waiting?.afterSave.add(autosave);
+    return waiting;
+  }
   function autosave() {
     cancel();
     if (!room?.key || !sphere.painted || sphere.edit <= room.savedEdit) return;
     // A deadline passed. Take one snapshot of the latest paint as soon as the
     // room's current write settles, even if its reload wait already timed out.
-    waiting = saves.get(room.key)?.values().next().value;
-    if (waiting) waiting.afterSave.add(autosave);
-    else return save(true);
+    if (waitForEncoder()) {
+      // Reserve this deadline's edits now. A failed reservation is removed
+      // by reserveEdit and the eventual save can try storage again.
+      reserveEdit(room, sphere.edit).ready.catch(() => {});
+    } else return save(true);
   }
   const save = async (automatic = false) => {
     cancel();
@@ -616,11 +641,7 @@ export function keep(sphere) {
     const cleared = sphere.cleared > savedEdit ? sphere.cleared : 0;
     // An edit keeps its first reservation across pending saves and failed
     // attempts, including an expired rebase. Keep boundaries, not failed canvases.
-    let reservation = selected.reservations.at(-1);
-    if (!reservation || reservation.edit !== edit) {
-      reservation = reserveEdit(selected, savedKey, edit);
-      if (edit > savedEdit) selected.reservations.push(reservation);
-    }
+    const reservation = reserveEdit(selected, edit);
     const snapshot = {
       get sequence() {
         return reservation.sequence;
@@ -694,8 +715,8 @@ export function keep(sphere) {
       return cancel();
     }
     retryAvailable = true;
-    if (waiting) return;
-    if (saves.has(room?.key)) return autosave();
+    // Drain promptly if the encoder frees up before either timer fires.
+    if (!waiting) waitForEncoder();
     // Each paint restarts the quiet timer; continuous Stills (every second)
     // would postpone it forever, so the first unsaved paint also sets a ceiling.
     clearTimeout(timer);

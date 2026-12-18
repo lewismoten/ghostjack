@@ -327,3 +327,7 @@ files.
 OpenAI Codex (`gpt-6.2-astra`) fixed Q1001 self-crossing laser-cut notches in
 bench-stand ledges and rails, adding a nonadjacent-edge intersection check per
 part outline and a regression test for a shortened Pi board.
+
+OpenAI Codex (GPT-6) fixed deferred sphere autosave ordering (Q1021) and added
+two-tab browser regressions for deferred saves and failed write retries
+(Q1022).
