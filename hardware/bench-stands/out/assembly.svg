@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="540mm" height="300mm" viewBox="0 0 540 300">
+<svg xmlns="http://www.w3.org/2000/svg" width="540mm" height="309mm" viewBox="0 0 540 309">
 <title>Ghost Jack bench: assembly diagram</title>
-<rect width="540" height="300" fill="#ffffff"/>
+<rect width="540" height="309" fill="#ffffff"/>
 <text x="10" y="14" font-family="Helvetica, Arial, sans-serif" font-size="6" fill="#222" font-weight="bold">Ghost Jack bench: CYD 2.8 inch cradle on a deck, side view (screen faces right)</text>
 <text x="10" y="22" font-family="Helvetica, Arial, sans-serif" font-size="3.6" fill="#222" >Wood tan, board blue dashed, near rail ghosted, wedge key red. One strut notch per angle; the strut tab goes through the plate slot beside that angle number.</text>
 <polygon points="128.82,140.00 18.35,140.00 18.35,143.00 128.82,143.00" fill="#e6c79a" stroke="#333" stroke-width="0.4" />

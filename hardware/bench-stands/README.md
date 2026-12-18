@@ -31,8 +31,8 @@ and stops with a list when something fails: no two parts closer than 3 mm,
 nothing outside the bed margins, every hole at least 2 mm from every other cut,
 every label clear of every cut, and every slot exactly
 `thickness + fitOffset - kerf` wide (the coupon's slots use their own offsets).
-It also checks that the ledge clears the stop bar at every angle. It prints the
-part count per sheet.
+It also checks that the low tread clears the tie bar and that the ledge clears
+the stop bar at every angle. It prints the part count per sheet.
 
 The output directory's `.bench-stands-manifest.json` tracks files written by
 this kit. Rebuilds replace current output and remove only tracked files that are

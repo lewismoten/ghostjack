@@ -76,7 +76,19 @@ export function parseParams(argv) {
     if (key === 'out') {
       P.out = val;
     } else if (key === 'angles') {
-      P.angles = val.split(',').map(Number);
+      P.angles = val.split(',').map((field, i) => {
+        const token = field.trim();
+        const angle = Number(token);
+        if (
+          !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(token) ||
+          !Number.isFinite(angle)
+        ) {
+          throw new Error(
+            `--angles entry ${i + 1} must be a finite decimal number in degrees (got ${JSON.stringify(field)})`,
+          );
+        }
+        return angle;
+      });
     } else if (key.includes('.')) {
       const [dev, field] = key.split('.');
       if (!P.devices[dev]?.[field] && P.devices[dev]?.[field] !== 0) {
