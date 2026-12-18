@@ -761,6 +761,8 @@ $('shotSave').onclick = async () => {
 const clock = (n) => `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
 let recorder = null;
 function detachRecorder() {
+  for (const button of document.querySelectorAll('.retryRecording'))
+    button.remove();
   const previous = recorder;
   recorder = null;
   if (previous) {
@@ -802,11 +804,32 @@ function startRecording() {
           `${glass.line(capped ? 'recCap' : 'recStop')} ${kept ? `Saved to the Tape (${tape.bytes(size)}), kept only in this browser.` : 'Downloaded (this browser would not keep it).'}`,
         );
       },
-      error: (m) => {
+      error: (m, retryDownload) => {
         if (!current()) return;
         recorder = null;
         endRec();
         setStatus(`Lost the angle. Recording: ${m}.`, true);
+        if (!retryDownload) return;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'retryRecording';
+        button.textContent = 'Retry clip download';
+        $('rec').after(button);
+        button.onclick = async () => {
+          button.disabled = true;
+          try {
+            const { kept } = await retryDownload();
+            button.remove();
+            renderTape();
+            if (owner === bridgeRequest && !recorder)
+              setStatus(kept ? 'Saved to the Tape.' : 'Recording downloaded.');
+          } catch (e) {
+            if (!e.retryable) button.remove();
+            button.disabled = false;
+            if (owner === bridgeRequest && !recorder)
+              setStatus(`Clip download failed (${e.message}).`, true);
+          }
+        };
       },
     },
   });

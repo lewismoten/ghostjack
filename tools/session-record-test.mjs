@@ -1,8 +1,41 @@
 // Offline regressions for question ownership and browser recording completion.
 /* global document, window, probe */
 import assert from 'node:assert/strict';
-import { openApp } from './sphere-reload-test.mjs';
+import axe from 'axe-core';
+import { openApp, playBlueVideo } from './sphere-reload-test.mjs';
 import { runSphereTests } from './sphere-test-runner.mjs';
+
+async function connectedPage(page) {
+  const connect = await openApp(page, false, false);
+  await connect('A');
+  await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+}
+
+async function startCappedClip(page, statuses) {
+  await connectedPage(page);
+  await page.evaluate((statuses) => {
+    const original = window.fetch;
+    probe.clipCalls = [];
+    window.fetch = async (url, opts) => {
+      const path = new URL(url).pathname;
+      if (!path.includes('/api/record')) return original(url, opts);
+      if (path === '/A/api/record/scoped/start')
+        return Response.json({ id: 'aaaaaaaaaaaa' }, { status: 202 });
+      if (path === '/A/api/record')
+        return Response.json({ recording: { id: 'bbbbbbbbbbbb' } });
+      probe.clipCalls.push([opts.method ?? 'GET', path]);
+      const status = statuses.shift() ?? 200;
+      return status === 200
+        ? new Response('synthetic clip')
+        : Response.json({ error: `download ${status}` }, { status });
+    };
+  }, statuses);
+  await page.locator('#rec').press('Enter');
+  await page.waitForFunction(
+    () => document.getElementById('rec').textContent === 'Stop REC',
+  );
+  await page.clock.fastForward(3000);
+}
 
 const cases = [
   [
@@ -12,7 +45,7 @@ const cases = [
       await page.evaluate(() => {
         const original = window.fetch;
         window.fetch = async (url, options) => {
-          if (url.endsWith('/api/record/start')) {
+          if (url.endsWith('/api/record/scoped/start')) {
             probe.starts = (probe.starts ?? 0) + 1;
             return Response.json({ id: 'aaaaaaaaaaaa', max: 5 });
           }
@@ -29,7 +62,10 @@ const cases = [
       await connect('A');
       await page.locator('#rec').click();
       await page.waitForFunction(() => probe.starts === 1);
-      await page.clock.runFor(3000);
+      // Poll interval (3s) detects the mismatch, then finishBridge retries
+      // the failing download DOWNLOAD_ATTEMPTS times with 1s/2s backoff
+      // before giving up (Q1095) -- advance well past that total.
+      await page.clock.runFor(9000);
       await page.waitForFunction(
         () =>
           document.getElementById('rec').getAttribute('aria-pressed') ===
@@ -41,21 +77,18 @@ const cases = [
     },
   ],
   [
-    'Q1086 the page includes the starting clip ID in its stop request',
+    'Q1086/Q1093 the page uses a scoped start and stops its own clip by URL',
     async (page) => {
       await openApp(page, false, false);
-      const body = await page.evaluate(async () => {
+      const paths = await page.evaluate(async () => {
         const { createRecorder } = await import('/record.js');
-        let stopBody;
+        const calls = [];
         const recorder = createRecorder({
           api: async (path, options) => {
-            if (path.endsWith('/start'))
+            calls.push([options?.method ?? 'GET', path]);
+            if (path.endsWith('/start') || path.endsWith('/stop'))
               return Response.json({ id: 'aaaaaaaaaaaa', max: 5 });
-            if (path.endsWith('/stop')) {
-              stopBody = JSON.parse(options.body);
-              return Response.json({ id: 'aaaaaaaaaaaa' });
-            }
-            return new Response(new Blob(['clip']));
+            return new Response('clip');
           },
           video: {},
           isLive: () => true,
@@ -69,12 +102,133 @@ const cases = [
           },
         });
         await recorder.start();
-        await recorder.stop();
-        return stopBody;
+        await Promise.all([recorder.stop(), recorder.stop()]);
+        return calls;
       });
-      assert.deepEqual(body, { id: 'aaaaaaaaaaaa' });
+      assert.deepEqual(paths, [
+        ['POST', '/api/record/scoped/start'],
+        ['POST', '/api/record/aaaaaaaaaaaa/stop'],
+        ['GET', '/api/record/aaaaaaaaaaaa'],
+        ['DELETE', '/api/record/aaaaaaaaaaaa'],
+      ]);
     },
   ],
+  [
+    'Q1093/Q1094 REC on a legacy bridge saves one WebM when playback ends',
+    async (page) => {
+      await connectedPage(page);
+      await page.clock.resume();
+      await page.evaluate(() => {
+        const original = window.fetch;
+        probe.recordPaths = [];
+        window.fetch = async (url, opts) => {
+          const path = new URL(url).pathname;
+          if (!path.includes('/api/record')) return original(url, opts);
+          probe.recordPaths.push(path);
+          // The legacy route would begin a real bridge capture.
+          if (path === '/A/api/record/start')
+            return Response.json({ id: 'aaaaaaaaaaaa' }, { status: 202 });
+          return Response.json({ error: 'no such route' }, { status: 404 });
+        };
+      });
+      await playBlueVideo(page);
+      await page.locator('#rec').press('Enter');
+      await page.waitForFunction(
+        () => document.getElementById('rec').textContent === 'Stop REC',
+      );
+      await page.waitForFunction(
+        () =>
+          document.getElementById('video').ended &&
+          document.querySelector('#tapeList video'),
+      );
+      assert.deepEqual(await page.evaluate(() => probe.recordPaths), [
+        '/A/api/record/scoped/start',
+      ]);
+      assert.equal(await page.locator('#rec').textContent(), 'REC');
+      assert.equal(
+        await page.locator('#rec').getAttribute('aria-pressed'),
+        'false',
+      );
+      const clips = await page.evaluate(async () =>
+        (await (await import('/tape.js')).list()).map(({ name, blob }) => [
+          name,
+          blob.size,
+        ]),
+      );
+      assert.equal(clips.length, 1);
+      assert.match(clips[0][0], /\.webm$/);
+      assert.ok(clips[0][1] > 0);
+    },
+  ],
+  ...[
+    ['one transient 503', [503, 200]],
+    ['automatic retry limit and manual retry', [503, 503, 503, 200]],
+    ['terminal 404', [404]],
+  ].map(([name, statuses]) => [
+    'Q1095 capped clip download after ' + name,
+    async (page) => {
+      await startCappedClip(page, statuses);
+      const manual = statuses.length === 4;
+      const terminal = statuses[0] === 404;
+      if (!terminal) await page.clock.runFor(3100);
+      await page.waitForFunction(
+        () => document.getElementById('rec').textContent === 'REC',
+      );
+      assert.ok(await page.locator('#rec').isEnabled());
+      const retry = page.getByRole('button', { name: 'Retry clip download' });
+      if (manual) {
+        await page.clock.fastForward(30000);
+        assert.equal(await page.evaluate(() => probe.clipCalls.length), 3);
+        await page.addScriptTag({ content: axe.source });
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          for (const theme of ['dark', 'light']) {
+            await page.evaluate((theme) => {
+              if (document.documentElement.dataset.theme !== theme)
+                document.getElementById('theme').click();
+            }, theme);
+            assert.deepEqual(
+              await page.evaluate(async () =>
+                (await window.axe.run('.retryRecording')).violations.map(
+                  (v) => v.id,
+                ),
+              ),
+              [],
+            );
+            assert.ok(
+              await page.evaluate(
+                () => document.documentElement.scrollWidth <= window.innerWidth,
+              ),
+            );
+          }
+        }
+        await retry.press('Enter');
+      }
+      if (terminal) {
+        assert.match(
+          await page.locator('#status').textContent(),
+          /download 404/,
+        );
+        assert.equal(await page.locator('#tapeList video').count(), 0);
+      } else {
+        await page.waitForFunction(() =>
+          document.querySelector('#tapeList video'),
+        );
+        const saved = await page.evaluate(async () => {
+          const clips = await (await import('/tape.js')).list();
+          return Promise.all(clips.map((c) => c.blob.text()));
+        });
+        assert.deepEqual(saved, ['synthetic clip']);
+      }
+      assert.equal(await retry.count(), 0);
+      const methods = statuses.map(() => 'GET');
+      if (!terminal) methods.push('DELETE');
+      assert.deepEqual(
+        await page.evaluate(() => probe.clipCalls),
+        methods.map((m) => [m, '/A/api/record/aaaaaaaaaaaa']),
+      );
+    },
+  ]),
   ...['draft', 'in flight'].map((stage) => [
     `Q1085 question ownership across a direct switch (${stage})`,
     async (page) => {
@@ -194,18 +348,21 @@ const cases = [
         });
         await rec.start();
         await new Promise((resolve) => setTimeout(resolve, 380));
-        await rec.stop();
+        await Promise.all([rec.stop(), rec.stop()]);
         const info = await done;
-        const saved = (await tape.list())[0].blob;
+        const clips = await tape.list();
+        const saved = clips[0].blob;
         const expected = new Blob(emitted);
         clearInterval(paint);
         stream.getTracks().forEach((track) => track.stop());
         return {
+          count: clips.length,
           size: info.size,
           saved: Array.from(new Uint8Array(await saved.arrayBuffer())),
           expected: Array.from(new Uint8Array(await expected.arrayBuffer())),
         };
       });
+      assert.equal(result.count, 1);
       assert.ok(result.size > 0);
       assert.deepEqual(result.saved, result.expected);
     },

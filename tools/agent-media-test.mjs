@@ -73,6 +73,11 @@ case "$output" in
     head -c 2304 /dev/zero ;;
   *)
     head -c 2048 /dev/zero > "$output"
+    if test -f stubborn; then
+      trap '' INT
+      echo $$ > encoder-pid
+      exec sleep 60
+    fi
     if test -f recording; then exec sleep 5; fi ;;
 esac
 `,
@@ -201,12 +206,12 @@ test('Q936 recording startup reserves the stream and releases it on failure and 
   f.write('stream-delay', '400');
   f.write('stream-error', '');
   const { api } = await f.bridge();
-  const start = api('record/start', {});
+  const start = api('record/scoped/start', {});
   await until(() => existsSync(f.path('stream-request')));
   const attempts = await Promise.all([
     api('listen', { seconds: 1 }),
     api('clip', { seconds: 1 }),
-    api('record/start', {}),
+    api('record/scoped/start', {}),
   ]);
   assert.equal((await start).status, 502);
   assert.deepEqual(
@@ -215,7 +220,7 @@ test('Q936 recording startup reserves the stream and releases it on failure and 
   );
   assert.equal(statSync(f.path('stream-request')).size, 1);
   rmSync(f.path('stream-error'));
-  assert.equal((await api('record/start', {})).status, 202);
+  assert.equal((await api('record/scoped/start', {})).status, 202);
   await until(async () => !(await (await api('record')).json()).recording);
   assert.equal((await api('listen', { seconds: 1 })).status, 200);
 });
@@ -224,22 +229,74 @@ test('Q1086 a delayed stop retrieves its finished clip without stopping the next
   const f = fixture(t);
   f.write('recording', '');
   const { api } = await f.bridge(undefined, { GJ_REC_MAX: '5' });
-  const first = await (await api('record/start', {})).json();
+  const first = await (await api('record/scoped/start', {})).json();
   // The first synthetic encoder exits naturally, as it does at the cap.
   await sleep(5200);
   assert.equal((await (await api('record')).json()).recording, null);
-  const second = await (await api('record/start', {})).json();
+  const second = await (await api('record/scoped/start', {})).json();
   assert.notEqual(first.id, second.id);
   assert.equal((await api('record/stop', {})).status, 400);
-  const stale = await api('record/stop', { id: first.id });
+  const stale = await api(`record/${first.id}/stop`, {});
   assert.equal(stale.status, 200);
   const finished = await stale.json();
   assert.equal(finished.id, first.id);
   assert.equal(finished.capped, true);
+  assert.deepEqual(
+    await (await api('record/stop', { id: first.id })).json(),
+    finished,
+  );
   assert.equal((await (await api('record')).json()).recording.id, second.id);
   assert.equal((await api(`record/${first.id}`)).status, 200);
   assert.equal((await api('record/stop', { id: 'abcdef123456' })).status, 404);
 });
+
+test('Q1093 a legacy start is refused before requesting a stream', async (t) => {
+  const f = fixture(t);
+  const { api } = await f.bridge();
+  assert.equal((await api('record/start', {})).status, 426);
+  assert.equal((await api('record/stop', {})).status, 400);
+  assert.equal((await (await api('record')).json()).recording, null);
+  assert.equal(existsSync(f.path('stream-request')), false);
+});
+
+test(
+  'Q1096 concurrent stops discard a stubborn encoder and release capture',
+  { timeout: 16000 },
+  async (t) => {
+    const f = fixture(t);
+    f.write('stubborn', '');
+    const { api } = await f.bridge();
+    const { id } = await (await api('record/scoped/start', {})).json();
+    await until(() => existsSync(f.path('encoder-pid')));
+    const pid = Number(readFileSync(f.path('encoder-pid')));
+    const stops = Promise.all([
+      api(`record/${id}/stop`, {}),
+      api(`record/${id}/stop`, {}),
+    ]);
+    assert.equal((await api('clip', { seconds: 1 })).status, 409);
+    const [a, b] = await Promise.all(
+      (await stops).map(async (response) => {
+        assert.equal(response.status, 200);
+        return response.json();
+      }),
+    );
+    assert.deepEqual(a, b);
+    assert.equal(a.id, id);
+    assert.equal(a.status, 'failed');
+    assert.match(a.error, /deadline/);
+    await until(() => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch (e) {
+        return e.code === 'ESRCH';
+      }
+    });
+    assert.deepEqual(readdirSync(f.path('captures')), []);
+    rmSync(f.path('stubborn'));
+    assert.equal((await api('clip', { seconds: 1 })).status, 200);
+  },
+);
 
 test('Q937 manual ask answers are documented as API-only', () => {
   for (const name of ['docs/agent-api.md', 'src/ask.mjs'])

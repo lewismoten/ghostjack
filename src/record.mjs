@@ -34,7 +34,7 @@ export function reserveCapture() {
 
 export async function cleanup() {
   stopping = true;
-  for (const r of recs.values()) r.proc?.kill('SIGKILL');
+  for (const r of recs.values()) if (r.proc) r.forceStop();
   await Promise.all([...recs.values()].map((r) => r.done));
   for (const r of recs.values()) rmSync(r.file, { force: true });
   recs.clear();
@@ -110,7 +110,12 @@ async function startRecording() {
   );
   r.proc.stdin.on('error', () => {});
   r.done = new Promise((resolve) => {
-    r.proc.on('close', (code) => {
+    // close normally finalizes the file. At the final deadline, discard partial
+    // output and settle even if close is delayed (e.g. by inherited pipes).
+    const finish = (code, forced = false) => {
+      if (r.status !== 'recording') return;
+      clearTimeout(r.interruptTimer);
+      clearTimeout(r.killTimer);
       r.proc = null;
       r.seconds = Math.round((Date.now() - r.started) / 1000);
       // Reaching -t is a normal finish; the page is told it was capped.
@@ -122,13 +127,21 @@ async function startRecording() {
         /* no file */
       }
       r.bytes = size;
-      r.status = size > 1000 ? 'ready' : 'failed';
+      r.status = !forced && size > 1000 ? 'ready' : 'failed';
       if (r.status === 'failed') {
-        r.error = `ffmpeg exited ${code} without a picture`;
+        r.error = forced
+          ? 'ffmpeg did not finish before the stop deadline'
+          : `ffmpeg exited ${code} without a picture`;
+        r.bytes = 0;
         rmSync(file, { force: true });
       }
       resolve();
-    });
+    };
+    r.proc.once('close', (code) => finish(code));
+    r.forceStop = () => {
+      r.proc?.kill('SIGKILL');
+      finish(null, true);
+    };
     r.proc.on('error', () => r.proc?.kill());
   });
   recs.set(id, r);
@@ -140,14 +153,13 @@ export async function stop(id) {
   const r = recs.get(id);
   if (!r) throw Object.assign(new Error('no such recording'), { code: 404 });
   if (r.status !== 'recording') return view(r);
-  let t;
   if (!r.stopping) {
     r.stopping = true;
     r.proc.stdin.end('q');
-    t = setTimeout(() => r.proc?.kill('SIGINT'), 8000);
+    r.interruptTimer = setTimeout(() => r.proc?.kill('SIGINT'), 8000);
+    r.killTimer = setTimeout(r.forceStop, 10000);
   }
   await r.done;
-  clearTimeout(t);
   return view(r);
 }
 
