@@ -388,3 +388,7 @@ browser-session fallback, and repaired ordering after counter database deletion
 OpenAI Codex (GPT-6) fixed sphere journal replay, checkpoint retries,
 replacement cleanup, and blocked-store reservation handling, with browser
 regressions for Q1076–Q1079.
+
+OpenAI Codex (GPT-6) fixed recording and authentication handling across bridge
+sessions, bounded saved-shot fixture waits, and validated saved-shot files and
+responses, with offline regressions for Q1080–Q1084.
