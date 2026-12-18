@@ -372,3 +372,6 @@ offline regression coverage for Q1036–Q1044.
 
 OpenAI Codex (GPT-6) fixed survey cancellation, preset keyboard handling, and
 thumbnail retention on rename, with browser regressions for Q1067–Q1070.
+
+OpenAI Codex (GPT-6) fixed survey panorama persistence and unknown-position
+feedback, and added synthetic camera regressions for Q1054–Q1058.
