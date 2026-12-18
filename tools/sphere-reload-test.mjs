@@ -1087,11 +1087,11 @@ async function withAimBridge(page, start, test) {
 }
 const jackOut = (page) =>
   page.locator('#jackOut').evaluate((button) => button.click());
-async function assertAim(page, pan, tilt) {
+async function assertAim(page, pan, tilt, moving = false) {
   const sign = (n) => (n > 0 ? '+' : '') + n;
   assert.equal(
     await page.locator('#pose').textContent(),
-    `Pan ${sign(pan)} · Tilt ${sign(tilt)} (estimated)`,
+    `Pan ${sign(pan)} · Tilt ${sign(tilt)} (estimated${moving ? ', moving' : ''})`,
   );
   const cached = await cachedAim(page, 'A');
   assert.deepEqual([cached.pan, cached.tilt], [pan, tilt]);
@@ -1280,7 +1280,7 @@ const aimReconciliationCases = [
         if (order === 'jack out' || order === 'on B') await a.connect();
         await a.flush();
         const expected = travel ? [0, 0] : [40, 4];
-        await assertAim(page, ...expected);
+        await assertAim(page, ...expected, travel);
         const final = await read();
         assert.deepEqual([final.pan, final.tilt], expected);
         assert.deepEqual(a.movements, [

@@ -345,3 +345,7 @@ timeout and lost-acknowledgment regressions (Q1046–Q1047).
 OpenAI Codex (GPT-6) carried snapshot pose, crop, and movement identity through
 thumbnail and sphere validation and added late-capture regressions, including
 failed destination refreshes (Q1048).
+
+OpenAI Codex (GPT-6) fixed active-trip recovery after reload and reconnect
+(Q1045) and added real-bridge browser regressions with synthetic transit
+frames.
