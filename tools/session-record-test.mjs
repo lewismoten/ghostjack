@@ -39,6 +39,41 @@ async function startCappedClip(page, statuses) {
 
 const cases = [
   [
+    'Q1089 capped download failure resets REC and permits a fresh start',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        const original = window.fetch;
+        window.fetch = async (url, options) => {
+          if (url.endsWith('/api/record/start')) {
+            probe.starts = (probe.starts ?? 0) + 1;
+            return Response.json({ id: 'aaaaaaaaaaaa', max: 5 });
+          }
+          if (url.endsWith('/api/record'))
+            return Response.json({ recording: false });
+          if (url.endsWith('/api/record/aaaaaaaaaaaa'))
+            return Response.json(
+              { error: 'clip unavailable' },
+              { status: 500 },
+            );
+          return original(url, options);
+        };
+      });
+      await connect('A');
+      await page.locator('#rec').click();
+      await page.waitForFunction(() => probe.starts === 1);
+      await page.clock.runFor(3000);
+      await page.waitForFunction(
+        () =>
+          document.getElementById('rec').getAttribute('aria-pressed') ===
+          'false',
+      );
+      assert.equal(await page.locator('#rec').textContent(), 'REC');
+      await page.locator('#rec').click();
+      await page.waitForFunction(() => probe.starts === 2);
+    },
+  ],
+  [
     'Q1086/Q1093 the page uses a scoped start and stops its own clip by URL',
     async (page) => {
       await openApp(page, false, false);

@@ -1295,15 +1295,20 @@ async function loadAim(request, current) {
     sp.clear();
     const key = `gm-sphere:${base}`;
     sp.calib = null;
-    const storedLens = await sphereKeep.use(key, current);
-    if (!current()) return;
-    request.sphereKey = key;
-    if (storedLens && !lens && limits)
-      lens = {
+    let sphereLens = null;
+    const adoptSphereLens = (storedLens) => {
+      if (!current() || !storedLens || !limits || (lens && lens !== sphereLens))
+        return;
+      lens = sphereLens = {
         fovH: storedLens.fovH,
         fovV: storedLens.fovV,
         tiltDegPerUnit: storedLens.tiltDegPerUnit,
       };
+    };
+    const storedLens = await sphereKeep.use(key, current, adoptSphereLens);
+    if (!current()) return;
+    request.sphereKey = key;
+    adoptSphereLens(storedLens);
   } catch {
     /* keep the estimate as it is */
   }
@@ -2117,7 +2122,7 @@ async function abandonShotSave(write) {
 async function readShots() {
   try {
     const list = await bridgeJson('/api/shots');
-    if (!Array.isArray(list) || list.length > MAX_SHOTS) return null;
+    if (!validSavedShots(list)) return null;
     return Array.from({ length: MAX_SHOTS }, (_, i) => list[i] ?? null);
   } catch {
     return null;

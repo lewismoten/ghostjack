@@ -1319,7 +1319,7 @@ async function deferCenter(page, color = 'red', age = 11) {
 
 const journalCases = [
   [
-    'Q1076: a valid journal backlog yields to the heartbeat and keeps the JPEG visible across the restore deadline',
+    'Q1076/Q1088: a valid journal backlog yields to the heartbeat and keeps the JPEG visible across the restore deadline',
     async (page) => {
       await openPainter(page);
       await page.evaluate(async () => {
@@ -1327,8 +1327,10 @@ const journalCases = [
         const timer = window.setTimeout;
         window.setTimeout = (fn, delay, ...args) =>
           timer(fn, delay === 4000 ? 75 : delay, ...args);
+        painter.sphere.calib = { fovH: 45, fovV: 30, tiltDegPerUnit: 1 };
         painter.paint('blue', 90, 1);
         await painter.storage.save();
+        painter.sphere.calib = { fovH: 73, fovV: 40, tiltDegPerUnit: 1 };
         painter.paint('red', -90, 10);
         painter.holdSave();
         painter.paint('red', 0, 11);
@@ -1398,20 +1400,29 @@ const journalCases = [
           last = now;
         };
         const heartbeat = setInterval(tick, 20);
-        await keep(s).use('A');
+        let receiveCalibration;
+        const calibration = new Promise(
+          (resolve) => (receiveCalibration = resolve),
+        );
+        const initial = await keep(s).use('A', () => true, receiveCalibration);
         const elapsed = performance.now() - start;
         const atReturn = [s.painted, pixel(1536), center()];
         await recovered;
+        const late = await calibration;
         tick();
         clearInterval(heartbeat);
         return {
           baseAt,
+          initial,
+          late,
           elapsed,
           atReturn,
           longest,
           final: [pixel(1024), center()],
         };
       });
+      assert.equal(result.initial.fovH, 45);
+      assert.equal(result.late.fovH, 73);
       assert.ok(result.baseAt < 3000, JSON.stringify(result));
       assert.ok(result.elapsed < 3500, JSON.stringify(result));
       assert.ok(result.longest < 450, JSON.stringify(result));

@@ -278,10 +278,14 @@ function setShots(list) {
     const name = cleanShotName(s?.name);
     if (!name)
       throw Object.assign(new Error('each shot needs a name'), { code: 400 });
-    const crop =
-      Array.isArray(s.crop) && s.crop.length === 4
-        ? s.crop.map((v) => Math.round(num(v, 1) * 1000) / 1000)
-        : null;
+    let crop = null;
+    if (s.crop != null) {
+      if (!Array.isArray(s.crop) || s.crop.length !== 4)
+        throw Object.assign(new Error('invalid crop'), { code: 400 });
+      crop = s.crop.map((v) => Math.round(num(v, 1) * 1000) / 1000);
+      if (!media.parseCrop(crop) || crop.some((v) => v < 0))
+        throw Object.assign(new Error('invalid crop'), { code: 400 });
+    }
     return {
       name,
       pan: Math.round(num(s.pan, 10000)),

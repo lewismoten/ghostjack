@@ -3049,6 +3049,44 @@ export const reloadCases = [
     },
   ],
   [
+    'Q1090 malformed timeout readback holds queued edits until a valid refresh',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await page.evaluate(() => {
+        globalThis.probe.shots = [null, {}];
+        globalThis.probe.hangShotPost = 'A';
+      });
+      await setSlot(page, 1, 'stalled');
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 1);
+      await setSlot(page, 3, 'queued');
+      await page.clock.runFor(5500);
+      await page.waitForFunction(() =>
+        /save unconfirmed/.test(document.getElementById('status').textContent),
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.shotPosts.length),
+        1,
+      );
+      assert.equal(
+        await page.locator('#keys [data-slot="2"]').getAttribute('title'),
+        '2: center (empty)',
+      );
+      await page.evaluate(() => {
+        globalThis.probe.shots = [null, { name: 'verified', pan: 0, tilt: 0 }];
+      });
+      await page.clock.runFor(2000);
+      await page.waitForFunction(() => globalThis.probe.shotPosts.length === 2);
+      assert.equal(
+        await page.locator('#keys [data-slot="2"]').getAttribute('title'),
+        '2: verified',
+      );
+    },
+  ],
+  [
     'Q875: a timed-out save the bridge applied ends up shown as saved',
     async (page) => {
       const connect = await openApp(page, false, false);
