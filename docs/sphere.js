@@ -15,6 +15,23 @@ const rad = Math.PI / 180;
 const SRC_W = 480,
   SRC_H = 270;
 
+// JPEGs have no alpha. Four neighboring pixels share one coverage cell.
+function restoreAlpha(image, ages) {
+  const data = image.data;
+  let alpha = 3;
+  for (let y = 0; y < H; y++) {
+    const row = (y >> 2) * AW;
+    for (let x = 0; x < AW; x++, alpha += 16) {
+      const opacity = ages[row + x] ? 255 : 0;
+      data[alpha] =
+        data[alpha + 4] =
+        data[alpha + 8] =
+        data[alpha + 12] =
+          opacity;
+    }
+  }
+}
+
 export function createSphere() {
   const canvas = document.createElement('canvas');
   canvas.width = W;
@@ -324,17 +341,13 @@ export function createSphere() {
       // Discard prior capture times and seed each pixel from the restored map
       // (Q877). Its rounded age then stays fixed until that pixel is refreshed.
       resetPixelTimes();
-      const d = cx.getImageData(0, 0, W, H);
-      let any = 0;
-      for (let y = 0; y < H; y++)
-        for (let x = 0; x < W; x++) {
-          const on = ages[(y >> 2) * AW + (x >> 2)] ? 255 : 0;
-          d.data[(y * W + x) * 4 + 3] = on;
-          any |= on;
-        }
-      cx.putImageData(d, 0, 0);
+      if (!p.maskedCanvas || !p.canvas) {
+        const d = cx.getImageData(0, 0, W, H);
+        restoreAlpha(d, ages);
+        cx.putImageData(d, 0, 0);
+      }
       me.calib = p.calib ?? null;
-      me.painted = any ? 1 : 0;
+      me.painted = ages.some(Boolean) ? 1 : 0;
       // Finalize saved edits and fallback footprints before listeners can paint
       // (synchronously or in a microtask before the awaiting keeper resumes).
       onRestored?.(edit);
@@ -436,7 +449,7 @@ const ageCell = (pixel) =>
 
 // Keep the last writer of each pixel as runs of [exclusive end, sequence].
 // A late encode can then fill its own footprint without undoing newer overlaps.
-function orderFootprint(record, snapshot, stale) {
+async function orderFootprint(record, snapshot, stale, current) {
   const { footprint, sequence, cleared } = snapshot;
   // Overlapping snapshots retain each edit's first reservation.
   const sequenceFor = (edit) =>
@@ -466,7 +479,18 @@ function orderFootprint(record, snapshot, stale) {
     lastEdit = -1,
     localWriter,
     localTime;
+  let sliceEnd = performance.now() + 8;
   for (let i = 0; i < W * H; i++) {
+    if (current && !(i % (2 * W)) && performance.now() >= sliceEnd) {
+      // Let input, painting and the restore deadline run during a large scan.
+      if (globalThis.scheduler?.postTask)
+        await globalThis.scheduler.postTask(() => {}, {
+          priority: 'background',
+        });
+      else await new Promise((resolve) => setTimeout(resolve, 0));
+      if (!current()) return { order: null };
+      sliceEnd = performance.now() + 8;
+    }
     if (i === previous[run]) run += 2;
     if (i === previousCaptures?.[captureRun]) captureRun += 2;
     let writer = previous[run + 1];
@@ -597,57 +621,74 @@ function captureRuns(sphere, savedEdit) {
   };
 }
 
-async function checkpointPaint(sphere, selected) {
-  const reservation = reserveEdit(selected, sphere.edit);
-  reservation.checkpointed = true;
-  // If the store is blocked across several deadlines, retain only the latest
-  // cumulative patch. Reservation waiters carry only small ordering records.
-  selected.deferred = captureRuns(sphere, selected.savedEdit);
+function checkpointPaint(sphere, selected, onFailure) {
+  const latest = reserveEdit(selected, sphere.edit);
+  // A newer patch may supersede this reservation before the writer awaits it.
+  latest.ready.catch(() => {});
+  const patch = captureRuns(sphere, selected.savedEdit);
+  selected.deferred = { latest, patch };
   compactReservations(
     selected,
-    selected.deferred.runs.map(([, edit]) => edit),
-    selected.deferred.cleared,
+    patch.runs.map(([, edit]) => edit),
+    patch.cleared,
   );
-  return persistDeferred(selected, reservation, selected.reservations.slice());
+  if (!selected.writingJournal) void persistDeferred(selected, onFailure);
 }
 
-async function persistDeferred(selected, latest, reservations) {
-  const { key } = selected;
+async function persistDeferred(selected, onFailure) {
+  selected.writingJournal = true;
   try {
-    // Failed earlier reservations fall through to the next reserved edit, just
-    // as they do in orderFootprint. Only this checkpoint needs its own key.
-    await Promise.allSettled(reservations.map((r) => r.ready));
-    await latest.ready;
-    if (latest.edit !== selected.deferred?.edit) return;
-    await run('readwrite', (store) => {
-      for (const r of reservations)
-        if (r.sequence && r.checkpointed && r !== latest)
-          store.delete([key, r.sequence]);
-      store.put(
-        {
-          ...selected.deferred,
-          sequence: latest.sequence,
-          reservations: reservations.map(({ edit, sequence }) => ({
-            edit,
-            sequence,
-          })),
-        },
-        [key, latest.sequence],
-      );
-    });
-    for (const r of reservations) if (r !== latest) r.checkpointed = false;
+    while (selected.deferred) {
+      const { latest } = selected.deferred;
+      try {
+        // Same-store reservation transactions finish in request order. Waiting
+        // for the latest also settles its predecessors, including failed ones.
+        await latest.ready;
+        if (selected.deferred.latest !== latest) continue;
+        if (latest.edit <= selected.savedEdit) continue;
+        const { patch } = selected.deferred;
+        const reservations = selected.reservations.slice();
+        latest.checkpointed = true;
+        await run('readwrite', (store) => {
+          const get = store.get(selected.key);
+          get.onsuccess = () => {
+            // A late writer cannot resurrect pixels retired by a replacement.
+            if (latest.sequence <= (get.result?.reset ?? 0)) return;
+            for (const r of reservations)
+              if (r.sequence && r.checkpointed && r !== latest)
+                store.delete([selected.key, r.sequence]);
+            store.put(
+              {
+                ...patch,
+                sequence: latest.sequence,
+                reservations: reservations.map(({ edit, sequence }) => ({
+                  edit,
+                  sequence,
+                })),
+              },
+              [selected.key, latest.sequence],
+            );
+          };
+        });
+        for (const r of reservations) if (r !== latest) r.checkpointed = false;
+      } catch (error) {
+        onFailure(selected, latest.edit, error);
+      } finally {
+        if (selected.deferred.latest === latest) selected.deferred = null;
+      }
+    }
   } finally {
-    if (latest.edit === selected.deferred?.edit) selected.deferred = null;
+    selected.writingJournal = false;
   }
 }
 
-// Read the JPEG and its journal in one transaction. A JPEG commit can retire
-// checkpoints between separate reads.
+// Read the JPEG and checkpoint keys together. Fetch each large patch only when
+// ready to apply it. If a key was retired in between, restart from its successor.
 async function readRoom(key, includeCheckpoints) {
   let journal;
   const stored = await run('readonly', (store) => {
     if (includeCheckpoints)
-      journal = store.getAll(IDBKeyRange.bound([key, 0], [key, Infinity]));
+      journal = store.getAllKeys(IDBKeyRange.bound([key, 0], [key, Infinity]));
     return store.get(key);
   });
   return { stored, checkpoints: journal?.result ?? [] };
@@ -655,39 +696,58 @@ async function readRoom(key, includeCheckpoints) {
 
 // Rebuild the visible room offscreen, using the same per-pixel reservations
 // and cell-age rules as a late JPEG. Unrelated peer edits stay in the base.
-async function decodeRoom({ stored, checkpoints }, current) {
-  const decoded = createSphere();
+async function decodeRoom({ stored, checkpoints }, current, onBase) {
+  let decoded = createSphere();
   if (stored) await decoded.unpack(stored, current);
   if (!current()) return;
   const revision = revisionOf(stored);
-  for (const patch of checkpoints) {
+  // Keep the decoded JPEG intact. Replay into a single pixel buffer so that
+  // each patch can update its runs without a full canvas readback and upload.
+  if (checkpoints.length) await onBase?.({ stored, decoded, checkpoints });
+  let image, target;
+  for (const key of checkpoints) {
+    const patch = await run('readonly', (store) => store.get(key));
+    if (!current() || !patch) return;
     const footprint = new Uint32Array(W * H);
     for (const [start, writer, pixels] of patch.runs)
       footprint.fill(writer, start, start + pixels.length);
-    const { order } = orderFootprint(stored, { ...patch, footprint }, true);
+    const { order } = await orderFootprint(
+      stored,
+      { ...patch, footprint },
+      true,
+      current,
+    );
+    if (!current()) return;
     if (!order) continue;
-    const cx = decoded.canvas.getContext('2d');
-    const image = cx.getImageData(0, 0, W, H);
-    const target = new Uint32Array(image.data.buffer);
+    if (!image) {
+      image = decoded.canvas.getContext('2d').getImageData(0, 0, W, H);
+      target = new Uint32Array(image.data.buffer);
+    }
     for (const [start, , pixels] of patch.runs) {
       if (!order.apply) target.set(pixels, start);
       else
         for (let i = 0; i < pixels.length; i++)
           if (order.apply[start + i]) target[start + i] = pixels[i];
     }
-    cx.putImageData(image, 0, 0);
-    decoded.ages.set(order.ages ?? patch.ages);
-    if (patch.sequence > (stored?.sequence ?? 0)) decoded.calib = patch.calib;
     stored = {
-      canvas: decoded.canvas,
-      ages: decoded.ages,
-      calib: decoded.calib,
+      ages: order.ages ?? patch.ages,
+      calib:
+        patch.sequence > (stored?.sequence ?? 0) ? patch.calib : stored?.calib,
       sequence: Math.max(stored?.sequence ?? 0, patch.sequence),
       writers: order.writers,
       captures: order.captures,
       reset: order.reset,
       revision,
     };
+  }
+  if (image) {
+    if (onBase) {
+      decoded = createSphere();
+      restoreAlpha(image, stored.ages);
+    }
+    decoded.canvas.getContext('2d').putImageData(image, 0, 0);
+    decoded.ages.set(stored.ages);
+    decoded.calib = stored.calib;
   }
   return { stored, decoded, checkpoints };
 }
@@ -755,7 +815,7 @@ async function commitSnapshot(key, snapshot, packed, expires) {
   for (;;) {
     checkDeadline(expires);
     const records = await withDeadline(
-      readRoom(key, snapshot.recovered),
+      readRoom(key, snapshot.recovered && !snapshot.cleared),
       expires,
     );
     const recovery = records.checkpoints.length
@@ -764,18 +824,21 @@ async function commitSnapshot(key, snapshot, packed, expires) {
           expires,
         )
       : null;
+    if (records.checkpoints.length && !recovery) continue;
     const stored = recovery?.stored ?? records.stored;
     const revision = revisionOf(stored);
     // A preceding local merge can advance the base while leaving later paint
     // on the canvas. Its deadline may predate a writer already in that base.
     const olderEdits = snapshot.reservations[0]?.sequence < stored?.sequence;
-    const { order, superseded } = orderFootprint(
+    const { order, superseded } = await orderFootprint(
       stored,
       snapshot,
       revision !== base || olderEdits || !!recovery,
     );
     const retire = [
-      ...snapshot.reservations.filter((r) => r.checkpointed && r.sequence),
+      ...snapshot.reservations
+        .filter((r) => r.checkpointed && r.sequence)
+        .map((r) => [key, r.sequence]),
       ...records.checkpoints,
     ];
     const writeJpeg = !!(order || recovery);
@@ -812,7 +875,9 @@ async function commitSnapshot(key, snapshot, packed, expires) {
               },
               key,
             );
-          for (const r of retire) store.delete([key, r.sequence]);
+          if (writeJpeg && snapshot.cleared && order?.reset)
+            store.delete(IDBKeyRange.bound([key, 0], [key, order.reset]));
+          for (const checkpoint of retire) store.delete(checkpoint);
           committed = true;
         };
       }),
@@ -827,6 +892,7 @@ export function keep(sphere) {
     timer = 0,
     deadline = 0,
     waiting,
+    journalRetry = false,
     retryAvailable = false;
   const cancel = () => {
     clearTimeout(timer);
@@ -840,15 +906,31 @@ export function keep(sphere) {
     waiting?.afterSave.add(autosave);
     return waiting;
   }
+  function checkpointFailed(selected, edit, error) {
+    console.warn('Sphere checkpoint skipped:', error?.message ?? error);
+    if (
+      journalRetry &&
+      room === selected &&
+      sphere.edit === edit &&
+      edit > selected.savedEdit &&
+      waiting
+    ) {
+      journalRetry = false;
+      clearTimeout(timer);
+      timer = setTimeout(autosave, QUIET);
+    }
+  }
   function autosave() {
     cancel();
     if (!room?.key || !sphere.painted || sphere.edit <= room.savedEdit) return;
     // A deadline passed. Take one snapshot of the latest paint as soon as the
     // room's current write settles, even if its reload wait already timed out.
     if (waitForEncoder()) {
-      checkpointPaint(sphere, room).catch((error) =>
-        console.warn('Sphere checkpoint skipped:', error?.message ?? error),
-      );
+      try {
+        checkpointPaint(sphere, room, checkpointFailed);
+      } catch (error) {
+        checkpointFailed(room, sphere.edit, error);
+      }
     } else return save(true);
   }
   const save = async (automatic = false) => {
@@ -943,6 +1025,7 @@ export function keep(sphere) {
   sphere.onChange((reason) => {
     if (reason === 'merge') return;
     // Restore refreshes the view, but must not queue a write of old data (Q817).
+    journalRetry = reason === 'paint';
     if (reason !== 'paint') {
       retryAvailable = false;
       return cancel();
@@ -972,22 +1055,115 @@ export function keep(sphere) {
       const expires = performance.now() + SAVE_WAIT_MS;
       let available = null,
         restoring = true,
+        released = false,
         timeout;
+      const waiting = waitForSaves(k);
+      let finishWait;
+      const foregroundDone = new Promise((resolve) => (finishWait = resolve));
+      const expire = () => {
+        if (!restoring) return;
+        restoring = false;
+        waiting.expire();
+        finishWait();
+      };
+      const unchanged = () => current() && sphere.edit === restoreEdit;
       const active = () =>
-        restoring &&
-        performance.now() < expires &&
-        current() &&
-        sphere.edit === restoreEdit;
+        restoring && performance.now() < expires && unchanged();
+      let shownBase;
+      async function show(available, snapshot) {
+        const stored = available?.stored;
+        let p = available && {
+          ...stored,
+          canvas: available.decoded.canvas,
+          maskedCanvas: true,
+        };
+        let restoredSnapshot = false;
+        if (snapshot) {
+          const { order } = await orderFootprint(stored, snapshot, true);
+          if (!unchanged()) return;
+          if (!stored || order) {
+            restoredSnapshot = true;
+            if (stored && order.apply) {
+              applySnapshot(
+                available.decoded,
+                stored,
+                snapshot,
+                order,
+                snapshot.sequence,
+              );
+              p = {
+                canvas: available.decoded.canvas,
+                ages: available.decoded.ages,
+                calib: available.decoded.calib,
+              };
+            } else p = snapshot;
+          }
+        }
+        if (p) {
+          // Canvas restoration is synchronous; all potentially stalled work above
+          // has already spent its one shared budget.
+          await sphere.unpack(p, current, (edit) => {
+            selectedRoom.revision = stored
+              ? revisionOf(stored)
+              : (snapshot?.base ?? 0);
+            selectedRoom.savedEdit = edit;
+            selectedRoom.recovered = !!available?.checkpoints.length;
+            if (restoredSnapshot && (snapshot.footprint || snapshot.cleared)) {
+              const offset = edit - snapshot.savedEdit;
+              sphere.markFootprint(snapshot, offset);
+              selectedRoom.reservations = snapshot.reservations.map((r) =>
+                translateReservation(r, offset),
+              );
+            }
+          });
+          if (!current()) return;
+        }
+        return p?.calib ?? null;
+      }
       const load = async () => {
-        const records = await readRoom(k, true);
-        if ((!records.stored && !records.checkpoints.length) || !active())
+        // Once a readable base is on screen, the same replay may finish after
+        // use() returns. Room switches, edits and saves fence that late result.
+        let replayRevision;
+        const replayCurrent = () => {
+          if (performance.now() >= expires) expire();
+          return replayRevision === undefined
+            ? active()
+            : unchanged() &&
+                selectedRoom.recovered &&
+                selectedRoom.revision === replayRevision;
+        };
+        do {
+          const records = await readRoom(k, true);
+          if (
+            (!records.stored && !records.checkpoints.length) ||
+            !replayCurrent()
+          )
+            return;
+          const result = await decodeRoom(
+            records,
+            replayCurrent,
+            async (base) => {
+              selectedRoom.recovered = true;
+              if (base.stored) available = base;
+              if (!saves.get(k)?.size && !fallbacks.has(k)) {
+                replayRevision = revisionOf(base.stored);
+                if (base.stored) {
+                  shownBase = base;
+                  await show(base);
+                }
+              }
+            },
+          );
+          if (!result) continue; // A peer may have compacted a listed key.
+          if (replayCurrent()) {
+            available = result;
+            if (released) await show(result);
+          }
           return;
-        const result = await decodeRoom(records, active);
-        if (active()) available = result;
+        } while (replayCurrent());
       };
       // Start a read now so a blocked save can still use already available disk
       // data. After saves settle, refresh it within the SAME elapsed-time budget.
-      const waiting = waitForSaves(k);
       const reading = load().catch(() => {});
       const loading = (async () => {
         await waiting.done;
@@ -996,72 +1172,19 @@ export function keep(sphere) {
         if (waiting.pending && active()) await load();
       })();
       try {
-        await Promise.race([
-          loading,
-          new Promise((resolve) => {
-            timeout = setTimeout(
-              () => {
-                waiting.expire();
-                resolve();
-              },
-              Math.max(0, expires - performance.now()),
-            );
-          }),
-        ]);
+        timeout = setTimeout(expire, Math.max(0, expires - performance.now()));
+        await Promise.race([loading, foregroundDone]);
       } catch {
         /* use whatever was available before the deadline */
       } finally {
         restoring = false;
+        released = true;
         clearTimeout(timeout);
       }
       if (!current() || sphere.edit !== restoreEdit) return;
       const snapshot = fallbacks.get(k);
-      const stored = available?.stored;
-      let p = available && {
-        ...stored,
-        canvas: available.decoded.canvas,
-      };
-      let restoredSnapshot = false;
-      if (snapshot) {
-        const { order } = orderFootprint(stored, snapshot, true);
-        if (!stored || order) {
-          restoredSnapshot = true;
-          if (stored && order.apply) {
-            applySnapshot(
-              available.decoded,
-              stored,
-              snapshot,
-              order,
-              snapshot.sequence,
-            );
-            p = {
-              canvas: available.decoded.canvas,
-              ages: available.decoded.ages,
-              calib: available.decoded.calib,
-            };
-          } else p = snapshot;
-        }
-      }
-      if (p) {
-        // Canvas restoration is synchronous; all potentially stalled work above
-        // has already spent its one shared budget.
-        await sphere.unpack(p, current, (edit) => {
-          selectedRoom.revision = stored
-            ? revisionOf(stored)
-            : (snapshot?.base ?? 0);
-          selectedRoom.savedEdit = edit;
-          selectedRoom.recovered = !!available?.checkpoints.length;
-          if (restoredSnapshot && (snapshot.footprint || snapshot.cleared)) {
-            const offset = edit - snapshot.savedEdit;
-            sphere.markFootprint(snapshot, offset);
-            selectedRoom.reservations = snapshot.reservations.map((r) =>
-              translateReservation(r, offset),
-            );
-          }
-        });
-        if (!current()) return;
-      }
-      return p?.calib ?? null;
+      if (available === shownBase && !snapshot) return sphere.calib;
+      return show(available, snapshot);
     },
     save,
     // Save unsaved paint now, before the sphere is cleared for another room.
