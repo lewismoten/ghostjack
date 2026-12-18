@@ -2648,6 +2648,48 @@ const aimCases = [
 async function runStorageTests() {
   const cases = [
     [
+      'Q1028 transparent strip samples preserve sphere colors, ages and edit footprints',
+      async () => {
+        const { createSphere, W, H, AW, EPOCH } = await import('/sphere.js');
+        const sphere = createSphere();
+        const tile = document.createElement('canvas');
+        const g = tile.getContext('2d');
+        const paint = (yaw, age) =>
+          sphere.paint(tile, yaw, 0, 5, 38, (EPOCH + age) * 1000);
+        // Preexisting blue in the lower half, then a magenta scratch image
+        // at an unrelated longitude. The new strip has a translucent edge.
+        g.fillStyle = 'blue';
+        g.fillRect(0, tile.height / 2, tile.width, tile.height / 2);
+        paint(0, 1);
+        g.fillStyle = 'magenta';
+        g.fillRect(0, 0, tile.width, tile.height);
+        paint(-90, 2);
+        const before = sphere.edit;
+        g.clearRect(0, 0, tile.width, tile.height);
+        g.fillStyle = 'red';
+        g.fillRect(0, 0, tile.width, tile.height / 3);
+        g.fillStyle = 'rgb(255 0 0 / 50%)';
+        g.fillRect(0, tile.height / 3, tile.width, tile.height / 12);
+        paint(0, 3);
+        const footprint = sphere.footprint(before);
+        return [-70, -30, -10, 70].map((offset) => {
+          const x = W / 2,
+            y = H / 2 + offset;
+          return [
+            ...sphere.canvas.getContext('2d').getImageData(x, y, 1, 1).data,
+            sphere.ages[(y >> 2) * AW + (x >> 2)],
+            !!footprint[y * W + x],
+          ];
+        });
+      },
+      [
+        [255, 0, 0, 255, 3, true],
+        [255, 0, 0, 128, 3, true],
+        [0, 0, 0, 0, 0, false],
+        [0, 0, 255, 255, 1, false],
+      ],
+    ],
+    [
       'a waiting reload cannot replace a later bridge selection',
       async () => {
         const { createSphere, keep } = await import('/sphere.js');

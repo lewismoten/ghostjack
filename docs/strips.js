@@ -238,45 +238,109 @@ export function compose(rows) {
   const rs = rows.filter((r) => r.width > 0).sort((a, b) => a.oy - b.oy);
   if (!rs.length) return null;
   const minX = Math.min(...rs.map((r) => r.ox)),
-    maxX = Math.max(...rs.map((r) => r.ox + r.width)),
-    minY = rs[0].oy,
-    maxY = Math.max(...rs.map((r) => r.oy + r.h));
-  const out = mk(Math.round(maxX - minX), Math.round(maxY - minY)),
-    g = out.getContext('2d');
-  rs.forEach((r, i) => {
-    const top = i ? (rs[i - 1].oy + rs[i - 1].h + r.oy) / 2 : r.oy,
-      bot = i < rs.length - 1 ? (r.oy + r.h + rs[i + 1].oy) / 2 : r.oy + r.h,
-      s0 = Math.max(0, Math.round(top - r.oy)),
-      s1 = Math.min(r.h, Math.round(bot - r.oy)),
-      dx = Math.round(r.ox - minX),
-      dy = Math.round(r.oy - minY);
-    if (s1 <= s0) return;
-    const f = i && s0 >= FEATHER ? FEATHER : 0,
-      P = r.pad ?? 0; // the canvas has P spare rows above the picture's top: trimmed here
-    if (f) {
-      const t = mk(r.width, f),
-        tg = t.getContext('2d', { willReadFrequently: true });
-      tg.drawImage(r.c, 0, P + s0 - f, r.width, f, 0, 0, r.width, f);
-      const e = tg.getImageData(0, 0, r.width, f);
-      for (let y = 0; y < f; y++)
-        for (let x = 0; x < r.width; x++)
-          e.data[(y * r.width + x) * 4 + 3] = ((y + 0.5) / (f + 1)) * 255;
-      tg.putImageData(e, 0, 0);
-      g.drawImage(t, dx, dy + s0 - f);
-    }
-    g.drawImage(
-      r.c,
-      0,
-      P + s0,
-      r.width,
-      s1 - s0,
-      dx,
-      dy + s0,
-      r.width,
-      s1 - s0,
+    minY = rs[0].oy;
+  // Use the same rounded destination bounds for cuts and draws. A short
+  // or offset row is a neighbor only in the columns it actually covers.
+  const placed = rs.map((r) => ({
+    row: r,
+    left: Math.round(r.ox - minX),
+    top: Math.round(r.oy - minY),
+  }));
+  const out = mk(
+    Math.max(...placed.map(({ row, left }) => left + row.width)),
+    Math.max(...placed.map(({ row, top }) => top + row.h)),
+  );
+  const g = out.getContext('2d');
+  const edges = [
+    ...new Set(placed.flatMap(({ row, left }) => [left, left + row.width])),
+  ].sort((a, b) => a - b);
+  for (let k = 1; k < edges.length; k++) {
+    const x = edges[k - 1],
+      w = edges[k] - x;
+    const span = placed.filter(
+      ({ row, left }) => left <= x && x < left + row.width,
     );
-  });
+    span.forEach(({ row, left, top }, i) => {
+      const prev = span[i - 1],
+        next = span[i + 1];
+      const start = prev
+        ? Math.max(0, Math.round((prev.top + prev.row.h - top) / 2))
+        : 0;
+      const end = next
+        ? Math.min(row.h, Math.round((row.h + next.top - top) / 2))
+        : row.h;
+      if (end <= start) return;
+      const sx = x - left,
+        pad = row.pad ?? 0;
+      const f = Math.min(FEATHER, start);
+      if (f) {
+        const t = mk(w, f),
+          tg = t.getContext('2d', { willReadFrequently: true });
+        tg.drawImage(row.c, sx, pad + start - f, w, f, 0, 0, w, f);
+        const e = tg.getImageData(0, 0, w, f);
+        for (let y = 0; y < f; y++)
+          for (let px = 0; px < w; px++)
+            e.data[(y * w + px) * 4 + 3] *= (y + 0.5) / (f + 1);
+        tg.putImageData(e, 0, 0);
+        g.drawImage(t, x, top + start - f);
+      }
+      g.drawImage(
+        row.c,
+        sx,
+        pad + start,
+        w,
+        end - start,
+        x,
+        top + start,
+        w,
+        end - start,
+      );
+    });
+  }
   return out;
+}
+
+// Best effort: each strip is the center meridian of a pinhole picture at its step's pan, so it goes on the
+// sphere as a thin picture that many degrees wide, with rows mapped to latitude through the lens.
+export function paintStrips(rows, step, done, sp, calib) {
+  const rad = Math.PI / 180,
+    th = Math.tan((calib.fovH * rad) / 2);
+  sp.calib = calib;
+  for (const row of rows) {
+    if (!row.strips.length || row.firstPanUnits === undefined) continue;
+    const from = done.get(row) || 0;
+    for (let i = from; i < row.strips.length; i++) {
+      const s = row.strips[i];
+      // The next cut can still blend into the last FEATHER pixels, even
+      // across several unusually narrow strips. Row cleanup flushes them.
+      if (!row.finalized && s.x + s.w > row.width - FEATHER) break;
+      const t = document.createElement('canvas');
+      t.width = s.w;
+      t.height = row.h;
+      t.getContext('2d').drawImage(
+        row.c,
+        s.x,
+        row.pad ?? 0,
+        s.w,
+        row.h,
+        0,
+        0,
+        s.w,
+        row.h,
+      );
+      const cx = s.srcX + s.w / 2, // where in its picture the strip's middle was
+        yaw = (row.firstPanUnits + s.step * step) * calib.panDegPerUnit,
+        off = Math.atan(((cx - row.picW / 2) / (row.picW / 2)) * th) / rad;
+      sp.paint(
+        t,
+        yaw + off,
+        row.tilt * (calib.tiltDegPerUnit ?? calib.panDegPerUnit),
+        (2 * Math.atan((th * s.w) / row.picW)) / rad,
+        calib.fovV,
+      );
+      done.set(row, i + 1);
+    }
+  }
 }
 
 // deps: { snap(): Promise<ImageBitmap> (the chosen picture size), step(dx, dy): Promise<void> (one small move,
@@ -407,7 +471,7 @@ export async function stripScan(d, plan) {
       s = expectPx(prev.w);
     const gains = [];
     let vy = 0, // this row's vertical drift, px
-      gain = 1; // the smoothed brightness factor of the latest picture
+      referenceGain = 1; // cumulative exposure relative to the first picture
     row.picW = prev.w;
     row.firstPanUnits = d.pose().pan;
     row.firstGray = { full: prev.full, hi: prev.hi, w: prev.w, h: prev.h };
@@ -437,11 +501,10 @@ export async function stripScan(d, plan) {
         s = m;
         // the slice goes where the picture really sits: drift up or down, within limits
         vy = Math.max(-VDRIFT, Math.min(VDRIFT, vy * VLEAK + mvy));
-        // brightness: the new picture against the (already matched) previous one over their overlap
-        const raw = gain * overlapGain(prev, cur, m, mvy);
-        gains.unshift(Math.max(GAIN_MIN, Math.min(GAIN_MAX, raw)));
+        referenceGain *= overlapGain(prev, cur, m, mvy);
+        gains.unshift(Math.max(GAIN_MIN, Math.min(GAIN_MAX, referenceGain)));
         gains.length = Math.min(gains.length, GAIN_W.length);
-        gain = smooth(gains);
+        const gain = smooth(gains);
         row.moves = (row.moves || 0) + 1;
         d.moved(plan.step, 0);
         const mid = Xc + s / 2;
@@ -471,7 +534,7 @@ export async function stripScan(d, plan) {
           pend.gain,
         );
       pend.pic.bmp.close();
-      row.tilt = d.pose().tilt;
+      row.finalized = true;
       d.update(state);
     }
     if (!over() && !wall)

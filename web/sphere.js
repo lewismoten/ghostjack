@@ -33,6 +33,7 @@ export function createSphere() {
   src.width = SRC_W;
   src.height = SRC_H;
   const sx = src.getContext('2d', { willReadFrequently: true });
+  sx.globalCompositeOperation = 'copy'; // each source carries its own coverage
   const listeners = new Set();
   const changed = (reason) => {
     for (const f of listeners) f(reason);
@@ -232,17 +233,22 @@ export function createSphere() {
             v = Math.min(SRC_H - 1, Math.floor(((1 - ny) / 2) * SRC_H));
           const s = (v * SRC_W + u) * 4,
             o = ((y - y0) * W + x) * 4;
-          const a = Math.min(1, (1 - Math.max(Math.abs(nx), Math.abs(ny))) * 8);
-          if (out[o + 3] === 0 || a >= 1) {
-            out[o] = img[s];
-            out[o + 1] = img[s + 1];
-            out[o + 2] = img[s + 2];
-            out[o + 3] = 255;
-          } else {
-            out[o] += (img[s] - out[o]) * a;
-            out[o + 1] += (img[s + 1] - out[o + 1]) * a;
-            out[o + 2] += (img[s + 2] - out[o + 2]) * a;
-          }
+          const alpha = img[s + 3] / 255;
+          if (!alpha) continue;
+          // Feather over existing coverage. On an empty pixel keep the
+          // source's own opacity, including partially covered strip edges.
+          const dst = out[o + 3] / 255;
+          const edge = Math.min(
+            1,
+            (1 - Math.max(Math.abs(nx), Math.abs(ny))) * 8,
+          );
+          const srcAlpha = dst ? alpha * edge : alpha;
+          if (!srcAlpha) continue;
+          const outAlpha = srcAlpha + dst * (1 - srcAlpha);
+          const weight = srcAlpha / outAlpha;
+          for (let channel = 0; channel < 3; channel++)
+            out[o + channel] += (img[s + channel] - out[o + channel]) * weight;
+          out[o + 3] = 255 * outAlpha;
           edits[px] = nextEdit;
           pixelMs[px] = takenAt;
           // Filling an older pixel must not lower its cell's newer metadata

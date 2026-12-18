@@ -9,13 +9,254 @@ try {
   await page.route('http://strip.test/**', async (route) => {
     const name = new URL(route.request().url()).pathname.slice(1);
     if (!name) return route.fulfill({ contentType: 'text/html', body: '' });
-    if (!['strips.js', 'limits.js'].includes(name)) return route.abort();
-    return route.fulfill({
-      contentType: 'text/javascript',
-      body: await readFile(new URL(`../web/${name}`, import.meta.url)),
-    });
+    const files = {
+      'limits.js': '../web/limits.js',
+      'strips.js': '../web/strips.js',
+      'sphere.js': '../web/sphere.js',
+      'strip-seams.mjs': './strip-seams.mjs',
+    };
+    if (!Object.hasOwn(files, name)) return route.abort();
+    let body = await readFile(new URL(files[name], import.meta.url), 'utf8');
+    // Disable one production correction at a time, only in the offline replay.
+    const disabled = new URL(route.request().url()).searchParams.get('disable');
+    if (disabled) {
+      const [before, after] =
+        disabled === 'exposure'
+          ? ['const gain = smooth(gains);', 'const gain = 1;']
+          : ['PAD + Math.round(vy)', 'PAD'];
+      assert.ok(body.includes(before), `missing ${disabled} correction`);
+      body = body.replace(before, after);
+    }
+    return route.fulfill({ contentType: 'text/javascript', body });
   });
   await page.goto('http://strip.test/');
+  const overhangs = await page.evaluate(async () => {
+    const { compose } = await import('/strips.js');
+    function row(ox, oy, width, color) {
+      const c = globalThis.document.createElement('canvas');
+      c.width = width;
+      c.height = 128;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 14, width, 100);
+      return { c, ox, oy, width, h: 100, pad: 14 };
+    }
+    return [100, 35].map((width) => {
+      const c = compose([row(0, 0, 100, 'red'), row(20, 60, width, 'blue')]);
+      const pixels = c
+        .getContext('2d')
+        .getImageData(0, 0, c.width, c.height).data;
+      let wrong = 0;
+      for (let y = 0; y < c.height; y++)
+        for (let x = 0; x < c.width; x++) {
+          const red = x < 100 && y < 100;
+          const blue = x >= 20 && x < 20 + width && y >= 60;
+          const i = (y * c.width + x) * 4;
+          if (
+            pixels[i + 3] !== (red || blue ? 255 : 0) ||
+            (red && !blue && pixels[i] !== 255) ||
+            (blue && !red && pixels[i + 2] !== 255)
+          )
+            wrong++;
+        }
+      const seam = (79 * c.width + 50) * 4;
+      return { wrong, blended: pixels[seam] > 0 && pixels[seam + 2] > 0 };
+    });
+  });
+  assert.deepEqual(overhangs, Array(2).fill({ wrong: 0, blended: true }));
+  console.log(
+    'PASS Q1031: offset and interrupted rows retain every singly covered pixel',
+  );
+
+  const controls = await page.evaluate(async () => {
+    const { seamStats } = await import('/strip-seams.mjs');
+    const c = globalThis.document.createElement('canvas');
+    c.width = 640;
+    c.height = 360;
+    const g = c.getContext('2d');
+    for (let x = 0; x < c.width; x += 32) {
+      g.fillStyle = (x / 32) % 2 ? 'rgb(220 220 220)' : 'rgb(80 80 80)';
+      g.fillRect(x, 0, 32, c.height);
+    }
+    g.fillStyle = '#141414';
+    g.fillRect(0, 178, c.width, 5);
+    const bands = seamStats(c);
+    g.fillStyle = '#888';
+    g.fillRect(164, 0, c.width - 164, c.height);
+    return { bands, missing: seamStats(c) };
+  });
+  assert.equal(controls.bands.coverage, true);
+  assert.equal(controls.bands.brightness, false);
+  assert.equal(controls.missing.coverage, false);
+  console.log(
+    'PASS Q1032: seam checks reject brightness bands and a truncated equator',
+  );
+
+  async function replay({ pulse = false, ending = 'done', disable = '' } = {}) {
+    return page.evaluate(
+      async ({ pulse, ending, disable }) => {
+        const { compose, stripScan, paintStrips } = await import(
+          '/strips.js' + (disable ? '?disable=' + disable : '')
+        );
+        const { createSphere } = await import('/sphere.js');
+        const { seamStats } = await import('/strip-seams.mjs');
+        const w = 640,
+          h = 360,
+          stride = 24;
+        const offsets = [0, 0, 0, 0, 0, 0, 0, 0, 3, 6, 3, 0, 0];
+        const scene = globalThis.document.createElement('canvas');
+        scene.width = w + 12 * stride;
+        scene.height = h + Math.max(...offsets);
+        const g = scene.getContext('2d');
+        const img = g.createImageData(scene.width, scene.height);
+        let seed = 37;
+        const pitch = Math.ceil(scene.width / 8);
+        const texture = Uint8Array.from(
+          { length: pitch * Math.ceil(scene.height / 8) },
+          () => {
+            seed = (seed * 16807) % 2147483647;
+            return 55 + (seed % 150);
+          },
+        );
+        for (let y = 0; y < scene.height; y++)
+          for (let x = 0; x < scene.width; x++) {
+            const i = (y * scene.width + x) * 4;
+            const gray =
+              y >= 178 && y < 183
+                ? 20
+                : y > 305
+                  ? 135
+                  : texture[(y >> 3) * pitch + (x >> 3)];
+            img.data[i] = img.data[i + 1] = img.data[i + 2] = gray;
+            img.data[i + 3] = 255;
+          }
+        g.putImageData(img, 0, 0);
+        const bright = globalThis.document.createElement('canvas');
+        bright.width = scene.width;
+        bright.height = scene.height;
+        for (let i = 0; i < img.data.length; i += 4)
+          img.data[i] = img.data[i + 1] = img.data[i + 2] = img.data[i] * 1.14;
+        bright.getContext('2d').putImageData(img, 0, 0);
+        const live = createSphere(),
+          painted = new Map();
+        const calib = { panDegPerUnit: 0.25, fovH: 62, fovV: 38 };
+        let forward = 0,
+          position = 0,
+          rows = [],
+          preview = 0,
+          stopped = false,
+          error;
+        try {
+          const result = await stripScan(
+            {
+              snap() {
+                if (ending === 'failure' && position === 9)
+                  throw new Error('synthetic snapshot failure');
+                const raised = pulse ? position === 5 : position >= 5;
+                return globalThis.createImageBitmap(
+                  raised ? bright : scene,
+                  position * stride,
+                  offsets[position],
+                  w,
+                  h,
+                );
+              },
+              step(dx) {
+                if (dx > 0 && ++forward > 2)
+                  position = Math.min(position + 1, 12);
+              },
+              cancelled: () => ending === 'Stop' && position >= 8,
+              moved() {},
+              pose: () => ({ pan: 0, tilt: 0 }),
+              note() {},
+              update(state) {
+                rows = state.rows;
+                paintStrips(rows, 10, painted, live, calib);
+                if (!rows[0]?.finalized) preview = live.painted;
+              },
+            },
+            { step: 10, waitMs: 0 },
+          );
+          stopped = result.cancelled;
+        } catch (e) {
+          error = e.message;
+        }
+        const final = createSphere();
+        paintStrips(rows, 10, new Map(), final, calib);
+        const rgba = (s) =>
+          s.canvas
+            .getContext('2d')
+            .getImageData(0, 0, s.canvas.width, s.canvas.height).data;
+        const a = rgba(live),
+          b = rgba(final);
+        const c = compose(rows);
+        const patch = rows[0].strips.map(
+          ({ x, w }) =>
+            c.getContext('2d').getImageData(x + (w >> 1), h - 30, 1, 1).data[0],
+        );
+        return {
+          patch,
+          preview,
+          paints: live.painted,
+          identical: a.every((v, i) => v === b[i]),
+          seams: seamStats(c),
+          stopped,
+          error,
+        };
+      },
+      { pulse, ending, disable },
+    );
+  }
+  const step = await replay(),
+    pulse = await replay({ pulse: true });
+  for (const scan of [step, pulse]) {
+    assert.equal(scan.patch.length, 13, JSON.stringify(scan));
+    assert.deepEqual(scan.patch.slice(0, 5), Array(5).fill(135));
+    assert.ok(
+      scan.patch.slice(8).every((v) => Math.abs(v - 135) <= 1),
+      JSON.stringify(scan.patch),
+    );
+  }
+  console.log(
+    'PASS Q1029: sustained and one-frame exposure steps return to the row reference',
+  );
+  const stop = await replay({ ending: 'Stop' }),
+    failure = await replay({ ending: 'failure' });
+  assert.equal(step.error, undefined);
+  assert.equal(stop.stopped, true);
+  assert.match(failure.error, /synthetic snapshot failure/);
+  for (const scan of [step, stop, failure]) {
+    assert.ok(scan.preview > 0 && scan.preview < scan.paints);
+    assert.equal(scan.paints, scan.patch.length);
+    assert.equal(scan.identical, true);
+  }
+  console.log(
+    'PASS Q1030: live and finalized sphere pixels match on completion, Stop and snapshot failure',
+  );
+  const noExposure = await replay({ disable: 'exposure' }),
+    noVertical = await replay({ disable: 'vertical' });
+  for (const scan of [step, noExposure, noVertical])
+    assert.equal(scan.seams.coverage, true, JSON.stringify(scan.seams));
+  assert.equal(
+    step.seams.straight && step.seams.brightness,
+    true,
+    JSON.stringify(step.seams),
+  );
+  assert.equal(
+    noExposure.seams.brightness,
+    false,
+    JSON.stringify(noExposure.seams),
+  );
+  assert.equal(noExposure.seams.straight, true);
+  assert.equal(
+    noVertical.seams.straight,
+    false,
+    JSON.stringify(noVertical.seams),
+  );
+  assert.equal(noVertical.seams.brightness, true);
+  console.log(
+    'PASS Q1032: disabling either correction fails its corresponding seam check',
+  );
   const wobble = await page.evaluate(async () => {
     const { stripScan } = await import('/strips.js');
     // Q1026 replay: the slanted center band gives a displaced match the

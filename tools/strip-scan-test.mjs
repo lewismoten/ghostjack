@@ -8,7 +8,7 @@
 // the live view and the finished one at 1440 and 390 wide (with --screenshots) go into the first argument
 // (default captures/strip-test, git-ignored; delete it after looking). Needs ffmpeg with v360.
 // --jitter (one row only) adds the seam checks: the equator's grid line stays straight across the panorama
-// (at most 2 px off its median) and adjacent columns' mean brightness steps stay small (median under 2 of 255).
+// (at most 2 px off its median) and a reference patch stays level across strip boundaries.
 // Run: node tools/strip-scan-test.mjs <outdir> [--rows [--quick]] [--jitter] [--screenshots]   (--quick skips the Find limits part)
 // GJ_ONLY=Q956 runs only the Stop/error fake-room pose journeys.
 // --rows first runs Find limits and checks its range and lens against the fake's truth (3 still steps = a wall),
@@ -16,6 +16,7 @@
 // line up: height and width near the expected, each landmark once, and the landmarks in the right vertical order.
 import { chromium } from 'playwright-core';
 import axe from 'axe-core';
+import { seamStats } from './strip-seams.mjs';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { startFakeRoom, TRUE } from './fake-room.mjs';
@@ -134,49 +135,6 @@ const countLandmarks = () => {
     cx[name] = sn ? (sx / sn) * CELL : null;
   }
   return { w: c.width, h: c.height, found, cy, cx };
-};
-// the straightness of the equator's grid line (dark, about 5 px thick) and the brightness steps between
-// neighboring columns, measured on the panorama canvas in the page
-const seamStats = () => {
-  const c = globalThis.gjStrip(),
-    d = c
-      .getContext('2d', { willReadFrequently: true })
-      .getImageData(0, 0, c.width, c.height).data,
-    lum = (x, y) => {
-      const i = (y * c.width + x) * 4;
-      return (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) / 256;
-    },
-    mid = c.height >> 1,
-    ys = [],
-    means = [];
-  for (let x = 0; x < c.width; x++) {
-    let sum = 0;
-    for (let y = 0; y < c.height; y++) sum += lum(x, y);
-    means.push(sum / c.height);
-    if (lum(x, mid - 40) < 60 || lum(x, mid + 40) < 60) continue; // a vertical line
-    let best = 1e9,
-      by = -1;
-    for (let y = mid - 30; y < mid + 30; y++) {
-      let m = 0;
-      for (let k = -2; k <= 2; k++) m += lum(x, y + k);
-      if (m / 5 < best) {
-        best = m / 5;
-        by = y;
-      }
-    }
-    if (best < 45) ys.push(by);
-  }
-  ys.sort((a, b) => a - b);
-  const med = ys[ys.length >> 1],
-    dev = Math.max(...ys.map((y) => Math.abs(y - med))),
-    steps = means.slice(1).map((m, i) => Math.abs(m - means[i])),
-    sorted = [...steps].sort((a, b) => a - b);
-  return {
-    n: ys.length,
-    dev,
-    step: sorted[sorted.length >> 1],
-    p98: sorted[Math.floor(sorted.length * 0.98)],
-  };
 };
 try {
   const ctx = await browser.newContext({
@@ -425,17 +383,17 @@ try {
       }
       if (jitter) {
         const q = await page.evaluate(seamStats);
-        console.log(
-          `seams: grid line seen in ${q.n} columns, max deviation ${q.dev} px, median column brightness step ${q.step.toFixed(2)}, 98th percentile ${q.p98.toFixed(2)}`,
-        );
-        check(q.n > stats.w / 4, `the grid line is found across the panorama`);
         check(
-          q.dev <= 2,
-          `grid line straight: max deviation ${q.dev} px (<= 2)`,
+          q.coverage,
+          `equator detected across the panorama (${q.detected} columns, longest gap ${q.longestGap} px)`,
         );
         check(
-          q.step <= 2,
-          `brightness steps small: median ${q.step.toFixed(2)} of 255 (<= 2)`,
+          q.straight,
+          `equator deviates by at most 2 px (measured ${q.deviation})`,
+        );
+        check(
+          q.brightness,
+          `gray patch stays within 13 levels of the first strip (measured ${q.brightnessError.toFixed(1)})`,
         );
       }
       const total = Object.values(stats.found).reduce((a, b) => a + b, 0);
