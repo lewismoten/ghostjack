@@ -361,3 +361,7 @@ OpenAI Codex (GPT-6) added browser regressions for SET after a transit snapshot
 OpenAI Codex (GPT-6) added regression coverage for keyboard shot recall during
 travel, restored sphere capture order, and manual Snapshot feedback
 (Q1051–Q1053).
+
+OpenAI Codex (GPT-6) staged bench-stand output and serialized publication
+(Q1034–Q1035), adding preview-failure, interrupted-publication, and concurrent
+writer regressions.
