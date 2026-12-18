@@ -338,3 +338,6 @@ and added synthetic pan, tilt, landmark, and JPEG edge regression tests.
 OpenAI Codex (GPT-6) added IndexedDB recovery for deferred sphere paint and
 browser regressions for reloads, stalled merge decodes, and retry timing
 (Q1023–Q1025).
+
+OpenAI Codex (GPT-6) fixed survey timing for long trips and added movement
+timeout and lost-acknowledgment regressions (Q1046–Q1047).

@@ -1649,6 +1649,7 @@ async function travel(
   current = () => me === aimRun,
   signal,
   expires = Infinity,
+  extendSurvey,
 ) {
   const request = bridgeRequest;
   const belongs = current;
@@ -1710,6 +1711,7 @@ async function travel(
     acceptMovement(request, acceptedDx, acceptedDy, ticket);
     if (!current() && !mine()) return { reached: false };
     const sentAt = Date.now();
+    if (extendSurvey) expires = extendSurvey(sentAt + ms);
     accepted = true;
     let settled = false;
     const settle = () => {
@@ -1816,7 +1818,11 @@ async function waitArrival(end, current, signal, expires) {
   const nap = (t) => new Promise((r) => setTimeout(r, t));
   const probe = async () => {
     try {
-      return await probeFrame(signal, deadline, current);
+      return await probeFrame(
+        signal,
+        Math.min(deadline, Date.now() + SURVEY_SHOT_MS),
+        current,
+      );
     } catch (e) {
       // Reaching the trip ceiling settles the estimate; reaching a survey's
       // earlier deadline fails that stop and leaves physical travel guarded.
@@ -2117,8 +2123,7 @@ function stopSurvey() {
     scanReleasesCamera(surveyController.request, surveyController.scanOwner);
   surveyController = null;
 }
-// A survey stop shares this deadline across arrival probes and its final
-// picture, including headers, body and decode. Trip ceilings can end it sooner.
+// Bound a stalled read independently of the physical trip's ceiling.
 const SURVEY_SHOT_MS = 20000;
 async function surveyPicture(
   path,
@@ -2246,13 +2251,17 @@ async function survey() {
     lastReached = null;
   for (const [k, st] of route.entries()) {
     if (!current()) return;
+    // A failed probe does not stop the physical move. Resume the route only
+    // after that move's guard has settled, using its accepted pose.
+    if (request.trip) await request.trip.finished;
+    if (!current()) return;
     for (const n of st.slots) gridCell(n).classList.add('now');
     const dx = Math.round(st.pan - pan),
-      dy = Math.round(st.tilt - tilt),
-      expires = Date.now() + SURVEY_SHOT_MS;
+      dy = Math.round(st.tilt - tilt);
+    let expires = Date.now() + SURVEY_SHOT_MS;
     let why = request.trip ? 'the camera is still moving' : '';
     if (!why && (Math.abs(dx) >= 2 || Math.abs(dy) >= 2)) {
-      const { reached } = await travel(
+      const { reached, error } = await travel(
         dx,
         dy,
         me,
@@ -2260,13 +2269,15 @@ async function survey() {
         current,
         ctl.signal,
         expires,
+        (end) => (expires = Math.max(expires, end + SURVEY_SHOT_MS)),
       );
       if (!current()) return;
       if (!reached)
         why =
-          Date.now() >= expires
+          error ??
+          (Date.now() >= expires
             ? 'the camera took too long'
-            : 'the camera did not get there';
+            : 'the camera did not get there');
     }
     if (!why) lastReached = st; // the camera is here, picture or not (Q807)
     if (!why) {

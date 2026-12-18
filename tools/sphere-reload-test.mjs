@@ -6692,30 +6692,33 @@ const nineShots = (pan, name = 's') =>
   }));
 
 // A bridge whose nine shots are loaded and whose first snapshot has settled.
-async function surveyApp(page, { shots, calibrated, aimPan, paused } = {}) {
+async function surveyApp(
+  page,
+  { shots, calibrated, aimPan, panLimit, paused } = {},
+) {
   const connect = await openApp(page, false, false);
   // Paused: no timer fires until the test advances the clock.
   if (paused)
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
   await page.evaluate(
-    ({ shots, calibrated, aimPan }) => {
+    ({ shots, calibrated, aimPan, panLimit }) => {
       const probe = globalThis.probe;
       probe.shots = shots ?? null;
       if (calibrated)
         probe.aimLens = { A: { fovH: 60, fovV: 40, tiltDegPerUnit: 1 } };
-      if (aimPan !== undefined)
+      if (aimPan !== undefined || panLimit !== undefined)
         probe.aimResponses = {
           A: {
-            panMin: -100,
-            panMax: 100,
+            panMin: -(panLimit ?? 100),
+            panMax: panLimit ?? 100,
             tiltMin: -20,
             tiltMax: 20,
-            pan: aimPan,
+            pan: aimPan ?? 0,
             tilt: 0,
           },
         };
     },
-    { shots, calibrated, aimPan },
+    { shots, calibrated, aimPan, panLimit },
   );
   await connect('A');
   await page.waitForFunction(() => !document.getElementById('shot').disabled);
@@ -7575,6 +7578,90 @@ export const surveyRaceCases = [
       });
     },
   ]),
+  [
+    'Q1046: a healthy trip longer than twenty seconds completes both stops',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : 380)),
+        panLimit: 480,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await page.evaluate(async () => {
+        const frames = [];
+        for (const color of ['red', 'blue']) {
+          const canvas = document.createElement('canvas');
+          canvas.width = canvas.height = 32;
+          const context = canvas.getContext('2d');
+          context.fillStyle = color;
+          context.fillRect(0, 0, 32, 32);
+          frames.push(await new Promise((resolve) => canvas.toBlob(resolve)));
+        }
+        const fetchFrame = window.fetch;
+        let count = 0;
+        window.fetch = (url, options) => {
+          if (url.includes('/api/snapshot.jpg?profile=p1'))
+            globalThis.probe.snapshotFrame = frames[count++ % 2];
+          return fetchFrame(url, options);
+        };
+        globalThis.probe.travelMs = 27100;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.travelRequests.length);
+      await page.clock.runFor(21000);
+      assert.match((await cellState(page)).pose, /moving/);
+      assert.doesNotMatch((await cellState(page)).status, /failed|Only/);
+      await page.clock.runFor(7000);
+      await statusIs(page, /^All shots taken/);
+      assert.equal((await cellState(page)).fresh, 9);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.travelRequests.map((r) => r.dx),
+        ),
+        [380],
+      );
+    },
+    30000,
+  ],
+  [
+    'Q1046: the route resumes after a stalled probe and physical trip settle',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : n === 2 ? 30 : 60)),
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.travelMs = 30000;
+        globalThis.probe.stallProfiled = 'headers';
+        document.getElementById('keyAll').click();
+      });
+      // The stationary capture times out first; the next stall is an arrival
+      // probe during the accepted physical move.
+      await page.waitForFunction(() => globalThis.probe.profiledPending);
+      await page.clock.runFor(20100);
+      await page.waitForFunction(() => globalThis.probe.travelRequests.length);
+      await page.clock.runFor(21000);
+      assert.match((await cellState(page)).pose, /moving/);
+      await page.evaluate(() => {
+        globalThis.probe.stallProfiled = null;
+        globalThis.probe.travelMs = 800;
+      });
+      await page.clock.runFor(11000);
+      await page.waitForFunction(
+        () => globalThis.probe.travelRequests.length === 2,
+      );
+      await page.clock.runFor(2000);
+      await statusIs(page, /^Only .* shots taken/);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.travelRequests.map((r) => r.dx),
+        ),
+        [30, 30],
+      );
+    },
+    30000,
+  ],
   ...['headers', 'body', 'decode'].flatMap((stage) =>
     [false, true].map((cancel) => [
       `Q857: a travel arrival probe stalled during ${stage} is ${cancel ? 'aborted on cancellation' : 'bounded by the survey deadline'}`,
@@ -7901,6 +7988,8 @@ export const surveyRaceCases = [
           await aimReady(page);
           await assertAim(page, 30, 0);
           assert.equal(await page.locator('#keys .at').count(), 0);
+          await page.keyboard.press('2');
+          await page.waitForSelector('#keys [data-slot="2"].at');
           assert.deepEqual(
             await page.evaluate(() =>
               globalThis.probe.travelRequests.map((r) => r.dx),
