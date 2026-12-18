@@ -66,12 +66,20 @@ try {
     'PASS: coupon tabs are centered and match all four slots at 8.5, 10 and 12 mm',
   );
 
-  assert.throws(
-    () => build('--pi.length', '60', '--no-png'),
-    /pi\.length = 60 mm: ledge notch .*62\.6 mm.*61\.2 mm edge/,
+  // Q1009: reject both a crossing notch and one touching the ledge's end.
+  // With the default notch and boardClear, length must exceed 62 - 0.6 mm.
+  for (const [length, error] of [
+    [60, /pi\.length = 60 mm: ledge notch .*62\.6 mm.*61\.2 mm edge/],
+    [61.4, /pi\.length = 61\.4 mm: ledge notch .*62\.6 mm.*62\.6 mm edge/],
+  ]) {
+    const args = ['--pi.length', String(length)];
+    assert.throws(() => buildParts(parseParams(args)), error);
+    assert.throws(() => build(...args, '--no-png'), error);
+    assert.deepEqual(readdirSync(outDir), []);
+  }
+  console.log(
+    'PASS: 60 and 61.4 mm Pi ledges report invalid notches and write no cut sheets',
   );
-  assert.deepEqual(readdirSync(outDir), []);
-  console.log('PASS: a 60 mm Pi reports the notch and writes no cut sheets');
 
   assert.throws(
     () => build('--shelfBase', '21', '--no-png'),
@@ -83,10 +91,20 @@ try {
     'PASS: the shelf rejects tie bar interference before writing cuts and accepts the clearance boundary',
   );
 
-  const shortPi = buildParts(parseParams(['--pi.length', '62']));
-  const ledge = shortPi.parts.find((part) => part.id === 'pi-ledge');
-  assert.equal(selfIntersects(ledge.outline), false);
-  console.log('PASS: a 62 mm Pi leaves room for the ledge notch');
+  for (const length of [61.5, 62, 65]) {
+    const P = parseParams(['--pi.length', String(length)]);
+    const { parts, geos } = buildParts(P);
+    const ledge = parts.find((part) => part.id === 'pi-ledge');
+    assert.equal(
+      selfIntersects(ledge.outline),
+      false,
+      `the ${length} mm Pi ledge outline must not cross or touch itself`,
+    );
+    assert.doesNotThrow(() => runChecks(pack(parts), P, geos));
+  }
+  console.log(
+    'PASS: 61.5, 62 and 65 mm Pi ledges have simple outlines and pass the full self-check',
+  );
 
   assert.throws(
     () => buildParts(parseParams(['--cyd28.width', '25'])),
