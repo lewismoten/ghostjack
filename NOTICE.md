@@ -357,3 +357,7 @@ ledges.
 OpenAI Codex (GPT-6) added browser regressions for SET after a transit snapshot
 (Q1049) and for a peer clearing a thumbnail before an unrelated capture
 (Q1050).
+
+OpenAI Codex (GPT-6) added regression coverage for keyboard shot recall during
+travel, restored sphere capture order, and manual Snapshot feedback
+(Q1051–Q1053).

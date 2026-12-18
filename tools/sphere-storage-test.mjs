@@ -2803,10 +2803,12 @@ async function runStorageTests() {
       },
       [true, 0, 0],
     ],
-    [
-      'Q877: unpack resets per-pixel capture times, so a newer picture paints over restored content',
-      async () => {
-        const { createSphere } = await import('/sphere.js');
+    ...[false, true].map((reused) => [
+      reused
+        ? 'Q877/Q1052: a newer frame replaces restored pixels on a previously painted sphere'
+        : 'Q1052: an older frame from the same rounded second preserves restored pixels',
+      async (reused) => {
+        const { createSphere, EPOCH } = await import('/sphere.js');
         const tile = document.createElement('canvas');
         const brush = tile.getContext('2d');
         const paint = (sphere, color, takenAt) => {
@@ -2814,21 +2816,24 @@ async function runStorageTests() {
           brush.fillRect(0, 0, tile.width, tile.height);
           sphere.paint(tile, 0, 0, 60, 40, takenAt, true);
         };
-        const now = Date.now();
+        const start = (EPOCH + 120) * 1000;
         const saved = createSphere();
-        paint(saved, 'red', now - 60000);
+        paint(saved, 'blue', start + 450);
         const record = await saved.pack();
         const sphere = createSphere();
-        paint(sphere, 'blue', now); // discarded by the unpack below
+        if (reused) paint(sphere, 'lime', start + 10000);
         await sphere.unpack(record);
-        paint(sphere, 'lime', now - 30000); // newer than the restored red
+        paint(sphere, 'red', start + (reused ? 5000 : 10));
         const [r, g, b] = sphere.canvas
           .getContext('2d')
           .getImageData(1024, 512, 1, 1).data;
-        return r < 60 && g > 200 && b < 60 ? 'lime' : `${r},${g},${b}`;
+        if (r > 240 && g < 10 && b < 10) return 'red';
+        if (b > 240 && g < 10 && r < 10) return 'blue';
+        return `${r},${g},${b}`;
       },
-      'lime',
-    ],
+      reused ? 'red' : 'blue',
+      reused,
+    ]),
     ...[false, true].map((twice) => [
       `Q994: restored cell refreshes all 16 pixels after ${twice ? 'two consecutive newer captures' : 'one newer capture'}`,
       async (twice) => {
