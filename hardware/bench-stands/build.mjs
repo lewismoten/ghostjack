@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseParams } from './params.mjs';
 import { buildParts } from './parts.mjs';
 import { pack, sheetSvg } from './sheets.mjs';
@@ -69,7 +69,7 @@ if (!P['no-png']) {
     for (const file of svgFiles) {
       const h = file === diagram ? 300 : 279;
       await page.setViewportSize({ width: 495, height: h });
-      await page.goto('file://' + join(outDir, file));
+      await page.goto(pathToFileURL(join(outDir, file)).href);
       await page.evaluate((hh) => {
         const svg = document.documentElement;
         svg.setAttribute('width', '495px');

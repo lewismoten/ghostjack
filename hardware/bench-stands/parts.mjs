@@ -356,6 +356,10 @@ function deck(P, W, TD, g, id, name, group, devName, sideTabs) {
   ]);
 }
 
+const TIE_BASE = 2; // assembled height above the shelf bottom
+const TIE_HEIGHT = 20;
+const TIE_TAB_INSET = 4; // above the tie's bottom edge
+
 function cheek(P, g, TD, id) {
   const { t, slotW } = g;
   const tab = P.tabWidth;
@@ -377,7 +381,10 @@ function cheek(P, g, TD, id) {
       holes.push(slot(x, yt - slotW / 2, x + tab, yt + slotW / 2, slotW));
     }
   });
-  holes.push(slot(TD - slotW / 2, 6, TD + slotW / 2, 6 + tab, slotW));
+  const tieTabY = TIE_BASE + TIE_TAB_INSET;
+  holes.push(
+    slot(TD - slotW / 2, tieTabY, TD + slotW / 2, tieTabY + tab, slotW),
+  );
   const top = yL - t / 2 - slotW / 2 - LM - 1;
   return finish(id, 'SHELF SIDE', 'shelf', pts, holes, [
     {
@@ -396,16 +403,16 @@ function tie(P, g, W, id) {
   const pts = [
     [0, 0],
     [W, 0],
-    [W, 4],
-    [W + t, 4],
-    [W + t, 4 + tab],
-    [W, 4 + tab],
-    [W, 20],
-    [0, 20],
-    [0, 4 + tab],
-    [-t, 4 + tab],
-    [-t, 4],
-    [0, 4],
+    [W, TIE_TAB_INSET],
+    [W + t, TIE_TAB_INSET],
+    [W + t, TIE_TAB_INSET + tab],
+    [W, TIE_TAB_INSET + tab],
+    [W, TIE_HEIGHT],
+    [0, TIE_HEIGHT],
+    [0, TIE_TAB_INSET + tab],
+    [-t, TIE_TAB_INSET + tab],
+    [-t, TIE_TAB_INSET],
+    [0, TIE_TAB_INSET],
   ];
   return finish(
     id,
@@ -413,7 +420,12 @@ function tie(P, g, W, id) {
     'shelf',
     pts,
     [],
-    [{ options: lines('TIE BAR', 'STEPS'), boxes: [inset([0, 0, W, 20])] }],
+    [
+      {
+        options: lines('TIE BAR', 'STEPS'),
+        boxes: [inset([0, 0, W, TIE_HEIGHT])],
+      },
+    ],
   );
 }
 
@@ -518,6 +530,13 @@ export function buildParts(P) {
   const gAll = Object.values(geos);
   const TD = Math.max(...gAll.map((g) => g.deckDepth));
   const W = gAll.reduce((s, g) => s + g.Bw, 0) + (gAll.length + 1) * P.shelfGap;
+  // The tie straddles the back edge of the low tread in depth.
+  const minShelfBase = TIE_BASE + TIE_HEIGHT + P.thickness;
+  if (P.shelfBase < minShelfBase) {
+    throw new Error(
+      `shelfBase = ${P.shelfBase} mm: the low tread must clear the tie bar; use at least ${minShelfBase} mm`,
+    );
+  }
   const gs = gAll[0];
   parts.push(cheek(P, gs, TD, 'shelf-sideA'), cheek(P, gs, TD, 'shelf-sideB'));
   parts.push(

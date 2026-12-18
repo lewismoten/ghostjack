@@ -13,6 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
 import { runChecks } from './check.mjs';
 import { assemblySvg } from './diagram.mjs';
 import { bbox, selfIntersects } from './geom.mjs';
@@ -20,7 +21,7 @@ import { parseParams } from './params.mjs';
 import { buildParts } from './parts.mjs';
 import { pack, sheetSvg } from './sheets.mjs';
 
-const outDir = mkdtempSync(join(tmpdir(), 'bench-stands-q1008-'));
+const outDir = mkdtempSync(join(tmpdir(), 'bench-stands kit #2-'));
 const manifest = join(outDir, '.bench-stands-manifest.json');
 const build = (...args) =>
   execFileSync(
@@ -36,21 +37,31 @@ const build = (...args) =>
 const readManifest = () => JSON.parse(readFileSync(manifest, 'utf8'));
 
 try {
-  const custom = parseParams(['--tabWidth', '10']);
-  const couponParts = buildParts(custom).parts;
-  const bar = couponParts.find((part) => part.id === 'coupon-bar');
-  const offsets = ['-0.1', '0.0', '+0.1', '+0.2'];
-  assert.equal(bar.holes.length, offsets.length);
-  for (const [i, offset] of offsets.entries()) {
-    const card = couponParts.find((part) => part.id === 'coupon-card' + offset);
-    const [left, , right] = bbox(card.outline.filter(([, y]) => y === card.h));
-    const [start, , end] = bbox(bar.holes[i].pts);
-    assert.equal(end - start, custom.tabWidth, `slot length at ${offset}`);
-    assert.equal(right - left, end - start, `tab and slot match at ${offset}`);
-    assert.equal(left, card.w - right, `equal shoulders at ${offset}`);
+  for (const width of [8.5, 10, 12]) {
+    const custom = parseParams(['--tabWidth', String(width)]);
+    const couponParts = buildParts(custom).parts;
+    const bar = couponParts.find((part) => part.id === 'coupon-bar');
+    const offsets = ['-0.1', '0.0', '+0.1', '+0.2'];
+    assert.equal(bar.holes.length, offsets.length);
+    for (const [i, offset] of offsets.entries()) {
+      const card = couponParts.find(
+        (part) => part.id === 'coupon-card' + offset,
+      );
+      const [left, , right] = bbox(
+        card.outline.filter(([, y]) => y === card.h),
+      );
+      const [start, , end] = bbox(bar.holes[i].pts);
+      assert.equal(end - start, custom.tabWidth, `slot length at ${offset}`);
+      assert.equal(
+        right - left,
+        end - start,
+        `tab and slot match at ${offset}`,
+      );
+      assert.equal(left, card.w - right, `equal shoulders at ${offset}`);
+    }
   }
   console.log(
-    'PASS: all four 10 mm coupon tabs are centered and match their slots',
+    'PASS: coupon tabs are centered and match all four slots at 8.5, 10 and 12 mm',
   );
 
   assert.throws(
@@ -59,6 +70,16 @@ try {
   );
   assert.deepEqual(readdirSync(outDir), []);
   console.log('PASS: a 60 mm Pi reports the notch and writes no cut sheets');
+
+  assert.throws(
+    () => build('--shelfBase', '21', '--no-png'),
+    /shelfBase = 21 mm: the low tread must clear the tie bar; use at least 25 mm/,
+  );
+  assert.deepEqual(readdirSync(outDir), []);
+  assert.doesNotThrow(() => buildParts(parseParams(['--shelfBase', '25'])));
+  console.log(
+    'PASS: the shelf rejects tie bar interference before writing cuts and accepts the clearance boundary',
+  );
 
   const shortPi = buildParts(parseParams(['--pi.length', '62']));
   const ledge = shortPi.parts.find((part) => part.id === 'pi-ledge');
@@ -99,6 +120,55 @@ try {
     'PASS: the outline self-check catches the crossing independently',
   );
 
+  for (const [value, entry] of [
+    ['', 1],
+    ['45,', 2],
+    ['20, ,50', 2],
+    ['nope', 1],
+    ['Infinity', 1],
+    ['1e999', 1],
+    ['0x20', 1],
+  ]) {
+    assert.throws(
+      () => build('--angles', value, '--no-png'),
+      new RegExp(
+        `--angles entry ${entry} must be a finite decimal number in degrees`,
+      ),
+    );
+  }
+  assert.deepEqual(readdirSync(outDir), []);
+  assert.deepEqual(parseParams(['--angles', '0, 35.5']).angles, [0, 35.5]);
+  console.log(
+    'PASS: invalid angle entries fail before writing files and explicit zero is preserved',
+  );
+
+  const customAngles = parseParams(['--angles', '20,35,50']);
+  const cyd = buildParts(customAngles).geos.cyd28;
+  const drawing = assemblySvg(customAngles, customAngles.devices.cyd28, cyd);
+  const exploded = drawing.split('Exploded view at 50 degrees')[1];
+  assert.ok(
+    exploded,
+    'the exploded caption selects the configured 50-degree slot',
+  );
+  const polygons = [...exploded.matchAll(/<polygon points="([^"]+)"/g)].map(
+    ([, points]) =>
+      points.split(' ').map((pair) => pair.split(',').map(Number)),
+  );
+  const [plate, , , , strut] = polygons;
+  const [ox, oy] = plate[0];
+  const radians = (50 * Math.PI) / 180;
+  assert.ok(Math.abs(plate[3][0] - ox + cyd.Bh * Math.sin(radians)) < 0.01);
+  assert.ok(Math.abs(plate[3][1] - oy + cyd.Bh * Math.cos(radians)) < 0.01);
+  // The explode offset is perpendicular to the plate. Project the midpoint
+  // of the strut shoulder onto the plate to recover its mounting height.
+  const dx = ox - (strut[0][0] + strut[1][0]) / 2;
+  const dy = oy - (strut[0][1] + strut[1][1]) / 2;
+  const mountHeight = dx * Math.sin(radians) + dy * Math.cos(radians);
+  assert.ok(Math.abs(mountHeight - cyd.hs[2]) < 0.01);
+  console.log(
+    'PASS: exploded caption, plate rotation and strut height agree at 50 degrees',
+  );
+
   const unrelated = ['unrelated.svg', 'unrelated.png', '99-shelf-1.svg'];
   for (const file of unrelated)
     writeFileSync(join(outDir, file), 'user artwork');
@@ -113,6 +183,39 @@ try {
   const sheets = pack(parts);
   const expectedSvg = new Map(sheets.map((s) => [s.file, sheetSvg(s, P)]));
   expectedSvg.set('assembly.svg', assemblySvg(P, P.devices.cyd28, geos.cyd28));
+  const browser = await chromium.launch();
+  try {
+    const page = await browser.newPage();
+    for (const svg of [expectedSvg.get('assembly.svg'), drawing]) {
+      await page.setContent(svg);
+      const clipped = await page.locator('svg').evaluate((root) => {
+        const box = root.viewBox.baseVal;
+        return [...root.querySelectorAll('polygon, line, text')]
+          .filter((el) => {
+            const { x, y, width, height } = el.getBBox();
+            const pad = Number(el.getAttribute('stroke-width')) / 2;
+            return (
+              x - pad < box.x ||
+              y - pad < box.y ||
+              x + width + pad > box.x + box.width ||
+              y + height + pad > box.y + box.height
+            );
+          })
+          .map((el) => el.outerHTML);
+      });
+      assert.deepEqual(
+        clipped,
+        [],
+        'assembly geometry and annotations fit the viewBox',
+      );
+    }
+  } finally {
+    await browser.close();
+  }
+  console.log(
+    'PASS: every polygon and annotation fits the default and custom assembly viewBoxes',
+  );
+
   const expectedFiles = [
     ...expectedSvg.keys(),
     ...[...expectedSvg.keys()].map((file) => file.replace('.svg', '.png')),
@@ -133,7 +236,7 @@ try {
     writeFileSync(join(outDir, file), 'replace this stale output');
   }
   console.log(
-    'PASS: first build preserves unrelated files and produces SVGs/PNGs',
+    'PASS: preview build writes every SVG and PNG in a path containing a space and #',
   );
 
   // Simulate sheets from an earlier packing and an already missing tracked file.

@@ -5,8 +5,8 @@
 const rad = (d) => (d * Math.PI) / 180;
 const FILL = { wood: '#e6c79a', ghost: 'none', key: '#c0392b' };
 
-function sideView(P, d, g, deg, ox, oy, ex = {}) {
-  const th = rad(deg);
+function sideView(P, d, g, angleIndex, ox, oy, ex = {}) {
+  const th = rad(P.angles[angleIndex]);
   const u = [-Math.sin(th), Math.cos(th)];
   const nf = [Math.cos(th), Math.sin(th)];
   const add = (p, v, k) => [p[0] + v[0] * k, p[1] + v[1] * k];
@@ -21,8 +21,7 @@ function sideView(P, d, g, deg, ox, oy, ex = {}) {
   const B0 = [0, 0];
   const C = add(B0, nf, t);
   const out = [];
-  const ang = P.angles.indexOf(deg);
-  const h = g.hs[ang >= 0 ? ang : 0];
+  const h = g.hs[angleIndex];
   const nb = [-nf[0], -nf[1]];
   // deck, stop bar
   const front = g.front;
@@ -149,7 +148,6 @@ const text = (x, y, s, size = 4.5, extra = '') =>
 
 export function assemblySvg(P, d, g) {
   const W = 540;
-  const H = 300;
   const out = [];
   out.push(
     text(
@@ -171,7 +169,7 @@ export function assemblySvg(P, d, g) {
   const colW = (W - 20) / P.angles.length;
   P.angles.forEach((a, i) => {
     const ox = 20 + i * colW + g.deckDepth - 12;
-    out.push(sideView(P, d, g, a, ox, 140));
+    out.push(sideView(P, d, g, i, ox, 140));
     out.push(
       text(
         ox - g.deckDepth + 20,
@@ -182,11 +180,17 @@ export function assemblySvg(P, d, g) {
       ),
     );
   });
+  // Keep the familiar 45-degree view when available, or use its nearest slot.
+  const explodedIndex = P.angles.reduce(
+    (best, angle, i) =>
+      Math.abs(angle - 45) < Math.abs(P.angles[best] - 45) ? i : best,
+    0,
+  );
   out.push(
     text(
       10,
       176,
-      'Exploded view at 45 degrees (slide each part along its arrow; the wedge key slides across the tab hole, thin end first):',
+      `Exploded view at ${P.angles[explodedIndex]} degrees (slide each part along its arrow; the wedge key slides across the tab hole, thin end first):`,
       4,
     ),
   );
@@ -199,7 +203,12 @@ export function assemblySvg(P, d, g) {
     key: 70,
     explode: true,
   };
-  out.push(sideView(P, d, g, 45, 150, 285, ex));
+  const deckY = 285;
+  // The seated strut tip rests on the deck. Pulling it back along the
+  // plate normal lowers that tip by the vertical component of the offset.
+  const tipY = deckY + ex.strut * Math.sin(rad(P.angles[explodedIndex]));
+  const H = Math.max(300, Math.ceil(tipY + 5));
+  out.push(sideView(P, d, g, explodedIndex, 150, deckY, ex));
   out.push(
     text(
       300,
