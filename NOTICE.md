@@ -384,3 +384,7 @@ for Q1059–Q1066, and ported the fixes onto the Q1054–Q1058 survey structure.
 OpenAI Codex (GPT-6) bounded thumbnail database operations, added a
 browser-session fallback, and repaired ordering after counter database deletion
 (Q1071–Q1073).
+
+OpenAI Codex (GPT-6) fixed recording and authentication handling across bridge
+sessions, bounded saved-shot fixture waits, and validated saved-shot files and
+responses, with offline regressions for Q1080–Q1084.

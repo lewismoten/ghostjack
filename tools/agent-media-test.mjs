@@ -44,6 +44,8 @@ function fixture(t) {
   });
   const path = (name) => join(dir, name);
   const write = (name, value) => writeFileSync(path(name), value);
+  mkdirSync(path('web'));
+  copyFileSync(new URL('web/saved-shots.js', root), path('web/saved-shots.js'));
   cpSync(new URL('src/', root), path('src'), { recursive: true });
   copyFileSync(
     new URL('fixtures/agent-camera.mjs', import.meta.url),
