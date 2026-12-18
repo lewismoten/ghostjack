@@ -45,7 +45,7 @@ const cases = [
       await page.evaluate(() => {
         const original = window.fetch;
         window.fetch = async (url, options) => {
-          if (url.endsWith('/api/record/start')) {
+          if (url.endsWith('/api/record/scoped/start')) {
             probe.starts = (probe.starts ?? 0) + 1;
             return Response.json({ id: 'aaaaaaaaaaaa', max: 5 });
           }
@@ -62,7 +62,10 @@ const cases = [
       await connect('A');
       await page.locator('#rec').click();
       await page.waitForFunction(() => probe.starts === 1);
-      await page.clock.runFor(3000);
+      // Poll interval (3s) detects the mismatch, then finishBridge retries
+      // the failing download DOWNLOAD_ATTEMPTS times with 1s/2s backoff
+      // before giving up (Q1095) -- advance well past that total.
+      await page.clock.runFor(9000);
       await page.waitForFunction(
         () =>
           document.getElementById('rec').getAttribute('aria-pressed') ===
