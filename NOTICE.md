@@ -353,3 +353,7 @@ frames.
 OpenAI Codex (GPT-6) verified the existing Q1009 Pi ledge notch guard and
 extended regression coverage to the exact notch boundary and valid shortened
 ledges.
+
+OpenAI Codex (GPT-6) added browser regressions for SET after a transit snapshot
+(Q1049) and for a peer clearing a thumbnail before an unrelated capture
+(Q1050).
