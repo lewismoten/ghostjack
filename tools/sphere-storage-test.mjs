@@ -212,17 +212,16 @@ async function restoreOverPaintThenSaveFromOtherTab(page) {
     painter.changes = [];
     painter.sphere.onChange((reason) => painter.changes.push(reason));
     const restoring = painter.storage.use('A');
-    // Re-arm both autosave timers after use() cancels them on entry.
+    // Fresh paint now fences the restore (Q1041) and keeps its autosave timers.
     painter.paint('red', 0, 15);
     await restoring;
   });
   assert.deepEqual(await page.evaluate(() => globalThis.painter.changes), [
     'paint',
-    'restore',
   ]);
   assert.equal(
     await page.evaluate(() => globalThis.painter.sphere.ages[128 * 512 + 256]),
-    11,
+    15,
   );
   const other = await secondPainter(page);
   await other.evaluate(() => {
@@ -432,13 +431,14 @@ const autosaveCases = [
     },
   ],
   [
-    "Q817/Q822: restoring an old sphere never autosaves over another tab's newer capture",
+    "Q817/Q822/Q1041: paint during restore cannot autosave over another tab's newer capture",
     async (page) => {
       await restoreOverPaintThenSaveFromOtherTab(page);
       await page.clock.runFor(4000);
-      assert.equal(await settledSaves(page), 0);
+      assert.equal(await settledSaves(page), 1);
+      await waitForAttempt(page);
       await page.clock.runFor(10000);
-      assert.equal(await settledSaves(page), 0);
+      assert.equal(await settledSaves(page), 1);
       assert.deepEqual(
         await page.evaluate(() => globalThis.painter.stored([1024])),
         { sequence: 2, samples: [['blue', 22]] },
@@ -725,6 +725,310 @@ async function holdSphereStore(page) {
     hold();
   });
 }
+const queuedCases = [
+  ...[
+    [11, 22],
+    [120.1, 120.4],
+  ].map(([older, newer]) => [
+    `Q1036: four-second autosaves reserve in reverse capture order at ${older}/${newer} seconds`,
+    async (page) => {
+      await clockPainter(page);
+      const peer = await secondPainter(page);
+      await page.evaluate(
+        (age) => globalThis.painter.paint('red', 0, age),
+        older,
+      );
+      await peer.evaluate(
+        (age) => globalThis.painter.paint('blue', 0, age),
+        newer,
+      );
+      await page.clock.runFor(1000);
+      await page.evaluate(() => globalThis.painter.paint('red', 90, 133));
+      await page.clock.runFor(3000);
+      await waitForSequence(peer, 1);
+      await page.clock.runFor(1000);
+      await waitForAttempt(page);
+      assert.deepEqual(
+        (await page.evaluate(() => globalThis.painter.stored([1024]))).samples,
+        [['blue', Math.round(newer)]],
+      );
+    },
+  ]),
+  ...[false, true].map((reverse) => [
+    `Q1036: equal capture times use reservation order with ${reverse ? 'reversed' : 'ordered'} JPEG callbacks`,
+    async (page) => {
+      await openPainter(page);
+      const peer = await secondPainter(page);
+      for (const [tab, color] of [
+        [page, 'red'],
+        [peer, 'blue'],
+      ]) {
+        await tab.evaluate((color) => {
+          const { painter } = globalThis;
+          painter.paint(color, 0, 120.1);
+          painter.holdSave();
+        }, color);
+        await tab.waitForFunction(
+          async () => (await globalThis.painter.read(['A'])) > 0,
+        );
+      }
+      const finish = (tab) =>
+        tab.evaluate(async () => {
+          const { painter } = globalThis;
+          painter.release();
+          await painter.saving;
+        });
+      await finish(reverse ? peer : page);
+      await finish(reverse ? page : peer);
+      assert.deepEqual(
+        (await page.evaluate(() => globalThis.painter.stored([1024]))).samples,
+        [['blue', 120]],
+      );
+    },
+  ]),
+  [
+    'Q1036: a same-reservation retry adopts a later capture without advancing the highest sequence',
+    async (page) => {
+      await openPainter(page);
+      const peer = await secondPainter(page);
+      await peer.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 22);
+        painter.holdSave();
+      });
+      await peer.waitForFunction(
+        async () => (await globalThis.painter.read(['A'])) === 1,
+      );
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        painter.holdSave();
+        const releaseFirst = painter.release;
+        const first = painter.saving;
+        painter.holdSave();
+        releaseFirst();
+        await first;
+      });
+      await peer.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.release();
+        await painter.saving;
+      });
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.release();
+        await painter.saving;
+      });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.samples([1024])),
+        [['blue', 22]],
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        { sequence: 2, samples: [['blue', 22]] },
+      );
+    },
+  ],
+  ...['disjoint', 'overwritten', 'clear'].map((mode) => [
+    `Q1038: failed identical footprints compact ${mode} boundaries and preserve frozen snapshots and disjoint peer paint`,
+    async (page) => {
+      await openPainter(page);
+      const peer = await secondPainter(page);
+      const counts = await page.evaluate(async (mode) => {
+        const { painter } = globalThis;
+        const { testPendingSaves } = await import('/sphere.js');
+        if (mode === 'clear') painter.sphere.clear();
+        painter.paint('red', -90, 11);
+        painter.holdSave();
+        const frozen = [...testPendingSaves.get('A')][0].snapshot;
+        const pack = painter.sphere.pack;
+        const counts = [];
+        painter.sphere.pack = async () => {
+          throw new Error('injected encode failure');
+        };
+        try {
+          for (let i = 0; i < 24; i++) {
+            painter.paint('red', mode === 'disjoint' ? 90 : -90, 30 + i);
+            const saving = painter.storage.save();
+            const entry = [...testPendingSaves.get('A')].at(-1);
+            counts.push(entry.snapshot.reservations.length);
+            await saving;
+          }
+        } finally {
+          painter.sphere.pack = pack;
+        }
+        return [Math.max(...counts), frozen.reservations.length];
+      }, mode);
+      assert.deepEqual(counts, [mode === 'overwritten' ? 1 : 2, 1]);
+      await peer.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 22);
+        await painter.storage.save();
+      });
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.release();
+        await painter.saving;
+        await painter.storage.save();
+      });
+      const expected = [
+        ['red', mode === 'disjoint' ? 11 : 53],
+        ['blue', 22],
+        mode === 'disjoint' ? ['red', 53] : ['empty', 0],
+      ];
+      assert.deepEqual(await liveSamples(page), expected);
+      assert.deepEqual(
+        (
+          await peer.evaluate(() =>
+            globalThis.painter.stored([512, 1024, 1536]),
+          )
+        ).samples,
+        expected,
+      );
+    },
+    30000,
+  ]),
+  [
+    'Q1039: older real JPEG callback cannot replace a newer same-key save',
+    async (page) => {
+      await openPainter(page);
+      await holdNextJpeg(page);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        painter.saving = painter.storage.save();
+        await painter.held;
+        painter.paint('blue', 0, 22);
+        await painter.storage.save();
+        painter.release();
+        await painter.saving;
+      });
+      assert.deepEqual(
+        (await page.evaluate(() => globalThis.painter.stored([1024]))).samples,
+        [['blue', 22]],
+      );
+    },
+  ],
+  [
+    'Q1040: same-key reload waits for a pending JPEG commit without restoring an older record',
+    async (page) => {
+      await clockPainter(page);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        await painter.storage.save();
+      });
+      await holdNextJpeg(page);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 22);
+        painter.saving = painter.storage.save();
+        await painter.held;
+        painter.loading = painter.storage.use('A');
+        painter.loaded = false;
+        painter.loading.then(() => {
+          painter.loaded = true;
+        });
+      });
+      // An IndexedDB read gives the ungated load time to finish if it is broken.
+      await page.evaluate(() => globalThis.painter.read('A'));
+      assert.equal(await page.evaluate(() => globalThis.painter.loaded), false);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.release();
+        await Promise.all([painter.saving, painter.loading]);
+      });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.samples([1024])),
+        [['blue', 22]],
+      );
+      await page.clock.runFor(4000);
+      assert.deepEqual(
+        (await page.evaluate(() => globalThis.painter.stored([1024]))).samples,
+        [['blue', 22]],
+      );
+    },
+  ],
+  ...[false, true].map((continuing) => [
+    `Q1037: superseded save adopts the winner${continuing ? ' while preserving newer local paint' : ''}`,
+    async (page) => {
+      await openPainter(page);
+      const peer = await secondPainter(page);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        painter.holdSave();
+      });
+      await page.waitForFunction(
+        async () => (await globalThis.painter.read(['A'])) === 1,
+      );
+      await peer.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('blue', 0, 22);
+        await painter.storage.save();
+      });
+      await page.evaluate(async (continuing) => {
+        const { painter } = globalThis;
+        if (continuing) painter.paint('red', 90, 33);
+        painter.release();
+        await painter.saving;
+      }, continuing);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.samples([1024, 1536])),
+        [['blue', 22], continuing ? ['red', 33] : ['empty', 0]],
+      );
+      assert.equal(
+        await page.evaluate(() => {
+          const { sphere } = globalThis.painter;
+          const pixel = sphere
+            .crop(null)
+            .getContext('2d')
+            .getImageData(1024, 512, 1, 1).data;
+          return pixel[2] > 240 && pixel[0] < 10;
+        }),
+        true,
+      );
+    },
+  ]),
+  [
+    'Q1041: same-key restore preserves paint made during bitmap decode',
+    async (page) => {
+      await clockPainter(page);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        await painter.storage.save();
+        const decode = globalThis.createImageBitmap;
+        let ready;
+        const decoding = new Promise((resolve) => (ready = resolve));
+        globalThis.createImageBitmap = async (...args) => {
+          globalThis.createImageBitmap = decode;
+          await new Promise((resolve) => {
+            painter.release = resolve;
+            ready();
+          });
+          return decode(...args);
+        };
+        painter.loading = painter.storage.use('A');
+        await decoding;
+        painter.paint('blue', 0, 22);
+        painter.release();
+        await painter.loading;
+      });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.samples([1024])),
+        [['blue', 22]],
+      );
+      await page.clock.runFor(4000);
+      await waitForAttempt(page);
+      assert.deepEqual(
+        (await page.evaluate(() => globalThis.painter.stored([1024]))).samples,
+        [['blue', 22]],
+      );
+    },
+  ],
+];
+
 const reservationReloadCases = [
   [
     'Q911: mocked bridge readiness resolves within one sphere restoration budget while the store stays locked',
@@ -3252,6 +3556,7 @@ async function runStorageTests() {
       assert.deepEqual(await page.evaluate(test, input), expected),
   ]);
   await runSphereTests([
+    ...queuedCases,
     ...aimCases,
     ...savedShotCases,
     ...reservationReloadCases,

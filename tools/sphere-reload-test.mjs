@@ -1302,6 +1302,41 @@ const aimReconciliationCases = [
 ];
 
 export const reloadCases = [
+  ...[1440, 390].flatMap((width) =>
+    ['dark', 'light'].map((theme) => [
+      `Q1044: sphere export names include visible labels at ${width}px in ${theme}`,
+      async (page) => {
+        await page.setViewportSize({ width, height: 900 });
+        const connect = await openApp(page, false, false);
+        await connect('A');
+        await aimReady(page);
+        await page.evaluate((theme) => {
+          if (document.documentElement.dataset.theme !== theme)
+            document.getElementById('theme').click();
+        }, theme);
+        await page.locator('#keySphere').press('Enter');
+        const view = page.locator('.sphereview:visible');
+        await view.waitFor();
+        for (const label of ['Save sphere', 'Save 360°']) {
+          const button = view.getByRole('button', {
+            name: new RegExp(`^${label}:`),
+          });
+          assert.equal(await button.innerText(), label);
+        }
+        await page.addScriptTag({ content: axe.source });
+        const violations = await page.evaluate(async () =>
+          (await window.axe.run('.sphereview')).violations.map((v) => v.id),
+        );
+        assert.deepEqual(violations, []);
+        assert.ok(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= window.innerWidth,
+          ),
+        );
+      },
+    ]),
+  ),
+
   ...[false, true].map((paint) => [
     `Q959: strip checkbox ${paint ? 'saves paint to IndexedDB' : 'keeps strips in memory only'}`,
     async (page) => {

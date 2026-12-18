@@ -65,7 +65,7 @@ async function room(page, { savedPan, pan = savedPan ?? 0, tilt = 0 } = {}) {
 async function panorama(page) {
   // Read the exact download Blob before it leaves the browser.
   return page
-    .getByRole('button', { name: /^Save the whole sphere/ })
+    .getByRole('button', { name: /^Save 360°: save the whole sphere/ })
     .evaluate(async (button) => {
       const click = HTMLAnchorElement.prototype.click;
       try {
