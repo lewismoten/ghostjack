@@ -496,6 +496,15 @@ async function snapshot(auto = false, showOnStage = true) {
     captureView === poseKey({ pan, tilt, crop }) &&
     (poseGeneration === request.poseGeneration ||
       request.refusedPoseGenerations?.has(poseGeneration));
+  // Carry this capture's issue-time identity through every asynchronous
+  // decode, including the independent slot and sphere validations (Q1048).
+  const captureCurrent = () =>
+    !signal.aborted &&
+    request === bridgeRequest &&
+    scanAt === scanGeneration &&
+    hasCurrentView();
+  const poseCurrent = () =>
+    captureCurrent() && capturePose && capturePose === settledPose();
   const isCurrent = () =>
     request === bridgeRequest &&
     generation === displayGeneration &&
@@ -524,20 +533,14 @@ async function snapshot(auto = false, showOnStage = true) {
     // display, Save/Download target, thumbnails, sphere or last known frame.
     const bitmap = await createImageBitmap(blob);
     bitmap.close();
-    if (
-      signal.aborted ||
-      request !== bridgeRequest ||
-      scanAt !== scanGeneration ||
-      !hasCurrentView()
-    )
-      return false;
+    if (!captureCurrent()) return false;
     rememberFrame(blob, scanAt, request, frameOrderPromise, cap);
-    if (capturePose && capturePose === settledPose()) {
+    if (poseCurrent()) {
       // Tape and live can take the stage while this camera capture is in flight.
       if (!request.poseFrame || cap > request.poseFrame.cap)
         request.poseFrame = { blob, cap, pose: capturePose };
-      rememberPose(blob, scanAt, cap);
-      if (!crop) paintBlob(blob, scanAt, request, undefined, cap);
+      rememberPose(blob, request, cap, poseCurrent);
+      if (!crop) paintBlob(blob, scanAt, request, poseCurrent, cap);
     }
     // A valid background frame can update its caches while Live or Tape owns
     // the display. Only the current display owner may show it or report success.
@@ -2706,7 +2709,7 @@ async function rememberShotPic(
 const sameCrop = (a, b) =>
   (!a && !b) || (a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.002));
 // After a snapshot: if the camera is at one or more shots, refresh them.
-function rememberPose(blob, scanAt, cap) {
+function rememberPose(blob, request, cap, current) {
   const slots = [];
   for (let n = 1; n <= 9; n++) {
     const s = shots[n - 1] ?? CENTER;
@@ -2717,14 +2720,7 @@ function rememberPose(blob, scanAt, cap) {
     )
       slots.push(shotPicTarget(n));
   }
-  if (slots.length)
-    rememberShotPic(
-      slots,
-      blob,
-      bridgeRequest,
-      cap,
-      () => scanAt === scanGeneration && !bridgeRequest.trip,
-    );
+  if (slots.length) rememberShotPic(slots, blob, request, cap, current);
 }
 // What the shot keys show: numbers (compact), names, or pictures.
 var keyLabel = store.get('gm-keylabel', 'numbers');

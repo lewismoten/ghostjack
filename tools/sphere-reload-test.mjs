@@ -3365,6 +3365,100 @@ export const reloadCases = [
       assert.equal((await shotPicRecords(page)).A?.[2], undefined);
     },
   ],
+  ...['response', 'validation', 'cache decode'].flatMap((phase) =>
+    [false, true].map((failedRefresh) => [
+      `Q1048: an origin ${phase} arriving after a ${failedRefresh ? 'failed' : 'successful'} destination refresh is discarded`,
+      async (page) => {
+        await surveyApp(page, {
+          shots: nineShots((n) => (n === 1 ? 0 : 10)),
+          calibrated: true,
+          paused: true,
+        });
+        await colorSnapshots(page, 'red');
+        if (phase === 'response')
+          await page.evaluate(() => (globalThis.probe.holdSnapshot = true));
+        else await holdDecodes(page, phase === 'cache decode');
+        await page.evaluate(() => {
+          globalThis.probe.originSnapshot = document
+            .getElementById('shot')
+            .onclick();
+        });
+        if (phase === 'response') {
+          await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+          await page.evaluate(() => (globalThis.probe.holdSnapshot = false));
+        } else {
+          await page.waitForFunction(
+            (count) => globalThis.probe.heldDecodes >= count,
+            phase === 'cache decode' ? 3 : 1,
+          );
+          await page.evaluate(() => globalThis.probe.restoreDecodes());
+        }
+        await nudgeRight(page);
+        await assertAim(page, 10, 0);
+        await colorSnapshots(page, 'blue', 'image/jpeg');
+        await page.evaluate((fail) => {
+          globalThis.probe.failSnapshot = fail;
+        }, failedRefresh);
+        // Drive the real settled-refresh timer, including its failure path.
+        await page.clock.runFor(1000);
+        await statusIs(
+          page,
+          failedRefresh ? /Snapshot failed: failed/ : /^Fresh frame/,
+        );
+        if (!failedRefresh) {
+          await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
+          await page.waitForFunction(() => {
+            const pics = JSON.parse(
+              localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            );
+            return pics?.[9];
+          });
+          const destination = Object.fromEntries(
+            Array.from({ length: 8 }, (_, i) => [i + 2, '0,0,254']),
+          );
+          assert.deepEqual((await shotPicRecords(page)).A, destination);
+        }
+        const state = () =>
+          page.evaluate(() => ({
+            pics: localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            painted: globalThis.gjSpherePainted(),
+            status: document.getElementById('status').textContent,
+            stage: document.getElementById('snap').getAttribute('src'),
+          }));
+        const before = await state();
+        assert.equal(before.painted, failedRefresh ? 0 : 1);
+        await page.evaluate(async (phase) => {
+          const probe = globalThis.probe;
+          probe.failSnapshot = false;
+          if (phase === 'response') probe.resumeSnapshot();
+          else probe.releaseDecodes();
+          await probe.originSnapshot;
+          await Promise.all(probe.decodes ?? []);
+        }, phase);
+        await settleShotPics(page);
+        assert.deepEqual(await state(), before);
+        // A failed refresh must not let SET fall back to the old origin frame.
+        if (failedRefresh) {
+          await keyboardSetOne(page);
+          await statusIs(page, /^Shot 1 saved/);
+          await settleShotPics(page);
+          assert.equal((await shotPicRecords(page)).A?.[1], undefined);
+          // The next destination capture can still populate every matching slot.
+          await page.locator('#shot').evaluate((b) => b.onclick());
+          await page.waitForFunction(() => {
+            const pics = JSON.parse(
+              localStorage.getItem('gm-shotpics:' + location.origin + '/A'),
+            );
+            return pics?.[1];
+          });
+          assert.deepEqual(
+            Object.values((await shotPicRecords(page)).A),
+            Array(9).fill('0,0,254'),
+          );
+        }
+      },
+    ]),
+  ),
   [
     'Q837: consecutive empty, HTTP 500 and undecodable Stills failures retain errors until recovery',
     async (page) => {

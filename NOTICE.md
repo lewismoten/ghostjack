@@ -341,3 +341,7 @@ browser regressions for reloads, stalled merge decodes, and retry timing
 
 OpenAI Codex (GPT-6) fixed survey timing for long trips and added movement
 timeout and lost-acknowledgment regressions (Q1046–Q1047).
+
+OpenAI Codex (GPT-6) carried snapshot pose, crop, and movement identity through
+thumbnail and sphere validation and added late-capture regressions, including
+failed destination refreshes (Q1048).
