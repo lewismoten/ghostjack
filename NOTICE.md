@@ -349,3 +349,7 @@ failed destination refreshes (Q1048).
 OpenAI Codex (GPT-6) fixed active-trip recovery after reload and reconnect
 (Q1045) and added real-bridge browser regressions with synthetic transit
 frames.
+
+OpenAI Codex (GPT-6) verified the existing Q1009 Pi ledge notch guard and
+extended regression coverage to the exact notch boundary and valid shortened
+ledges.
