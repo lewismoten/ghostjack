@@ -32,19 +32,76 @@ function restoreAlpha(image, ages) {
   }
 }
 
+// Cell ages are whole seconds. New saves also keep each cell's newest capture
+// as a millisecond offset from that second (Q1199); NO_OFFSET marks a cell
+// whose subsecond is unknown (older records, journal-only ages).
+const NO_OFFSET = -32768;
+const stampOf = (ms) => Math.max(1, Math.round(ms / 1000) - EPOCH);
+// The newest capture time a restored cell can stand for. With its saved
+// subsecond that is exact. Without one, every capture that rounds to the same
+// second counts as not newer, so the restored picture is kept: the explicit
+// equal-second policy for older records (Q1052).
+const cellBound = (age, ms) =>
+  !age ? 0 : ms && stampOf(ms) === age ? ms : (EPOCH + age) * 1000 + 500;
+function offsetsOf(ages, cellMs) {
+  const offsets = new Int16Array(AW * AH).fill(NO_OFFSET);
+  if (cellMs)
+    for (let i = 0; i < offsets.length; i++) {
+      const offset = cellMs[i] - (EPOCH + ages[i]) * 1000;
+      if (ages[i] && cellMs[i] && offset >= -500 && offset < 500)
+        offsets[i] = offset;
+    }
+  return offsets;
+}
+// Per cell, the subsecond of a source whose age the result kept. Sources
+// that agree on a cell's second but differ in milliseconds keep the newer.
+function chooseOffsets(ages, sources) {
+  const offsets = new Int16Array(AW * AH).fill(NO_OFFSET);
+  for (const source of sources) {
+    const from = source?.ageOffsets;
+    if (!from || from.length !== offsets.length) continue;
+    for (let i = 0; i < offsets.length; i++)
+      if (
+        from[i] !== NO_OFFSET &&
+        source.ages[i] === ages[i] &&
+        (offsets[i] === NO_OFFSET || from[i] > offsets[i])
+      )
+        offsets[i] = from[i];
+  }
+  return offsets;
+}
+
 export function createSphere() {
   const canvas = document.createElement('canvas');
   canvas.width = W;
   canvas.height = H;
   const cx = canvas.getContext('2d', { willReadFrequently: true });
   const ages = new Uint32Array(AW * AH);
+  // Each cell's newest capture in exact milliseconds, or 0 when unknown.
+  let cellMs;
+  const setCellTimes = (offsets) => {
+    if (!offsets?.length || offsets.length !== ages.length) {
+      cellMs?.fill(0);
+      return;
+    }
+    cellMs ??= new Float64Array(AW * AH);
+    for (let i = 0; i < cellMs.length; i++)
+      cellMs[i] =
+        ages[i] && offsets[i] !== NO_OFFSET
+          ? (EPOCH + ages[i]) * 1000 + offsets[i]
+          : 0;
+  };
   // Allocate per-pixel times on first paint. Positive values are exact capture
-  // milliseconds; negative values retain a restored cell's rounded age until
-  // that pixel is refreshed. Painting a neighbor must not advance its age.
+  // milliseconds; negative values retain a restored cell's newest possible
+  // capture (cellBound) until that pixel is refreshed. The baseline is fixed
+  // when restored: painting a neighbor must not advance it (Q994, Q1200).
   let pixelMs;
   const resetPixelTimes = () => {
     if (pixelMs)
-      for (let i = 0; i < pixelMs.length; i++) pixelMs[i] = -ages[ageCell(i)];
+      for (let i = 0; i < pixelMs.length; i++) {
+        const cell = ageCell(i);
+        pixelMs[i] = -cellBound(ages[cell], cellMs?.[cell]);
+      }
   };
   const src = document.createElement('canvas');
   src.width = SRC_W;
@@ -71,6 +128,14 @@ export function createSphere() {
     },
     get cleared() {
       return cleared;
+    },
+    ageOffsets() {
+      return offsetsOf(ages, cellMs);
+    },
+    // Replace the age map (with its subseconds, if known) without painting.
+    setAges(newAges, offsets) {
+      ages.set(newAges);
+      setCellTimes(offsets);
     },
     footprint(since) {
       since = Math.max(since, cleared);
@@ -108,6 +173,7 @@ export function createSphere() {
       cleared = ++edit;
       cx.clearRect(0, 0, W, H);
       ages.fill(0);
+      cellMs?.fill(0);
       pixelMs?.fill(0);
       me.painted = 0;
       changed('clear');
@@ -123,6 +189,7 @@ export function createSphere() {
       }
       cleared = ++edit;
       ages.set(projected.ages);
+      setCellTimes(projected.ageOffsets?.());
       resetPixelTimes();
       me.calib = projected.calib;
       me.painted = projected.painted;
@@ -134,24 +201,33 @@ export function createSphere() {
       const pixels = new Uint32Array(live.data.buffer);
       const merged = new Uint32Array(image.data.buffer);
       const mergedAges = packed.ages;
+      const mergedOffsets = packed.ageOffsets?.length
+        ? Int16Array.from(packed.ageOffsets)
+        : new Int16Array(AW * AH).fill(NO_OFFSET);
+      const liveOffsets = offsetsOf(ages, cellMs);
       for (let i = 0; i < pixels.length; i++) {
         // Paint can continue while a save encodes or waits on IndexedDB.
         if (edits?.[i] > snapshot.edit) {
           const cell = ageCell(i);
           mergedAges[cell] = ages[cell];
+          mergedOffsets[cell] = liveOffsets[cell];
         } else if (!apply?.[i]) {
           pixels[i] = merged[i];
           if (pixelMs) pixelMs[i] = 0;
         }
       }
       cx.putImageData(live, 0, 0);
+      const liveAges = ages.slice();
+      ages.set(mergedAges);
+      setCellTimes(mergedOffsets);
       if (pixelMs)
-        for (let i = 0; i < pixelMs.length; i++)
+        for (let i = 0; i < pixelMs.length; i++) {
           // Seed adopted pixels after all continuing edits have reconciled
           // the shared ages, preserving the merge's conservative ordering.
-          if (!pixelMs[i] || ages[ageCell(i)] !== mergedAges[ageCell(i)])
-            pixelMs[i] = -mergedAges[ageCell(i)];
-      ages.set(mergedAges);
+          const cell = ageCell(i);
+          if (!pixelMs[i] || liveAges[cell] !== mergedAges[cell])
+            pixelMs[i] = -cellBound(mergedAges[cell], cellMs?.[cell]);
+        }
       if (me.calib === snapshot.calib) me.calib = packed.calib;
       changed('merge');
     },
@@ -234,8 +310,9 @@ export function createSphere() {
         pixelMs = new Float64Array(W * H);
         resetPixelTimes();
       }
+      cellMs ??= new Float64Array(AW * AH);
       const nextEdit = edit + 1;
-      const stamp = Math.max(1, Math.round(takenAt / 1000) - EPOCH);
+      const stamp = stampOf(takenAt);
       let wrote = 0;
       for (let y = y0; y < y1; y++) {
         const lat = (0.5 - (y + 0.5) / H) * Math.PI,
@@ -256,10 +333,8 @@ export function createSphere() {
           // Judge each pixel by what it shows, including its own retained
           // restored age. Unpainted pixels are free.
           if (newestOnly && out[((y - y0) * W + x) * 4 + 3]) {
-            const shown = pixelMs[px];
-            // Persisted pixels have only a rounded second. Require a later
-            // second when the order of two captures cannot be distinguished.
-            if (shown > 0 ? shown > takenAt : -shown >= stamp) continue;
+            // A live pixel's exact time, or a restored one's fixed bound.
+            if (Math.abs(pixelMs[px]) > takenAt) continue;
           }
           const u = Math.min(SRC_W - 1, Math.floor(((nx + 1) / 2) * SRC_W)),
             v = Math.min(SRC_H - 1, Math.floor(((1 - ny) / 2) * SRC_H));
@@ -284,7 +359,11 @@ export function createSphere() {
           edits[px] = nextEdit;
           pixelMs[px] = takenAt;
           // Filling an older pixel must not lower its cell's newer metadata
-          // used for stale-area dimming and compact persisted ages.
+          // used for stale-area dimming and compact persisted ages. A cell
+          // whose second is known only from an older record stays unknown.
+          if (!newestOnly || stamp > ages[cell]) cellMs[cell] = takenAt;
+          else if (stamp === ages[cell] && cellMs[cell])
+            cellMs[cell] = Math.max(cellMs[cell], takenAt);
           ages[cell] = newestOnly ? Math.max(ages[cell], stamp) : stamp;
           wrote++;
         }
@@ -321,12 +400,13 @@ export function createSphere() {
       g.fillRect(0, 0, W, H);
       g.drawImage(canvas, 0, 0);
       const savedAges = new Uint32Array(ages),
+        ageOffsets = offsetsOf(ages, cellMs),
         calib = me.calib;
-      onSnapshot?.({ canvas: flat, ages: savedAges, calib });
+      onSnapshot?.({ canvas: flat, ages: savedAges, ageOffsets, calib });
       // Time out the callback itself so even a callback retained by the browser
       // can't keep this pack (and its snapshot) waiting after the deadline.
       const blob = await withDeadline(encodeJpeg(flat, 0.85), expires);
-      return { blob, ages: savedAges, calib };
+      return { blob, ages: savedAges, ageOffsets, calib };
     },
     async unpack(p, current = () => true, onRestored) {
       const bmp = p.canvas ? null : await createImageBitmap(p.blob);
@@ -338,8 +418,9 @@ export function createSphere() {
       cx.drawImage(bmp ?? p.canvas, 0, 0);
       bmp?.close();
       ages.set(p.ages);
+      setCellTimes(p.ageOffsets);
       // Discard prior capture times and seed each pixel from the restored map
-      // (Q877). Its rounded age then stays fixed until that pixel is refreshed.
+      // (Q877). Its baseline then stays fixed until that pixel is refreshed.
       resetPixelTimes();
       if (!p.maskedCanvas || !p.canvas) {
         const d = cx.getImageData(0, 0, W, H);
@@ -628,7 +709,8 @@ function applySnapshot(merged, record, snapshot, order, sequence) {
   for (let i = 0; i < pixels.length; i++)
     if (order.apply[i]) pixels[i] = patch[i];
   ctx.putImageData(image, 0, 0);
-  merged.ages.set(order.ages);
+  const base = { ages: merged.ages.slice(), ageOffsets: merged.ageOffsets() };
+  merged.setAges(order.ages, chooseOffsets(order.ages, [snapshot, base]));
   if (sequence > (record?.sequence ?? 0)) merged.calib = snapshot.calib;
   return image;
 }
@@ -652,6 +734,7 @@ function captureRuns(sphere, savedEdit) {
     runs,
     captureTimes: sphere.captureTimes(footprint),
     ages: sphere.ages.slice(),
+    ageOffsets: sphere.ageOffsets(),
     calib: sphere.calib,
     cleared,
     edit: sphere.edit,
@@ -767,8 +850,10 @@ async function decodeRoom({ stored, checkpoints }, current, onBase) {
         for (let i = 0; i < pixels.length; i++)
           if (order.apply[start + i]) target[start + i] = pixels[i];
     }
+    const ages = order.ages ?? patch.ages;
     stored = {
-      ages: order.ages ?? patch.ages,
+      ages,
+      ageOffsets: chooseOffsets(ages, [patch, stored]),
       calib:
         patch.sequence > (stored?.sequence ?? 0) ? patch.calib : stored?.calib,
       sequence: Math.max(stored?.sequence ?? 0, patch.sequence),
@@ -784,7 +869,7 @@ async function decodeRoom({ stored, checkpoints }, current, onBase) {
       restoreAlpha(image, stored.ages);
     }
     decoded.canvas.getContext('2d').putImageData(image, 0, 0);
-    decoded.ages.set(stored.ages);
+    decoded.setAges(stored.ages, stored.ageOffsets);
     decoded.calib = stored.calib;
   }
   return { stored, decoded, checkpoints };
@@ -1164,6 +1249,7 @@ export function keep(sphere) {
               p = {
                 canvas: available.decoded.canvas,
                 ages: available.decoded.ages,
+                ageOffsets: available.decoded.ageOffsets(),
                 calib: available.decoded.calib,
               };
             } else p = snapshot;

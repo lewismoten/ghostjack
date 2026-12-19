@@ -1430,13 +1430,21 @@ code {
   pointer-events: none;
 }
 .spherebar {
+  /* Held inside the stage: on a narrow phone the buttons wrap onto a second
+     row instead of running off the stage's clipped left edge (Q1202). The bar
+     itself lets drags through to the sphere; only its buttons take input. */
   position: absolute;
   top: 6px;
+  left: 6px;
   right: 6px;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 4px;
+  pointer-events: none;
 }
 .spherebar button {
+  pointer-events: auto;
   min-width: 28px;
   min-height: 28px;
   padding: 2px 8px;

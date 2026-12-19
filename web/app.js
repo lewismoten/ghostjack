@@ -1457,7 +1457,10 @@ async function move(dx, dy, quiet) {
     if (!quiet) setStatus("That's the wall. The neck stops there (estimated).");
     return false;
   }
-  if (sweeping === aimRun) aimRun++;
+  if (sweeping === aimRun) {
+    aimRun++;
+    cancelSweep();
+  }
   lastMove = Date.now();
   const before = liveFrame();
   if (!quiet) setStatus('Nudging...');
@@ -1695,6 +1698,7 @@ function leaveAimSession() {
   stopSurvey();
   findRun?.controller.abort();
   stripController?.abort();
+  cancelSweep();
   if (sweeping) {
     sweeping = false;
     sphereView?.setSweeping(false);
@@ -2340,6 +2344,7 @@ async function pressSlot(n) {
   )
     return;
   const me = ++aimRun; // a shot press ends a survey or sweep still running
+  cancelSweep();
   stopSurvey();
   closeGrid();
   if (setting) {
@@ -4047,7 +4052,13 @@ var sphereObj = null,
   sphereLoading = null,
   sphereWanted = false,
   liveLens = null, // the newest picture's pose and provisional lens during a run
-  sweeping = false;
+  sweeping = false,
+  sweepController = null; // aborts the running sweep's picture read (Q1198)
+// Whatever ends a sweep also closes its picture request, even one whose
+// headers or body stalled; the next aimRun check alone would never run.
+function cancelSweep() {
+  sweepController?.abort();
+}
 function sphereNow() {
   if (!sphereObj) {
     sphereObj = sph.createSphere();
@@ -4154,7 +4165,10 @@ async function loadSphereView() {
         : null,
     goto: gotoSphere,
     sweep,
-    stopSweep: () => aimRun++,
+    stopSweep: () => {
+      aimRun++;
+      cancelSweep();
+    },
     stripScan: openStrips,
     exportJpg: downloadPanorama,
     close: closeSphere,
@@ -4181,7 +4195,10 @@ async function openSphere() {
 function closeSphere() {
   if (stripView?.isOpen) closeStrips();
   sphereWanted = false;
-  if (sweeping) aimRun++;
+  if (sweeping) {
+    aimRun++;
+    cancelSweep();
+  }
   sphereView?.hide();
   $('keySphere').setAttribute('aria-pressed', 'false');
   $('keySphere').focus();
@@ -4221,6 +4238,7 @@ async function sweep() {
   if (request.sphereKey !== key) return;
   const me = ++aimRun;
   sweeping = me;
+  const controller = (sweepController = new AbortController());
   sphereView?.setSweeping(true);
   holdStop();
   const scanOwner = scanTakesCamera();
@@ -4262,29 +4280,29 @@ async function sweep() {
             throw new Error('the camera did not reach the requested position');
         }
         at = { p: pan, t: tilt };
-        const r2 = await api('/api/snapshot.jpg?profile=p1');
-        if (!current()) return;
-        if (!r2.ok) throw new Error((await r2.json()).error);
-        const blob = await r2.blob();
-        if (!current()) return;
-        const bmp = await createImageBitmap(blob);
-        try {
-          if (!current()) return;
-          const sp = sphereNow();
-          sp.calib = calibNow();
-          if (
-            !sp.paint(
-              bmp,
-              at.p * degPer(),
-              at.t * degPerTilt(),
-              lens.fovH,
-              lens.fovV,
+        // One deadline and this run's signal cover headers, body and decode,
+        // so a stalled picture cannot hold the sweep (and its Stop) open.
+        await surveyPicture(
+          '/api/snapshot.jpg?profile=p1',
+          controller.signal,
+          Date.now() + SURVEY_SHOT_MS,
+          current,
+          (bmp) => {
+            const sp = sphereNow();
+            sp.calib = calibNow();
+            if (
+              !sp.paint(
+                bmp,
+                at.p * degPer(),
+                at.t * degPerTilt(),
+                lens.fovH,
+                lens.fovV,
+              )
             )
-          )
-            throw new Error('the picture could not be painted');
-        } finally {
-          bmp.close();
-        }
+              throw new Error('the picture could not be painted');
+          },
+        );
+        if (!current()) return;
         sphereView?.note(`Sweep: ${++n} of ${total}.`);
         setStatus(`Sweep: ${n} of ${total}.`);
       }
@@ -4297,6 +4315,8 @@ async function sweep() {
       setStatus(`Lost the angle. Sweep failed: ${e.message}`, true);
     }
   } finally {
+    controller.abort();
+    if (sweepController === controller) sweepController = null;
     if (sweeping === me) {
       sweeping = false;
       sphereView?.setSweeping(false);

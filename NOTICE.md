@@ -510,3 +510,11 @@ OpenAI Codex (`gpt-6.1-sol`) bounded Find limits fixture waits, named its
 progress indicator, strengthened overall-cap socket and held-operation coverage
 (Q1189, Q1192, Q1193), and added regressions confirming the existing
 failure-status and bitmap cleanup fixes (Q1190–Q1191).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) gave each sphere Sweep picture
+a run-owned cancellation signal and deadline covering headers, body and decode
+(Q1198), kept each sphere cell's capture subsecond in new saves with an
+explicit equal-second policy for older records (Q1199), added regressions for
+restored partial-cell ordering (Q1200, already fixed by Q994) and the restored
+center cell's age (Q1201), and kept the sphere toolbar inside its stage on
+narrow screens (Q1202).
