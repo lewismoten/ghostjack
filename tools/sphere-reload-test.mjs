@@ -2086,6 +2086,44 @@ export const reloadCases = [
       assert.deepEqual(errors, []);
     },
   ]),
+  [
+    'Q1111: the SPH sphere button passes axe WCAG A/AA in names mode',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await page.evaluate(() =>
+        document.querySelector('input[name="keylabel"][value="names"]').click(),
+      );
+      await page.addScriptTag({ content: axe.source });
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        for (const theme of ['dark', 'light']) {
+          const result = await page.evaluate(async (theme) => {
+            if (document.documentElement.dataset.theme !== theme)
+              document.getElementById('theme').click();
+            const { violations, passes } = await window.axe.run('#keySphere', {
+              runOnly: {
+                type: 'tag',
+                values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'],
+              },
+            });
+            return {
+              violations: violations.map(({ id }) => id),
+              labelPassed: passes.some(
+                ({ id }) => id === 'label-content-name-mismatch',
+              ),
+              fits: document.documentElement.scrollWidth <= innerWidth,
+            };
+          }, theme);
+          assert.deepEqual(
+            result,
+            { violations: [], labelPassed: true, fits: true },
+            `${width}px ${theme}`,
+          );
+        }
+      }
+    },
+  ],
   ...[1440, 390, 320].flatMap((width) =>
     ['dark', 'light'].map((theme) => [
       `Q832/Q839/Q878: keypad accessible names include their visible labels at ${width}px in ${theme}`,
