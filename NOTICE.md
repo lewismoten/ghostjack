@@ -475,3 +475,8 @@ keyboard and touch after a reload (Q1167–Q1171).
 OpenAI Codex (`gpt-6.2-astra`) fixed goto coordinate validation, settling
 thumbnail deadlines, and short clip detection, and added offline regression
 tests (Q1172–Q1174).
+
+Claude Code (Claude Opus 5.5) stopped rejected voices from using the shared
+speaking allowance (Q1176), added an exact 30-second tone boundary regression
+(Q1175, already fixed by Q939), confirmed the existing whisper.cpp credit
+(Q1177), and fixed a duplicate import in the agent camera test fixture.

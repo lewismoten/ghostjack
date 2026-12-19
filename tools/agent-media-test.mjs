@@ -424,6 +424,62 @@ test('Q939 decoded WAV accepts exactly 30 seconds and rejects one additional sam
   }
 });
 
+test('Q1175 a 29.9 s and an exactly 30.0 s tone pass; one more sample is refused', async (t) => {
+  const f = fixture(t);
+  const { decodeUpload } = await f.load('say.mjs', ffmpeg);
+  const tone = (samples) => {
+    const wav = f.path(`tone-${samples}.wav`);
+    execFileSync(ffmpeg, [
+      '-loglevel',
+      'error',
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=f=440:r=16000',
+      '-af',
+      `atrim=end_sample=${samples}`,
+      '-ac',
+      '1',
+      '-metadata',
+      'title=extra chunk',
+      wav,
+    ]);
+    return readFileSync(wav);
+  };
+  for (const [samples, seconds] of [
+    [478400, 29.9],
+    [480000, 30],
+  ]) {
+    const decoded = await decodeUpload(tone(samples));
+    assert.equal(decoded.seconds, seconds);
+    rmSync(decoded.file);
+  }
+  await assert.rejects(decodeUpload(tone(480001)), {
+    code: 400,
+    message: 'audio is 30 seconds at most',
+  });
+});
+
+test('Q1176 rejected voices do not use the shared speaking allowance', async (t) => {
+  const { api } = await fixture(t).bridge();
+  for (let i = 0; i < 10; i++) {
+    const r = await api('say', { text: 'hello', voice: 'No Such Voice' });
+    assert.equal(r.status, 400);
+    assert.equal((await r.json()).error, 'unknown voice');
+  }
+  for (let i = 0; i < 10; i++) {
+    const r = await api('ask', {
+      question: 'Tea?',
+      choices: ['Yes', 'No'],
+      voice: 'No Such Voice',
+    });
+    assert.equal(r.status, 400);
+  }
+  const r = await api('ask', { question: 'Tea?', choices: ['Yes', 'No'] });
+  assert.equal(r.status, 202, await r.text());
+});
+
 for (const stage of ['snapshot', 'thumbnail']) {
   test('Q940 settling deadline bounds the ' + stage, async (t) => {
     const f = fixture(t);
