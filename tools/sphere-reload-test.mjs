@@ -1,6 +1,7 @@
 // App-level cases for sphere-storage-test.mjs. Each case gets a fresh browser
 // context. Serve the real page and answer its bridge calls with synthetic data.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -2088,15 +2089,18 @@ export const reloadCases = [
     },
   ]),
   [
-    'Q1111: the SPH sphere button passes axe WCAG A/AA in names mode',
+    'Q1157(c)/Q1111: the SPH sphere button passes axe with the survey grid open',
     async (page) => {
-      const connect = await openApp(page, false, false);
-      await connect('A');
+      await surveyApp(page, { shots: nineShots(0) });
+      await settleFirstSnapshot(page);
+      await page.locator('#keyAll').click();
+      await statusIs(page, /^All shots taken/);
+      assert.equal(await page.locator('#grid').isVisible(), true);
       await page.evaluate(() =>
         document.querySelector('input[name="keylabel"][value="names"]').click(),
       );
       await page.addScriptTag({ content: axe.source });
-      for (const width of [1440, 390]) {
+      for (const width of [1440, 390, 320]) {
         await page.setViewportSize({ width, height: 900 });
         for (const theme of ['dark', 'light']) {
           const result = await page.evaluate(async (theme) => {
@@ -7727,6 +7731,233 @@ async function initialPeerFrame(page) {
 }
 
 export const surveyRaceCases = [
+  [
+    'Q1157(d): test filters reject empty selections and GJ_ONLY overrides its alias',
+    async () => {
+      const runner = new URL('./sphere-test-runner.mjs', import.meta.url).href;
+      const source = `
+        import { runSphereTests } from ${JSON.stringify(runner)};
+        await runSphereTests([['Q757', async () => {}]]);
+      `;
+      const run = (args, filters) =>
+        spawnSync(process.execPath, args, {
+          env: {
+            ...process.env,
+            GJ_ONLY: '',
+            SPHERE_TEST_FILTER: '',
+            ...filters,
+          },
+          encoding: 'utf8',
+          timeout: 15000,
+        });
+      for (const script of [
+        'sphere-storage-test.mjs',
+        'sphere-reload-test.mjs',
+      ]) {
+        for (const filters of [
+          { GJ_ONLY: 'Q1157-no-such-case' },
+          { SPHERE_TEST_FILTER: 'Q1157-no-such-case' },
+          { GJ_ONLY: 'Q1157-no-such-case', SPHERE_TEST_FILTER: 'Q757' },
+        ]) {
+          const result = run(
+            [fileURLToPath(new URL(script, import.meta.url))],
+            filters,
+          );
+          assert.equal(result.status, 1, result.stderr);
+          assert.match(result.stdout, /Selected 0 of \d+ cases/);
+          assert.match(result.stderr, /No cases match/);
+        }
+      }
+      for (const filters of [
+        { SPHERE_TEST_FILTER: 'Q757' },
+        { SPHERE_TEST_FILTER: 'Q754', GJ_ONLY: 'Q757' },
+      ]) {
+        const result = run(['--input-type=module', '-e', source], filters);
+        assert.equal(result.status, 0, result.stderr);
+        assert.match(result.stdout, /Passed 1, failed 0/);
+      }
+    },
+    30000,
+  ],
+  [
+    'Q1155: jack-out clears an active survey and a late picture cannot reopen it',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(0), paused: true });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      assert.equal((await cellState(page)).now, 9);
+      await page.evaluate(() => document.getElementById('jackOut').click());
+      assert.equal(await page.locator('#grid').isVisible(), false);
+      assert.equal((await cellState(page)).now, 0);
+      assert.equal((await cellState(page)).fresh, 0);
+      assert.equal(await page.locator('#grid img[src]').count(), 0);
+      await page.keyboard.press('Escape');
+      await page.evaluate(() => globalThis.probe.resumeProfiled());
+      await page.clock.runFor(100);
+      assert.equal(await page.locator('#grid').isVisible(), false);
+      assert.equal((await cellState(page)).now, 0);
+      assert.match((await cellState(page)).status, /Jacked out/);
+    },
+  ],
+  [
+    'Q1155: Escape dismisses an open grid while disconnected',
+    async (page) => {
+      await openApp(page, false, false);
+      // Exercise the shortcut independently of automatic disconnect cleanup.
+      await page.evaluate(() => {
+        document.getElementById('grid').hidden = false;
+        document.querySelector('#grid [data-cell]').classList.add('now');
+      });
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('#grid').isVisible(), false);
+      assert.equal((await cellState(page)).now, 0);
+    },
+  ],
+  ...['HTTP', 'exception'].map((kind) => [
+    `Q1156: a survey fails when an ${kind} error has an empty message`,
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(0), paused: true });
+      await settleFirstSnapshot(page);
+      await page.evaluate((kind) => {
+        const fetch = window.fetch;
+        window.fetch = (url, options) => {
+          if (url.includes('/api/snapshot.jpg?profile=')) {
+            if (kind === 'exception') return Promise.reject(new Error(''));
+            return Promise.resolve(
+              Response.json({ error: '' }, { status: 500 }),
+            );
+          }
+          return fetch(url, options);
+        };
+        document.getElementById('keyAll').click();
+      }, kind);
+      await statusIs(page, /^No shots taken/);
+      const state = await cellState(page);
+      assert.equal(state.fresh, 0);
+      assert.equal(state.now, 0);
+      assert.match(state.status, /9 failed/);
+      assert.match(
+        state.status,
+        kind === 'HTTP' ? /HTTP 500/ : /picture failed/,
+      );
+    },
+  ]),
+  ...['portrait', 'landscape', 'empty encoding'].map((shape) => [
+    `Q1157(b): saved thumbnails handle ${shape} pictures`,
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(0), paused: true });
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(
+        () =>
+          Object.keys(
+            JSON.parse(
+              globalThis.testStoredPictures(
+                'gm-shotpics:' + location.origin + '/A',
+              ) || '{}',
+            ),
+          ).length === 9,
+      );
+      const before = await storedPics(page);
+      await page.evaluate(async (shape) => {
+        const canvas = document.createElement('canvas');
+        canvas.width =
+          shape === 'empty encoding' ? 300 : shape === 'portrait' ? 1 : 1024;
+        canvas.height =
+          shape === 'empty encoding' ? 150 : shape === 'portrait' ? 1024 : 1;
+        canvas.getContext('2d').fillRect(0, 0, canvas.width, canvas.height);
+        const probe = globalThis.probe;
+        probe.snapshotFrame = await new Promise((resolve) =>
+          canvas.toBlob(resolve),
+        );
+        const encode = HTMLCanvasElement.prototype.toDataURL;
+        probe.thumbnailEncodes = [];
+        HTMLCanvasElement.prototype.toDataURL = function (...args) {
+          probe.thumbnailEncodes.push([this.width, this.height]);
+          return shape === 'empty encoding'
+            ? 'data:,'
+            : encode.apply(this, args);
+        };
+        document.getElementById('keyAll').click();
+      }, shape);
+      await statusIs(page, /^All shots taken/);
+      await page.waitForFunction(
+        () => globalThis.probe.thumbnailEncodes.length,
+      );
+      if (shape !== 'empty encoding')
+        await page.waitForFunction((before) => {
+          const pics = JSON.parse(
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ) || '{}',
+          );
+          return (
+            Object.keys(pics).length === 9 &&
+            Object.values(pics).every((pic) => pic.u !== before)
+          );
+        }, before[1].u);
+      await page.clock.runFor(100);
+      await settleShotPics(page);
+      const dimensions = await page.evaluate(
+        () => globalThis.probe.thumbnailEncodes,
+      );
+      assert.ok(
+        dimensions.every(([w, h]) => w >= 1 && h >= 1 && w <= 320 && h <= 320),
+      );
+      const pictures = await storedPics(page);
+      assert.equal(Object.keys(pictures).length, 9);
+      if (shape === 'empty encoding') assert.deepEqual(pictures, before);
+      for (const picture of Object.values(pictures)) {
+        assert.match(picture.u, /^data:image\/jpeg;base64,.+/);
+        const size = await page.evaluate(async (u) => {
+          const image = new Image();
+          image.src = u;
+          await image.decode();
+          return [image.naturalWidth, image.naturalHeight];
+        }, picture.u);
+        assert.deepEqual(
+          size,
+          shape === 'empty encoding'
+            ? [320, 160]
+            : shape === 'portrait'
+              ? [1, 320]
+              : [320, 1],
+        );
+      }
+    },
+  ]),
+  [
+    'Q1154: an undecodable picture after arrival highlights the reached pose',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots((n) => (n === 1 ? 0 : 30)) });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        const fetch = window.fetch;
+        window.fetch = (url, options) =>
+          url.includes('/api/snapshot.jpg?profile=') &&
+          globalThis.probe.travelRequests.length
+            ? Promise.resolve(
+                new Response(new Blob(['unreadable'], { type: 'image/jpeg' })),
+              )
+            : fetch(url, options);
+        document.getElementById('keyAll').click();
+      });
+      await statusIs(page, /^Only 1 of 9 shots taken/);
+      const state = await cellState(page);
+      assert.equal(state.fresh, 1);
+      assert.match(state.pose, /^Pan \+30 /);
+      const current = page.locator('#keys [aria-current="location"]');
+      assert.equal(await current.count(), 1);
+      assert.equal(await current.getAttribute('data-slot'), '2');
+      assert.equal(
+        await page.locator('#keys .at').getAttribute('data-slot'),
+        '2',
+      );
+    },
+  ],
   ...[true, false].flatMap((ordered) =>
     [false, true].map((newerFirst) => [
       `Q1121/Q899/Q915/Q1062: equal-time two-color captures converge with ${ordered ? 'shared order' : 'unavailable counter'} and ${newerFirst ? 'newer' : 'older'} request decoded first`,

@@ -448,3 +448,8 @@ fixes Q1147–Q1153 (snapshot pose binding across a nudge, same-millisecond
 cross-tab capture order, stale-tab slot clears, quota-limited thumbnails, the
 survey checkpoint before a bridge switch or reload, and capture-time ordering
 of cross-tab sphere saves) and added browser regression tests for each.
+
+OpenAI Codex (gpt-6.1-sol) fixed survey disconnect cleanup, empty-error
+reporting, and bounded thumbnail encoding, and added regressions verifying
+reached-pose highlighting, overlapping frame coverage, Sphere accessibility,
+and test filter selection (Q1154–Q1157).

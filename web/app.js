@@ -142,6 +142,7 @@ function setConnected(on) {
     hideAsk();
     discardDrag();
     leaveAimSession();
+    closeGrid();
     clearTimeout(bridgeRequest?.aimSaveTimer);
     if (bridgeRequest && !bridgeRequest.ready)
       $('pose').textContent = 'Aim unavailable';
@@ -2329,7 +2330,9 @@ async function surveyPicture(
         check();
         if (!r.ok) {
           const body = await r.json().catch(() => null);
-          throw new Error(body?.error ?? `HTTP ${r.status}`);
+          const message =
+            typeof body?.error === 'string' ? body.error.trim() : '';
+          throw new Error(message || `HTTP ${r.status}`);
         }
         const blob = await r.blob();
         check();
@@ -2431,8 +2434,9 @@ async function survey() {
     const dx = Math.round(st.pan - pan),
       dy = Math.round(st.tilt - tilt);
     let expires = Date.now() + SURVEY_SHOT_MS;
-    let why = request.trip ? 'the camera is still moving' : '';
-    if (!why && (dx || dy)) {
+    let stopFailed = !!request.trip;
+    let why = stopFailed ? 'the camera is still moving' : '';
+    if (!stopFailed && (dx || dy)) {
       const { reached, error } = await travel(
         dx,
         dy,
@@ -2444,15 +2448,17 @@ async function survey() {
         (end) => (expires = Math.max(expires, end + SURVEY_SHOT_MS)),
       );
       if (!current()) return;
-      if (!reached)
+      if (!reached) {
+        stopFailed = true;
         why =
-          error ??
+          error ||
           (Date.now() >= expires
             ? 'the camera took too long'
             : 'the camera did not get there');
+      }
     }
-    if (!why) lastReached = st; // the camera is here, picture or not (Q807)
-    if (!why) {
+    if (!stopFailed) lastReached = st; // the camera is here, picture or not (Q807)
+    if (!stopFailed) {
       const capture = shotCapture();
       const { cap } = capture;
       try {
@@ -2491,12 +2497,13 @@ async function survey() {
         );
       } catch (e) {
         if (!current()) return;
-        why = e.message;
+        stopFailed = true;
+        why = e.message || 'picture failed';
       }
     }
     if (!current()) return;
     for (const n of st.slots) gridCell(n).classList.remove('now');
-    if (why) {
+    if (stopFailed) {
       failed.push(...st.slots);
       lastWhy = why;
       setStatus(
@@ -2579,14 +2586,21 @@ function stageShotPic(n, change) {
 }
 async function thumbOf(blob) {
   const bmp = await createImageBitmap(blob);
-  const w = 320,
-    h = Math.round((bmp.height / bmp.width) * w);
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  c.getContext('2d').drawImage(bmp, 0, 0, w, h);
-  bmp.close();
-  return c.toDataURL('image/jpeg', 0.7);
+  try {
+    const scale = Math.min(320 / bmp.width, 320 / bmp.height);
+    const w = Math.max(1, Math.round(bmp.width * scale)),
+      h = Math.max(1, Math.round(bmp.height * scale));
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    c.getContext('2d').drawImage(bmp, 0, 0, w, h);
+    const url = c.toDataURL('image/jpeg', 0.7);
+    if (!/^data:image\/jpeg;base64,.+/.test(url))
+      throw new Error('empty thumbnail encoding');
+    return url;
+  } finally {
+    bmp.close();
+  }
 }
 // Slot edits are read, merged and written under a lock shared by every tab
 // of this origin: capturing or clearing a slot preserves the other slots,
@@ -3359,6 +3373,11 @@ for (const b of document.querySelectorAll('#keys [data-slot]'))
   b.onclick = () => pressSlot(+b.dataset.slot);
 $('keySet').onclick = () => setMode(!setting);
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !$('grid').hidden) {
+    e.preventDefault();
+    $('gridClose').click();
+    return;
+  }
   if (
     !connected ||
     e.metaKey ||
@@ -3374,8 +3393,6 @@ document.addEventListener('keydown', (e) => {
   } else if (e.code === 'KeyA') {
     e.preventDefault();
     survey();
-  } else if (e.key === 'Escape' && !$('grid').hidden) {
-    $('gridClose').click();
   } else if (e.code === 'KeyS') {
     e.preventDefault();
     if (!e.repeat) setMode(!setting);

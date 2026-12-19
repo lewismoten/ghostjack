@@ -3558,6 +3558,54 @@ const aimCases = [
 async function runStorageTests() {
   const cases = [
     [
+      'Q1157(a): older blue fills every uncovered edge beside newer red',
+      async () => {
+        const { createSphere, W, H, AW, EPOCH } = await import('/sphere.js');
+        const tile = document.createElement('canvas');
+        const brush = tile.getContext('2d');
+        const newer = (EPOCH + 200) * 1000,
+          older = newer - 10000;
+        const red = createSphere(),
+          blue = createSphere(),
+          combined = createSphere();
+        brush.fillStyle = 'red';
+        brush.fillRect(0, 0, tile.width, tile.height);
+        red.paint(tile, 0, 0, 60, 40, newer, true);
+        combined.paint(tile, 0, 0, 60, 40, newer, true);
+        brush.fillStyle = 'blue';
+        brush.fillRect(0, 0, tile.width, tile.height);
+        blue.paint(tile, 15, 0, 60, 40, older, true);
+        combined.paint(tile, 15, 0, 60, 40, older, true);
+        const pixels = (sphere) =>
+          sphere.canvas.getContext('2d').getImageData(0, 0, W, H).data;
+        const r = pixels(red),
+          b = pixels(blue),
+          result = pixels(combined);
+        let holes = 0,
+          replaced = 0,
+          lowered = 0;
+        for (let i = 0; i < result.length; i += 4) {
+          if ((r[i + 3] || b[i + 3]) && !result[i + 3]) holes++;
+          if (r[i + 3] && r.slice(i, i + 4).some((v, k) => v !== result[i + k]))
+            replaced++;
+        }
+        for (let i = 0; i < red.ages.length; i++)
+          if (combined.ages[i] < red.ages[i]) lowered++;
+        const edge = (399 * W + 1075) * 4;
+        const cell = (399 >> 2) * AW + (1075 >> 2);
+        return [
+          holes,
+          replaced,
+          lowered,
+          b[edge + 3],
+          result[edge + 2],
+          result[edge + 3],
+          combined.ages[cell],
+        ];
+      },
+      [0, 0, 0, 255, 255, 255, 200],
+    ],
+    [
       'Q1028 transparent strip samples preserve sphere colors, ages and edit footprints',
       async () => {
         const { createSphere, W, H, AW, EPOCH } = await import('/sphere.js');
