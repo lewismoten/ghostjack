@@ -438,3 +438,8 @@ OpenAI Codex (GPT-6.1-sol) fixed travel cancellation cleanup and saved-shot
 availability responses and added or strengthened regressions for Q1137–Q1141.
 
 OpenAI Codex (gpt-6.2-astra) bounded and tested blocked sphere writes (Q1092).
+
+OpenAI Codex (gpt-6.1-sol) fixed survey disconnect cleanup, empty-error
+reporting, and bounded thumbnail encoding, and added regressions verifying
+reached-pose highlighting, overlapping frame coverage, Sphere accessibility,
+and test filter selection (Q1154–Q1157).
