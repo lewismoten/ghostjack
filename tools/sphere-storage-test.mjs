@@ -1699,6 +1699,98 @@ const journalCases = [
     },
   ],
   [
+    'Q1092: repeated paint bounds blocked write transactions across JPEG expiry and preserves peer ordering',
+    async (page) => {
+      await seedCheckpoint(page);
+      const peer = await secondPainter(page);
+      await holdSphereStore(peer);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        const transaction = IDBDatabase.prototype.transaction;
+        painter.pendingWrites = 0;
+        IDBDatabase.prototype.transaction = function (...args) {
+          const tx = transaction.apply(this, args);
+          if (
+            this.name === 'ghostjack-sphere' &&
+            tx.mode === 'readwrite' &&
+            tx.objectStoreNames.contains('spheres')
+          ) {
+            painter.pendingWrites++;
+            const settled = () => painter.pendingWrites--;
+            tx.addEventListener('complete', settled);
+            tx.addEventListener('abort', settled);
+          }
+          return tx;
+        };
+        painter.paint('red', -90, 11);
+        painter.holdSave();
+      });
+      const counts = [];
+      for (let i = 0; i < 18; i++) {
+        await page.evaluate(() => globalThis.painter.paint('blue', 0, 11));
+        await page.clock.runFor(4000);
+        counts.push(
+          await page.evaluate(async () => {
+            // Let IndexedDB deliver abort events before counting live writes.
+            await indexedDB.databases();
+            return globalThis.painter.pendingWrites;
+          }),
+        );
+        if (i === 7) {
+          assert.equal(
+            await page.evaluate(() => globalThis.painter.saving),
+            false,
+          );
+          assert.ok((await attemptCount(page)) >= 2);
+        }
+      }
+      assert.ok((await attemptCount(page)) >= 3);
+      assert.ok(
+        counts.every((n) => n > 0 && n <= 3),
+        counts.join(', '),
+      );
+      // These two local edits land in the same cumulative save, on opposite
+      // sides of the peer's reservation. All three tie on capture time.
+      await page.evaluate(() => globalThis.painter.paint('red', -90, 11));
+      await page.clock.runFor(4000);
+      await peer.evaluate(() => {
+        const { painter } = globalThis;
+        for (const yaw of [-90, 0, 90]) painter.paint('blue', yaw, 11);
+        painter.saving = painter.storage.save();
+      });
+      await page.evaluate(() => globalThis.painter.paint('red', 0, 11));
+      await page.clock.runFor(4000);
+      await peer.evaluate(() => globalThis.rebaseTest.unblock());
+      await peer.evaluate(() => globalThis.painter.saving);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.release();
+        const { testPendingSaves } = await import('/sphere.js');
+        while (testPendingSaves.has('A'))
+          await Promise.all(
+            [...testPendingSaves.get('A')].map((entry) => entry.done),
+          );
+      });
+      assert.deepEqual(
+        (
+          await peer.evaluate(() =>
+            globalThis.painter.stored([512, 1024, 1536]),
+          )
+        ).samples,
+        [
+          ['blue', 11],
+          ['red', 11],
+          ['blue', 11],
+        ],
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.painter.pendingWrites),
+        0,
+      );
+    },
+    30000,
+  ],
+  [
     'Q1079: a blocked store keeps one journal writer and commits the latest cumulative edit on unlock',
     async (page) => {
       await seedCheckpoint(page);

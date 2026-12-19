@@ -436,3 +436,5 @@ startup test recording isolation (Q1135).
 
 OpenAI Codex (GPT-6.1-sol) fixed travel cancellation cleanup and saved-shot
 availability responses and added or strengthened regressions for Q1137–Q1141.
+
+OpenAI Codex (gpt-6.2-astra) bounded and tested blocked sphere writes (Q1092).
