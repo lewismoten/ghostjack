@@ -1176,22 +1176,23 @@ function reconcileAim(request, shared) {
     trusted: Number.isFinite(pan) && Number.isFinite(tilt),
   });
 }
-function saveAim(now) {
-  const request = poseRequest;
+function saveAim(now, request = poseRequest) {
+  if (request !== poseRequest) return;
   if (!request?.pose || (!request.ready && !request.pose.reset)) return;
   const state = request.pose;
   Object.assign(state, { pan, tilt, limits, lens });
   cachePose(state);
   clearTimeout(request.aimSaveTimer);
   if (request !== bridgeRequest || !request.ready || request.aimUnknown) return;
-  request.aimSaveTimer = setTimeout(() => flushAim(request), now ? 0 : 800);
+  if (now) return flushAim(request);
+  request.aimSaveTimer = setTimeout(() => flushAim(request), 800);
 }
 async function flushAim(request) {
   if (request !== bridgeRequest || !connected || request.aimUnknown) return;
   const state = request.pose;
   if (state.writing) {
     state.queued = request;
-    return;
+    return state.writing;
   }
   clearTimeout(request.aimSaveTimer);
   // Build the POST only when it gets its turn, using the latest pose, receipts
@@ -1218,7 +1219,11 @@ async function flushAim(request) {
   if (!request.sharedAim || revision !== undefined || tickets.length)
     body.settle = { revision: revision ?? -1, tickets, writer: aimWriter };
 
-  state.writing = true;
+  // A Find finishing during an older write waits for its queued calibration
+  // to reach the bridge before offering the automatic sweep.
+  let finish;
+  state.writing = new Promise((resolve) => (finish = resolve));
+  let saved = false;
   try {
     const { r, shared } = await postAim(body);
     if (r.status === 400) {
@@ -1255,6 +1260,7 @@ async function flushAim(request) {
       state.moves.splice(0, moves.length);
       if (state.reset === reset) delete state.reset;
       delete state.rejected;
+      saved = true;
       cachePose(state);
       showPoseLabel();
       if (state.moves.length) state.queued = request;
@@ -1266,8 +1272,9 @@ async function flushAim(request) {
     state.writing = false;
     const next = state.queued;
     delete state.queued;
-    if (next) flushAim(next);
+    finish(next ? flushAim(next) : saved);
   }
+  return saved;
 }
 // Bound both headers and JSON. Only the winner of this race reaches the pose
 // state, even if an already transmitted request completes after its deadline.
@@ -1673,6 +1680,7 @@ addEventListener('blur', () => {
 let aimRun = 0; // a new drag cancels the steps still waiting to be sent
 // A held key, pointer or Sweep may still have work queued when the line changes.
 function leaveAimSession() {
+  scanGeneration++;
   aimRun++;
   bridgeRequest?.trip?.controller.abort();
   holdStop();
@@ -4434,10 +4442,11 @@ async function grabSmall(keep, signal, expires = Infinity) {
     signal?.removeEventListener('abort', stop);
   }
 }
-async function sendStep(axis, dir, current = () => true) {
+async function sendStep(axis, dir, current, signal) {
   for (let tries = 0; tries < 5; tries++) {
     if (!current()) throw new Error('connection changed');
     const r = await api('/api/move', {
+      signal,
       method: 'POST',
       body: JSON.stringify({
         dx: axis === 'pan' ? dir * lim.STEP : 0,
@@ -4456,7 +4465,7 @@ async function sendStep(axis, dir, current = () => true) {
 }
 // One fast trip for Find limits (back over ground it already covered, and to
 // the middle at the end); resolves once two small pictures in a row match.
-async function travelFind(axis, units, current = () => true, run) {
+async function travelFind(axis, units, current, run) {
   const check = () => {
     if (!current()) throw new Error('connection changed');
   };
@@ -4467,6 +4476,7 @@ async function travelFind(axis, units, current = () => true, run) {
   }
   check();
   const r = await api('/api/travel', {
+    signal: run.controller.signal,
     method: 'POST',
     body: JSON.stringify(axis === 'pan' ? { dx: units } : { dy: units }),
   });
@@ -4477,12 +4487,12 @@ async function travelFind(axis, units, current = () => true, run) {
   const end = Date.now() + ms;
   await sleep(500);
   check();
-  let prev = await grabSmall(false, run?.controller.signal, run?.expires);
+  let prev = await grabSmall(false, run.controller.signal, run.expires);
   check();
   while (Date.now() < end) {
     await sleep(150);
     check();
-    const cur = await grabSmall(false, run?.controller.signal, run?.expires);
+    const cur = await grabSmall(false, run.controller.signal, run.expires);
     check();
     if (lim.same(lim.diff(prev, cur), 1)) break;
     prev = cur;
@@ -4532,6 +4542,7 @@ $('limitsGo').onclick = async () => {
   openSphere().catch(() => {}); // watch the room come together
   holdStop();
   const scanOwner = scanTakesCamera(); // Find uses small snapshots
+  const generation = scanGeneration;
   $('limitsGo').disabled = true;
   $('limitsStop').hidden = false;
   $('limitsBar').hidden = false;
@@ -4569,7 +4580,8 @@ $('limitsGo').onclick = async () => {
         frame: (frame, calibration) => {
           if (current()) runFrame(run, frame, calibration);
         },
-        send: (axis, dir) => owned(() => sendStep(axis, dir, current)),
+        send: (axis, dir) =>
+          owned(() => sendStep(axis, dir, current, run.controller.signal)),
         travel: (axis, units) => travelFind(axis, units, current, run),
         cancelled: () => !current(),
         wait: sleep,
@@ -4628,14 +4640,25 @@ $('limitsGo').onclick = async () => {
         tiltDegPerUnit: res.lens.tiltDegPerUnit,
       };
     }
+    showLimitsInfo();
+    showPose(true, false);
+    const saved = await saveAim(true, request);
+    if (!sameBridge() || generation !== scanGeneration) return;
+    if (!saved)
+      return setStatus(
+        'Range measured, but the bridge did not confirm the save.',
+        true,
+      );
     setStatus(`${glass.line('limitsDone')} Estimated range saved.`);
     // Find limits only looks along a cross (one row, one column); fill the
     // rest of the sphere with a sweep unless switched off.
     if (res.lens && $('limitsSweep').checked) {
       await sleep(1500);
-      if (sameBridge() && !finding) sweep();
+      if (sameBridge() && generation === scanGeneration) sweep();
     }
-  } else if (run.controller.signal.aborted && !run.timedOut) {
+    return;
+  }
+  if (run.controller.signal.aborted && !run.timedOut) {
     setStatus(
       `${glass.line('limitsStop')} The neck could be anywhere; the estimate is unchanged.`,
     );
@@ -4648,8 +4671,6 @@ $('limitsGo').onclick = async () => {
     );
   }
   showLimitsInfo();
-  showPose(true);
-  saveAim(true);
 };
 showLimitsInfo();
 

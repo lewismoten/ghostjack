@@ -484,3 +484,7 @@ speaking allowance (Q1176), added an exact 30-second tone boundary regression
 OpenAI Codex (GPT-6.2-astra) fixed saved-shot validation after a hot restore
 and aim recovery after accepted travel, and added regressions for both
 (Q1178–Q1179).
+
+OpenAI Codex (`gpt-6.2-astra`) fixed Find calibration persistence, automatic
+sweep ownership, stale aim writes after cancellation, and cancellation of
+motion requests. It added browser regressions for Q1186–Q1188.
