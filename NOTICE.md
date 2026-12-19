@@ -484,3 +484,10 @@ speaking allowance (Q1176), added an exact 30-second tone boundary regression
 OpenAI Codex (GPT-6.2-astra) fixed saved-shot validation after a hot restore
 and aim recovery after accepted travel, and added regressions for both
 (Q1178–Q1179).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) treated travel replies without
+a finite accepted displacement and duration as unconfirmed (Q1183), reloaded
+saved shots after a slot write met a list needing repair (Q1182), and added
+regressions confirming that All Shots never marks a stop it fell short of on
+both axes (Q1180) and that a stalled re-center reply ends in an unknown
+position (Q1181), both already fixed.

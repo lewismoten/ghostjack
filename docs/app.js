@@ -318,6 +318,11 @@ async function connect(e) {
         if (!result || !Object.hasOwn(result, 'receipt'))
           throw new Error('the bridge could not confirm this travel attempt');
         const { receipt } = result;
+        if (
+          receipt &&
+          !(Number.isFinite(receipt.dx) && Number.isFinite(receipt.dy))
+        )
+          throw new Error('the bridge could not confirm this travel attempt');
         delete request.pose.travelUnconfirmed;
         if (receipt)
           acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
@@ -1735,6 +1740,15 @@ async function aimTo(tp, tt, fast, run) {
 // Keep reading an acknowledgment across survey cancellation or a bridge switch:
 // an accepted displacement still belongs to the bridge that moved.
 class UnconfirmedTravel extends Error {}
+// An accepted travel must report its displacement and duration (Q1183). A
+// reply missing either cannot place the camera, so it is treated like a lost
+// reply: keep the last finite pose and reconcile the attempt on Jack in.
+const validTravelReceipt = (receipt) =>
+  !!receipt &&
+  Number.isFinite(receipt.dx) &&
+  Number.isFinite(receipt.dy) &&
+  Number.isFinite(receipt.ms) &&
+  receipt.ms >= 0;
 async function travelReply(dx, dy, attempt, expires) {
   const { pose, sharedAim } = bridgeRequest;
   const origin = movementOrigin(pose);
@@ -1744,8 +1758,9 @@ async function travelReply(dx, dy, attempt, expires) {
     (sharedAim?.tilt == null && origin.tilt)
   )
     body.origin = origin;
+  let receipt;
   try {
-    return await bridgeJson(
+    receipt = await bridgeJson(
       '/api/travel',
       {
         method: 'POST',
@@ -1762,6 +1777,9 @@ async function travelReply(dx, dy, attempt, expires) {
       { cause: e },
     );
   }
+  if (!validTravelReceipt(receipt))
+    throw new UnconfirmedTravel('Travel reply incomplete.');
+  return receipt;
 }
 // Reconnects inherit the bridge's physical guard, including trips whose original
 // page no longer exists. Only a fresh bridge read can release this guard.
@@ -2101,6 +2119,8 @@ function renderKeys() {
   }
 }
 const SHOT_READ_TIMEOUT_MS = 5000;
+const SHOTS_REPAIR =
+  'Repair shots.json on the bridge to contain at most nine valid saved shots.';
 async function loadShots(request, retryDelay = 1000) {
   if (request !== bridgeRequest || !connected) return;
   request.knownShotEdits ??= Array.from({ length: MAX_SHOTS }, (_, i) =>
@@ -2111,8 +2131,7 @@ async function loadShots(request, retryDelay = 1000) {
   const controller = (request.shotsController = new AbortController());
   const timeout = setTimeout(() => controller.abort(), SHOT_READ_TIMEOUT_MS);
   let problem = 'Saved shots could not be loaded.';
-  const repair =
-    'Repair shots.json on the bridge to contain at most nine valid saved shots.';
+  const repair = SHOTS_REPAIR;
   try {
     const r = await api('/api/shots', { signal: controller.signal });
     if (request !== bridgeRequest) return;
@@ -2171,6 +2190,35 @@ async function saveShot(n, shot, write) {
     method: 'POST',
     body: JSON.stringify(shot),
   });
+}
+// A slot write the bridge refused because its own list is unreadable or in
+// conflict (Q1182): the list this tab loaded no longer describes the bridge.
+// Drop readiness and every queued edit made against it, explain the problem
+// beside the keys, and reload through the usual load-and-retry path.
+const shotListConflict = (e) =>
+  e?.status === 409 ||
+  (e?.status === 503 &&
+    /^(Repair shots\.json|saved shots exist but cannot be read)/.test(
+      e.message,
+    ));
+function invalidateShots(request, e) {
+  if (request !== bridgeRequest || !request.shotsReady) return;
+  request.shotsReady = false;
+  request.shotList = (request.shotList ?? 0) + 1;
+  request.slotEdits = [];
+  shots = request.savedShots.slice();
+  setting = false;
+  atSlot = 0;
+  const problem =
+    typeof e?.message === 'string' && e.message.startsWith('Repair shots.json')
+      ? SHOTS_REPAIR
+      : 'Saved shots changed on the bridge.';
+  setStatus(`Shot not saved: ${problem}`, true);
+  $('shotsLoadStatus').textContent = `${problem} Reloading saved shots.`;
+  $('shotsLoadStatus').hidden = false;
+  clearTimeout(request.shotsRetryTimer);
+  renderKeys();
+  loadShots(request);
 }
 async function abandonShotSave(write) {
   try {
@@ -3223,6 +3271,7 @@ function storeShot(n, shot) {
   const request = bridgeRequest;
   if (!request?.shotsReady || !request.ready) return;
   const index = n - 1;
+  const list = request.shotList;
   const edit = { pending: !!shot, candidate: null };
   request.slotEdits[index] = edit;
   const current = () =>
@@ -3258,7 +3307,8 @@ function storeShot(n, shot) {
   // Send only this slot: another browser may have edited the shared list since
   // we loaded it. Keep this connection's writes ordered for rollback and status.
   async function write() {
-    if (!current()) return;
+    // An edit queued behind a list conflict belongs to the dropped list.
+    if (!current() || request.shotList !== list) return;
     const before = request.savedShots[index];
     const previousRecord = JSON.stringify(readEdit(picsKey(), n));
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
@@ -3288,6 +3338,8 @@ function storeShot(n, shot) {
         if (await settleTimeout(id, e)) return finish(before);
         return;
       }
+      if (shotListConflict(e) && request.shotList === list)
+        return invalidateShots(request, e);
       if (!current()) return;
       shots[index] = request.savedShots[index];
       setStatus(`Shot not saved: ${e.message}`, true);
