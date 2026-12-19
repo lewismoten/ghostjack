@@ -238,6 +238,35 @@ async function restoreOverPaintThenSaveFromOtherTab(page) {
   );
 }
 const autosaveCases = [
+  [
+    'Q1113: reconnect restores the in-flight capture and the next save keeps it',
+    async (page) => {
+      await openPainter(page);
+      const { restored, saved } = await page.evaluate(async () => {
+        const p = globalThis.painter;
+        const xs = [512, 1024, 1536];
+        p.paint('blue', -90, 11);
+        await p.storage.save();
+        p.paint('red', 0, 22);
+        p.holdSave();
+        p.sphere.clear();
+        await p.storage.use('B'); // B can open while A is still encoding.
+        const reconnect = p.storage.use('A');
+        p.release();
+        await Promise.all([reconnect, p.saving]);
+        const restored = p.samples(xs);
+        p.paint('blue', 90, 33);
+        await p.storage.save();
+        return { restored, saved: (await p.stored(xs)).samples };
+      });
+      const previous = [
+        ['blue', 11],
+        ['red', 22],
+      ];
+      assert.deepEqual(restored, [...previous, ['empty', 0]]);
+      assert.deepEqual(saved, [...previous, ['blue', 33]]);
+    },
+  ],
   ...['synchronous', 'microtask'].flatMap((timing) => [
     [
       `Q997: ${timing} restore-listener paint is checkpointed before a room switch`,
