@@ -1020,7 +1020,12 @@ async function withStalledFind(page, stage, test, options = {}) {
     if (!req.url.startsWith('/A/api/snapshot.jpg'))
       return res.end('<!doctype html><title>Find limits tests</title>');
     const read = {};
-    read.closing = new Promise((resolve) => res.once('close', resolve));
+    read.closing = new Promise((resolve) =>
+      res.once('close', () => {
+        read.closed = true;
+        resolve();
+      }),
+    );
     if (stage === 'body') {
       res.writeHead(200, { 'Content-Type': 'image/jpeg' });
       res.flushHeaders();
