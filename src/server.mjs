@@ -198,9 +198,8 @@ const SHOTS_FILE = join(homedir(), '.config', 'ghostjack', 'shots.json');
 // Room for whitespace and escaped Unicode even in a full nine-slot list.
 const SHOTS_FILE_LIMIT = 16 * 1024;
 let shots = [];
-// A missing file is a new, legitimately empty list. Any other failure (a
-// permission error, a half-written file) leaves the saved list unknown, so
-// the bridge neither serves it as empty nor lets a write replace it (Q861).
+// A missing file on first startup means there are no saved shots. During
+// recovery it can be part of a rename, so keep retrying until a valid list loads.
 let shotsError = null;
 let shotsRetry = null;
 let shotsDelay = 500;
@@ -234,12 +233,7 @@ function loadShots() {
     shots = list;
     shotsError = null;
   } catch (e) {
-    if (e?.code === 'ENOENT') {
-      shots = [];
-      shotsError = null;
-    } else {
-      shotsError = e;
-    }
+    if (e?.code !== 'ENOENT' || shotsError) shotsError = e;
   }
   clearTimeout(shotsRetry);
   shotsRetry = null;

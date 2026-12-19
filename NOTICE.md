@@ -429,3 +429,7 @@ OpenAI Codex (GPT-6.1-sol) isolated startup-test bridge copies and added
 recording-sentinel, first-edit recovery, and equal-stamp two-color convergence
 regressions for Q1119–Q1121, verifying the existing preset recovery and
 deterministic thumbnail ordering fixes.
+
+OpenAI Codex (GPT-6.2-astra) fixed saved-shot recovery across a temporarily
+missing file (Q1136), added a zero-byte repair regression (Q1134), and
+verified startup test recording isolation (Q1135).
