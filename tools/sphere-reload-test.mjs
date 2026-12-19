@@ -1290,7 +1290,9 @@ const aimReconciliationCases = [
           );
         }
         if (order === 'jack out' || order === 'on B') await a.connect();
-        await a.flush();
+        // Travel is already committed at acceptance. Only nudges need a settlement.
+        if (travel) await page.clock.runFor(1000);
+        else await a.flush();
         const expected = travel ? [0, 0] : [40, 4];
         await assertAim(page, ...expected, travel);
         const final = await read();

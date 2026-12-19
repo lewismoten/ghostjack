@@ -1073,9 +1073,23 @@ function invalidatePoseFrames(request) {
   delete request.refusedPoseGenerations;
   delete request.poseFrame;
 }
-function acceptMovement(request, dx, dy, ticket) {
+function acceptMovement(request, dx, dy, ticket, shared) {
   invalidatePoseFrames(request);
   const state = request.pose;
+  // This address may have reconnected while the receipt was in flight.
+  // Its latest read already includes every issued ticket that is closed.
+  if (
+    ticket <= state.sharedAim?.issued &&
+    !state.sharedAim.openMoves?.includes(ticket)
+  )
+    return;
+  // Adopt the committed travel directly on its live connection. If a save is
+  // in flight, let its existing revision check order the receipt and the save.
+  if (shared && request === bridgeRequest && request.ready && !state.writing) {
+    reconcileAim(request, shared);
+    cachePose(state);
+    return;
+  }
   state.moves.push({ dx, dy, ticket });
   if (state === poseRequest.pose) {
     pan += dx;
@@ -1090,17 +1104,20 @@ function acceptMovement(request, dx, dy, ticket) {
   }
   cachePose(state);
 }
+// Coordinates before this browser's outstanding movements. Older shared
+// records may need one or both axes from the local estimate.
+function movementOrigin(state) {
+  const origin = { pan: state.pan, tilt: state.tilt };
+  for (const move of state.moves) {
+    origin.pan -= move.dx;
+    origin.tilt -= move.dy;
+  }
+  return origin;
+}
 function reconcileAim(request, shared) {
   const state = request.pose;
-  request.sharedAim = shared;
-  // Empty records can still use the pre-movement local estimate. A failed
-  // read never enters here. In particular its zero fallback is not a base.
-  let basePan = state.pan;
-  let baseTilt = state.tilt;
-  for (const move of state.moves) {
-    basePan -= move.dx;
-    baseTilt -= move.dy;
-  }
+  state.sharedAim = request.sharedAim = shared;
+  const origin = movementOrigin(state);
   if (
     state.rejected &&
     Number.isFinite(shared.pan) &&
@@ -1130,8 +1147,8 @@ function reconcileAim(request, shared) {
     if (state.reset.revision !== shared.revision) delete state.reset;
   }
   if (!state.reset) {
-    pan = shared.pan ?? basePan;
-    tilt = shared.tilt ?? baseTilt;
+    pan = shared.pan ?? origin.pan;
+    tilt = shared.tilt ?? origin.tilt;
     for (const move of state.moves) {
       pan += move.dx;
       tilt += move.dy;
@@ -1231,7 +1248,7 @@ async function flushAim(request) {
       showPose(true);
     } else if (r.ok) {
       if (shared) {
-        request.sharedAim = shared;
+        state.sharedAim = request.sharedAim = shared;
         if (state.reset && state.reset !== reset)
           state.reset.revision = shared.revision;
       }
@@ -1719,12 +1736,20 @@ async function aimTo(tp, tt, fast, run) {
 // an accepted displacement still belongs to the bridge that moved.
 class UnconfirmedTravel extends Error {}
 async function travelReply(dx, dy, attempt, expires) {
+  const { pose, sharedAim } = bridgeRequest;
+  const origin = movementOrigin(pose);
+  const body = { dx, dy, trackAim: true, attempt };
+  if (
+    (sharedAim?.pan == null && origin.pan) ||
+    (sharedAim?.tilt == null && origin.tilt)
+  )
+    body.origin = origin;
   try {
     return await bridgeJson(
       '/api/travel',
       {
         method: 'POST',
-        body: JSON.stringify({ dx, dy, trackAim: true, attempt }),
+        body: JSON.stringify(body),
       },
       Math.min(8000, expires - Date.now()),
     );
@@ -1850,7 +1875,7 @@ async function travel(
   };
   updateAimControls();
   scene?.setMoving(true);
-  showPose();
+  showPose(false, false);
   if (!quiet) setStatus(glass.line('moveStart'));
   try {
     const {
@@ -1859,8 +1884,9 @@ async function travel(
       ms,
       ticket,
       travelId,
+      aim: shared,
     } = await travelReply(dx, dy, attempt, expires);
-    acceptMovement(request, acceptedDx, acceptedDy, ticket);
+    acceptMovement(request, acceptedDx, acceptedDy, ticket, shared);
     if (!current() && !mine()) return { reached: false };
     const sentAt = Date.now();
     if (extendSurvey) expires = extendSurvey(sentAt + ms);
