@@ -424,3 +424,8 @@ captures and reopen-after-clear pictures (Q1122, Q1124), added regression tests
 for rejected captures, saved-shot validation and read-error statuses (Q1123,
 Q1125, Q1126), strengthened the Jack out scene test (Q1127), and added the
 missing Q861/Q864/Q869/Q871 credit (Q1128).
+
+OpenAI Codex (GPT-6.1-sol) isolated startup-test bridge copies and added
+recording-sentinel, first-edit recovery, and equal-stamp two-color convergence
+regressions for Q1119–Q1121, verifying the existing preset recovery and
+deterministic thumbnail ordering fixes.

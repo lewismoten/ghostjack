@@ -1,38 +1,45 @@
 // Offline self-test for the agent endpoints (goto, snapshot width, clip, listen, play, ask).
 // Starts the bridge on a private port with a fake camera (tools/fake-camera.mjs), a throwaway HOME for
 // the token, aim and shots, and a fake whisper-cli, so it never touches the real camera or the owner's
-// bridge. Generated media lives in captures/ (git-ignored) and is deleted at the end.
+// bridge. The entire bridge and all generated media live in a disposable copy.
 // Run: node tools/agent-api-selftest.mjs
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   rmSync,
   writeFileSync,
   chmodSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const home = mkdtempSync(join(tmpdir(), 'gj-agent-api-'));
+const ROOT = join(home, 'bridge');
+for (const name of ['src', 'web', 'tools/fake-camera.mjs'])
+  cpSync(new URL('../' + name, import.meta.url), join(ROOT, name), {
+    recursive: true,
+  });
 const CAP = join(ROOT, 'captures');
 const FFMPEG = process.env.FFMPEG || '/opt/homebrew/bin/ffmpeg';
 const FFPROBE = FFMPEG.replace(/ffmpeg$/, 'ffprobe');
 const PORT = 18790; // never the real bridge's 8787
 const BASE = `http://127.0.0.1:${PORT}`;
 mkdirSync(CAP, { recursive: true });
-const home = mkdtempSync(join(CAP, 'selftest-home-'));
 const whisper = join(home, 'whisper');
 writeFileSync(whisper, '#!/bin/sh\necho "$GJ_FAKE_HEARD"\n');
 chmodSync(whisper, 0o755);
 writeFileSync(join(home, 'model.bin'), 'x');
 
 let failed = 0;
+let passed = 0;
 const ok = (cond, name, extra = '') => {
   if (!cond) failed++;
+  else passed++;
   console.log(`${cond ? 'ok  ' : 'FAIL'} ${name}${cond ? '' : ` ${extra}`}`);
 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -41,6 +48,7 @@ const server = spawn('node', [join(ROOT, 'src', 'server.mjs')], {
   env: {
     ...process.env,
     HOME: home,
+    HOST: '127.0.0.1',
     PORT: String(PORT),
     GJ_FAKE_CAMERA: join(ROOT, 'tools', 'fake-camera.mjs'),
     GJ_SAY_PACE: 'fast',
@@ -123,7 +131,9 @@ try {
 
   // transcript mapping (pure function)
   process.env.GJ_FAKE_CAMERA = join(ROOT, 'tools', 'fake-camera.mjs');
-  const { mapAnswer, promptText } = await import('../src/ask.mjs');
+  const { mapAnswer, promptText } = await import(
+    pathToFileURL(join(ROOT, 'src', 'ask.mjs'))
+  );
   const ch = ['Pretzels', 'Apples', 'Nothing'];
   const want = [
     ['A.', 'a'],
@@ -400,9 +410,6 @@ try {
   await sleep(300);
   server.kill('SIGKILL');
   rmSync(home, { recursive: true, force: true });
-  for (const f of readdirSync(CAP))
-    if (/^(fake-|agent-|play-|say-)/.test(f))
-      rmSync(join(CAP, f), { force: true });
-  console.log(failed ? `${failed} failed` : 'all passed');
+  console.log(`Passed ${passed}, failed ${failed}.`);
   process.exit(failed ? 1 : 0);
 }

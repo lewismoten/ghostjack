@@ -23,3 +23,6 @@ captures/
 # Bench stand kit: SVG sheets and previews are drawings, not camera media
 !hardware/bench-stands/out/
 !hardware/bench-stands/out/*.png
+
+# Local agent handoff report
+REPORT.md
