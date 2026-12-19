@@ -3770,7 +3770,7 @@ async function runStorageTests() {
         ? 'Q877/Q1052: a newer frame replaces restored pixels on a previously painted sphere'
         : 'Q1052: an older frame from the same rounded second preserves restored pixels',
       async (reused) => {
-        const { createSphere, EPOCH } = await import('/sphere.js');
+        const { createSphere, EPOCH, AW } = await import('/sphere.js');
         const tile = document.createElement('canvas');
         const brush = tile.getContext('2d');
         const paint = (sphere, color, takenAt) => {
@@ -3778,6 +3778,7 @@ async function runStorageTests() {
           brush.fillRect(0, 0, tile.width, tile.height);
           sphere.paint(tile, 0, 0, 60, 40, takenAt, true);
         };
+        // A fixed whole-second base keeps every rounded age deterministic.
         const start = (EPOCH + 120) * 1000;
         const saved = createSphere();
         paint(saved, 'blue', start + 450);
@@ -3789,13 +3790,136 @@ async function runStorageTests() {
         const [r, g, b] = sphere.canvas
           .getContext('2d')
           .getImageData(1024, 512, 1, 1).data;
-        if (r > 240 && g < 10 && b < 10) return 'red';
-        if (b > 240 && g < 10 && r < 10) return 'blue';
-        return `${r},${g},${b}`;
+        // Q1201: the center cell's age must match its color, not a stale
+        // age left from the painted sphere before the restore.
+        const age = sphere.ages[128 * AW + 256];
+        if (r > 240 && g < 10 && b < 10) return ['red', age];
+        if (b > 240 && g < 10 && r < 10) return ['blue', age];
+        return [`${r},${g},${b}`, age];
       },
-      reused ? 'red' : 'blue',
+      reused ? ['red', 125] : ['blue', 120],
       reused,
     ]),
+    ...['new', 'legacy'].flatMap((record) =>
+      [
+        [200, 100],
+        [100, 200],
+      ].map(([red, blue]) => [
+        `Q877/Q1199: ${record} record, red at +${red} ms then blue at +${blue} ms in one second, ${
+          record === 'new'
+            ? 'restored order matches the live canvas'
+            : 'restored picture is kept'
+        }`,
+        async ([record, red, blue]) => {
+          const { createSphere, keep, EPOCH, AW } = await import('/sphere.js');
+          const tile = document.createElement('canvas');
+          const brush = tile.getContext('2d');
+          const paint = (sphere, color, takenAt) => {
+            brush.fillStyle = color;
+            brush.fillRect(0, 0, tile.width, tile.height);
+            sphere.paint(tile, 0, 0, 60, 40, takenAt, true);
+          };
+          const color = (sphere) => {
+            const [r, g, b] = sphere.canvas
+              .getContext('2d')
+              .getImageData(1024, 512, 1, 1).data;
+            if (r > 240 && g < 10 && b < 10) return 'red';
+            if (b > 240 && g < 10 && r < 10) return 'blue';
+            return `${r},${g},${b}`;
+          };
+          const second = (EPOCH + 120) * 1000;
+          // The live control: no restore between the two captures.
+          const live = createSphere();
+          paint(live, 'red', second + red);
+          paint(live, 'blue', second + blue);
+          const saved = createSphere();
+          paint(saved, 'red', second + red);
+          const results = [color(live)];
+          const packed = await saved.pack();
+          // Records saved before Q1199 carry whole-second ages only.
+          if (record === 'legacy') delete packed.ageOffsets;
+          const restored = createSphere();
+          await restored.unpack(packed);
+          paint(restored, 'blue', second + blue);
+          results.push(color(restored));
+          if (record === 'new') {
+            // The same round trip through IndexedDB.
+            const storage = keep(saved);
+            await storage.use('Q1199');
+            await storage.save();
+            const reloaded = createSphere();
+            await keep(reloaded).use('Q1199');
+            paint(reloaded, 'blue', second + blue);
+            results.push(color(reloaded));
+          }
+          results.push(restored.ages[128 * AW + 256]);
+          return results;
+        },
+        record === 'new'
+          ? [
+              red > blue ? 'red' : 'blue',
+              ...Array(2).fill(red > blue ? 'red' : 'blue'),
+              120,
+            ]
+          : [red > blue ? 'red' : 'blue', 'red', 120],
+        [record, red, blue],
+      ]),
+    ),
+    [
+      'Q994/Q1200: a partial-cell overlap across a cell boundary leaves no restored edge pixel stuck',
+      async () => {
+        const { createSphere, EPOCH, AW } = await import('/sphere.js');
+        const tile = document.createElement('canvas');
+        const brush = tile.getContext('2d');
+        const paint = (sphere, color, age, fov) => {
+          brush.fillStyle = color;
+          brush.fillRect(0, 0, tile.width, tile.height);
+          sphere.paint(tile, 0, 0, fov, fov, (EPOCH + age) * 1000, true);
+        };
+        const base = 1000;
+        const saved = createSphere(),
+          live = createSphere();
+        paint(saved, 'red', base + 60, 50);
+        paint(live, 'red', base + 60, 50);
+        const restored = createSphere();
+        await restored.unpack(await saved.pack());
+        // A tiny newer capture straddles the boundary between the cells at
+        // x 1020..1023 and 1024..1027, raising both cells' ages to 120. The
+        // later-arriving T+90 capture must still replace every red pixel.
+        for (const sphere of [live, restored]) {
+          paint(sphere, 'blue', base + 120, 0.4);
+          paint(sphere, 'lime', base + 90, 50);
+        }
+        const name = ([r, g, b, a]) =>
+          a !== 255
+            ? `alpha ${a}`
+            : r > 240 && g < 10 && b < 10
+              ? 'red'
+              : g > 240 && r < 10 && b < 10
+                ? 'lime'
+                : b > 240 && r < 10 && g < 10
+                  ? 'blue'
+                  : `${r},${g},${b}`;
+        const block = (sphere) => {
+          const data = sphere.canvas
+            .getContext('2d')
+            .getImageData(1020, 508, 8, 8).data;
+          const out = [];
+          for (let i = 0; i < data.length; i += 4)
+            out.push(name(data.slice(i, i + 4)));
+          return out;
+        };
+        const expected = block(live);
+        const actual = block(restored);
+        return [
+          expected.includes('blue') && expected.includes('lime'),
+          expected.includes('red'),
+          actual.map((c, i) => (c === expected[i] ? 'same' : `${i}:${c}`)),
+          [127 * AW + 255, 127 * AW + 256].map((c) => restored.ages[c]),
+        ];
+      },
+      [true, false, Array(64).fill('same'), [1120, 1120]],
+    ],
     ...[false, true].map((twice) => [
       `Q994: restored cell refreshes all 16 pixels after ${twice ? 'two consecutive newer captures' : 'one newer capture'}`,
       async (twice) => {

@@ -1007,6 +1007,122 @@ async function withStalledFind(page, stage, test) {
   }
 }
 
+// Q876: the camera already sits at the sweep's first corner, with shot 1
+// saved there, so the sweep takes a picture before its first trip.
+async function openSweepCorner(page) {
+  const connect = await openApp(page, false, false);
+  await page.evaluate(() => {
+    const probe = globalThis.probe;
+    probe.aimResponses = {
+      A: {
+        pan: -90,
+        tilt: -20,
+        panMin: -90,
+        panMax: 90,
+        tiltMin: -20,
+        tiltMax: 20,
+        fovH: 50,
+        fovV: 40,
+        tiltDegPerUnit: 1,
+      },
+    };
+    probe.shots = [{ name: 's1', pan: -90, tilt: -20, crop: null }];
+  });
+  await connect('A');
+  await page.waitForFunction(
+    () =>
+      !document.getElementById('shot').disabled &&
+      document
+        .querySelector('#keys [data-slot="1"]')
+        .getAttribute('aria-label')
+        .includes('s1'),
+  );
+  await settleFirstSnapshot(page);
+  await page.evaluate(() => document.getElementById('keySphere').click());
+  await page.waitForFunction(
+    () =>
+      document.getElementById('keySphere').getAttribute('aria-pressed') ===
+      'true',
+  );
+}
+// The sphere bar's first button: Sweep when idle, Stop while sweeping.
+const sweepButtonText = (page) =>
+  page.locator('.sphereview .spherebar button').first().textContent();
+
+// Q1198: real HTTP holds the sweep picture's body open after its headers, so
+// cancellation must close the socket rather than abandon the read.
+async function withStalledSweep(page, test) {
+  const server = createServer((req, res) => {
+    if (!req.url.startsWith('/A/api/snapshot.jpg'))
+      return res.end('<!doctype html><title>Sweep tests</title>');
+    const read = { closed: false };
+    read.closing = new Promise((resolve) =>
+      res.once('close', () => {
+        read.closed = true;
+        resolve();
+      }),
+    );
+    res.writeHead(200, { 'Content-Type': 'image/jpeg' });
+    res.flushHeaders();
+    res.write(Buffer.from([0xff, 0xd8]));
+    server.emit('picture-read', read);
+  });
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    await page.goto(origin);
+    await openSweepCorner(page);
+    const url = origin + '/A/api/snapshot.jpg?profile=p1';
+    await page.route(url, (route) => route.continue());
+    await page.evaluate((url) => (globalThis.probe.nativeProfiled = url), url);
+    const pending = once(server, 'picture-read', {
+      signal: AbortSignal.timeout(5000),
+    });
+    await page.getByRole('button', { name: /^Sweep:/ }).evaluate((button) => {
+      button.onclick().then(() => (globalThis.probe.sweepEnded = true));
+    });
+    const [read] = await pending;
+    await page.waitForFunction(
+      () => globalThis.probe.profiledRead?.bodyStarted,
+    );
+    assert.deepEqual(await page.evaluate(() => globalThis.probe.profiledRead), {
+      status: 200,
+      bodyStarted: true,
+      bodySettled: false,
+    });
+    assert.equal(await sweepButtonText(page), 'Stop');
+    await test();
+    // The sweep is idle again and its picture request is closed.
+    await page.waitForFunction(() => globalThis.probe.sweepEnded);
+    assert.equal(await sweepButtonText(page), 'Sweep');
+    let timer;
+    try {
+      await Promise.race([
+        read.closing,
+        new Promise((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(new Error('sweep picture HTTP response remained open')),
+            1000,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    assert.equal(read.closed, true);
+    await page.clock.runFor(2000);
+    assert.deepEqual(
+      await page.evaluate(() => globalThis.probe.travelRequests),
+      [],
+      'the sweep went on to its next stop',
+    );
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
 async function findIdle(page, disabled = false) {
   await page.waitForFunction(
     () => document.getElementById('limitsStop').hidden,
@@ -9829,42 +9945,7 @@ export const surveyRaceCases = [
   ...['fetch', 'decode'].map((stage) => [
     `Q876/Q986: pressing the current shot stops a sweep during ${stage}`,
     async (page) => {
-      const connect = await openApp(page, false, false);
-      await page.evaluate(() => {
-        const probe = globalThis.probe;
-        // The camera already sits at the sweep's first corner, so the sweep
-        // takes a picture there before its first trip.
-        probe.aimResponses = {
-          A: {
-            pan: -90,
-            tilt: -20,
-            panMin: -90,
-            panMax: 90,
-            tiltMin: -20,
-            tiltMax: 20,
-            fovH: 50,
-            fovV: 40,
-            tiltDegPerUnit: 1,
-          },
-        };
-        probe.shots = [{ name: 's1', pan: -90, tilt: -20, crop: null }];
-      });
-      await connect('A');
-      await page.waitForFunction(
-        () =>
-          !document.getElementById('shot').disabled &&
-          document
-            .querySelector('#keys [data-slot="1"]')
-            .getAttribute('aria-label')
-            .includes('s1'),
-      );
-      await settleFirstSnapshot(page);
-      await page.evaluate(() => document.getElementById('keySphere').click());
-      await page.waitForFunction(
-        () =>
-          document.getElementById('keySphere').getAttribute('aria-pressed') ===
-          'true',
-      );
+      await openSweepCorner(page);
       await page.evaluate(() => (globalThis.probe.holdProfiled = true));
       await page.getByRole('button', { name: /^Sweep:/ }).evaluate((button) => {
         button.onclick().then(() => (globalThis.probe.sweepEnded = true));
@@ -9938,6 +10019,105 @@ export const surveyRaceCases = [
         1,
       );
     },
+  ]),
+  ...['shot', 'Stop', 'deadline'].map((ending) => [
+    `Q876/Q1198: ${ending === 'deadline' ? 'the picture deadline ends' : `pressing ${ending === 'shot' ? 'the current shot' : 'Stop'} ends`} a sweep whose picture body stalls`,
+    async (page) => {
+      await withStalledSweep(page, async () => {
+        if (ending === 'shot')
+          await page.evaluate(() =>
+            document.querySelector('#keys [data-slot="1"]').click(),
+          );
+        else if (ending === 'Stop')
+          await page
+            .getByRole('button', { name: 'Stop the sweep' })
+            .evaluate((button) => button.click());
+        else {
+          // Jump past the deadline: the sphere view's frames are slow to run
+          // one by one on the page clock.
+          await page.clock.fastForward(20000);
+          await page.waitForFunction(() =>
+            /^Sweep failed: the camera took too long/.test(
+              document.querySelector('.spherenote').textContent,
+            ),
+          );
+        }
+      });
+    },
+    15000,
+  ]),
+  ...['dark', 'light'].map((theme) => [
+    `Q1202: at 320px in ${theme}, the Sweep button lies inside the stage and a tap starts the sweep`,
+    async (page) => {
+      const context = await page
+        .context()
+        .browser()
+        .newContext({
+          hasTouch: true,
+          isMobile: true,
+          viewport: { width: 320, height: 568 },
+        });
+      try {
+        const touch = await context.newPage();
+        await touch.goto(page.url());
+        await openSweepCorner(touch);
+        await touch.evaluate((theme) => {
+          if (document.documentElement.dataset.theme !== theme)
+            document.getElementById('theme').click();
+        }, theme);
+        await touch.evaluate(() => (globalThis.probe.holdProfiled = true));
+        const bounds = await touch.evaluate(() => {
+          const stage = document
+            .querySelector('.sphereview')
+            .closest('.stage')
+            .getBoundingClientRect();
+          const box = (el) => {
+            const r = el.getBoundingClientRect();
+            return [r.left, r.top, r.right, r.bottom];
+          };
+          const inside = (el) => {
+            const [left, top, right, bottom] = box(el);
+            return (
+              left >= stage.left &&
+              top >= stage.top &&
+              right <= stage.right &&
+              bottom <= stage.bottom
+            );
+          };
+          return {
+            buttons: [
+              ...document.querySelectorAll('.sphereview .spherebar button'),
+            ].map((b) => [b.textContent, inside(b)]),
+            scroll: document.documentElement.scrollWidth <= innerWidth,
+          };
+        });
+        assert.deepEqual(bounds, {
+          buttons: ['Sweep', 'Strip scan', 'Save sphere', 'Save 360°', '×'].map(
+            (label) => [label, true],
+          ),
+          scroll: true,
+        });
+        // A normal tap at the button's center, with hit testing.
+        await touch
+          .getByRole('button', { name: /^Sweep:/ })
+          .tap({ timeout: 2000 });
+        await touch.waitForFunction(() => globalThis.probe.resumeProfiled);
+        assert.equal(await sweepButtonText(touch), 'Stop');
+        await touch.getByRole('button', { name: 'Stop the sweep' }).tap();
+        await touch.evaluate(() => {
+          globalThis.probe.holdProfiled = false;
+          globalThis.probe.resumeProfiled();
+        });
+        await touch.waitForFunction(
+          () =>
+            document.querySelector('.sphereview .spherebar button')
+              .textContent === 'Sweep',
+        );
+      } finally {
+        await context.close();
+      }
+    },
+    20000,
   ]),
   ...[
     [0, 0, 600, 0, 480, 0],

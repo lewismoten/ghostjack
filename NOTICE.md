@@ -484,3 +484,11 @@ speaking allowance (Q1176), added an exact 30-second tone boundary regression
 OpenAI Codex (GPT-6.2-astra) fixed saved-shot validation after a hot restore
 and aim recovery after accepted travel, and added regressions for both
 (Q1178–Q1179).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) gave each sphere Sweep picture
+a run-owned cancellation signal and deadline covering headers, body and decode
+(Q1198), kept each sphere cell's capture subsecond in new saves with an
+explicit equal-second policy for older records (Q1199), added regressions for
+restored partial-cell ordering (Q1200, already fixed by Q994) and the restored
+center cell's age (Q1201), and kept the sphere toolbar inside its stage on
+narrow screens (Q1202).
