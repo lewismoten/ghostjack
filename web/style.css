@@ -670,6 +670,7 @@ code {
   display: none;
 }
 #status {
+  overflow-wrap: anywhere;
   flex: 1 1 240px;
   min-width: 0;
   text-wrap: balance;
@@ -734,6 +735,7 @@ code {
 }
 .stagewrap {
   container-type: size;
+  position: relative;
   display: grid;
   place-items: center;
   min-height: 0;
@@ -1366,14 +1368,28 @@ code {
    with a key per choice; spoken or pressed, the first answer wins. */
 .askbar {
   position: absolute;
-  left: 8px;
-  right: 8px;
-  bottom: 8px;
+  width: calc(min(100cqw, 100cqh * 16 / 9) - 16px);
+  bottom: calc((100cqh - min(100cqh, 100cqw * 9 / 16)) / 2 + 8px);
+  max-height: calc(100% - 16px);
+  overflow: auto;
+  overflow-wrap: anywhere;
   z-index: 6;
   padding: 8px 10px;
-  background: rgba(0, 0, 0, 0.82);
+  background: var(--panel);
   border: 1px solid var(--amber);
   border-radius: 4px;
+}
+@media (max-width: 899px) {
+  .askbar {
+    position: static;
+    width: 100%;
+    max-height: none;
+    margin-top: 6px;
+  }
+}
+.askchoices button {
+  max-width: 100%;
+  white-space: normal;
 }
 .askbar[hidden] {
   display: none;

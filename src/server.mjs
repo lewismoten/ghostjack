@@ -79,7 +79,7 @@ function cors(req, res) {
     res.setHeader('Access-Control-Max-Age', '600');
     res.setHeader(
       'Access-Control-Expose-Headers',
-      'Content-Disposition, Content-Length',
+      'Content-Disposition, Content-Length, X-Recording-Capped',
     );
   }
 }
@@ -889,9 +889,20 @@ const server = createServer(async (req, res) => {
       return json(res, 426, {
         error: 'update the page to start an ID-scoped recording',
       });
-    if (route === 'POST /api/record/scoped/start') {
+    if (
+      route === 'POST /api/record/scoped/start' ||
+      route === 'POST /api/record/reconcile'
+    ) {
+      const { attempt } = await readBody(req);
+      const reconcile = route.endsWith('/reconcile');
+      if (
+        (reconcile || attempt !== undefined) &&
+        (typeof attempt !== 'string' || !WRITE_ID.test(attempt))
+      )
+        return json(res, 400, { error: 'invalid recording attempt' });
+      if (reconcile) return json(res, 200, { clip: rec.reconcile(attempt) });
       try {
-        return json(res, 202, await rec.start());
+        return json(res, 202, await rec.start(attempt));
       } catch (e) {
         if (e.code === 409) return json(res, 409, { error: e.message });
         throw e;
@@ -926,6 +937,7 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, {
         'Content-Type': 'video/mp4',
         'Content-Length': r.bytes,
+        'X-Recording-Capped': String(r.capped),
         'Content-Disposition': `attachment; filename="${name}"`,
         'Cache-Control': 'no-store',
       });
