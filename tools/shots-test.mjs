@@ -223,6 +223,55 @@ async function edit(page, slot, name = null) {
 }
 
 export const savedShotCases = [
+  [
+    'Q1204: a slot edit never writes a stale cached list over an unreadable or changed file',
+    async () => {
+      await withBridge(
+        async ({ request, file, persisted }) => {
+          const post = (path, value) =>
+            request(path, { method: 'POST', body: JSON.stringify(value) });
+          const loaded = await request();
+          assert.equal(loaded.status, 200);
+          assert.deepEqual(await loaded.json(), [shot('Cached A')]);
+
+          // (a) Restored out of band, then unreadable: no read, no write.
+          const restored = [shot('Restored A'), shot('Restored B')];
+          const raw = Buffer.from(JSON.stringify(restored, null, 2) + '\n');
+          await writeFile(file, raw);
+          await chmod(file, 0o200);
+          try {
+            const read = await request();
+            assert.equal(read.status, 503);
+            const refused = await post('/api/shots/2', shot('Edited B'));
+            assert.equal(refused.status, 503);
+            assert.doesNotMatch(await refused.text(), /Cached A/);
+          } finally {
+            await chmod(file, 0o600);
+          }
+          assert.ok((await readFile(file)).equals(raw));
+
+          // (b) Changed on disk again since the last successful read: the
+          // edit merges into what is on disk now, not into a cached copy.
+          const changed = [shot('Changed A'), null, shot('Changed C')];
+          await writeFile(file, JSON.stringify(changed));
+          const edit = await post('/api/shots/2', shot('Edited B'));
+          assert.equal(edit.status, 200);
+          const expected = [shot('Changed A'), shot('Edited B'), changed[2]];
+          assert.deepEqual(await edit.json(), expected);
+          assert.deepEqual(await persisted(), expected);
+
+          // A later out-of-band change is merged too, not just the first edit.
+          const later = [shot('Later A'), shot('Edited B'), shot('Later C')];
+          await writeFile(file, JSON.stringify(later));
+          const again = await post('/api/shots/3', shot('Edited C'));
+          assert.equal(again.status, 200);
+          later[2] = shot('Edited C');
+          assert.deepEqual(await persisted(), later);
+        },
+        [shot('Cached A')],
+      );
+    },
+  ],
   ...['read', 'slot edit', 'list replacement'].map((operation) => [
     `Q1178: a hot restore blocks the first ${operation} and preserves all ten slots`,
     async () => {

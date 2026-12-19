@@ -401,6 +401,11 @@ async function openApp(
           (state.done ??= []).push(bridge);
         return Response.json({ ok: true });
       }
+      if (url.endsWith('/api/travel/reconcile')) {
+        // Q1203: a fenced attempt the bridge never accepted has no receipt.
+        (state.reconciles ??= []).push(bridge);
+        return Response.json({ receipt: null });
+      }
       if (resource === 'travel') {
         const body = JSON.parse(options.body);
         delete body.attempt; // the recorded motion is independent of its random receipt key
@@ -12261,6 +12266,41 @@ export const surveyRaceCases = [
       assert.equal(
         await page.evaluate(() => globalThis.probe.travelRequests.length),
         1,
+      );
+    },
+  ],
+  [
+    "Q1203: Jack out in an idle tab keeps another tab's unconfirmed travel record",
+    async (page) => {
+      const shots = nineShots(80);
+      const mover = await page.context().newPage();
+      mover.setDefaultTimeout(10000);
+      await mover.goto(page.url());
+      for (const tab of [page, mover]) {
+        await surveyApp(tab, { shots, paused: true });
+        await settleFirstSnapshot(tab);
+      }
+      // The mover recalls slot 1 and never hears back from the bridge.
+      await mover.evaluate(() => (globalThis.probe.holdTravel = true));
+      await mover.keyboard.press('1');
+      await mover.waitForFunction(() => globalThis.probe.resumeTravel);
+      await mover.clock.fastForward(8001);
+      await statusIs(mover, /Travel reply timed out.*Position unknown/);
+      assert.ok((await cachedAim(page, 'A')).travelUnconfirmed);
+      // The idle tab still holds its own stale pose for bridge A in memory.
+      await jackOut(page);
+      await page.waitForFunction(
+        () => document.getElementById('jackOut').disabled,
+      );
+      assert.ok((await cachedAim(page, 'A')).travelUnconfirmed);
+      // A fresh page must still fence the attempt exactly once.
+      const fresh = await page.context().newPage();
+      fresh.setDefaultTimeout(10000);
+      await fresh.goto(page.url());
+      await surveyApp(fresh, { shots, paused: true });
+      assert.deepEqual(
+        await fresh.evaluate(() => globalThis.probe.reconciles ?? []),
+        ['A'],
       );
     },
   ],

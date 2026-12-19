@@ -518,3 +518,10 @@ explicit equal-second policy for older records (Q1199), added regressions for
 restored partial-cell ordering (Q1200, already fixed by Q994) and the restored
 center cell's age (Q1201), and kept the sphere toolbar inside its stage on
 narrow screens (Q1202).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) made Jack out's pose refresh
+render-only so an idle tab cannot overwrite another tab's unconfirmed-travel
+record (Q1203), and added a two-tab regression. It added bridge regressions
+confirming that a slot edit refuses an unreadable shots file byte-for-byte and
+merges into a list changed on disk since the last read (Q1204), already fixed
+by Q1178.
