@@ -216,6 +216,11 @@ Q860/Q868 atomic saved-shot slot edits and real-bridge browser regression
 tests, and Q873 missing Q804 credit: OpenAI Codex (GPT-6; exact model ID
 unavailable in session).
 
+Q861 unreadable saved-shots protection, Q864 scene trip cleanup on a bridge
+switch, Q869 thumbnail capture pose binding, Q871 cross-tab clear
+reconciliation, and their regression tests: Claude (Anthropic: Sonnet 5.5,
+`claude-sonnet-5-5`).
+
 OpenAI Codex contributed the Q867 and Q870 thumbnail storage fixes and browser
 tests for lock contention, reload recovery, and storage quota failures.
 
@@ -410,6 +415,12 @@ deadline (Q1110), and the Sphere button's accessible name (Q1111).
 OpenAI Codex (GPT-6) verified the sphere reconnect and bridge-switch fixes
 (Q1113–Q1114) and added browser regression tests for both.
 
-OpenAI Codex (GPT-6) fixed question submission feedback and contrast, recording
-stop errors, stale-answer test coverage, the agent guide, and attribution for
-Q1102–Q1107.
+OpenAI Codex (GPT-6.2-astra) fixed question submission feedback and contrast,
+recording stop errors, stale-answer test coverage, the agent guide, and
+attribution for Q1102–Q1107.
+
+Claude (Anthropic: Opus 5.5, `claude-opus-5-5`) fixed stale-tab thumbnail
+captures and reopen-after-clear pictures (Q1122, Q1124), added regression tests
+for rejected captures, saved-shot validation and read-error statuses (Q1123,
+Q1125, Q1126), strengthened the Jack out scene test (Q1127), and added the
+missing Q861/Q864/Q869/Q871 credit (Q1128).

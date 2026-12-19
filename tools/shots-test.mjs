@@ -462,7 +462,7 @@ export const savedShotCases = [
     },
   ],
   [
-    'Q1083: an oversized or malformed shots file is preserved until repaired',
+    'Q1083/Q1125: an oversized or malformed shots file is preserved until repaired',
     async () => {
       const damaged = Array(10000).fill(null);
       damaged[0] = shot('x'.repeat(64000));
@@ -474,6 +474,8 @@ export const savedShotCases = [
           ' '.repeat(64000) + '[]',
           '[{}]',
           JSON.stringify([shot('x'.repeat(25))]),
+          // Q1125: one unusable crop value makes the whole list unusable.
+          JSON.stringify([{ ...shot('Bad crop'), crop: [null, 0, 0.5, 0.5] }]),
         ]) {
           await writeFile(file, raw);
           assert.equal((await request()).status, 409);
