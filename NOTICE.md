@@ -461,3 +461,9 @@ and test filter selection (Q1154–Q1157).
 OpenAI Codex (GPT-6) fixed shot edit cache validation and confirmed-save status
 reporting, added browser regressions for both and for rejected shot writes, and
 restored the Q872 credit (Q1158–Q1161).
+
+Claude Code (Claude Opus 5.5) canceled an ask's spoken question when it is
+answered before publishing starts, tightened spoken-answer matching, and added
+regressions for the shared capture slot in both start orders, recovery from a
+capture directory error, and answering an open ask on the connected page by
+keyboard and touch after a reload (Q1167–Q1171).
