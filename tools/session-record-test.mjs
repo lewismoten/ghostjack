@@ -343,13 +343,69 @@ const cases = [
     },
   ],
   ...[
+    [401, 'token needed'],
+    [503, 'bridge unavailable'],
+    [409, 'already answered'],
+  ].map(([status, error]) => [
+    `Q1102 Enter submits an answer and handles HTTP ${status}`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(
+        ({ status, error }) => {
+          const original = window.fetch;
+          probe.answers = [];
+          window.fetch = async (url, options) => {
+            if (url.endsWith('/ask/pending'))
+              return Response.json({
+                id: 'q',
+                question: 'Which view?',
+                other: true,
+              });
+            if (url.endsWith('/ask/q/answer')) {
+              probe.answers.push(JSON.parse(options.body));
+              return probe.answers.length === 1
+                ? Response.json({ error }, { status })
+                : Response.json({ ok: true });
+            }
+            return original(url, options);
+          };
+        },
+        { status, error },
+      );
+      await connect('A');
+      await page.clock.runFor(2100);
+      const draft = page.getByRole('textbox', { name: 'Another answer' });
+      await draft.fill('the window');
+      await draft.press('Enter');
+      const result = page.locator('#status');
+      if (status === 409) {
+        await result.filter({ hasText: 'Already answered' }).waitFor();
+      } else {
+        await result.filter({ hasText: `HTTP ${status} — ${error}` }).waitFor();
+        await page.clock.runFor(2100);
+        assert.equal(await draft.inputValue(), 'the window');
+        assert.ok(await draft.evaluate((el) => el === document.activeElement));
+        await draft.press('Enter');
+        await result.filter({ hasText: 'Answer sent.' }).waitFor();
+      }
+      assert.ok(await page.locator('#askBar').isHidden());
+      assert.deepEqual(
+        await page.evaluate(() => probe.answers),
+        Array(status === 409 ? 1 : 2).fill({
+          choice: 'other',
+          text: 'the window',
+        }),
+      );
+    },
+  ]),
+  ...[
     [320, 'dark'],
     [390, 'dark'],
     [390, 'light'],
     [1440, 'dark'],
     [1440, 'light'],
   ].map(([width, theme]) => [
-    `Q1100 maximum question at ${width}px in ${theme}`,
+    `Q1100/Q1103 maximum question at ${width}px in ${theme}`,
     async (page) => {
       await page.setViewportSize({ width, height: width === 320 ? 568 : 900 });
       const connect = await openApp(page, false, false);
@@ -432,6 +488,33 @@ const cases = [
       } else {
         await page.clock.resume();
         await page.addScriptTag({ content: axe.source });
+        // Compute the contrast over black and white frames even when axe
+        // cannot sample the animated stage during its page-wide audit.
+        const contrast = await prompt.evaluate((el) => {
+          const { Color, flattenColors, getContrast } =
+            window.axe.commons.color;
+          const parse = (css) => {
+            const color = new Color();
+            color.parseString(css);
+            return color;
+          };
+          const bar = parse(
+            window.getComputedStyle(el.parentElement).backgroundColor,
+          );
+          const style = window.getComputedStyle(el);
+          const background = flattenColors(parse(style.backgroundColor), bar);
+          return [0, 255].map((v) =>
+            getContrast(
+              flattenColors(background, new Color(v, v, v, 1)),
+              parse(style.color),
+            ),
+          );
+        });
+        console.log(
+          `Question contrast (${width}px ${theme}, black/white): ${contrast.map((r) => r.toFixed(2)).join(' / ')}`,
+        );
+        for (const ratio of contrast)
+          assert.ok(ratio >= 4.5, `contrast ${ratio}`);
         assert.deepEqual(
           await page.evaluate(async () =>
             (
@@ -640,8 +723,8 @@ const cases = [
       );
     },
   ]),
-  ...['draft', 'in flight'].map((stage) => [
-    `Q1085 question ownership across a direct switch (${stage})`,
+  ...['draft', 'resolve', 'reject'].map((stage) => [
+    `Q1085/Q1105 question ownership across a direct switch (${stage})`,
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.evaluate(() => {
@@ -656,8 +739,10 @@ const cases = [
               other: true,
             });
           (probe.answers ??= []).push({ bridge, url, body: options.body });
-          if (probe.holdAnswer)
-            await new Promise((resolve) => (probe.releaseAnswer = resolve));
+          if (bridge === 'A')
+            await new Promise((resolve, reject) => {
+              probe.releaseAnswer = { resolve, reject };
+            });
           return Response.json({ ok: true });
         };
       });
@@ -670,11 +755,8 @@ const cases = [
         () => document.getElementById('askQ').textContent === 'Question A',
       );
       await page.locator('#askChoices input').fill('draft for A');
-      if (stage === 'in flight') {
-        await page.evaluate(() => {
-          probe.holdAnswer = true;
-          document.getElementById('askBar').requestSubmit();
-        });
+      if (stage !== 'draft') {
+        await page.locator('#askChoices input').press('Enter');
         await page.waitForFunction(() => probe.answers?.length === 1);
       }
       await connect('B');
@@ -683,13 +765,23 @@ const cases = [
       await page.waitForFunction(
         () => document.getElementById('askQ').textContent === 'Question B',
       );
-      if (stage === 'in flight') {
-        await page.evaluate(async () => {
-          probe.holdAnswer = false;
-          probe.releaseAnswer();
-          await Promise.resolve();
-          await Promise.resolve();
-        });
+      if (stage !== 'draft') {
+        const status = await page.locator('#status').textContent();
+        await page.evaluate((stage) => {
+          probe.releaseAnswer[stage](new Error('stale answer failed'));
+          // A new task runs after the fetch and answer handler's promise
+          // continuations, regardless of the number of intervening awaits.
+          return new Promise((done) => {
+            const { port1, port2 } = new MessageChannel();
+            port1.onmessage = () => {
+              port1.close();
+              port2.close();
+              done();
+            };
+            port2.postMessage(null);
+          });
+        }, stage);
+        assert.equal(await page.locator('#status').textContent(), status);
         assert.equal(await page.locator('#askBar').isHidden(), false);
         assert.equal(await page.locator('#askQ').textContent(), 'Question B');
       }

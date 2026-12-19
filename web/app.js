@@ -3089,15 +3089,20 @@ async function answerAsk(question, choice, text) {
         body: JSON.stringify(text ? { choice, text } : { choice }),
       },
     );
+    if (!r.ok && r.status !== 409) {
+      const body = await r.json().catch(() => null);
+      const detail = body?.error || r.statusText;
+      throw new Error(`HTTP ${r.status}${detail ? ' — ' + detail : ''}`);
+    }
     if (question !== askShown || question.owner !== bridgeRequest) return;
     setStatus(
       r.ok ? 'Answer sent.' : 'Already answered (by voice or another screen).',
     );
+    hideAsk();
   } catch (e) {
     if (question !== askShown || question.owner !== bridgeRequest) return;
     setStatus(`Answer not sent: ${e.message}`, true);
   }
-  hideAsk();
 }
 setInterval(pollAsk, 2000);
 
