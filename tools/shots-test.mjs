@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, request as httpRequest } from 'node:http';
 import {
   chmod,
   cp,
@@ -26,7 +26,13 @@ const token = 'offline-saved-shot-test';
 export async function withBridge(
   test,
   initialShots = [shot('Original'), shot('Second')],
-  { cameraSource, mediaSource, shotsSource, shotsMode } = {},
+  {
+    cameraSource,
+    mediaSource,
+    shotsSource,
+    shotsMode,
+    observeBody = false,
+  } = {},
 ) {
   const home = await mkdtemp(join(tmpdir(), 'ghostjack-shots-'));
   const config = join(home, '.config', 'ghostjack');
@@ -38,6 +44,20 @@ export async function withBridge(
     await cp(new URL('../src', import.meta.url), join(home, 'src'), {
       recursive: true,
     });
+    if (observeBody) {
+      const server = join(home, 'src', 'server.mjs');
+      const source = await readFile(server, 'utf8');
+      const marker = '    n += c.length;';
+      assert.ok(source.includes(marker));
+      await writeFile(
+        server,
+        source.replace(
+          marker,
+          "    writeFileSync(join(homedir(), 'body-progress'), req.url);\n" +
+            marker,
+        ),
+      );
+    }
     await symlink(
       fileURLToPath(new URL('../web', import.meta.url)),
       join(home, 'web'),
@@ -118,9 +138,35 @@ export async function withBridge(
   }
 }
 
-async function openClient(page, base, withScene = false) {
+async function openClient(
+  page,
+  base,
+  withScene = false,
+  observeTravel = false,
+) {
   await page.clock.install();
   if (!withScene) await page.route('**/scene.js', (route) => route.abort());
+  if (observeTravel)
+    await page.route('**/scene.js', async (route) => {
+      const source = await readFile(
+        new URL('../web/scene.js', import.meta.url),
+        'utf8',
+      );
+      const marker = '    travel(p, t, ms) {';
+      assert.ok(source.includes(marker));
+      await route.fulfill({
+        contentType: 'text/javascript',
+        body: source
+          .replace(
+            '  const api = {',
+            '  globalThis.sceneReady = true;\n  globalThis.sceneTravels ??= [];\n  const api = {',
+          )
+          .replace(
+            marker,
+            marker + '\n      globalThis.sceneTravels.push([p, t, ms]);',
+          ),
+      });
+    });
   // Shots, aim, authentication and static assets go to the real bridge.
   // Other API calls cannot reach the camera, including automatic snapshots.
   await page.route('**/api/**', (route) => {
@@ -765,7 +811,13 @@ export const savedShotCases = [
             ).status,
             200,
           );
-          await openClient(page, base);
+          // Q1184: observe the real scene while the owning connection is active.
+          await page.addInitScript(() => (globalThis.sceneTravels = []));
+          await openClient(page, base, order === 'before', order === 'before');
+          if (order === 'before') {
+            await page.clock.runFor(3001);
+            await page.waitForFunction(() => globalThis.sceneReady);
+          }
           await ready(page);
           let holdTravel;
           const pending = new Promise((resolve) => (holdTravel = resolve));
@@ -792,7 +844,18 @@ export const savedShotCases = [
           await page.waitForFunction(
             () => localStorage.getItem('gm-pan') !== '-300',
           );
-          if (order === 'before') await disconnect();
+          if (order === 'before') {
+            await page.waitForFunction(
+              () => globalThis.sceneTravels.length === 1,
+            );
+            const [angle, tilt, duration] = await page.evaluate(
+              () => globalThis.sceneTravels[0],
+            );
+            assert.equal(angle, (180 * 350) / 720);
+            assert.equal(tilt, (-70 * 350) / 720);
+            assert.equal(duration, (480 + 190 / 2) * 20 + 250);
+            await disconnect();
+          }
           assert.equal(
             await page.locator('#pose').textContent(),
             'Pan +180 · Tilt -70 (estimated)',
@@ -863,6 +926,48 @@ export const savedShotCases = [
       }, ten);
     },
   ],
+  ...['startup', 'hot restore'].map((when) => [
+    `Q1184: the shots file byte limit preserves a full Unicode list at ${when}`,
+    async () => {
+      const limit = 16 * 1024;
+      const nine = Array.from({ length: 9 }, () => ({
+        ...shot('é'.repeat(24)),
+        pan: 10000,
+        tilt: -10000,
+        crop: [0, 0, 1, 1],
+      }));
+      const json = JSON.stringify(nine, null, 2).replaceAll('é', '\\u00e9');
+      const boundary = json + ' '.repeat(limit - Buffer.byteLength(json));
+      const oversized = boundary + ' ';
+      await withBridge(
+        async ({ request, file }) => {
+          if (when === 'hot restore') {
+            assert.equal((await request()).status, 200);
+            await writeFile(file, oversized);
+          }
+          for (const [path, options] of [
+            ['/api/shots', {}],
+            ['/api/shots', { method: 'POST', body: '[]' }],
+            [
+              '/api/shots/1',
+              { method: 'POST', body: JSON.stringify(shot('Changed')) },
+            ],
+          ]) {
+            const response = await request(path, options);
+            assert.equal(response.status, when === 'startup' ? 503 : 409);
+            assert.match((await response.json()).error, /file too large/);
+            assert.equal(await readFile(file, 'utf8'), oversized);
+          }
+          await writeFile(file, boundary);
+          assert.deepEqual(await (await request()).json(), nine);
+        },
+        when === 'startup' ? nine : [],
+        {
+          shotsSource: when === 'startup' ? oversized : undefined,
+        },
+      );
+    },
+  ]),
   [
     'Q1083/Q1125: an oversized or malformed shots file is preserved until repaired',
     async () => {
@@ -964,7 +1069,7 @@ export const savedShotCases = [
         const abandon = async (write) =>
           (await post('/api/shots/abandon', { write })).json();
         const original = await persisted();
-        // Abandoned first: the late body must not overwrite a later save.
+        // An already abandoned id must not overwrite a later save.
         assert.deepEqual(await abandon('late-1'), { applied: false });
         assert.equal(
           (await post('/api/shots/1?write=good-1', shot('Confirmed'))).status,
@@ -993,6 +1098,70 @@ export const savedShotCases = [
         );
         assert.deepEqual(await persisted(), [shot('Confirmed'), shot('Plain')]);
       });
+    },
+  ],
+  [
+    'Q1197: abandoning a slot write during its partial body leaves shots.json unchanged',
+    async () => {
+      await withBridge(
+        async ({ base, home, request, file }) => {
+          const original = await readFile(file);
+          const path = '/api/shots/1?write=partial-1197';
+          const body = JSON.stringify(shot('Late partial write'));
+          let upload;
+          const reply = new Promise((resolve, reject) => {
+            upload = httpRequest(
+              base + path,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${token}`,
+                  'Content-Type': 'application/json',
+                  'Content-Length': Buffer.byteLength(body),
+                },
+              },
+              (response) => {
+                response.resume();
+                response.on('end', () => resolve(response.statusCode));
+              },
+            );
+            upload.on('error', reject);
+          });
+          try {
+            upload.flushHeaders();
+            upload.write(body.slice(0, 8));
+            // Observe a consumed chunk, so the handler has reached readBody.
+            // A fence incorrectly moved before readBody has already run here.
+            let started = false;
+            for (let i = 0; i < 100; i++) {
+              try {
+                started =
+                  (await readFile(join(home, 'body-progress'), 'utf8')) ===
+                  path;
+              } catch {
+                /* the chunk has not been consumed yet */
+              }
+              if (started) break;
+              await new Promise((resolve) => setTimeout(resolve, 10));
+            }
+            assert.ok(started, 'bridge did not start reading the partial body');
+            const abandoned = await request('/api/shots/abandon', {
+              method: 'POST',
+              body: JSON.stringify({ write: 'partial-1197' }),
+            });
+            assert.equal(abandoned.status, 200);
+            assert.deepEqual(await abandoned.json(), { applied: false });
+            upload.end(body.slice(8));
+            assert.equal(await reply, 409);
+            assert.deepEqual(await readFile(file), original);
+          } finally {
+            upload.destroy();
+            await reply.catch(() => {});
+          }
+        },
+        undefined,
+        { observeBody: true },
+      );
     },
   ],
   [

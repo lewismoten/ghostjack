@@ -15,6 +15,8 @@ import {
   readPictureSlot,
   reservePictureOrder,
   serializePictureWrite,
+  deferredPictureEdit,
+  deferPictureEdit,
 } from './shot-pics.js';
 
 const $ = (id) => document.getElementById(id);
@@ -2706,7 +2708,9 @@ const picsKey = () => `gm-shotpics:${base}`;
 const pendingPics = new Map();
 function loadShotPics() {
   try {
-    if (!mergeShotPics(picsKey(), false)) reconcileShotPics();
+    mergeShotPics(picsKey(), false);
+    // Hydrate deferred clears even when localStorage appears unchanged.
+    reconcileShotPics();
   } catch {
     // Picture data is optional on both the initial connect and the shot readback.
     shotPics = {};
@@ -2830,6 +2834,9 @@ function readEdit(key, n, stored) {
   } catch {
     unreadableShotEdit();
   }
+  const journal = deferredPictureEdit(key, n);
+  const deferred = journal && validatedEdit(journal);
+  if (deferred && (!edit || deferred.at > edit.at)) edit = deferred;
   const local = storedEdit('sessionStorage', name);
   return local && (!edit || local.at > edit.at) ? local : edit;
 }
@@ -2850,10 +2857,18 @@ async function writeEdit(key, n, edit) {
     // even when the separate edit record cannot fit in the full store.
     try {
       if (!edit.clear) return false;
-      const write = () => {
-        if (!readPictureSlot(key, n)?.u) return false;
-        writePictureSlot(key, n, { cleared: edit });
-        return true;
+      const write = (store) => {
+        try {
+          if (readPictureSlot(key, n)?.u) {
+            writePictureSlot(key, n, { cleared: edit });
+            return true;
+          }
+        } catch (error) {
+          if (error.name !== 'QuotaExceededError') throw error;
+        }
+        // The picture may exist only in a peer's memory. Its later retry
+        // must see this clear after our tab closes, even with no free bytes.
+        return deferPictureEdit(key, n, edit, store);
       };
       try {
         return await serializePictureWrite(key, write);

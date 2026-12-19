@@ -8888,10 +8888,7 @@ export const surveyRaceCases = [
       const picture = await first.evaluate((b) => b.style.backgroundImage);
       assert.deepEqual(JSON.parse(await rawPics(page)) ?? {}, {});
       await clearShotSlot(page, 2);
-      await statusIs(
-        page,
-        /^Shot 2 cleared on the bridge, but its picture change could not be saved/,
-      );
+      await statusIs(page, /^Shot 2 cleared\./);
       await settleShotPics(page);
       assert.equal(
         await first.evaluate((b) => b.style.backgroundImage),
@@ -9406,6 +9403,66 @@ export const surveyRaceCases = [
         '',
       );
       assert.equal((await storedPics(reopened))[1], undefined);
+    },
+  ],
+  [
+    'Q1185: a quota-limited clear survives its tab closing before a peer retries its held picture',
+    async (page) => {
+      const shots = nineShots(30);
+      shots[0] = { ...CENTER_SHOT };
+      const second = await page.context().newPage();
+      await second.goto(page.url());
+      for (const tab of [page, second]) {
+        await surveyApp(tab, { shots, aimPan: 0, paused: true });
+        await tab.evaluate(() => {
+          globalThis.probe.holdSnapshot = true;
+          document
+            .querySelector('input[name="keylabel"][value="pics"]')
+            .click();
+        });
+      }
+      await shareShots([page, second], shots);
+      await fillShotQuota(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdSnapshot = false;
+        globalThis.probe.resumeSnapshot?.();
+      });
+      await colorSnapshots(page, 'red');
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#keys [data-slot="1"]').style.backgroundImage,
+      );
+      await settleShotPics(page);
+      assert.ok(
+        !(await storedPics(page))[1]?.u,
+        'picture must still be held only in memory',
+      );
+      await clearShotSlot(second, 1);
+      await statusIs(second, /^Shot 1 cleared/);
+      assert.equal(shots[0], null);
+      await second.close();
+      await page.evaluate(() => localStorage.removeItem('quota-fill-0'));
+      await page.clock.fastForward(31000);
+      await settleShotPics(page);
+      const reopened = await page.context().newPage();
+      await reopened.goto(page.url());
+      await surveyApp(reopened, { shots, aimPan: 30, paused: true });
+      await reopened.evaluate(() => {
+        globalThis.probe.holdSnapshot = true;
+        document.querySelector('input[name="keylabel"][value="pics"]').click();
+      });
+      await settleShotPics(reopened);
+      const key = reopened.locator('#keys [data-slot="1"]');
+      assert.equal(await key.getAttribute('title'), '1: center (empty)');
+      assert.equal(
+        await key.evaluate((button) => button.style.backgroundImage),
+        '',
+      );
+      assert.ok(
+        !(await storedPics(reopened))[1]?.u,
+        'the peer restored the retired picture',
+      );
     },
   ],
   ...[false, true].map((persisted) => [
