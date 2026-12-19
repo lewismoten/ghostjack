@@ -399,3 +399,7 @@ for Q1097–Q1101 and added browser and bridge regression tests.
 OpenAI Codex (GPT-6) fixed recording protocol compatibility, browser clip
 completion, download recovery, and encoder shutdown (Q1093–Q1096), and added
 offline regression tests.
+
+OpenAI Codex (GPT-6) fixed expired sphere JPEG recovery on reconnect (Q1109)
+and added browser regressions for cross-tab edit ordering (Q1108), the rebase
+deadline (Q1110), and the Sphere button's accessible name (Q1111).

@@ -1031,6 +1031,158 @@ const queuedCases = [
 
 const reservationReloadCases = [
   [
+    'Q1108: an expired initial JPEG keeps the first reservation for overlapping paint',
+    async (page) => {
+      await clockPainter(page);
+      const peer = await secondPainter(page);
+      await holdNextJpeg(page);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', -90, 11);
+        painter.paint('red', 0, 11);
+        painter.saving = painter.storage.save();
+        return painter.held;
+      });
+      await peer.evaluate(() => {
+        const { painter } = globalThis;
+        // The overlap ties on capture time, so only the reservation decides it.
+        painter.paint('blue', 0, 11);
+        painter.paint('blue', 90, 22);
+        return painter.storage.save();
+      });
+      await page.clock.runFor(30001);
+      assert.equal(await page.evaluate(() => globalThis.painter.saving), false);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', -150, 33);
+        return painter.storage.save();
+      });
+      assert.deepEqual(
+        await peer.evaluate(() =>
+          globalThis.painter.stored([170, 512, 1024, 1536]),
+        ),
+        {
+          sequence: 3,
+          samples: [
+            ['red', 33],
+            ['red', 11],
+            ['blue', 11],
+            ['blue', 22],
+          ],
+        },
+      );
+    },
+  ],
+  ...['reconnect', 'quiet retry', 'second expiry'].map((outcome) => [
+    `Q1109: initial JPEG expiry preserves quiet paint through ${outcome}`,
+    async (page) => {
+      await seedCheckpoint(page);
+      await holdNextJpeg(page);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 22);
+        painter.saving = painter.storage.save();
+        return painter.held;
+      });
+      await page.clock.runFor(30001);
+      assert.equal(await page.evaluate(() => globalThis.painter.saving), false);
+      await assertCheckpoint(page, 1, 'blue', 1);
+      if (outcome === 'reconnect') {
+        await page.evaluate(async () => {
+          const { painter } = globalThis;
+          painter.sphere.clear();
+          await painter.storage.use('A');
+        });
+        assert.deepEqual((await liveSamples(page))[1], ['red', 22]);
+      }
+      if (outcome === 'second expiry') await holdNextJpeg(page);
+      await page.clock.runFor(4000);
+      assert.equal(await attemptCount(page), 2);
+      if (outcome === 'second expiry') {
+        await page.evaluate(() => globalThis.painter.held);
+        await page.clock.runFor(60001);
+        await waitForAttempt(page);
+        assert.equal(await attemptCount(page), 2);
+        await assertCheckpoint(page, 1, 'blue', 1);
+      } else await assertCheckpoint(page, 2, 'red', 22);
+    },
+  ]),
+  [
+    'Q1109: expired JPEG fallbacks keep the newest snapshot for up to two rooms',
+    async (page) => {
+      await clockPainter(page);
+      const reselect = (key) =>
+        page.evaluate(async (key) => {
+          const { painter } = globalThis;
+          painter.sphere.clear();
+          await painter.storage.use(key);
+          return painter.samples([1024])[0];
+        }, key);
+      for (const [key, age] of [
+        ['A', 11],
+        ['A', 22],
+        ['B', 33],
+        ['C', 44],
+      ]) {
+        await reselect(key);
+        await holdNextJpeg(page);
+        await page.evaluate((age) => {
+          const { painter } = globalThis;
+          painter.paint('red', 0, age);
+          painter.saving = painter.storage.save();
+          return painter.held;
+        }, age);
+        await page.clock.runFor(30001);
+        assert.equal(
+          await page.evaluate(() => globalThis.painter.saving),
+          false,
+        );
+        assert.deepEqual(await reselect(key), ['red', age]);
+      }
+      assert.deepEqual(await reselect('A'), ['empty', 0]);
+      assert.deepEqual(await reselect('B'), ['red', 33]);
+      assert.deepEqual(await reselect('C'), ['red', 44]);
+    },
+  ],
+  [
+    'Q1110: a rebase JPEG released after 60001 ms leaves the durable revision intact',
+    async (page) => {
+      const other = await rebasePair(page);
+      await holdRebase(other);
+      assert.equal(await rebasePending(other), 1);
+      await other.clock.runFor(60001);
+      assert.equal(
+        await other.evaluate(() => globalThis.rebaseTest.settled),
+        true,
+      );
+      assert.equal(await rebasePending(other), 0);
+      await other.evaluate(() => {
+        const test = globalThis.rebaseTest;
+        test.restore();
+        test.release();
+      });
+      assert.deepEqual(
+        await page.evaluate(async () => {
+          const { painter } = globalThis;
+          return [
+            (await painter.read('A')).revision,
+            await painter.stored([512, 1536]),
+          ];
+        }),
+        [
+          1,
+          {
+            sequence: 1,
+            samples: [
+              ['red', 11],
+              ['empty', 0],
+            ],
+          },
+        ],
+      );
+    },
+  ],
+  [
     'Q911: mocked bridge readiness resolves within one sphere restoration budget while the store stays locked',
     async (page) => {
       const connect = await openApp(page, false);

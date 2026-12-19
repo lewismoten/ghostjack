@@ -764,9 +764,10 @@ async function encodeJpeg(canvas, quality) {
     throw new Error('Sphere JPEG encode failed.');
   return blob;
 }
+const imageTimeout = () =>
+  new DOMException('Sphere image operation timed out.', 'TimeoutError');
 function checkDeadline(expires) {
-  if (Date.now() >= expires)
-    throw new Error('Sphere image operation timed out.');
+  if (Date.now() >= expires) throw imageTimeout();
 }
 // One absolute deadline covers reservation, JPEGs, decodes and revision retries.
 async function withDeadline(operation, expires = Date.now() + ENCODE_WAIT_MS) {
@@ -779,7 +780,7 @@ async function withDeadline(operation, expires = Date.now() + ENCODE_WAIT_MS) {
       }),
       new Promise((_, reject) => {
         timer = setTimeout(
-          () => reject(new Error('Sphere image operation timed out.')),
+          () => reject(imageTimeout()),
           Math.max(0, expires - Date.now()),
         );
       }),
@@ -788,8 +789,21 @@ async function withDeadline(operation, expires = Date.now() + ENCODE_WAIT_MS) {
     clearTimeout(timer);
   }
 }
-// Keep at most one timed-out snapshot per bridge until a newer write commits.
+// Keep one frozen canvas per bridge, for at most the two most recent rooms.
 const fallbacks = new Map();
+const MAX_FALLBACK_ROOMS = 2;
+let captureOrder = 0;
+function retainFallback(key, snapshot) {
+  if (
+    !snapshot.canvas ||
+    fallbacks.get(key)?.captureOrder > snapshot.captureOrder
+  )
+    return;
+  fallbacks.delete(key);
+  fallbacks.set(key, snapshot);
+  if (fallbacks.size > MAX_FALLBACK_ROOMS)
+    fallbacks.delete(fallbacks.keys().next().value);
+}
 function waitForSaves(key) {
   const pending = saves.get(key);
   const waiting = [...(pending ?? [])];
@@ -802,7 +816,7 @@ function waitForSaves(key) {
       for (const entry of waiting) {
         if (!pending.has(entry)) continue;
         // The pending set is in capture order. Retain its newest snapshot.
-        if (entry.snapshot.canvas) fallbacks.set(key, entry.snapshot);
+        retainFallback(key, entry.snapshot);
         entry.releaseReload();
       }
     },
@@ -933,6 +947,14 @@ export function keep(sphere) {
       }
     } else return save(true);
   }
+  function retryAfterQuiet(snapshot) {
+    retryAvailable = false;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      snapshot.retryOnRestore = false;
+      autosave();
+    }, QUIET);
+  }
   const save = async (automatic = false) => {
     cancel();
     if (!room?.key || !sphere.painted) return;
@@ -952,7 +974,9 @@ export function keep(sphere) {
     // attempts, including an expired rebase. Keep boundaries, not failed canvases.
     const reservation = reserveEdit(selected, edit);
     compactReservations(selected, footprint, cleared);
+    const mayRetry = retryAvailable;
     const snapshot = {
+      captureOrder: ++captureOrder,
       get sequence() {
         return reservation.sequence;
       },
@@ -974,15 +998,24 @@ export function keep(sphere) {
     pending.add(entry);
     try {
       // Keep the room busy through the encode even if the reservation fails first.
-      const [reserved, encoding] = await withDeadline(
-        Promise.allSettled([
-          reservation.ready,
+      const [reserved, encoding] = await Promise.allSettled([
+        withDeadline(reservation.ready, expires),
+        withDeadline(
           sphere.pack((data) => Object.assign(snapshot, data), expires),
-        ]),
-        expires,
-      );
+          expires,
+        ),
+      ]);
+      if (encoding.status === 'rejected') {
+        if (
+          encoding.reason?.name === 'TimeoutError' &&
+          edit > selected.savedEdit
+        ) {
+          snapshot.retryOnRestore = mayRetry;
+          retainFallback(savedKey, snapshot);
+        }
+        throw encoding.reason;
+      }
       if (reserved.status === 'rejected') throw reserved.reason;
-      if (encoding.status === 'rejected') throw encoding.reason;
       const packed = encoding.value;
       const commit = await commitSnapshot(savedKey, snapshot, packed, expires);
       if (edit >= selected.savedEdit) {
@@ -1005,15 +1038,13 @@ export function keep(sphere) {
       // New paint already has a timer or a coalesced save. For the last quiet
       // edit, give storage one more chance without waiting for another paint.
       if (
-        automatic &&
+        (automatic || snapshot.retryOnRestore) &&
         room === selected &&
         retryAvailable &&
         !deadline &&
         !waiting
-      ) {
-        retryAvailable = false;
-        timer = setTimeout(autosave, QUIET);
-      }
+      )
+        retryAfterQuiet(snapshot);
       return false;
     } finally {
       pending.delete(entry);
@@ -1102,6 +1133,7 @@ export function keep(sphere) {
         if (p) {
           // Canvas restoration is synchronous; all potentially stalled work above
           // has already spent its one shared budget.
+          let restoredEdit;
           await sphere.unpack(p, current, (edit) => {
             selectedRoom.revision = stored
               ? revisionOf(stored)
@@ -1115,8 +1147,17 @@ export function keep(sphere) {
                 translateReservation(r, offset),
               );
             }
+            restoredEdit = sphere.edit;
           });
           if (!current()) return;
+          // A reconnect cancels the quiet timer. Transfer the unused retry
+          // with the expired snapshot, unless a restore listener edited it.
+          if (
+            restoredSnapshot &&
+            snapshot.retryOnRestore &&
+            sphere.edit === restoredEdit
+          )
+            retryAfterQuiet(snapshot);
         }
         return p?.calib ?? null;
       }
