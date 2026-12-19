@@ -1,6 +1,5 @@
 // Copied into a temporary bridge directory by agent-media-test.mjs.
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -19,6 +18,7 @@ export async function streamUrl() {
   mark('stream-request');
   await delay('stream-delay');
   if (existsSync(file('stream-error'))) throw new Error('stream unavailable');
+  if (existsSync(file('stream.mp4'))) return fileURLToPath(file('stream.mp4'));
   return existsSync(file('stream.wav'))
     ? fileURLToPath(file('stream.wav'))
     : 'synthetic';
@@ -31,6 +31,9 @@ export async function snapshot(profile, { signal } = {}) {
       existsSync(file('ignore-abort')) ? undefined : signal,
     );
     mark('snapshot-complete');
+  } else {
+    mark('full-snapshot-request');
+    await delay('full-snapshot-delay', signal);
   }
   return existsSync(file('still.jpg'))
     ? readFileSync(file('still.jpg'))

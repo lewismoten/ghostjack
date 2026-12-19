@@ -504,7 +504,7 @@ async function stream(req, res, profile) {
 async function goto(req, res) {
   const b = await readBody(req);
   let tp, tt, crop;
-  if (b.shot !== undefined) {
+  if (b?.shot !== undefined) {
     const n = Number(b.shot);
     if (!Number.isInteger(n) || n < 1 || n > MAX_SHOTS)
       return json(res, 400, { error: `shot is 1 to ${MAX_SHOTS}` });
@@ -512,9 +512,11 @@ async function goto(req, res) {
     if (!s) return json(res, 404, { error: `shot ${n} is empty` });
     [tp, tt, crop] = [s.pan, s.tilt, media.parseCrop(s.crop)];
   } else {
-    [tp, tt] = [Number(b.pan), Number(b.tilt)];
+    [tp, tt] = [b?.pan, b?.tilt];
     if (!Number.isFinite(tp) || !Number.isFinite(tt))
-      return json(res, 400, { error: 'pan and tilt (or shot) needed' });
+      return json(res, 400, {
+        error: 'finite numeric pan and tilt (or shot) needed',
+      });
   }
   if (b.crop !== undefined) {
     crop = media.parseCrop(b.crop);

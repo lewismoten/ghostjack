@@ -21,6 +21,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { chromium } from 'playwright-core';
 import test from 'node:test';
 
 const root = new URL('../', import.meta.url);
@@ -64,7 +66,11 @@ function fixture(t) {
     fakeFfmpeg,
     `#!/bin/sh
 cd "$(dirname "$0")" || exit 1
-for output do :; done
+previous=''
+for output do
+  if test "$previous" = -t; then seconds=$output; fi
+  previous=$output
+done
 case "$output" in
   pipe:1)
     if test -f exit-code; then printf 'partial'; exit "$(cat exit-code)"; fi
@@ -72,7 +78,8 @@ case "$output" in
     cat >/dev/null
     head -c 2304 /dev/zero ;;
   *)
-    head -c 2048 /dev/zero > "$output"
+    echo "$seconds" > "$output"
+    head -c 2048 /dev/zero >> "$output"
     if test -f stubborn; then
       trap '' INT
       echo $$ > encoder-pid
@@ -81,6 +88,12 @@ case "$output" in
     if test -f recording; then exec sleep 5; fi ;;
 esac
 `,
+    { mode: 0o755 },
+  );
+  // The synthetic encoder records its requested duration on the first line.
+  writeFileSync(
+    path('ffprobe'),
+    '#!/bin/sh\nfor file do :; done\nhead -n 1 "$file"\n',
     { mode: 0o755 },
   );
   const env = {
@@ -758,4 +771,152 @@ test('Q1170 letter aliases need a standalone answer; exact choice text always wi
   assert.equal(mapAnswer('option B', ['Yes', 'No'], true), 'b');
   assert.equal(mapAnswer('say see', ['Yes', 'No', 'Later'], true), 'c');
   assert.equal(mapAnswer('yes please', ['Yes', 'No'], true), 'a');
+});
+
+test('Q1172 invalid goto coordinates leave aim and movement untouched', async (t) => {
+  const f = fixture(t);
+  const { api } = await f.bridge();
+  assert.equal((await api('aim', { pan: 2, tilt: 1 })).status, 200);
+  const before = await (await api('aim')).json();
+  for (const body of [
+    { pan: null, tilt: '' },
+    { pan: 2, tilt: null },
+    { pan: ' ', tilt: 1 },
+    { pan: 2, tilt: false },
+    { pan: [], tilt: 1 },
+    { pan: 2, tilt: '0' },
+    { pan: 2 },
+    '{"pan":1e400,"tilt":1}',
+  ]) {
+    const response = await api('goto', body);
+    assert.deepEqual([response.status, count(f, 'move-request')], [400, 0]);
+  }
+  assert.deepEqual(await (await api('aim')).json(), before);
+  assert.equal((await api('goto', { pan: 0, tilt: 0 })).status, 200);
+  assert.equal(count(f, 'move-request'), 1);
+});
+
+test('Q1173 goto abandons a late thumbnail and takes the final main-stream snapshot', async (t) => {
+  const f = fixture(t);
+  f.write('snapshot-delay', '1600');
+  f.write('full-snapshot-delay', '700');
+  const { api } = await f.bridge();
+  const pending = api('goto', { pan: 2, tilt: 0 });
+  await until(() => count(f, 'snapshot-request') === 1);
+  const started = performance.now();
+  await until(() => count(f, 'full-snapshot-request') === 1);
+  const thumbnailWait = performance.now() - started;
+  const response = await pending;
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-gj-settled'), '0');
+  assert.ok((await response.arrayBuffer()).byteLength > 0);
+  assert.ok(thumbnailWait < 900, 'late thumbnail blocked the main snapshot');
+  assert.equal(count(f, 'snapshot-complete'), 0);
+});
+
+for (const stage of ['camera reply', 'download']) {
+  test(
+    'Q1173 the shared camera queue releases a late thumbnail ' + stage,
+    async (t) => {
+      const f = fixture(t);
+      // Exercise the real serialized camera adapter with a synthetic page and keychain.
+      const adapter = new URL('src/camera.mjs', root);
+      f.write(
+        'camera.mjs',
+        `export { snapshot } from ${JSON.stringify(adapter.href)};`,
+      );
+      const profiles = [];
+      const jpeg = Buffer.alloc(1200);
+      const page = {
+        goto() {},
+        waitForTimeout() {},
+        isEnabled() {},
+        click() {},
+        fill() {},
+        waitForFunction() {},
+        evaluate(fn, arg) {
+          return runInNewContext('(' + fn + ')(arg)', {
+            arg,
+            g_ref: { server_device: 'synthetic' },
+            setTimeout: (cb, ms) => setTimeout(cb, ms).unref(),
+            clearTimeout,
+            acs: {
+              ctrl() {},
+              create_nid() {},
+              send_msg(name, { token }, reply) {
+                profiles.push(token);
+                const ms =
+                  token === 'p1' && stage === 'camera reply' ? 1600 : 0;
+                setTimeout(() => reply(null, { token }), ms).unref();
+              },
+            },
+          });
+        },
+        request: {
+          async get(url, { timeout = 30000 } = {}) {
+            if (url.endsWith('=p1') && stage === 'download') {
+              await sleep(Math.min(timeout, 1600));
+              if (timeout < 1600) throw new Error('picture download timed out');
+            }
+            return { status: () => 200, body: () => jpeg };
+          },
+        },
+      };
+      const keychain = t.mock.method(
+        childProcess,
+        'execFileSync',
+        () => '"acct"<blob>="fixture"',
+      );
+      syncBuiltinESMExports();
+      t.mock.method(chromium, 'launch', async () => ({
+        newPage: () => page,
+        close() {},
+      }));
+      const camera = await import(adapter);
+      try {
+        await camera.snapshot('p0'); // the session is signed in before a goto settles
+        const { waitSettled } = await f.load('media.mjs');
+        const started = performance.now();
+        assert.equal(await waitSettled(640), false);
+        assert.deepEqual(await camera.snapshot('p0'), jpeg);
+        assert.deepEqual(profiles, ['p0', 'p1', 'p0']);
+        assert.ok(
+          performance.now() - started < 1300,
+          stage + ' blocked the final snapshot',
+        );
+      } finally {
+        await camera.shutdown();
+        keychain.mock.restore();
+        syncBuiltinESMExports();
+      }
+    },
+  );
+}
+
+test('Q1174 early video EOF returns a clear error and releases the capture', async (t) => {
+  const f = fixture(t);
+  execFileSync(ffmpeg, [
+    '-loglevel',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'testsrc2=s=128x64:r=10:d=3',
+    '-c:v',
+    'libx264',
+    '-threads',
+    '1',
+    f.path('stream.mp4'),
+  ]);
+  const { api } = await f.bridge(ffmpeg);
+  const short = await api('clip', { seconds: 8 });
+  assert.equal(short.status, 502);
+  assert.match((await short.json()).error, /3\.0.*8/);
+  assert.deepEqual(readdirSync(f.path('captures/agent-media')), []);
+  for (const seconds of [3, 3.2]) {
+    const complete = await api('clip', { seconds, width: 1920 });
+    assert.equal(complete.status, 200);
+    assert.equal(complete.headers.get('content-type'), 'video/mp4');
+    assert.ok((await complete.arrayBuffer()).byteLength > 500);
+  }
 });

@@ -2,15 +2,16 @@
 // picture has settled after a move, and short recordings (MP4 clips, WAV or M4A audio) made from a
 // fresh RTSP address. One clip or listen at a time, and never while the page's recording runs.
 import { setTimeout as sleep } from 'node:timers/promises';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdirSync, rmSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { AGENT_MEDIA_DIR as DIR } from './capture-paths.mjs';
 import { camera } from './camera-select.mjs';
 import * as rec from './record.mjs';
 
 export const FFMPEG = process.env.FFMPEG || '/opt/homebrew/bin/ffmpeg';
+const FFPROBE = join(dirname(FFMPEG), 'ffprobe');
 export const children = new Set();
 
 export const clampWidth = (v, def) => {
@@ -123,7 +124,11 @@ export async function waitSettled(
         readingSnapshot = true;
         let jpg;
         try {
-          jpg = await camera.snapshot('p1', { signal });
+          jpg = await camera.snapshot('p1', { signal, deadline: end });
+        } catch {
+          // Keep the travel guard for its full estimate. The final snapshot
+          // gets its own attempt and can reconnect the camera if necessary.
+          return deadline;
         } finally {
           readingSnapshot = false;
         }
@@ -228,6 +233,42 @@ function capture(seconds, ext, outArgs) {
       });
       if (canceled) throw stopped();
       if (statSync(file).size < 500) throw new Error('nothing was recorded');
+      if (ext === 'mp4') {
+        // The muxer also exits successfully on EOF. Measure the video track:
+        // a longer audio track must not make a short picture stream look whole.
+        const duration = await new Promise((resolve, reject) => {
+          proc = execFile(
+            FFPROBE,
+            [
+              '-v',
+              'error',
+              '-select_streams',
+              'v:0',
+              '-show_entries',
+              'stream=duration',
+              '-of',
+              'default=nw=1:nk=1',
+              file,
+            ],
+            { timeout: 5000, killSignal: 'SIGKILL' },
+            (error, stdout) => {
+              children.delete(proc);
+              const actual = Number(stdout.trim());
+              if (canceled) reject(stopped());
+              else if (error || !Number.isFinite(actual) || actual <= 0)
+                reject(new Error('could not verify clip duration'));
+              else resolve(actual);
+            },
+          );
+          children.add(proc);
+        });
+        if (canceled) throw stopped();
+        // Allow up to 200 ms for frame boundaries on the camera stream.
+        if (duration + 0.2 < seconds)
+          throw new Error(
+            `clip ended early: recorded ${duration.toFixed(3)} of ${seconds} seconds`,
+          );
+      }
       return file;
     } catch (e) {
       removeCapture(file);

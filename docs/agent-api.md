@@ -38,10 +38,11 @@ curl -s -H "$H" "$B/api/snapshot.jpg?crop=0.5,0.25,0.4,0.4&width=800" -o zoom.jp
 ## Aim: `POST /api/goto`
 
 One fast move to an absolute pan and tilt in the shared estimated units, then a
-picture once it has settled. Positive pan is right, positive tilt is up. The
-target is clamped to the measured range (`panMin` and friends in `/api/aim`),
-and one call can travel at most 480 across and 190 up or down: call it again for
-farther.
+picture once it has settled. Supply both coordinates as finite JSON numbers.
+Invalid coordinates return 400 before any move. Positive pan is right, positive
+tilt is up. The target is clamped to the measured range (`panMin` and friends in
+`/api/aim`), and one call can travel at most 480 across and 190 up or down: call
+it again for farther.
 
 ```sh
 curl -s -H "$H" -X POST $B/api/goto \
@@ -66,7 +67,9 @@ curl -s -H "$H" -X POST $B/api/clip \
 1 to 30 seconds, an MP4. Video is scaled to `width` (default 640) and
 re-encoded; at 1920 it is copied. Audio only with `"audio": true`. One clip,
 listen or page recording at a time: 409 otherwise. The bridge deletes its copy
-after sending.
+after sending. The bridge uses `ffprobe` alongside `ffmpeg` to check the video
+track. If it ends more than 0.2 seconds early, the bridge discards the clip and
+returns HTTP 502 with the recorded and requested durations.
 
 ## Listen: `POST /api/listen`
 

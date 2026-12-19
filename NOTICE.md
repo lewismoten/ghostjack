@@ -471,3 +471,7 @@ answered before publishing starts, tightened spoken-answer matching, and added
 regressions for the shared capture slot in both start orders, recovery from a
 capture directory error, and answering an open ask on the connected page by
 keyboard and touch after a reload (Q1167–Q1171).
+
+OpenAI Codex (`gpt-6.2-astra`) fixed goto coordinate validation, settling
+thumbnail deadlines, and short clip detection, and added offline regression
+tests (Q1172–Q1174).
