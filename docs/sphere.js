@@ -387,16 +387,30 @@ const run = async (mode, fn) => {
   });
 };
 // A single-element array key holds the counter, separate from the room JPEG.
-async function reserveSequence(key) {
+async function reserveSequence(selected, reservation) {
   let sequence;
-  await run('readwrite', (store) => {
-    const counterKey = [key];
-    const get = store.get(counterKey);
-    get.onsuccess = () => {
-      sequence = (get.result ?? 0) + 1;
-      store.put(sequence, counterKey);
-    };
-  });
+  const request = { count: 1 };
+  selected.queued.set(reservation, request);
+  try {
+    // Paint can supersede a reservation while the initial open is pending.
+    db ??= await open();
+    if (!request.count) return;
+    await run('readwrite', (store) => {
+      const counterKey = [selected.key];
+      const get = store.get(counterKey);
+      request.tx = store.transaction;
+      get.onsuccess = () => {
+        selected.queued.delete(reservation);
+        sequence = (get.result ?? 0) + request.count;
+        store.put(sequence, counterKey);
+      };
+    });
+  } catch (error) {
+    // Only an intentionally superseded reservation has transferred its count.
+    if (request.count) throw error;
+  } finally {
+    selected.queued.delete(reservation);
+  }
   return sequence;
 }
 // This scope must contain only ordering metadata. A blocked reservation can
@@ -405,7 +419,7 @@ function reserveEdit(selected, edit) {
   const previous = selected.reservations.at(-1);
   if (previous?.edit === edit) return previous;
   const reservation = { edit };
-  reservation.ready = reserveSequence(selected.key).then(
+  reservation.ready = reserveSequence(selected, reservation).then(
     (sequence) => (reservation.sequence = sequence),
     (error) => {
       selected.reservations = selected.reservations.filter(
@@ -420,7 +434,7 @@ function reserveEdit(selected, edit) {
 // Failed encodes need ordering boundaries only while those boundaries still
 // own dirty paint, a clear, or a journal awaiting retirement. In-flight saves
 // keep their own frozen arrays, so compacting this list cannot reorder them.
-function compactReservations(selected, footprint, cleared) {
+function compactReservations(selected, footprint, cleared, latest) {
   const edits = new Set(footprint);
   if (cleared) edits.add(cleared);
   edits.delete(0);
@@ -432,6 +446,29 @@ function compactReservations(selected, footprint, cleared) {
   selected.reservations = selected.reservations.filter(
     (r) => owners.has(r) || r.checkpointed,
   );
+  const successor = selected.queued.get(latest);
+  if (!successor || selected.queued.size < 2) return;
+  // A frozen JPEG or reload fallback can still use an overwritten boundary.
+  const retained = new Set(selected.reservations);
+  for (const r of selected.deferred?.reservations ?? []) retained.add(r);
+  for (const entry of saves.get(selected.key) ?? [])
+    for (const r of entry.snapshot.reservations) retained.add(r);
+  for (const r of fallbacks.get(selected.key)?.reservations ?? [])
+    retained.add(r);
+  for (const [r, request] of selected.queued) {
+    if (
+      r.edit <= selected.savedEdit ||
+      r.edit >= latest.edit ||
+      retained.has(r)
+    )
+      continue;
+    // Cancel only unstarted counter reads. Count the discarded edit at the
+    // successor's own position in the IDB queue, after any intervening peer.
+    request.tx?.abort();
+    successor.count += request.count;
+    request.count = 0;
+    selected.queued.delete(r);
+  }
 }
 function translateReservation(original, offset) {
   return {
@@ -631,7 +668,9 @@ function checkpointPaint(sphere, selected, onFailure) {
     selected,
     patch.runs.map(([, edit]) => edit),
     patch.cleared,
+    latest,
   );
+  selected.deferred.reservations = selected.reservations.slice();
   if (!selected.writingJournal) void persistDeferred(selected, onFailure);
 }
 
@@ -646,8 +685,7 @@ async function persistDeferred(selected, onFailure) {
         await latest.ready;
         if (selected.deferred.latest !== latest) continue;
         if (latest.edit <= selected.savedEdit) continue;
-        const { patch } = selected.deferred;
-        const reservations = selected.reservations.slice();
+        const { patch, reservations } = selected.deferred;
         latest.checkpointed = true;
         await run('readwrite', (store) => {
           const get = store.get(selected.key);
@@ -973,7 +1011,7 @@ export function keep(sphere) {
     // An edit keeps its first reservation across pending saves and failed
     // attempts, including an expired rebase. Keep boundaries, not failed canvases.
     const reservation = reserveEdit(selected, edit);
-    compactReservations(selected, footprint, cleared);
+    compactReservations(selected, footprint, cleared, reservation);
     const mayRetry = retryAvailable;
     const snapshot = {
       captureOrder: ++captureOrder,
@@ -1079,6 +1117,7 @@ export function keep(sphere) {
         revision: 0,
         savedEdit: sphere.edit,
         reservations: [],
+        queued: new Map(),
       };
       room = selectedRoom;
       const restoreEdit = sphere.edit;
