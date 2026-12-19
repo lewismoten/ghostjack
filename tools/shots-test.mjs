@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import {
+  chmod,
   cp,
   mkdir,
   mkdtemp,
@@ -25,7 +26,7 @@ const token = 'offline-saved-shot-test';
 export async function withBridge(
   test,
   initialShots = [shot('Original'), shot('Second')],
-  { cameraSource, mediaSource, shotsSource } = {},
+  { cameraSource, mediaSource, shotsSource, shotsMode } = {},
 ) {
   const home = await mkdtemp(join(tmpdir(), 'ghostjack-shots-'));
   const config = join(home, '.config', 'ghostjack');
@@ -46,6 +47,7 @@ export async function withBridge(
     await writeFile(join(config, 'token'), token);
     if (initialShots !== null)
       await writeFile(file, shotsSource ?? JSON.stringify(initialShots));
+    if (shotsMode !== undefined) await chmod(file, shotsMode);
     // Each test runs its own camera stand-in in the disposable bridge.
     const fake = join(home, 'camera.mjs');
     await writeFile(
@@ -173,6 +175,89 @@ async function edit(page, slot, name = null) {
 }
 
 export const savedShotCases = [
+  ...[
+    ['a primitive slot', '[42]'],
+    ['ten empty slots', JSON.stringify(Array(10).fill(null))],
+    ['4096 empty slots', JSON.stringify(Array(4096).fill(null))],
+  ].map(([label, raw]) => [
+    `Q1138: startup rejects ${label}, preserves bytes and accepts legacy repair`,
+    async () => {
+      await withBridge(
+        async ({ request, file, persisted }) => {
+          assert.equal((await request()).status, 503);
+          for (const [path, body] of [
+            ['/api/shots', [shot('Valid edit')]],
+            ['/api/shots/2', shot('Valid edit')],
+          ]) {
+            const response = await request(path, {
+              method: 'POST',
+              body: JSON.stringify(body),
+            });
+            assert.equal(response.status, 503);
+            assert.match((await response.json()).error, /Repair shots\.json/);
+          }
+          assert.equal(await readFile(file, 'utf8'), raw);
+          // Legacy lists may omit crop and have fewer than nine slots.
+          const legacy = [{ name: 'Legacy', pan: 5, tilt: 2 }];
+          await writeFile(file, JSON.stringify(legacy));
+          const recovered = await request();
+          assert.equal(recovered.status, 200);
+          assert.deepEqual(await recovered.json(), legacy);
+          const response = await request('/api/shots/2', {
+            method: 'POST',
+            body: JSON.stringify(shot('Valid edit')),
+          });
+          assert.equal(response.status, 200);
+          assert.deepEqual(await persisted(), [
+            { ...legacy[0], crop: null },
+            shot('Valid edit'),
+          ]);
+        },
+        [],
+        { shotsSource: raw },
+      );
+    },
+  ]),
+  [
+    'Q1140: one unreadable file returns 503 on GET, list POST and slot POST until repaired',
+    async () => {
+      const owner = [shot('Owner view')];
+      await withBridge(
+        async ({ request, file }) => {
+          const response = await request();
+          assert.equal(response.status, 503);
+          const message = (await response.json()).error;
+          for (const [path, body] of [
+            ['/api/shots', [shot('Changed')]],
+            ['/api/shots/2', shot('Changed')],
+          ]) {
+            const blocked = await request(path, {
+              method: 'POST',
+              body: JSON.stringify(body),
+            });
+            assert.equal(blocked.status, 503);
+            assert.equal((await blocked.json()).error, message);
+          }
+          await chmod(file, 0o600);
+          assert.equal(await readFile(file, 'utf8'), JSON.stringify(owner));
+          const recovered = await request();
+          assert.equal(recovered.status, 200);
+          assert.deepEqual(await recovered.json(), owner);
+          assert.equal(
+            (
+              await request('/api/shots/2', {
+                method: 'POST',
+                body: JSON.stringify(shot('Changed')),
+              })
+            ).status,
+            200,
+          );
+        },
+        owner,
+        { shotsMode: 0o000 },
+      );
+    },
+  ],
   ...[
     ['Q1120', 'truncated', '[{"name":', shot('Second')],
     ['Q1134', 'zero-byte', '', null],
@@ -495,7 +580,7 @@ export const savedShotCases = [
       const ten = Array.from({ length: 10 }, (_, i) => shot(`Shot ${i + 1}`));
       await withBridge(async ({ base, request, persisted, file }) => {
         const original = await readFile(file);
-        assert.equal((await request()).status, 409);
+        assert.equal((await request()).status, 503);
         for (const [path, body] of [
           ['/api/shots', []],
           ['/api/shots/2', shot('Changed')],
@@ -507,7 +592,7 @@ export const savedShotCases = [
                 body: JSON.stringify(body),
               })
             ).status,
-            409,
+            503,
           );
         }
         assert.deepEqual(await readFile(file), original);
@@ -560,7 +645,7 @@ export const savedShotCases = [
           JSON.stringify([{ ...shot('Bad crop'), crop: [null, 0, 0.5, 0.5] }]),
         ]) {
           await writeFile(file, raw);
-          assert.equal((await request()).status, 409);
+          assert.equal((await request()).status, 503);
           assert.equal(
             (
               await request('/api/shots/3', {
@@ -568,7 +653,7 @@ export const savedShotCases = [
                 body: JSON.stringify(shot('Valid edit')),
               })
             ).status,
-            409,
+            503,
           );
           assert.equal(await readFile(file, 'utf8'), raw);
         }

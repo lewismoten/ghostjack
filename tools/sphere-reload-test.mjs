@@ -88,7 +88,8 @@ async function openApp(
           marker,
           marker +
             '  globalThis.gjSceneProbe = () => ({ trip: trip !== null,' +
-            ' ring: reticle.visible, tether: tether.visible });\n',
+            ' ring: reticle.visible, tether: tether.visible });\n' +
+            '  globalThis.gjSceneMoving = () => ball.material.color.getHex() === amber;\n',
         ),
       });
     }
@@ -2395,7 +2396,7 @@ export const reloadCases = [
   ],
   ...[false, true].flatMap((partialBody) => [
     [
-      `Q863: saved-shot ${partialBody ? 'body' : 'headers'} deadline closes HTTP and retries`,
+      `Q863/Q1139: saved-shot ${partialBody ? 'body' : 'headers'} deadline closes HTTP and retries`,
       async (page) => {
         await withStalledShots(
           page,
@@ -2444,6 +2445,11 @@ export const reloadCases = [
                 .locator('#keys [data-slot="1"]')
                 .getAttribute('aria-label'),
               /Recovered shot/,
+            );
+            assert.equal(
+              await page.locator('#uplinkState').textContent(),
+              'Jacked in',
+              'the same connection recovers without reloading or reconnecting',
             );
           },
         );
@@ -10270,7 +10276,7 @@ export const surveyRaceCases = [
     },
   ],
   [
-    "Q864: a direct switch ends the previous bridge's trip ring and tether",
+    "Q864/Q1141: a direct switch and Jack out each end an active trip's ring and tether",
     async (page) => {
       const connect = await openApp(page, false, false, '', true);
       await page.evaluate(() => {
@@ -10352,8 +10358,131 @@ export const surveyRaceCases = [
         ring: false,
         tether: false,
       });
+      assert.equal(
+        await page.evaluate(() => globalThis.gjSceneMoving()),
+        false,
+      );
+      assert.doesNotMatch(await page.locator('#pose').textContent(), /moving/);
     },
+    20000,
   ],
+  ...[false, true].map((disconnect) => [
+    `Q1137: canceling a held touch during accepted travel clears indicators on ${disconnect ? 'Jack out' : 'arrival'}`,
+    async (page) => {
+      const connect = await openApp(page, false, false, '', true);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        globalThis.probe.shots = [{ name: 'Destination', pan: 80, tilt: 0 }];
+        globalThis.probe.travelMs = 30000;
+        globalThis.probe.aimLens = {
+          A: { fovH: 60, fovV: 40, tiltDegPerUnit: 1 },
+        };
+      });
+      await connect('A');
+      await aimReady(page);
+      const slot = page.locator('#keys [data-slot="1"]');
+      await page.waitForFunction(() =>
+        document
+          .querySelector('#keys [data-slot="1"]')
+          .ariaLabel.includes('Destination'),
+      );
+      for (let i = 0; i < 20; i++) {
+        if (await page.evaluate(() => !!globalThis.gjSceneProbe)) break;
+        await page.clock.fastForward(500);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const model = page.locator('#model');
+      await model.evaluate((element) => {
+        globalThis.probe.touchCanceled = false;
+        element.addEventListener('pointercancel', () => {
+          globalThis.probe.touchCanceled = true;
+        });
+      });
+      const box = await model.boundingBox();
+      const session = await page.context().newCDPSession(page);
+      await session.send('Input.dispatchTouchEvent', {
+        type: 'touchStart',
+        touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }],
+      });
+      await slot.focus();
+      await slot.press('Enter');
+      await page.waitForFunction(
+        () => globalThis.probe.travelRequests.length === 1,
+      );
+      await page.clock.runFor(300);
+      const indicators = () =>
+        page.evaluate(() => ({
+          ...globalThis.gjSceneProbe(),
+          moving: globalThis.gjSceneMoving(),
+        }));
+      assert.deepEqual(await indicators(), {
+        trip: true,
+        ring: true,
+        tether: true,
+        moving: true,
+      });
+      await session.send('Input.dispatchTouchEvent', {
+        type: 'touchCancel',
+        touchPoints: [],
+      });
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.touchCanceled),
+        true,
+      );
+      assert.deepEqual(
+        await indicators(),
+        {
+          trip: true,
+          ring: true,
+          tether: true,
+          moving: true,
+        },
+        'canceling the preview preserves the accepted trip',
+      );
+      assert.match(
+        await page.locator('#pose').textContent(),
+        /estimated, moving/,
+      );
+      if (disconnect) {
+        await page.evaluate(() => document.getElementById('jackOut').click());
+        assert.equal(
+          await page.locator('#uplinkState').textContent(),
+          'Flatline',
+        );
+        assert.deepEqual(await indicators(), {
+          trip: false,
+          ring: false,
+          tether: false,
+          moving: false,
+        });
+        assert.doesNotMatch(
+          await page.locator('#pose').textContent(),
+          /moving/,
+        );
+      }
+      await page.clock.fastForward(31700);
+      assert.deepEqual(await indicators(), {
+        trip: false,
+        ring: false,
+        tether: false,
+        moving: false,
+      });
+      assert.equal(
+        await page.locator('#pose').textContent(),
+        'Pan +80 · Tilt 0 (estimated)',
+      );
+      assert.equal(
+        await page.locator('#uplinkState').textContent(),
+        disconnect ? 'Flatline' : 'Jacked in',
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.travelRequests.length),
+        1,
+      );
+      await session.detach();
+    },
+    20000,
+  ]),
 ];
 
 // Shared browser fixtures for the storage suite.

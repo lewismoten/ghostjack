@@ -156,11 +156,9 @@ function setConnected(on) {
     // displacement, but release the target ring and moving label immediately.
     // The scene's own trip animation outlives the aim state: end it always.
     scene?.arrive();
-    if (aim) {
-      aim = null;
-      scene?.setMoving(false);
-      showPose();
-    }
+    aim = null;
+    scene?.setMoving(false);
+    if (poseRequest?.ready) showPose();
     closeName();
     displayedShot = null;
     $('shotSave').disabled = $('shotDl').disabled = true;
@@ -2083,7 +2081,14 @@ async function loadShots(request, retryDelay = 1000) {
       return;
     }
     if (r.status === 409) problem = repair;
-    if (!r.ok) throw new Error('saved shots unavailable');
+    if (!r.ok) {
+      if (r.status === 503) {
+        const error = (await r.json())?.error;
+        if (typeof error === 'string' && error.startsWith('Repair shots.json'))
+          problem = repair;
+      }
+      throw new Error('saved shots unavailable');
+    }
     const list = await r.json();
     if (request !== bridgeRequest) return;
     if (!validSavedShots(list)) {
@@ -3409,7 +3414,8 @@ document.addEventListener('keydown', (e) => {
   m.addEventListener('pointercancel', () => {
     if (!from || from.request !== bridgeRequest) return;
     from = null;
-    aim = null;
+    // A canceled preview cannot cancel the bridge's accepted trip.
+    if (!bridgeRequest.trip) aim = null;
     showPose(true);
   });
 }
