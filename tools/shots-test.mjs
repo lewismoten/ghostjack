@@ -177,6 +177,128 @@ async function edit(page, slot, name = null) {
 }
 
 export const savedShotCases = [
+  ...['read', 'slot edit', 'list replacement'].map((operation) => [
+    `Q1178: a hot restore blocks the first ${operation} and preserves all ten slots`,
+    async () => {
+      await withBridge(async ({ request, file, persisted }) => {
+        assert.equal((await (await request()).json()).length, 2);
+        const ten = Array.from({ length: 10 }, (_, i) =>
+          shot(`Restored ${i + 1}`),
+        );
+        const raw = Buffer.from(JSON.stringify(ten, null, 2) + '\n');
+        await writeFile(file, raw);
+        const post = (path, value) =>
+          request(path, { method: 'POST', body: JSON.stringify(value) });
+        const changed = shot('Edited');
+        const response =
+          operation === 'read'
+            ? await request()
+            : operation === 'slot edit'
+              ? await post('/api/shots/2', changed)
+              : await post('/api/shots', []);
+        assert.deepEqual(
+          [response.status, (await readFile(file)).equals(raw)],
+          [409, true],
+        );
+
+        const repaired = ten.slice(0, 9);
+        await writeFile(file, JSON.stringify(repaired));
+        // The slot edit must see every repaired neighbor without an intervening GET.
+        const edit = await post('/api/shots/2', changed);
+        repaired[1] = changed;
+        assert.equal(edit.status, 200);
+        assert.deepEqual(await edit.json(), repaired);
+        assert.deepEqual(await persisted(), repaired);
+        assert.deepEqual(await (await request()).json(), repaired);
+        assert.equal((await post('/api/shots', [])).status, 200);
+        assert.deepEqual(await persisted(), []);
+      });
+    },
+  ]),
+  ...['same-address reconnect', 'reload', 'reload with a cached pan'].map(
+    (path) => [
+      `Q1179: ${path} recovers clamped travel before its acknowledgment arrives`,
+      async (page) => {
+        await withBridge(
+          async ({ base, request }) => {
+            const start = { pan: -300, tilt: 120 };
+            const post = (path, value) =>
+              request(path, { method: 'POST', body: JSON.stringify(value) });
+            if (path === 'reload with a cached pan') {
+              // Older aim records can omit an axis the page already knows.
+              delete start.pan;
+              await page.addInitScript(() => {
+                const key = 'gm-aim:' + location.origin;
+                if (!localStorage.getItem(key))
+                  localStorage.setItem(
+                    key,
+                    JSON.stringify({ pan: -300, tilt: 0, trusted: true }),
+                  );
+              });
+            }
+            assert.equal((await post('/api/aim', start)).status, 200);
+            await openClient(page, base);
+            await ready(page);
+            let holdTravel;
+            const pending = new Promise((resolve) => (holdTravel = resolve));
+            await page.route('**/api/travel', holdTravel);
+            await page
+              .locator('#keys [data-slot="1"]')
+              .evaluate((key) => key.click());
+            const route = await pending;
+            const response = await route.fetch();
+            assert.equal(response.status(), 200);
+            const { dx, dy, travelId } = await response.json();
+            assert.deepEqual([dx, dy], [480, -190]);
+
+            if (path.startsWith('reload')) await page.reload();
+            else {
+              await page.locator('#jackOut').evaluate((b) => b.click());
+              await page
+                .locator('#conn')
+                .evaluate((form) => form.requestSubmit());
+            }
+            await ready(page);
+            const endpoint = 'Pan +180 · Tilt -70';
+            const moving = endpoint + ' (estimated, moving)';
+            assert.equal(await page.locator('#pose').textContent(), moving);
+            const held = await (await request('/api/aim')).json();
+            assert.deepEqual(
+              [held.pan, held.tilt, held.openMoves],
+              [180, -70, []],
+            );
+            await route.fulfill({ response });
+            await page.clock.runFor(1000);
+            assert.equal(await page.locator('#pose').textContent(), moving);
+            // End only the disposable bridge's physical guard. Let the reconnected
+            // page read the settled pose and run any delayed save.
+            assert.equal(
+              (await post('/api/travel/done', { travelId })).status,
+              200,
+            );
+            while ((await (await request('/api/aim')).json()).trip)
+              await new Promise((resolve) => setTimeout(resolve, 50));
+            await page.clock.fastForward(60000);
+            await page.waitForFunction(
+              () =>
+                !document.getElementById('pose').textContent.includes('moving'),
+            );
+            await page.clock.runFor(1000);
+            assert.equal(
+              await page.locator('#pose').textContent(),
+              endpoint + ' (estimated)',
+            );
+            const shared = await (await request('/api/aim')).json();
+            assert.deepEqual(
+              [shared.pan, shared.tilt, shared.openMoves],
+              [180, -70, []],
+            );
+          },
+          [{ ...shot('Far corner'), pan: 300, tilt: -120 }],
+        );
+      },
+    ],
+  ),
   [
     'Q1164: fresh page reads absolute aim without limits or startup writes',
     async (page) => {

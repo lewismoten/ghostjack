@@ -137,11 +137,25 @@ function persistAim(next) {
   aim = next;
   return aim;
 }
-// An opt-in move gets a receipt after camera acceptance. It stays open until
-// an aim write consumes it. Losing that write's response never reopens it.
-function movementReceipt(b) {
+// Nudges leave a ticket open for the page's measured displacement. For travel
+// the bridge already knows the displacement it sent to the camera.
+function movementReceipt(b, travel) {
   if (b.trackAim !== true) return {};
   const ticket = aim.issued + 1;
+  if (travel) {
+    // Travel has a known, clamped displacement. Commit the endpoint and its
+    // ticket together before replying, even if the page has already gone away.
+    const shared = persistAim({
+      ...aim,
+      pan: (aim.pan ?? b.origin?.pan ?? 0) + travel.dx,
+      tilt: (aim.tilt ?? b.origin?.tilt ?? 0) + travel.dy,
+      updated: Date.now(),
+      revision: aim.revision + 1,
+      writer: undefined,
+      issued: ticket,
+    });
+    return { ticket, aim: shared };
+  }
   persistAim({ ...aim, issued: ticket, openMoves: [...aim.openMoves, ticket] });
   return { ticket };
 }
@@ -197,7 +211,9 @@ function setAim(b) {
 const SHOTS_FILE = join(homedir(), '.config', 'ghostjack', 'shots.json');
 // Room for whitespace and escaped Unicode even in a full nine-slot list.
 const SHOTS_FILE_LIMIT = 16 * 1024;
-let shots = [];
+// Undefined until a valid file has been read or written. An invalid
+// replacement of a known list is a conflict until repaired.
+let shots;
 // A missing file on first startup means there are no saved shots. During
 // recovery it can be part of a rename, so keep retrying until a valid list loads.
 let shotsError = null;
@@ -220,7 +236,7 @@ function loadShots() {
     if (size > SHOTS_FILE_LIMIT)
       throw Object.assign(
         new Error('Repair shots.json on the bridge: file too large.'),
-        { code: 503 },
+        { code: shots ? 409 : 503 },
       );
     const list = JSON.parse(bytes.toString('utf8', 0, size));
     if (!validSavedShots(list))
@@ -228,12 +244,12 @@ function loadShots() {
         new Error(
           'Repair shots.json on the bridge: expected up to nine valid saved shots.',
         ),
-        { code: 503 },
+        { code: shots ? 409 : 503 },
       );
     shots = list;
     shotsError = null;
   } catch (e) {
-    if (e?.code !== 'ENOENT' || shotsError) shotsError = e;
+    if (e?.code !== 'ENOENT' || shots || shotsError) shotsError = e;
   }
   clearTimeout(shotsRetry);
   shotsRetry = null;
@@ -247,17 +263,16 @@ function loadShots() {
 }
 loadShots();
 function getShots() {
-  if (shotsError && !loadShots()) {
-    if (shotsError.code === 503) throw shotsError;
+  if (!loadShots()) {
+    if (shotsError.code === 503 || shotsError.code === 409) throw shotsError;
     throw Object.assign(
       new Error('saved shots exist but cannot be read yet; try again soon'),
       { code: 503 },
     );
   }
-  return shots;
+  return shots ?? [];
 }
-function setShots(list) {
-  getShots(); // A replacement requires a readable existing list.
+function writeShots(list) {
   if (!Array.isArray(list) || list.length > MAX_SHOTS)
     throw Object.assign(new Error(`up to ${MAX_SHOTS} shots`), { code: 400 });
   const num = (v, lim) => {
@@ -305,7 +320,7 @@ function setShot(slot, shot) {
   const list = Array.from({ length: Math.max(current.length, slot) }, (_, i) =>
     i === slot - 1 ? shot : (current[i] ?? null),
   );
-  return setShots(list);
+  return writeShots(list);
 }
 // A page gives up on a slot write it got no answer to (Q875), but the request
 // may still reach the bridge later. Each slot write may carry a write id; the
@@ -747,6 +762,16 @@ const server = createServer(async (req, res) => {
       const dx = clamp(b.dx, 480),
         dy = clamp(b.dy, 190);
       if (!dx && !dy) return json(res, 400, { error: 'dx or dy needed' });
+      if (
+        b.trackAim === true &&
+        b.origin !== undefined &&
+        ![b.origin?.pan, b.origin?.tilt].every(
+          (v) => Number.isSafeInteger(v) && Math.abs(v) <= 100000,
+        )
+      )
+        return json(res, 400, {
+          error: 'origin needs small integer pan and tilt',
+        });
       if (b.attempt !== undefined && !reserveTravel(b.attempt))
         return json(res, 409, { error: 'travel attempt already closed' });
       const ms = travelMs(dx, dy);
@@ -758,7 +783,7 @@ const server = createServer(async (req, res) => {
         dy,
         ms,
         travelId,
-        ...movementReceipt(b),
+        ...movementReceipt(b, { dx, dy }),
       };
       if (travelReplies.has(b.attempt)) travelReplies.set(b.attempt, receipt);
       return json(res, 200, receipt);
@@ -775,8 +800,11 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { ok: true });
     }
     if (route === 'GET /api/shots') return json(res, 200, getShots());
-    if (route === 'POST /api/shots')
-      return json(res, 200, setShots(await readBody(req)));
+    if (route === 'POST /api/shots') {
+      const list = await readBody(req);
+      getShots(); // Only replace a readable list, checked after the body arrived.
+      return json(res, 200, writeShots(list));
+    }
     if (route === 'POST /api/shots/abandon')
       return json(res, 200, abandonWrite((await readBody(req))?.write));
     const shotSlot = /^POST \/api\/shots\/([^/]+)$/.exec(route);

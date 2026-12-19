@@ -480,3 +480,7 @@ Claude Code (Claude Opus 5.5) stopped rejected voices from using the shared
 speaking allowance (Q1176), added an exact 30-second tone boundary regression
 (Q1175, already fixed by Q939), confirmed the existing whisper.cpp credit
 (Q1177), and fixed a duplicate import in the agent camera test fixture.
+
+OpenAI Codex (GPT-6.2-astra) fixed saved-shot validation after a hot restore
+and aim recovery after accepted travel, and added regressions for both
+(Q1178–Q1179).

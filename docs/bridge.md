@@ -83,6 +83,11 @@ Not implemented on purpose: Wi-Fi setup, reboot, factory restore, firmware
 upgrade, disk format and password change. The page lists them as disabled ("not
 enabled in this build").
 
+The bridge rereads `shots.json` for each read and immediately before each write.
+If an oversized list replaces a valid file while the bridge is running, both
+reads and writes return HTTP 409 until the file is repaired. The next slot edit
+uses the repaired list.
+
 ### Saving aim after a move
 
 `GET /api/aim` also returns a transient `trip`: `null` when no travel guard is
@@ -95,7 +100,12 @@ requests a new destination frame.
 The page sends `trackAim: true` with a nudge or travel request. On success the
 bridge returns the accepted displacement and a numbered `ticket`. The aim record
 includes its pose `revision`, the last ticket `issued`, and the `openMoves`
-tickets whose displacements still need to be saved.
+tickets whose displacements still need to be saved. A tracked travel commits its
+clamped displacement, advances the revision, and returns the resulting `aim`
+record with its receipt. Its ticket is already closed. A reconnect can read the
+endpoint even if the original page never received the receipt. Travel accepts an
+optional `origin: {pan, tilt}` as a fallback for missing shared coordinates. The
+bridge uses its own value for every axis it has.
 
 To save an estimate, send its fields to `POST /api/aim` with
 `settle: { revision, tickets }`. The bridge writes the pose and consumes those
