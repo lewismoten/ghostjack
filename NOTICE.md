@@ -496,3 +496,7 @@ Claude Code (Claude Opus 5.5, `claude-opus-5-5`) fenced saved-shot writes that
 never settled across reconnects and reloads, kept the bridge's abandoned and
 applied write ids by age instead of count, judged timed-out saves from the
 bridge's readback, and added regressions for each (Q1194–Q1196).
+
+OpenAI Codex (`gpt-6.2-astra`) fixed Find calibration persistence, automatic
+sweep ownership, stale aim writes after cancellation, and cancellation of
+motion requests. It added browser regressions for Q1186–Q1188.

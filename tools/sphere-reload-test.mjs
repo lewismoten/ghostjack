@@ -188,6 +188,15 @@ async function openApp(
         if (url.endsWith('/api/travel')) state.travelHeaders = true;
         return response;
       }
+      if (state.nativeFindMotion && state.nativeFindMotion === resource) {
+        const response = await nativeFetch(url, options);
+        const json = response.json.bind(response);
+        response.json = () => {
+          state.readingMotion = true;
+          return json();
+        };
+        return response;
+      }
       if (resource === 'snapshot.jpg') {
         state.snapshotCrop = new URL(url).searchParams.get('crop');
         const responseFrame = state.snapshotFrame ?? frame;
@@ -939,6 +948,62 @@ async function assertShotReadClosed(read) {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// A textured surface with hard stops gives the real Find algorithm a known
+// range and measurable lens. Only the fake camera changes its crop.
+async function installFindRoom(page) {
+  await page.route('**/sphereView.js', (route) => route.abort());
+  await page.evaluate(() => {
+    const source = document.createElement('canvas');
+    source.width = 640;
+    source.height = 138;
+    const g = source.getContext('2d');
+    const pixels = g.createImageData(source.width, source.height);
+    let seed = 19;
+    for (let i = 0; i < pixels.data.length; i += 4) {
+      seed = (seed * 16807) % 2147483647;
+      pixels.data.fill(seed % 256, i, i + 3);
+      pixels.data[i + 3] = 255;
+    }
+    g.putImageData(pixels, 0, 0);
+    const frame = document.createElement('canvas');
+    frame.width = 160;
+    frame.height = 90;
+    let x = 240,
+      y = 24;
+    const fetch = window.fetch;
+    window.fetch = async (url, options) => {
+      const path = new URL(url).pathname;
+      if (path === '/A/api/move' || path === '/A/api/travel') {
+        const { dx = 0, dy = 0 } = JSON.parse(options.body);
+        x = Math.max(0, Math.min(480, x + dx * 4));
+        y = Math.max(0, Math.min(48, y + dy * 1.2));
+      }
+      if (path === '/A/api/snapshot.jpg' && url.includes('profile=')) {
+        frame.getContext('2d').drawImage(source, -x, -y);
+        return new Response(
+          Uint8Array.fromBase64(frame.toDataURL().split(',')[1]),
+        );
+      }
+      return fetch(url, options);
+    };
+  });
+}
+
+// Decode and HTTP run on real time between the fake motor's timer ticks.
+async function advanceFindUntil(page, ready) {
+  for (let i = 0; i < 250; i++) {
+    if (await ready()) return;
+    await page.clock.fastForward(1300);
+    await page.waitForTimeout(10);
+  }
+  assert.fail(
+    'Find did not reach the expected stage: ' +
+      (await page.locator('#status').textContent()) +
+      ' ' +
+      (await page.locator('#limitsInfo').textContent()),
+  );
 }
 
 // Real HTTP is required to hold a response body after fetch has resolved.
@@ -6610,6 +6675,165 @@ export const reloadCases = [
       );
     },
   ],
+  ...['switch bridges', 'cancel a newer Find'].map((action) => [
+    `Q1186: ${action} during the delay after Find saves its calibration`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate((aim) => {
+        globalThis.probe.aimResponses = { A: aim, B: aim };
+      }, measuredAim);
+      await installFindRoom(page);
+      await connect('A');
+      await aimReady(page);
+      await page.locator('#limitsGo').evaluate((b) => b.click());
+      await advanceFindUntil(page, async () =>
+        (await page.locator('#status').textContent()).includes(
+          'Estimated range saved',
+        ),
+      );
+      const before = await page.evaluate(() => ({
+        trips: globalThis.probe.travelRequests.length,
+        saved: globalThis.probe.aimPosts.at(-1),
+      }));
+      if (action === 'switch bridges') {
+        await connect('B');
+        await aimReady(page);
+      } else {
+        await page.locator('#limitsGo').evaluate((b) => b.click());
+        await page.locator('#limitsStop').evaluate((b) => b.click());
+        await findIdle(page);
+      }
+      await page.clock.fastForward(2500);
+      const trips = await page.evaluate(() => globalThis.probe.travels);
+      assert.ok(before.trips > 0);
+      assert.deepEqual(
+        trips.slice(before.trips),
+        [],
+        'no automatic travel after the handoff',
+      );
+      assert.equal(before.saved?.[0], 'A', 'A saved before reporting success');
+      const { panMin, panMax, tiltMin, tiltMax, fovH, fovV, tiltDegPerUnit } =
+        before.saved[1];
+      assert.deepEqual([panMin, panMax, tiltMin, tiltMax], [-60, 60, -20, 20]);
+      const cache = await cachedAim(page, 'A');
+      assert.deepEqual(cache.lens, { fovH, fovV, tiltDegPerUnit });
+      // A 40-pixel shift per 10 pan units measures a roughly 96-degree lens.
+      assert.ok(Math.abs(fovH - 96) < 2);
+    },
+    20000,
+  ]),
+  ...['cancel', 'snapshot failure'].map((ending) => [
+    `Q1187: ${ending} before the first Find move preserves the other tab's pose`,
+    async (page) => {
+      const other = await page.context().newPage();
+      await other.goto(page.url());
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (a, attach, read) => {
+          await page.route('**/sphereView.js', (route) => route.abort());
+          const b = await attach(other);
+          await a.connect();
+          await b.connect();
+          await page.evaluate(() => {
+            globalThis.probe.holdProfiled = true;
+            document.getElementById('limitsGo').click();
+          });
+          await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+          await nudgeRight(other);
+          await other.waitForFunction(() =>
+            document.getElementById('pose').textContent.startsWith('Pan +10 '),
+          );
+          await b.flush();
+          assert.equal((await read()).pan, 10);
+          assert.equal((await cachedAim(page, 'A')).pan, 10);
+          await page.evaluate((ending) => {
+            if (ending === 'cancel')
+              document.getElementById('limitsStop').click();
+            globalThis.probe.failSnapshot = true;
+            globalThis.probe.resumeProfiled();
+          }, ending);
+          await findIdle(page);
+          const after = await cachedAim(page, 'A');
+          assert.equal(
+            after.pan,
+            10,
+            'stopping Find preserved the shared browser cache',
+          );
+          await page.clock.fastForward(2000);
+          assert.deepEqual(a.movements, []);
+          assert.deepEqual(
+            a.writes,
+            [],
+            'an unmoved Find must not publish aim',
+          );
+          assert.deepEqual(
+            [after.pan, (await read()).pan, (await cachedAim(other, 'A')).pan],
+            [10, 10, 10],
+          );
+        },
+      );
+    },
+  ]),
+  ...['move', 'travel'].flatMap((resource) =>
+    ['headers', 'body'].map((stage) => [
+      `Q1188: Stop closes a Find ${resource} response held at ${stage}`,
+      async (page) => {
+        const server = createServer((req, res) => {
+          if (req.url !== '/A/api/' + resource)
+            return res.end('<title>Find</title>');
+          req.resume();
+          res.once('close', () => server.emit('motion-closed'));
+          server.emit('motion-started');
+          if (stage === 'body') {
+            // A refused step reads its error body; travel reads its receipt.
+            res.writeHead(resource === 'move' ? 503 : 200, {
+              'Content-Type': 'application/json',
+            });
+            res.write('{');
+          }
+        });
+        try {
+          await new Promise((resolve) =>
+            server.listen(0, '127.0.0.1', resolve),
+          );
+          await page.goto(`http://127.0.0.1:${server.address().port}`);
+          const connect = await openApp(page, false, false);
+          await page.clock.pauseAt(
+            await page.evaluate(() => Date.now() + 10000),
+          );
+          await installFindRoom(page);
+          await connect('A');
+          await aimReady(page);
+          await page.route('**/A/api/' + resource, (route) => route.continue());
+          await page.evaluate((resource) => {
+            globalThis.probe.nativeFindMotion = resource;
+          }, resource);
+          let started = false;
+          server.once('motion-started', () => {
+            started = true;
+          });
+          await page.locator('#limitsGo').evaluate((b) => b.click());
+          await advanceFindUntil(page, () => started);
+          if (stage === 'body')
+            await page.waitForFunction(() => globalThis.probe.readingMotion);
+          const closed = once(server, 'motion-closed', {
+            signal: AbortSignal.timeout(2000),
+          });
+          await Promise.all([
+            closed,
+            page.locator('#limitsStop').evaluate((b) => b.click()),
+          ]);
+          await page.clock.fastForward(21 * 60 * 1000);
+          await findIdle(page);
+        } finally {
+          server.closeAllConnections();
+          await new Promise((resolve) => server.close(resolve));
+        }
+      },
+    ]),
+  ),
   ...['headers', 'body'].flatMap((stage) =>
     [
       'Stop',
