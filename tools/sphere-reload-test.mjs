@@ -169,6 +169,9 @@ async function openApp(
     window.fetch = async (url, options) => {
       if (url.startsWith('blob:')) return nativeFetch(url);
       const [, bridge, , resource] = new URL(url).pathname.split('/');
+      // Each Jack in starts with this request; the infrared poll also reads
+      // status, so only hello marks a new connection (Q1207).
+      if (resource === 'hello') (state.handshakes ??= []).push(bridge);
       if (state.auth && resource !== 'hello') {
         const bearer = options?.headers?.Authorization;
         const initial =
@@ -2657,6 +2660,11 @@ export const reloadCases = [
           page,
           partialBody,
           async ({ fixture, waitForShot, read }) => {
+            // Recovery must reuse this connection: no new handshake (Q1207).
+            const handshakes = () =>
+              page.evaluate(() => globalThis.probe.handshakes);
+            const initial = await handshakes();
+            assert.deepEqual(initial, ['A']);
             await page.clock.runFor(4999);
             assert.equal(read.closed, false);
             assert.equal(fixture.reads.length, 1);
@@ -2705,6 +2713,11 @@ export const reloadCases = [
               await page.locator('#uplinkState').textContent(),
               'Jacked in',
               'the same connection recovers without reloading or reconnecting',
+            );
+            assert.deepEqual(
+              await handshakes(),
+              initial,
+              'recovery opened no new connection',
             );
           },
         );
@@ -10309,6 +10322,45 @@ export const surveyRaceCases = [
       );
     },
   ]),
+  [
+    'Q1205: jacking out before a lost travel reply shows Position unknown',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(30), paused: true });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => (globalThis.probe.holdTravel = true));
+      await page.keyboard.press('1');
+      await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      await page.waitForFunction(() =>
+        /moving/.test(document.getElementById('pose').textContent),
+      );
+      // Jack out manually while the receipt is still withheld.
+      await page.evaluate(() => document.getElementById('jackOut').click());
+      await statusIs(page, /^Jacked out\./);
+      await page.clock.fastForward(9000);
+      const unconfirmed = () =>
+        page.evaluate(() =>
+          Object.values(localStorage).some((v) =>
+            v.includes('"travelUnconfirmed"'),
+          ),
+        );
+      await page.waitForFunction(() =>
+        Object.values(localStorage).some((v) =>
+          v.includes('"travelUnconfirmed"'),
+        ),
+      );
+      assert.equal((await cellState(page)).pose, 'Position unknown');
+      assert.equal(await page.locator('#keys .at').count(), 0);
+      // A late receipt for the abandoned attempt cannot restore a guess.
+      await page.evaluate(() => globalThis.probe.resumeTravel());
+      await page.clock.fastForward(120000);
+      assert.equal((await cellState(page)).pose, 'Position unknown');
+      assert.equal(await unconfirmed(), true);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.travelRequests.length),
+        1,
+      );
+    },
+  ],
   ...['headers', 'body', 'bridge switch'].map((stage) => [
     `Q991: a deferred recall settles safely after a lost travel reply (${stage})`,
     async (page) => {
@@ -11909,6 +11961,72 @@ export const surveyRaceCases = [
     },
     20000,
   ]),
+  [
+    'Q1137/Q1206: canceling a second touch during a small-step drag clears the moving color',
+    async (page) => {
+      const connect = await openApp(page, false, false, '', true);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        globalThis.probe.aimLens = {
+          A: { fovH: 60, fovV: 40, tiltDegPerUnit: 1 },
+        };
+      });
+      await connect('A');
+      await aimReady(page);
+      for (let i = 0; i < 20; i++) {
+        if (await page.evaluate(() => !!globalThis.gjSceneProbe)) break;
+        await page.clock.fastForward(500);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      await page.clock.fastForward(1200);
+      const model = page.locator('#model');
+      await model.evaluate((element) => {
+        globalThis.probe.touchCanceled = false;
+        element.addEventListener('pointercancel', () => {
+          globalThis.probe.touchCanceled = true;
+        });
+      });
+      const box = await model.boundingBox();
+      const x = box.x + box.width / 2,
+        y = box.y + box.height / 2;
+      const session = await page.context().newCDPSession(page);
+      const touch = (type, touchPoints) =>
+        session.send('Input.dispatchTouchEvent', { type, touchPoints });
+      const moves = () =>
+        page.evaluate(() => globalThis.probe.moveRequests?.length ?? 0);
+      const indicators = () =>
+        page.evaluate(() => ({
+          ...globalThis.gjSceneProbe(),
+          moving: globalThis.gjSceneMoving(),
+        }));
+      // 60 px at 3 px a step is 20 units: two small steps of 10.
+      await touch('touchStart', [{ x, y }]);
+      await touch('touchMove', [{ x: x + 30, y }]);
+      await touch('touchMove', [{ x: x + 60, y }]);
+      await touch('touchEnd', []);
+      await page.waitForFunction(() => globalThis.probe.moveRequests?.length);
+      assert.equal(await moves(), 1);
+      assert.equal((await indicators()).moving, true);
+      // A second touch starts before the last step is sent, then cancels.
+      await touch('touchStart', [{ x, y }]);
+      await touch('touchCancel', []);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.touchCanceled),
+        true,
+      );
+      await page.clock.fastForward(5000);
+      assert.equal(await moves(), 1, 'the interrupted drag sends no more');
+      assert.deepEqual(await indicators(), {
+        trip: false,
+        ring: false,
+        tether: false,
+        moving: false,
+      });
+      assert.doesNotMatch(await page.locator('#pose').textContent(), /moving/);
+      await session.detach();
+    },
+    20000,
+  ],
   [
     'Q1147: a snapshot response held across a nudge is filed at neither pose',
     async (page) => {

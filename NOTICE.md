@@ -518,3 +518,9 @@ explicit equal-second policy for older records (Q1199), added regressions for
 restored partial-cell ordering (Q1200, already fixed by Q994) and the restored
 center cell's age (Q1201), and kept the sphere toolbar inside its stage on
 narrow screens (Q1202).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) showed "Position unknown" when
+a travel reply is lost after a manual Jack out (Q1205), cleared the model's
+moving color when a canceled second touch ends a small-step drag (Q1206), and
+made the saved-shot recovery regressions fail if a retry opens a new connection
+(Q1207).
