@@ -518,3 +518,9 @@ explicit equal-second policy for older records (Q1199), added regressions for
 restored partial-cell ordering (Q1200, already fixed by Q994) and the restored
 center cell's age (Q1201), and kept the sphere toolbar inside its stage on
 narrow screens (Q1202).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) gave a saved-shots file over
+the bridge's byte limit its own repair hint, asking to compact it to 16 KiB
+instead of trimming slots (Q1208), and kept blocked sphere writes bounded
+across reconnects and room switches by keying them by storage key (Q1209), with
+regressions for both.

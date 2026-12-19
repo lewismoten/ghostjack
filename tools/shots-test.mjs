@@ -968,6 +968,56 @@ export const savedShotCases = [
       );
     },
   ]),
+  ...['startup', 'hot restore'].map((when) => [
+    `Q1208: a shots file over the byte limit asks for a size repair at ${when}`,
+    async (page) => {
+      // A valid empty list padded one byte past 16 KiB: only whitespace is
+      // in excess, so slot-count advice could never repair it.
+      const limit = 16 * 1024;
+      const oversized = '[]' + ' '.repeat(limit - 1);
+      assert.equal(Buffer.byteLength(oversized), limit + 1);
+      const sizeHint = /compact it to 16 KiB or less/;
+      const slotHint = /nine/;
+      await withBridge(
+        async ({ base, request, file }) => {
+          await openClient(page, base);
+          if (when === 'hot restore') {
+            await ready(page);
+            await writeFile(file, oversized);
+            // A slot write is the first request to meet the oversized file.
+            await submitEdit(page, 1, null);
+            await page.waitForFunction(() =>
+              /^Shot not saved/.test(
+                document.getElementById('status').textContent,
+              ),
+            );
+            const status = await page.locator('#status').textContent();
+            assert.match(status, sizeHint);
+            assert.doesNotMatch(status, slotHint);
+            assert.equal((await request()).status, 409);
+          } else assert.equal((await request()).status, 503);
+          // The load (and its retries) explain the size problem too.
+          await page.waitForFunction(() =>
+            /Retrying/.test(
+              document.getElementById('shotsLoadStatus').textContent,
+            ),
+          );
+          const load = await page.locator('#shotsLoadStatus').textContent();
+          assert.match(load, sizeHint);
+          assert.doesNotMatch(load, slotHint);
+          assert.ok(await page.locator('#keySet').isDisabled());
+          assert.equal(await readFile(file, 'utf8'), oversized);
+          // Compacting to the limit repairs it.
+          await writeFile(file, '[]');
+          await page.clock.runFor(31000);
+          await ready(page);
+          assert.equal(await page.locator('#shotsLoadStatus').isHidden(), true);
+        },
+        when === 'startup' ? [] : [shot('Original')],
+        { shotsSource: when === 'startup' ? oversized : undefined },
+      );
+    },
+  ]),
   [
     'Q1083/Q1125: an oversized or malformed shots file is preserved until repaired',
     async () => {

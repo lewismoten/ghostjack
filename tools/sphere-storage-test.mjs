@@ -1791,6 +1791,116 @@ const journalCases = [
     30000,
   ],
   [
+    'Q1209: reconnects and room switches do not pile up blocked write transactions',
+    async (page) => {
+      await seedCheckpoint(page);
+      const peer = await secondPainter(page);
+      await holdSphereStore(peer);
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        const transaction = IDBDatabase.prototype.transaction;
+        painter.pendingWrites = 0;
+        IDBDatabase.prototype.transaction = function (...args) {
+          const tx = transaction.apply(this, args);
+          if (
+            this.name === 'ghostjack-sphere' &&
+            tx.mode === 'readwrite' &&
+            tx.objectStoreNames.contains('spheres')
+          ) {
+            painter.pendingWrites++;
+            const settled = () => painter.pendingWrites--;
+            tx.addEventListener('complete', settled);
+            tx.addEventListener('abort', settled);
+          }
+          return tx;
+        };
+      });
+      // Each cycle gives the keeper a fresh room object for the same storage
+      // key (a reconnect, or a switch away and back), then paints and waits
+      // for the quiet autosave. The peer holds the store throughout.
+      const counts = [];
+      for (let i = 0; i < 12; i++) {
+        await page.evaluate((i) => {
+          const { painter } = globalThis;
+          if (i % 3 === 2) painter.storage.use('B').catch(() => {});
+          painter.storage.use('A').catch(() => {});
+          painter.paint(i % 2 ? 'red' : 'blue', 0, 11 + i);
+        }, i);
+        await page.clock.runFor(4000);
+        counts.push(
+          await page.evaluate(async () => {
+            // Let IndexedDB deliver abort events before counting live writes.
+            await indexedDB.databases();
+            return globalThis.painter.pendingWrites;
+          }),
+        );
+      }
+      assert.ok(
+        counts.every((n) => n > 0 && n <= 3),
+        counts.join(', '),
+      );
+      // Once the peer lets go, every write settles and a fresh save still
+      // lands the latest paint.
+      await peer.evaluate(() => globalThis.rebaseTest.unblock());
+      const settled = () =>
+        page.evaluate(async () => {
+          const { testPendingSaves } = await import('/sphere.js');
+          await indexedDB.databases();
+          return (
+            !testPendingSaves.has('A') && !globalThis.painter.pendingWrites
+          );
+        });
+      for (let tries = 0; tries < 30 && !(await settled()); tries++)
+        await page.clock.runFor(1000);
+      assert.ok(await settled());
+      await page.evaluate(() => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 30);
+        painter.saving = painter.storage.save();
+      });
+      await page.clock.runFor(4000);
+      assert.equal(await page.evaluate(() => globalThis.painter.saving), true);
+      assert.deepEqual(
+        (await page.evaluate(() => globalThis.painter.stored([1024]))).samples,
+        [['red', 30]],
+      );
+      for (let tries = 0; tries < 30 && !(await settled()); tries++)
+        await page.clock.runFor(1000);
+      assert.ok(await settled());
+    },
+    40000,
+  ],
+  [
+    'Q1209: an earlier room keeps blocked writes for paint newer rooms did not replace',
+    async (page) => {
+      await seedCheckpoint(page);
+      const peer = await secondPainter(page);
+      await holdSphereStore(peer);
+      // The first room's paint at -90 degrees is never painted over; the
+      // later rooms for the same key paint only the center.
+      for (let i = 0; i < 6; i++) {
+        await page.evaluate((i) => {
+          const { painter } = globalThis;
+          if (i) painter.storage.use('A').catch(() => {});
+          painter.paint(i ? 'blue' : 'red', i ? 0 : -90, 11 + i);
+        }, i);
+        await page.clock.runFor(4000);
+      }
+      await peer.evaluate(() => globalThis.rebaseTest.unblock());
+      for (let i = 0; i < 30; i++) await page.clock.runFor(1000);
+      await peer.reload();
+      await openPainter(peer);
+      assert.deepEqual(
+        await peer.evaluate(() => globalThis.painter.samples([512, 1024])),
+        [
+          ['red', 11],
+          ['blue', 16],
+        ],
+      );
+    },
+    60000,
+  ],
+  [
     'Q1079: a blocked store keeps one journal writer and commits the latest cumulative edit on unlock',
     async (page) => {
       await seedCheckpoint(page);

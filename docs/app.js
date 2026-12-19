@@ -2135,6 +2135,14 @@ function renderKeys() {
 const SHOT_READ_TIMEOUT_MS = 5000;
 const SHOTS_REPAIR =
   'Repair shots.json on the bridge to contain at most nine valid saved shots.';
+// A file over the bridge's byte limit can hold a valid list padded with
+// whitespace, so slot-count advice can't repair it (Q1208).
+const SHOTS_TOO_LARGE =
+  'Repair shots.json on the bridge: the file is too large; compact it to 16 KiB or less.';
+const shotsRepair = (error) =>
+  typeof error === 'string' && error.includes('file too large')
+    ? SHOTS_TOO_LARGE
+    : SHOTS_REPAIR;
 async function loadShots(request, retryDelay = 1000) {
   if (request !== bridgeRequest || !connected) return;
   request.knownShotEdits ??= Array.from({ length: MAX_SHOTS }, (_, i) =>
@@ -2145,7 +2153,6 @@ async function loadShots(request, retryDelay = 1000) {
   const controller = (request.shotsController = new AbortController());
   let timeout;
   let problem = 'Saved shots could not be loaded.';
-  const repair = SHOTS_REPAIR;
   try {
     // Fence saves an earlier connection or page load never settled before
     // this one can edit or trust the list (Q1194).
@@ -2165,19 +2172,24 @@ async function loadShots(request, retryDelay = 1000) {
       );
       return;
     }
-    if (r.status === 409) problem = repair;
     if (!r.ok) {
-      if (r.status === 503) {
-        const error = (await r.json())?.error;
-        if (typeof error === 'string' && error.startsWith('Repair shots.json'))
-          problem = repair;
+      if (r.status === 409 || r.status === 503) {
+        const error = await r.json().then(
+          (body) => body?.error,
+          () => null,
+        );
+        if (
+          r.status === 409 ||
+          (typeof error === 'string' && error.startsWith('Repair shots.json'))
+        )
+          problem = shotsRepair(error);
       }
       throw new Error('saved shots unavailable');
     }
     const list = await r.json();
     if (request !== bridgeRequest) return;
     if (!validSavedShots(list)) {
-      problem = repair;
+      problem = SHOTS_REPAIR;
       throw new Error(problem);
     }
     shots = Array.from({ length: MAX_SHOTS }, (_, i) => list[i] ?? null);
@@ -2276,7 +2288,7 @@ function invalidateShots(request, e) {
   atSlot = 0;
   const problem =
     typeof e?.message === 'string' && e.message.startsWith('Repair shots.json')
-      ? SHOTS_REPAIR
+      ? shotsRepair(e.message)
       : 'Saved shots changed on the bridge.';
   setStatus(`Shot not saved: ${problem}`, true);
   $('shotsLoadStatus').textContent = `${problem} Reloading saved shots.`;
