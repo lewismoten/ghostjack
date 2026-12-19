@@ -2666,10 +2666,52 @@ async function writeEdit(key, n, edit) {
     }
   }
 }
+// Poses from this tab's own SET keep its exact numbers; a list read back from
+// the bridge is rounded (whole steps, crops to 0.001). Both name one view.
+function samePose(a, b) {
+  if (a === b) return true;
+  const x = String(a).split(','),
+    y = String(b).split(',');
+  return (
+    x.length === y.length &&
+    x.every(
+      (v, i) =>
+        v === y[i] ||
+        (v !== '' &&
+          y[i] !== '' &&
+          Math.abs(Number(v) - Number(y[i])) < (i < 2 ? 0.5 : 0.002)),
+    )
+  );
+}
+// The pose this tab last confirmed with the bridge for slot n, or null while
+// the list is unknown or this tab still has an edit for that slot in flight.
+function confirmedPose(n) {
+  const request = bridgeRequest;
+  const i = n - 1;
+  if (
+    !request?.shotsReady ||
+    request.pendingShots?.[i] ||
+    request.slotEdits[i]?.pending
+  )
+    return null;
+  return poseKey(request.savedShots[i] ?? CENTER);
+}
 // A confirmed clear also retires older captures regardless of pose. The
 // record survives an interrupted lock wait and is reapplied on the next load.
 function staleShotPic(edit, entry, n) {
-  if (!edit) return false;
+  if (!edit || !Object.hasOwn(edit, 'shot')) {
+    // No page recorded the slot's latest assignment (another device, or a
+    // tab that closed before the bridge answered): the list the bridge last
+    // served decides which view the slot means (Q1124).
+    const confirmed = confirmedPose(n);
+    if (
+      confirmed &&
+      entry.pose !== undefined &&
+      !samePose(entry.pose, confirmed)
+    )
+      return true;
+    if (!edit) return false;
+  }
   // A delayed record from an older page can describe a superseded edit.
   // Keep a picture that matches the destination we verified on the bridge.
   const request = bridgeRequest;
@@ -2681,6 +2723,15 @@ function staleShotPic(edit, entry, n) {
     JSON.stringify(edit.shot) !== JSON.stringify(request.savedShots[i])
   )
     return entry.pose !== poseKey(request.savedShots[i] ?? CENTER);
+  // Every confirmed assignment, including a first save or a rename at the
+  // same pose, records the view the slot now means. A capture of any other
+  // view came from a tab that has not seen the change yet (Q1122).
+  if (
+    Object.hasOwn(edit, 'shot') &&
+    entry.pose !== undefined &&
+    !samePose(entry.pose, edit.result ?? poseKey(edit.shot ?? CENTER))
+  )
+    return true;
   if (entry.pose === undefined) return !(entry.cap > edit.at);
   if (entry.pose === edit.pose) return true;
   if (edit.clear) return !(entry.cap > edit.at);
@@ -3211,6 +3262,7 @@ function storeShot(n, shot) {
     const pictureEdit = {
       at: captureStamp(),
       shot,
+      result: target, // the view the slot means after this edit (Q1122)
       pose: old === target ? null : old,
       clear: !shot,
       withoutFrame: !frame && !sameSavedPose,

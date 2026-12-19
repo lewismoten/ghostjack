@@ -57,14 +57,23 @@ try {
       await new Promise((r) => setTimeout(r, 100));
     }
   }
-  // unreadable: no 200 + [], and a write is refused
+  // unreadable: no 200 + [], and neither write is accepted. All three routes
+  // report the same retryable status for the same read failure (Q1126).
   let r = await call('/api/shots');
   assert.equal(r.status, 503);
+  const message = (await r.json()).error;
   r = await call('/api/shots', {
     method: 'POST',
     body: JSON.stringify([null, { name: 'New shot', pan: 1, tilt: 1 }]),
   });
   assert.equal(r.status, 503);
+  assert.equal((await r.json()).error, message);
+  r = await call('/api/shots/2?write=q1126', {
+    method: 'POST',
+    body: JSON.stringify({ name: 'New shot', pan: 1, tilt: 1 }),
+  });
+  assert.equal(r.status, 503, 'the slot route matches GET and whole-list POST');
+  assert.equal((await r.json()).error, message);
   chmodSync(file, 0o600);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), owner);
   // readable again: the saved list comes back and a write can go through
@@ -78,11 +87,11 @@ try {
   assert.equal(r.status, 200);
   assert.equal(JSON.parse(readFileSync(file, 'utf8'))[0].name, 'Owner view');
   console.log(
-    'PASS Q861: unreadable shots are not served or replaced, then recover',
+    'PASS Q861/Q1126: unreadable shots are not served or replaced (503 on all three routes), then recover',
   );
 } catch (e) {
   failed = true;
-  console.log(`FAIL Q861: ${e.message}`);
+  console.log(`FAIL Q861/Q1126: ${e.message}`);
 } finally {
   bridge.kill('SIGKILL');
   try {

@@ -7489,6 +7489,7 @@ async function savedSphere(page, bridge) {
   }
   throw new Error(`no saved sphere for ${bridge}`);
 }
+const storedPics = async (page) => JSON.parse((await rawPics(page)) || '{}');
 const rawPics = (page, bridge = 'A') =>
   page.evaluate(
     (bridge) =>
@@ -7575,6 +7576,63 @@ async function shotPeers(page, firstPan = 10, secondPan = 10) {
   }
   await shareShots([page, second], shots);
   return second;
+}
+
+// Q1122/Q1123: an editor tab aimed at pan +30 (blue frames) and a stale tab
+// at center (red frames). Slot 1 starts as `first`; the rest sit at pan 50.
+const CENTER_SHOT = { name: 'Center', pan: 0, tilt: 0, crop: null };
+async function staleShotPeers(page, first) {
+  const shots = nineShots(50);
+  shots[0] = first;
+  const editor = await page.context().newPage();
+  editor.setDefaultTimeout(10000);
+  await editor.goto(page.url());
+  for (const [tab, aimPan] of [
+    [page, 0],
+    [editor, 30],
+  ]) {
+    await surveyApp(tab, { shots, aimPan, paused: true });
+    await tab.evaluate(() =>
+      document.querySelector('input[name="keylabel"][value="pics"]').click(),
+    );
+  }
+  await shareShots([page, editor], shots);
+  // The editor's frame at +30 is what a SET there binds to.
+  await colorSnapshots(editor, 'blue');
+  await trackFrameDecodes(editor);
+  await settleFirstSnapshot(editor);
+  await statusIs(editor, /^Fresh frame/);
+  await settleFrameDecodes(editor);
+  // The stale tab cannot refresh its slots until the test lets it.
+  await page.evaluate(() => (globalThis.probe.holdPeerRead = true));
+  return { editor, shots };
+}
+// The stale tab, still believing slot 1 means center, takes a later red
+// center snapshot, then may refresh its slots from the bridge.
+async function staleCenterCapture(page) {
+  await colorSnapshots(page, 'red');
+  await trackFrameDecodes(page);
+  await page.clock.runFor(1000);
+  await page.evaluate(() => document.getElementById('shot').click());
+  await page.waitForFunction(() => globalThis.probe.snapshotResponses >= 1);
+  await statusIs(page, /Fresh frame|Snapshot taken/);
+  await settleFrameDecodes(page);
+  await page.clock.runFor(50);
+  await settleShotPics(page);
+  await page.evaluate(() => {
+    const probe = globalThis.probe;
+    probe.holdPeerRead = false;
+    probe.releasePeerRead?.();
+  });
+  for (let i = 0; i < 5; i++) {
+    await page.clock.runFor(100);
+    await settleShotPics(page);
+  }
+  await page.waitForFunction(
+    () =>
+      !document.querySelector('#keys [data-slot="1"]').disabled ||
+      document.getElementById('keys').hidden,
+  );
 }
 
 async function holdPictureLock(page) {
@@ -7941,9 +7999,11 @@ export const surveyRaceCases = [
         survivingPicture = await page.evaluate(() => {
           const key = 'gm-shotpics:' + location.origin + '/A';
           const picture = JSON.parse(localStorage.getItem(key + ':slot:1'));
-          localStorage.setItem(key, JSON.stringify({ 1: picture, 2: picture }));
+          // Slot 2 is at pan 20; its picture names that view (Q1124).
+          const second = { ...picture, pose: '20,0,' };
+          localStorage.setItem(key, JSON.stringify({ 1: picture, 2: second }));
           localStorage.removeItem(key + ':slot:1');
-          return picture;
+          return second;
         });
       }
       await second.waitForFunction(
@@ -8603,6 +8663,153 @@ export const surveyRaceCases = [
         Array.from({ length: 8 }, (_, i) => [i + 2, '0,0,254']),
       );
       assert.deepEqual((await shotPicRecords(second)).A, destination);
+    },
+  ],
+  ...[
+    ['an empty slot gets its first save', null, ['Wall']],
+    ['a center slot is remapped, then renamed', CENTER_SHOT, ['Wall', 'Mural']],
+  ].map(([label, first, names]) => [
+    `Q1122: a stale center capture cannot replace the picture after ${label}`,
+    async (page) => {
+      const { editor, shots } = await staleShotPeers(page, first);
+      for (const name of names) {
+        await setSlot(editor, 1, name);
+        await statusIs(editor, new RegExp(`^Shot 1 saved: ${name}\\.`));
+        await settleShotPics(editor);
+      }
+      assert.equal(shots[0].name, names.at(-1));
+      assert.equal((await storedPics(editor))[1]?.pose, '30,0,');
+      await staleCenterCapture(page);
+      assert.equal(
+        await page.locator('#keys [data-slot="1"]').getAttribute('title'),
+        `1: ${names.at(-1)}`,
+      );
+      for (const tab of [page, editor]) {
+        assert.equal((await storedPics(tab))[1]?.pose, '30,0,');
+        assert.deepEqual((await shotPicRecords(tab)).A, { 1: '0,0,254' });
+      }
+    },
+  ]),
+  [
+    'Q1125: a malformed saved crop keeps editing off until repaired, then edits run in turn',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        globalThis.probe.shots = [
+          { name: 'Bad', pan: 30, tilt: 0, crop: [null, 0, 0.5, 0.5] },
+        ];
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('shotsLoadStatus').hidden,
+      );
+      assert.match(
+        await page.locator('#shotsLoadStatus').textContent(),
+        /shots\.json/,
+      );
+      assert.ok(await page.locator('#keySet').isDisabled());
+      await page.evaluate(() => {
+        globalThis.probe.shots = [
+          { name: 'Fixed', pan: 30, tilt: 0, crop: [0.25, 0.25, 0.5, 0.5] },
+        ];
+      });
+      await page.clock.fastForward(1100);
+      await page.waitForFunction(
+        () =>
+          !document.getElementById('keySet').disabled &&
+          document.getElementById('shotsLoadStatus').hidden,
+      );
+      // Clearing a zoomed slot formats its old pose after the save; the
+      // next edit must still reach the bridge.
+      await clearShotSlot(page, 1);
+      await statusIs(page, /^Shot 1 cleared\./);
+      await setSlot(page, 2, 'Two');
+      await statusIs(page, /^Shot 2 saved: Two\./);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.shotPosts.map(([, shot, slot]) => [
+            slot,
+            shot?.name ?? null,
+          ]),
+        ),
+        [
+          [1, null],
+          [2, 'Two'],
+        ],
+      );
+    },
+  ],
+  [
+    'Q1123: a rejected stale capture keeps the valid picture it would displace',
+    async (page) => {
+      const { editor } = await staleShotPeers(page, CENTER_SHOT);
+      await setSlot(editor, 1, 'Wall');
+      await statusIs(editor, /^Shot 1 saved: Wall\./);
+      await settleShotPics(editor);
+      const valid = (await storedPics(editor))[1];
+      assert.equal(valid?.pose, '30,0,');
+      const record = await editor.evaluate(() =>
+        JSON.parse(
+          localStorage.getItem(
+            'gm-shotedit:gm-shotpics:' + location.origin + '/A:1',
+          ),
+        ),
+      );
+      assert.equal(record.pose, '0,0,');
+      // Only the stale tab remains, so no in-memory copy can mask a loss.
+      await editor.close();
+      await staleCenterCapture(page);
+      assert.deepEqual((await storedPics(page))[1], valid);
+    },
+  ],
+  [
+    'Q1124: reopening after a committed clear drops the cleared slot picture',
+    async (page) => {
+      const shots = nineShots(50);
+      shots[0] = { name: 'Wall', pan: 30, tilt: 0, crop: null };
+      await surveyApp(page, { shots, aimPan: 30, paused: true });
+      await page.evaluate(() =>
+        document.querySelector('input[name="keylabel"][value="pics"]').click(),
+      );
+      await shareShots([page], shots);
+      await colorSnapshots(page, 'blue');
+      await trackFrameDecodes(page);
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.equal((await storedPics(page))[1]?.pose, '30,0,');
+      // The bridge commits the clear; the tab closes before its answer.
+      await page.evaluate(() => (globalThis.probe.holdShotAck = true));
+      await clearShotSlot(page, 1);
+      await page.waitForFunction(() => globalThis.probe.releaseShotAck);
+      assert.equal(shots[0], null);
+      const url = page.url();
+      const reopened = await page.context().newPage();
+      reopened.setDefaultTimeout(10000);
+      await page.close();
+      await reopened.goto(url);
+      await surveyApp(reopened, { shots, aimPan: 30, paused: true });
+      await reopened.evaluate(() =>
+        document.querySelector('input[name="keylabel"][value="pics"]').click(),
+      );
+      for (let i = 0; i < 5; i++) {
+        await reopened.clock.runFor(100);
+        await settleShotPics(reopened);
+      }
+      assert.equal(
+        await reopened.locator('#keys [data-slot="1"]').getAttribute('title'),
+        '1: center (empty)',
+      );
+      assert.equal(
+        await reopened.evaluate(
+          () =>
+            document.querySelector('#keys [data-slot="1"]').style
+              .backgroundImage,
+        ),
+        '',
+      );
+      assert.equal((await storedPics(reopened))[1], undefined);
     },
   ],
   ...[false, true].map((persisted) => [
@@ -10035,6 +10242,7 @@ export const surveyRaceCases = [
         globalThis.probe.travelMs = 5000;
         globalThis.probe.aimLens = {
           A: { fovH: 60, fovV: 40, tiltDegPerUnit: 1 },
+          B: { fovH: 60, fovV: 40, tiltDegPerUnit: 1 },
         };
       });
       await connect('A');
@@ -10066,7 +10274,42 @@ export const surveyRaceCases = [
         ring: false,
         tether: false,
       });
-      await page.evaluate(() => document.getElementById('jackOut')?.click());
+      // Q1127: Jack out must end a trip of its own. Start one on B while B
+      // stays connected, see its ring and tether, then disconnect.
+      await page.waitForFunction(
+        () =>
+          !document.getElementById('shot').disabled &&
+          document
+            .querySelector('#keys [data-slot="1"]')
+            .getAttribute('aria-label')
+            .includes('s1'),
+      );
+      const trips = await page.evaluate(
+        () => globalThis.probe.travelRequests.length,
+      );
+      await page.evaluate(() =>
+        document.querySelector('#keys [data-slot="1"]').click(),
+      );
+      await page.waitForFunction(
+        (n) => globalThis.probe.travelRequests.length > n,
+        trips,
+      );
+      await page.clock.fastForward(300);
+      assert.deepEqual(
+        await scene(),
+        { trip: true, ring: true, tether: true },
+        "B's trip shows its ring and tether",
+      );
+      assert.equal(
+        await page.locator('#uplinkState').textContent(),
+        'Jacked in',
+      );
+      assert.equal(await page.locator('#jackOut').isDisabled(), false);
+      await page.evaluate(() => document.getElementById('jackOut').click());
+      assert.equal(
+        await page.locator('#uplinkState').textContent(),
+        'Flatline',
+      );
       await page.clock.fastForward(500);
       assert.deepEqual(await scene(), {
         trip: false,
