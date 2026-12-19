@@ -1370,6 +1370,11 @@ async function loadAim(request, current) {
   }
 }
 function showPoseLabel() {
+  // Offline, a timed-out trip's pose is unknown until a reconnect checks it.
+  if (!bridgeRequest && poseRequest?.pose?.travelUnconfirmed) {
+    $('pose').textContent = 'Position unknown';
+    return;
+  }
   const target = bridgeRequest?.trip ?? aim;
   const rejected = poseRequest?.pose?.rejected
     ? ', not saved because the bridge rejected it'
@@ -2002,6 +2007,12 @@ async function travel(
           `${e.message} Position unknown. Wait for the camera to stop, then Jack in and verify its aim.`,
           true,
         );
+      } else if (!bridgeRequest && mine()) {
+        // Jacked out before the reply was lost: the offline display still
+        // shows this pose, so drop its numbers instead of a stale guess.
+        atSlot = 0;
+        renderKeys();
+        $('pose').textContent = 'Position unknown';
       }
     } else if (current()) {
       setStatus(`Lost the angle. Move failed: ${e.message}`, true);
@@ -3666,8 +3677,13 @@ document.addEventListener('keydown', (e) => {
   m.addEventListener('pointercancel', () => {
     if (!from || from.request !== bridgeRequest) return;
     from = null;
-    // A canceled preview cannot cancel the bridge's accepted trip.
-    if (!bridgeRequest.trip) aim = null;
+    // A canceled preview cannot cancel the bridge's accepted trip. Without
+    // one, the pointerdown already stopped any drag steps (aimRun), so no
+    // motion owner is left to clear the moving color (Q1206).
+    if (!bridgeRequest.trip) {
+      aim = null;
+      scene?.setMoving(false);
+    }
     showPose(true);
   });
 }

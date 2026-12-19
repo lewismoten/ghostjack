@@ -525,3 +525,9 @@ record (Q1203), and added a two-tab regression. It added bridge regressions
 confirming that a slot edit refuses an unreadable shots file byte-for-byte and
 merges into a list changed on disk since the last read (Q1204), already fixed
 by Q1178.
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) showed "Position unknown" when
+a travel reply is lost after a manual Jack out (Q1205), cleared the model's
+moving color when a canceled second touch ends a small-step drag (Q1206), and
+made the saved-shot recovery regressions fail if a retry opens a new connection
+(Q1207).
