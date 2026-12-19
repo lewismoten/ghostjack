@@ -188,6 +188,15 @@ async function openApp(
         if (url.endsWith('/api/travel')) state.travelHeaders = true;
         return response;
       }
+      if (state.nativeFindMotion && state.nativeFindMotion === resource) {
+        const response = await nativeFetch(url, options);
+        const json = response.json.bind(response);
+        response.json = () => {
+          state.readingMotion = true;
+          return json();
+        };
+        return response;
+      }
       if (resource === 'snapshot.jpg') {
         state.snapshotCrop = new URL(url).searchParams.get('crop');
         const responseFrame = state.snapshotFrame ?? frame;
@@ -325,6 +334,10 @@ async function openApp(
           if (status !== 200)
             return Response.json({ error: 'save failed' }, { status });
         }
+        // Q1182: the bridge's own list became unreadable (a same-address
+        // restart onto a ten-slot shots.json). Writes and reads both refuse.
+        if (state.shotRepair)
+          return Response.json({ error: state.shotRepair }, { status: 503 });
         const lists = (state.shotLists ??= {});
         const list = (lists[bridge] ??= Array.from(
           { length: 9 },
@@ -361,6 +374,8 @@ async function openApp(
         }
         if (state.holdShots === bridge)
           await new Promise((resolve) => (state.resumeShots = resolve));
+        if (state.shotRepair)
+          return Response.json({ error: state.shotRepair }, { status: 503 });
         if (state.shotFailure === 'network')
           throw new TypeError('Failed to fetch');
         if (state.shotFailure === 'http')
@@ -394,6 +409,8 @@ async function openApp(
           Math.max(-max, Math.min(max, Math.round(n ?? 0)));
         const travelId = crypto.randomUUID();
         (state.travelIds ??= {})[bridge] = travelId;
+        // Q1183: a bridge that answers with only part of the receipt.
+        if (state.travelReply) return Response.json(state.travelReply);
         return Response.json({
           ok: true,
           travelId,
@@ -931,6 +948,62 @@ async function assertShotReadClosed(read) {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// A textured surface with hard stops gives the real Find algorithm a known
+// range and measurable lens. Only the fake camera changes its crop.
+async function installFindRoom(page) {
+  await page.route('**/sphereView.js', (route) => route.abort());
+  await page.evaluate(() => {
+    const source = document.createElement('canvas');
+    source.width = 640;
+    source.height = 138;
+    const g = source.getContext('2d');
+    const pixels = g.createImageData(source.width, source.height);
+    let seed = 19;
+    for (let i = 0; i < pixels.data.length; i += 4) {
+      seed = (seed * 16807) % 2147483647;
+      pixels.data.fill(seed % 256, i, i + 3);
+      pixels.data[i + 3] = 255;
+    }
+    g.putImageData(pixels, 0, 0);
+    const frame = document.createElement('canvas');
+    frame.width = 160;
+    frame.height = 90;
+    let x = 240,
+      y = 24;
+    const fetch = window.fetch;
+    window.fetch = async (url, options) => {
+      const path = new URL(url).pathname;
+      if (path === '/A/api/move' || path === '/A/api/travel') {
+        const { dx = 0, dy = 0 } = JSON.parse(options.body);
+        x = Math.max(0, Math.min(480, x + dx * 4));
+        y = Math.max(0, Math.min(48, y + dy * 1.2));
+      }
+      if (path === '/A/api/snapshot.jpg' && url.includes('profile=')) {
+        frame.getContext('2d').drawImage(source, -x, -y);
+        return new Response(
+          Uint8Array.fromBase64(frame.toDataURL().split(',')[1]),
+        );
+      }
+      return fetch(url, options);
+    };
+  });
+}
+
+// Decode and HTTP run on real time between the fake motor's timer ticks.
+async function advanceFindUntil(page, ready) {
+  for (let i = 0; i < 250; i++) {
+    if (await ready()) return;
+    await page.clock.fastForward(1300);
+    await page.waitForTimeout(10);
+  }
+  assert.fail(
+    'Find did not reach the expected stage: ' +
+      (await page.locator('#status').textContent()) +
+      ' ' +
+      (await page.locator('#limitsInfo').textContent()),
+  );
 }
 
 // Real HTTP is required to hold a response body after fetch has resolved.
@@ -6718,6 +6791,165 @@ export const reloadCases = [
       );
     },
   ],
+  ...['switch bridges', 'cancel a newer Find'].map((action) => [
+    `Q1186: ${action} during the delay after Find saves its calibration`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate((aim) => {
+        globalThis.probe.aimResponses = { A: aim, B: aim };
+      }, measuredAim);
+      await installFindRoom(page);
+      await connect('A');
+      await aimReady(page);
+      await page.locator('#limitsGo').evaluate((b) => b.click());
+      await advanceFindUntil(page, async () =>
+        (await page.locator('#status').textContent()).includes(
+          'Estimated range saved',
+        ),
+      );
+      const before = await page.evaluate(() => ({
+        trips: globalThis.probe.travelRequests.length,
+        saved: globalThis.probe.aimPosts.at(-1),
+      }));
+      if (action === 'switch bridges') {
+        await connect('B');
+        await aimReady(page);
+      } else {
+        await page.locator('#limitsGo').evaluate((b) => b.click());
+        await page.locator('#limitsStop').evaluate((b) => b.click());
+        await findIdle(page);
+      }
+      await page.clock.fastForward(2500);
+      const trips = await page.evaluate(() => globalThis.probe.travels);
+      assert.ok(before.trips > 0);
+      assert.deepEqual(
+        trips.slice(before.trips),
+        [],
+        'no automatic travel after the handoff',
+      );
+      assert.equal(before.saved?.[0], 'A', 'A saved before reporting success');
+      const { panMin, panMax, tiltMin, tiltMax, fovH, fovV, tiltDegPerUnit } =
+        before.saved[1];
+      assert.deepEqual([panMin, panMax, tiltMin, tiltMax], [-60, 60, -20, 20]);
+      const cache = await cachedAim(page, 'A');
+      assert.deepEqual(cache.lens, { fovH, fovV, tiltDegPerUnit });
+      // A 40-pixel shift per 10 pan units measures a roughly 96-degree lens.
+      assert.ok(Math.abs(fovH - 96) < 2);
+    },
+    20000,
+  ]),
+  ...['cancel', 'snapshot failure'].map((ending) => [
+    `Q1187: ${ending} before the first Find move preserves the other tab's pose`,
+    async (page) => {
+      const other = await page.context().newPage();
+      await other.goto(page.url());
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (a, attach, read) => {
+          await page.route('**/sphereView.js', (route) => route.abort());
+          const b = await attach(other);
+          await a.connect();
+          await b.connect();
+          await page.evaluate(() => {
+            globalThis.probe.holdProfiled = true;
+            document.getElementById('limitsGo').click();
+          });
+          await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+          await nudgeRight(other);
+          await other.waitForFunction(() =>
+            document.getElementById('pose').textContent.startsWith('Pan +10 '),
+          );
+          await b.flush();
+          assert.equal((await read()).pan, 10);
+          assert.equal((await cachedAim(page, 'A')).pan, 10);
+          await page.evaluate((ending) => {
+            if (ending === 'cancel')
+              document.getElementById('limitsStop').click();
+            globalThis.probe.failSnapshot = true;
+            globalThis.probe.resumeProfiled();
+          }, ending);
+          await findIdle(page);
+          const after = await cachedAim(page, 'A');
+          assert.equal(
+            after.pan,
+            10,
+            'stopping Find preserved the shared browser cache',
+          );
+          await page.clock.fastForward(2000);
+          assert.deepEqual(a.movements, []);
+          assert.deepEqual(
+            a.writes,
+            [],
+            'an unmoved Find must not publish aim',
+          );
+          assert.deepEqual(
+            [after.pan, (await read()).pan, (await cachedAim(other, 'A')).pan],
+            [10, 10, 10],
+          );
+        },
+      );
+    },
+  ]),
+  ...['move', 'travel'].flatMap((resource) =>
+    ['headers', 'body'].map((stage) => [
+      `Q1188: Stop closes a Find ${resource} response held at ${stage}`,
+      async (page) => {
+        const server = createServer((req, res) => {
+          if (req.url !== '/A/api/' + resource)
+            return res.end('<title>Find</title>');
+          req.resume();
+          res.once('close', () => server.emit('motion-closed'));
+          server.emit('motion-started');
+          if (stage === 'body') {
+            // A refused step reads its error body; travel reads its receipt.
+            res.writeHead(resource === 'move' ? 503 : 200, {
+              'Content-Type': 'application/json',
+            });
+            res.write('{');
+          }
+        });
+        try {
+          await new Promise((resolve) =>
+            server.listen(0, '127.0.0.1', resolve),
+          );
+          await page.goto(`http://127.0.0.1:${server.address().port}`);
+          const connect = await openApp(page, false, false);
+          await page.clock.pauseAt(
+            await page.evaluate(() => Date.now() + 10000),
+          );
+          await installFindRoom(page);
+          await connect('A');
+          await aimReady(page);
+          await page.route('**/A/api/' + resource, (route) => route.continue());
+          await page.evaluate((resource) => {
+            globalThis.probe.nativeFindMotion = resource;
+          }, resource);
+          let started = false;
+          server.once('motion-started', () => {
+            started = true;
+          });
+          await page.locator('#limitsGo').evaluate((b) => b.click());
+          await advanceFindUntil(page, () => started);
+          if (stage === 'body')
+            await page.waitForFunction(() => globalThis.probe.readingMotion);
+          const closed = once(server, 'motion-closed', {
+            signal: AbortSignal.timeout(2000),
+          });
+          await Promise.all([
+            closed,
+            page.locator('#limitsStop').evaluate((b) => b.click()),
+          ]);
+          await page.clock.fastForward(21 * 60 * 1000);
+          await findIdle(page);
+        } finally {
+          server.closeAllConnections();
+          await new Promise((resolve) => server.close(resolve));
+        }
+      },
+    ]),
+  ),
   ...['headers', 'body'].flatMap((stage) =>
     [
       'Stop',
@@ -10126,6 +10358,8 @@ export const surveyRaceCases = [
     [240, 0, -241, 0, -240, 0],
     [0, -95, 0, 96, 0, 95],
     [0, 95, 0, -96, 0, -95],
+    // Q1180: one shared stop short on both axes (120 across, 50 up).
+    [0, -140, 600, 100, 480, 50],
   ].map(([pan, tilt, targetPan, targetTilt, endPan, endTilt]) => [
     `Q1059/Q1144: a survey from (${pan}, ${tilt}) requesting (${targetPan - pan}, ${targetTilt - tilt}) stops at the acknowledged endpoint`,
     async (page) => {
@@ -11633,6 +11867,139 @@ export const surveyRaceCases = [
         return r > 240 && g < 10 && b < 10 && a === 255 ? 'red' : [r, g, b, a];
       });
       assert.equal(restored, 'red');
+    },
+  ],
+  [
+    'Q1181: a stalled re-center reply ends in an unknown position, not a held move',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(30),
+        aimPan: 50,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdTravel = true;
+        document.getElementById('recenter').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      assert.match((await cellState(page)).pose, /moving/);
+      // The bridge's own estimate for a long trip is about 40 seconds. The
+      // page bounds headers and body well inside that and stops guessing.
+      await page.clock.fastForward(8001);
+      await statusIs(page, /Travel reply timed out.*Position unknown.*Jack in/);
+      assert.equal((await cellState(page)).pose, 'Position unknown');
+      assert.equal(await page.locator('.pad button:enabled').count(), 0);
+      const cached = await cachedAim(page, 'A');
+      assert.equal(cached.pan, 50);
+      assert.ok(cached.travelUnconfirmed);
+      await page.evaluate(() => globalThis.probe.resumeTravel());
+      await page.clock.fastForward(120000);
+      assert.equal((await cellState(page)).pose, 'Position unknown');
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.travelRequests.length),
+        1,
+      );
+    },
+  ],
+  ...['recall', 'ALL'].map((via) => [
+    `Q1183: a duration-only travel reply keeps the last finite pose (${via})`,
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(30), paused: true });
+      await settleFirstSnapshot(page);
+      await page.evaluate((via) => {
+        globalThis.probe.travelReply = { ms: 40750 };
+        if (via === 'ALL') document.getElementById('keyAll').click();
+      }, via);
+      if (via === 'recall') await page.keyboard.press('1');
+      await statusIs(
+        page,
+        /Travel reply incomplete.*Position unknown.*Jack in/,
+      );
+      const state = await cellState(page);
+      assert.equal(state.pose, 'Position unknown');
+      assert.equal(state.fresh, 0);
+      const cached = await cachedAim(page, 'A');
+      assert.equal(cached.pan, 0);
+      assert.equal(cached.tilt, 0);
+      assert.equal(cached.moves, undefined);
+      assert.ok(cached.travelUnconfirmed);
+      await page.clock.fastForward(120000);
+      assert.doesNotMatch(
+        await page.locator('#pose').textContent(),
+        /NaN|moving/,
+      );
+      assert.equal(await page.locator('.pad button:enabled').count(), 0);
+      assert.equal(await page.locator('#keys .at').count(), 0);
+    },
+  ]),
+  [
+    'Q1182: a connected tab reloads its shots after a write meets a list needing repair',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(30), paused: true });
+      await settleFirstSnapshot(page);
+      const reads = () =>
+        page.evaluate(() => globalThis.probe.shotReads.length);
+      const before = await reads();
+      // Hold the first clear, queue a second edit behind it, then let the
+      // bridge answer the first with its repair error.
+      await page.evaluate(() => (globalThis.probe.holdShotPost = 'A'));
+      for (const n of [1, 2])
+        await page.evaluate((n) => {
+          document.getElementById('keySet').click();
+          document.querySelector(`#keys [data-slot="${n}"]`).click();
+          document.getElementById('shotClear').click();
+        }, n);
+      await page.waitForFunction(() => globalThis.probe.finishShotPost);
+      await page.evaluate(() => {
+        globalThis.probe.shotRepair =
+          'Repair shots.json on the bridge: expected up to nine valid saved shots.';
+        globalThis.probe.finishShotPost(200);
+      });
+      await statusIs(page, /^Shot not saved: Repair shots\.json/);
+      assert.equal(await page.locator('#keySet').isDisabled(), true);
+      assert.equal(await page.locator('#shotsLoadStatus').isVisible(), true);
+      assert.match(
+        await page.locator('#shotsLoadStatus').textContent(),
+        /^Repair shots\.json/,
+      );
+      // The queued edit belonged to the list that needs repair.
+      await page.clock.fastForward(35000);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.shotPosts.length),
+        1,
+      );
+      assert.ok((await reads()) > before + 1);
+      assert.equal(await page.locator('#keySet').isDisabled(), true);
+      assert.match(
+        await page.locator('#shotsLoadStatus').textContent(),
+        /^Repair shots\.json.*Retrying/,
+      );
+      // Once repaired, the next retry restores the bridge's own list.
+      await page.evaluate(() => (globalThis.probe.shotRepair = null));
+      await page.clock.fastForward(31000);
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      assert.equal(await page.locator('#shotsLoadStatus').isHidden(), true);
+      for (const n of [1, 2])
+        assert.match(
+          await page
+            .locator(`#keys [data-slot="${n}"]`)
+            .getAttribute('aria-label'),
+          new RegExp(`go to shot ${n}$`),
+        );
+      // Editing works again on the repaired list.
+      await page.evaluate(() => {
+        document.getElementById('keySet').click();
+        document.querySelector('#keys [data-slot="1"]').click();
+        document.getElementById('shotClear').click();
+      });
+      await statusIs(page, /^Shot 1 cleared/);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.shotPosts.length),
+        2,
+      );
     },
   ],
 ];

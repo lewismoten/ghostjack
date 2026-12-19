@@ -996,6 +996,140 @@ export const savedShotCases = [
     },
   ],
   [
+    'Q1195: an abandoned write stays refused after 256 newer abandons',
+    async () => {
+      await withBridge(async ({ request, persisted }) => {
+        const post = (path, body) =>
+          request(path, { method: 'POST', body: JSON.stringify(body) });
+        const abandon = async (write) =>
+          (await post('/api/shots/abandon', { write })).json();
+        const original = await persisted();
+        assert.deepEqual(await abandon('fence-0'), { applied: false });
+        for (let i = 1; i <= 256; i++)
+          assert.deepEqual(await abandon(`fence-${i}`), { applied: false });
+        const late = await post('/api/shots/1?write=fence-0', shot('Late'));
+        assert.equal(late.status, 409);
+        assert.deepEqual(await persisted(), original);
+        // The applied record outlasts 256 newer tagged writes too (Q1196).
+        assert.equal(
+          (await post('/api/shots/2?write=applied-x', shot('Kept'))).status,
+          200,
+        );
+        for (let i = 0; i < 256; i++)
+          assert.equal(
+            (await post(`/api/shots/3?write=more-${i}`, shot(`More ${i}`)))
+              .status,
+            200,
+          );
+        assert.deepEqual(await abandon('applied-x'), { applied: true });
+      });
+    },
+  ],
+  ...['same-address reconnect', 'reload'].map((path) => [
+    `Q1194: a ${path} fences an unsettled save before a newer save to its slot`,
+    async (page) => {
+      await withBridge(async ({ base, request, persisted }) => {
+        await openClient(page, base);
+        await ready(page);
+        // Hold the first slot 1 write: the bridge never sees its body yet.
+        let stale, holding;
+        const held = new Promise((resolve) => (holding = resolve));
+        await page.route('**/api/shots/1?*', (route) => {
+          if (stale) return route.fallback();
+          const url = new URL(route.request().url());
+          stale = { path: url.pathname + url.search };
+          stale.body = route.request().postData();
+          holding();
+        });
+        // The abandon call fails too, as it would on a bridge this slow.
+        let offline = true;
+        await page.route('**/api/shots/abandon', (route) =>
+          offline ? route.abort() : route.fallback(),
+        );
+        await submitEdit(page, 1, 'Stale');
+        await held;
+        await page.clock.runFor(5500);
+        await page.waitForFunction(() =>
+          document.getElementById('status').textContent.includes('unconfirmed'),
+        );
+        offline = false;
+        if (path === 'reload') await page.reload();
+        else {
+          await page.locator('#jackOut').evaluate((b) => b.click());
+          await page.locator('#conn').evaluate((form) => form.requestSubmit());
+        }
+        await ready(page);
+        await edit(page, 1, 'Newer');
+        assert.equal((await persisted())[0].name, 'Newer');
+        // The held body finally reaches the bridge.
+        const late = await request(stale.path, {
+          method: 'POST',
+          body: stale.body,
+        });
+        assert.equal(late.status, 409);
+        assert.equal((await persisted())[0].name, 'Newer');
+        assert.deepEqual(
+          await page.evaluate(() =>
+            Object.keys(sessionStorage).filter((key) =>
+              key.startsWith('gm-shotwrites:'),
+            ),
+          ),
+          [],
+        );
+      });
+    },
+  ]),
+  ...['saved', 'changed elsewhere'].map((outcome) => [
+    `Q1196: a forgotten applied write is reported as ${outcome} from the readback`,
+    async (page) => {
+      await withBridge(async ({ base, request, persisted }) => {
+        await openClient(page, base);
+        await ready(page);
+        let confirmSave;
+        const committed = new Promise((resolve) => (confirmSave = resolve));
+        await page.route('**/api/shots/1?*', async (route) => {
+          confirmSave((await route.fetch()).status());
+          // Commit on the bridge, then lose only the HTTP response.
+        });
+        // A restarted bridge no longer remembers the applied write id.
+        await page.route('**/api/shots/abandon', (route) =>
+          route.fulfill({ json: { applied: false } }),
+        );
+        await submitEdit(page, 1, 'Mine');
+        assert.equal(await committed, 200);
+        if (outcome === 'changed elsewhere')
+          assert.equal(
+            (
+              await request('/api/shots/1', {
+                method: 'POST',
+                body: JSON.stringify(shot('Other client')),
+              })
+            ).status,
+            200,
+          );
+        await page.clock.runFor(5500);
+        await page.waitForFunction(() =>
+          /^Shot 1 (saved|not saved|was changed)/.test(
+            document.getElementById('status').textContent,
+          ),
+        );
+        const status = await page.locator('#status').textContent();
+        const expected = outcome === 'saved' ? 'Mine' : 'Other client';
+        assert.equal(
+          status,
+          outcome === 'saved'
+            ? 'Shot 1 saved: Mine.'
+            : 'Shot 1 was changed by another write. Reloaded from the bridge.',
+        );
+        assert.equal((await persisted())[0].name, expected);
+        assert.equal(
+          await page.locator('#keys [data-slot="1"]').getAttribute('title'),
+          `1: ${expected}`,
+        );
+      });
+    },
+  ]),
+  [
     'Q980: a committed clear with a lost reply survives a queued save and offline readback',
     async (page) => {
       await withBridge(async ({ base, request, persisted }) => {

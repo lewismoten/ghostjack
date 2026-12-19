@@ -325,19 +325,37 @@ function setShot(slot, shot) {
 // A page gives up on a slot write it got no answer to (Q875), but the request
 // may still reach the bridge later. Each slot write may carry a write id; the
 // page then asks to abandon that id. The answer is final: either the write
-// already happened, or the bridge refuses it if it ever arrives. Both lists
-// are small and in memory; a restart drops any request still in flight.
+// already happened, or the bridge refuses it if it ever arrives. Ids are kept
+// by age, not count (Q1195): ten minutes is twice the time Node lets a request
+// take to arrive (its default requestTimeout), so a late body can't outlive
+// its fence. Both lists are in memory; a restart drops any request in flight.
 const WRITE_ID = /^[\w-]{1,64}$/;
-const appliedWrites = new Set();
-const abandonedWrites = new Set();
-function remember(set, id) {
-  set.add(id);
-  if (set.size > 256) set.delete(set.values().next().value);
+const WRITE_MEMORY_MS = 10 * 60 * 1000;
+const MAX_ABANDONED = 10000;
+const appliedWrites = new Map(); // id -> time, oldest first
+const abandonedWrites = new Map();
+function forgetOld(map) {
+  const now = Date.now();
+  for (const [id, at] of map) {
+    if (now - at < WRITE_MEMORY_MS) break;
+    map.delete(id);
+  }
+}
+function remember(map, id) {
+  forgetOld(map);
+  map.delete(id);
+  map.set(id, Date.now());
 }
 function abandonWrite(id) {
   if (typeof id !== 'string' || !WRITE_ID.test(id))
     throw Object.assign(new Error('write must be a short id'), { code: 400 });
   if (appliedWrites.has(id)) return { applied: true };
+  forgetOld(abandonedWrites);
+  // Refuse rather than evict a fence; the page retries the abandon later.
+  if (!abandonedWrites.has(id) && abandonedWrites.size >= MAX_ABANDONED)
+    throw Object.assign(new Error('too many abandoned saves; try later'), {
+      code: 503,
+    });
   remember(abandonedWrites, id);
   return { applied: false };
 }
