@@ -465,3 +465,9 @@ restored the Q872 credit (Q1158–Q1161).
 OpenAI Codex (GPT-6) strengthened capture isolation and restart cleanup,
 read-only initial aim rendering, movement cooldowns, and image transform error
 handling, with regressions for Q1162–Q1166.
+
+Claude Code (Claude Opus 5.5) canceled an ask's spoken question when it is
+answered before publishing starts, tightened spoken-answer matching, and added
+regressions for the shared capture slot in both start orders, recovery from a
+capture directory error, and answering an open ask on the connected page by
+keyboard and touch after a reload (Q1167–Q1171).

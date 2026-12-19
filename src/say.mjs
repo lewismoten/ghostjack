@@ -48,18 +48,29 @@ export function voices() {
 }
 
 // Boundary for other voices: (text, {voice, rate}) -> path of an audio file.
-async function synthesize(text, { voice, rate }) {
+// The job's `synth` holds the running process so cancel() can stop it.
+async function synthesize(text, job) {
+  const { voice, rate } = job;
   const file = join(TMP, `say-${randomBytes(6).toString('hex')}.aiff`);
   const args = ['-o', file, '-r', String(rate)];
   if (voice) args.push('-v', voice);
-  await new Promise((resolve, reject) => {
-    const p = spawn('say', args, { stdio: ['pipe', 'ignore', 'ignore'] });
-    p.on('error', reject);
-    p.on('close', (c) =>
-      c ? reject(new Error('speech synthesis failed')) : resolve(),
-    );
-    p.stdin.end(text);
-  });
+  try {
+    await new Promise((resolve, reject) => {
+      const p = spawn('say', args, { stdio: ['pipe', 'ignore', 'ignore'] });
+      job.synth = p;
+      p.stdin.on('error', () => {});
+      p.on('error', reject);
+      p.on('close', (c, signal) =>
+        c || signal ? reject(new Error('speech synthesis failed')) : resolve(),
+      );
+      p.stdin.end(text);
+    });
+  } catch (e) {
+    rmSync(file, { force: true });
+    throw e;
+  } finally {
+    job.synth = null;
+  }
   return file;
 }
 
@@ -220,13 +231,18 @@ const silentPublish = (url) =>
     url,
   ]);
 
+const canceled = () =>
+  Object.assign(new Error('canceled before playing'), { canceled: true });
+
 async function speak(job) {
-  mkdirSync(TMP, { recursive: true });
-  let file = null,
+  let file = job.file,
     mixed = null;
   try {
+    if (job.canceled) throw canceled();
+    mkdirSync(TMP, { recursive: true });
     // Both sources end up as one audio file; the mixer below is the same for speech and uploads.
-    file = job.file || (await synthesize(job.text, job));
+    if (!file) file = await synthesize(job.text, job);
+    if (job.canceled) throw canceled();
     job.status = 'speaking';
     // Mix first, then send the one finished file at the pace. (0.1.2 fix: the
     // pacing options only govern the input right after them, so sending the
@@ -243,6 +259,10 @@ async function speak(job) {
         job.band,
       ),
     );
+    // Last chance to cancel: a requested talk address must be published to
+    // right away (an unused one jams the speaker), so from here it plays.
+    if (job.canceled) throw canceled();
+    job.publishing = true;
     const url = await camera.talkUrl();
     try {
       await run(sendArgs(mixed, url));
@@ -253,8 +273,11 @@ async function speak(job) {
     }
     job.status = 'done';
   } catch (e) {
-    job.status = 'failed';
-    job.error = String(e.message || e).slice(0, 120);
+    if (e.canceled || job.canceled) job.status = 'canceled';
+    else {
+      job.status = 'failed';
+      job.error = String(e.message || e).slice(0, 120);
+    }
   } finally {
     if (file && existsSync(file)) rmSync(file, { force: true });
     if (mixed && existsSync(mixed)) rmSync(mixed, { force: true });
@@ -296,6 +319,23 @@ export function say({
   queue.push(job);
   pump();
   return { id, status: job.status };
+}
+
+// Cancel a speech job any time before it requests the talk address. Returns
+// true when the job will not play (queued, preparing or already canceled).
+export function cancel(id) {
+  const job = jobs.get(id);
+  if (!job || job.publishing) return false;
+  if (job.status === 'done' || job.status === 'failed') return false;
+  job.canceled = true;
+  job.synth?.kill('SIGKILL');
+  const i = queue.indexOf(job);
+  if (i >= 0) {
+    queue.splice(i, 1);
+    job.status = 'canceled';
+    if (job.file) rmSync(job.file, { force: true });
+  }
+  return true;
 }
 
 export const sayStatus = (id) => {

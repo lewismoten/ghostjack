@@ -1,5 +1,6 @@
 // Copied into a temporary bridge directory by agent-media-test.mjs.
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
@@ -34,5 +35,10 @@ export async function snapshot(profile, { signal } = {}) {
   return existsSync(file('still.jpg'))
     ? readFileSync(file('still.jpg'))
     : Buffer.from('synthetic still');
+}
+// Each request is logged; the speech publish writes its file next to this one.
+export async function talkUrl() {
+  mark('talk-request');
+  return fileURLToPath(file('talk-out.flv'));
 }
 export const shutdown = async () => {};

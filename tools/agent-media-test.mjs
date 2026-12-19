@@ -638,3 +638,124 @@ ${mode === 'nonzero' ? "printf 'partial'; exit 9" : 'exit 0'}
     await failing.stop();
   }
 });
+// A stand-in for macOS `say`: waits for say-delay milliseconds, then writes
+// its output file. Returns bridge environment overrides that put it on PATH.
+function fakeSay(f, ms) {
+  mkdirSync(f.path('bin'));
+  f.write('say-delay', String(ms / 1000));
+  writeFileSync(
+    f.path('bin/say'),
+    `#!/bin/sh
+cd "$(dirname "$0")/.." || exit 1
+cat >/dev/null
+while test "$#" -gt 0; do
+  if test "$1" = -o; then output=$2; fi
+  shift
+done
+echo $$ >> say-pids
+sleep "$(cat say-delay)"
+head -c 2048 /dev/zero > "$output"
+`,
+    { mode: 0o755 },
+  );
+  return { PATH: `${f.path('bin')}:${process.env.PATH}`, GJ_SAY_PACE: 'fast' };
+}
+
+const count = (f, name) =>
+  existsSync(f.path(name)) ? statSync(f.path(name)).size : 0;
+
+test('Q1167 page recording and listening share one capture slot in either order', async (t) => {
+  const f = fixture(t);
+  f.write('stream-delay', '650');
+  const { api } = await f.bridge();
+  // Page first: listen arrives while the recording awaits its address.
+  const page = api('record/scoped/start', {});
+  await until(() => count(f, 'stream-request') === 1);
+  assert.equal((await api('listen', { seconds: 1 })).status, 409);
+  const started = await page;
+  assert.equal(started.status, 202);
+  const { id } = await started.json();
+  assert.equal(count(f, 'stream-request'), 1);
+  assert.equal((await api(`record/${id}/stop`, {})).status, 200);
+  // Listen first: the page start arrives while listen awaits its address.
+  const listen = api('listen', { seconds: 1 });
+  await until(() => count(f, 'stream-request') === 2);
+  assert.equal((await api('record/scoped/start', {})).status, 409);
+  const heard = await listen;
+  assert.equal(heard.status, 200);
+  assert.ok((await heard.arrayBuffer()).byteLength > 0);
+  assert.equal(count(f, 'stream-request'), 2);
+  // Both orders released the slot.
+  assert.equal((await api('listen', { seconds: 1 })).status, 200);
+});
+
+test('Q1171 a capture directory error does not wedge later captures', async (t) => {
+  const f = fixture(t);
+  const { api } = await f.bridge();
+  rmSync(f.path('captures'), { recursive: true });
+  f.write('captures', 'not a directory');
+  assert.equal((await api('listen', { seconds: 1 })).status, 502);
+  assert.equal((await api('record/scoped/start', {})).status, 502);
+  rmSync(f.path('captures'));
+  mkdirSync(f.path('captures'));
+  assert.equal((await api('listen', { seconds: 1 })).status, 200);
+  const started = await api('record/scoped/start', {});
+  assert.equal(started.status, 202);
+  const { id } = await started.json();
+  assert.equal((await api(`record/${id}/stop`, {})).status, 200);
+  assert.equal((await api('clip', { seconds: 1 })).status, 200);
+});
+
+const QUESTION = { question: 'Kettle off?', choices: ['Yes', 'No'], listen: 1 };
+test('Q1169 an ask answered during synthesis never requests the talk address', async (t) => {
+  const f = fixture(t);
+  const { api } = await f.bridge(undefined, fakeSay(f, 1500));
+  const { id } = await (await api('ask', QUESTION)).json();
+  await until(() => count(f, 'say-pids') > 0);
+  const answered = await api(`ask/${id}/answer`, { choice: 'b' });
+  assert.equal(answered.status, 200);
+  assert.equal((await answered.json()).source, 'button');
+  await sleep(2500); // past the synthesis delay
+  assert.equal(count(f, 'talk-request'), 0);
+  assert.equal(existsSync(f.path('talk-out.flv')), false);
+  // The canceled job freed the queue: an unanswered ask still speaks.
+  const next = await (await api('ask', QUESTION)).json();
+  await until(() => count(f, 'talk-request') === 1);
+  await until(async () => {
+    const a = await (await api(`ask/${next.id}`)).json();
+    return a.status === 'timeout';
+  });
+  assert.deepEqual(
+    readdirSync(f.path('captures')).filter((n) => n.startsWith('say-')),
+    [],
+  );
+});
+
+test('Q1169 an ask answered while queued behind another line is not spoken', async (t) => {
+  const f = fixture(t);
+  const { api } = await f.bridge(undefined, fakeSay(f, 1000));
+  assert.equal((await api('say', { text: 'First line.' })).status, 202);
+  await until(() => count(f, 'say-pids') > 0);
+  const { id } = await (await api('ask', QUESTION)).json();
+  assert.equal((await api(`ask/${id}/answer`, { choice: 'a' })).status, 200);
+  await until(() => count(f, 'talk-request') === 1);
+  await sleep(1500); // the queued question would have been synthesized by now
+  assert.equal(count(f, 'talk-request'), 1);
+  assert.equal(
+    readFileSync(f.path('say-pids'), 'utf8').trim().split('\n').length,
+    1,
+  );
+});
+
+test('Q1170 letter aliases need a standalone answer; exact choice text always wins', async (t) => {
+  const { mapAnswer } = await fixture(t).load('ask.mjs');
+  assert.equal(mapAnswer('a different option', ['Yes', 'No'], true), 'other');
+  assert.equal(mapAnswer('I see', ['Yes', 'No', 'Later'], false), null);
+  assert.equal(mapAnswer('7', ['7', '8'], true), 'a');
+  assert.equal(mapAnswer('8', ['7', '8'], true), 'b');
+  // Still accepted: a bare letter word, an explicit phrase, and choice text.
+  assert.equal(mapAnswer('Bee!', ['Yes', 'No'], true), 'b');
+  assert.equal(mapAnswer('option B', ['Yes', 'No'], true), 'b');
+  assert.equal(mapAnswer('say see', ['Yes', 'No', 'Later'], true), 'c');
+  assert.equal(mapAnswer('yes please', ['Yes', 'No'], true), 'a');
+});

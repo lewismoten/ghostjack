@@ -83,7 +83,7 @@ clips.
 ```sh
 curl -s -H "$H" -X POST $B/api/say -d '{"text":"Hold the board a little closer."}'
 # {"level":0.03,"chimeLevel":0.008,"id":"…","status":"queued"}
-curl -s -H "$H" $B/api/say/<id>       # queued, speaking, done or failed
+curl -s -H "$H" $B/api/say/<id>       # queued, speaking, done, failed or canceled
 ```
 
 `text` up to 300 characters; optional `voice` (`GET /api/voices`), `level` (0.01
@@ -117,9 +117,12 @@ curl -s -H "$H" $B/api/ask/<id>
 Says the question, then each choice with its letter ("Say ay for Yes, bee for
 No…"), listens `listen` seconds (default 6, max 15) and transcribes locally with
 `whisper-cli` (override with `GJ_WHISPER` and `GJ_WHISPER_MODEL`; if either is
-missing the transcript is `null`). The words map to a choice: a letter word (a,
-ay, bee, see, dee) or the choice's own text; anything else is `other` (if
-allowed) or `null`.
+missing the transcript is `null`). The words map to a choice: the choice's exact
+text (even a single character such as `7`), the choice's text inside a longer
+reply, or a letter on its own (a, ay, bee, see, dee), optionally after "say",
+"option", "letter", "choice" or "answer" ("option B"). A letter word inside a
+longer reply ("a different option", "I see") is not a letter. Anything else is
+`other` (if allowed) or `null`.
 
 Status goes `asking`, `listening`, then `answered` (`choice` is `a` to `d` or
 `other`), `timeout` (nothing usable heard) or `failed`. One ask at a time (409).
@@ -129,8 +132,11 @@ the “Another answer” field and click Send or press Enter.
 An authenticated API client can read the open question and choices with
 `GET /api/ask/pending` and submit `POST /api/ask/<id>/answer` with
 `{"choice":"b"}` or `{"choice":"other","text":"My answer"}`. The first spoken or
-submitted answer wins. A submitted answer has `source: "button"`. Poll every
-second or two and give up after about thirty.
+submitted answer wins. A submitted answer has `source: "button"`. An answer that
+arrives before the spoken question starts playing cancels it (its
+`GET /api/say/<id>` status becomes `canceled`); once the camera's talk address
+is requested, the question plays to the end. Poll every second or two and give
+up after about thirty.
 
 ## What this guide cannot promise
 

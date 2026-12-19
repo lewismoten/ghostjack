@@ -41,23 +41,33 @@ export function promptText(question, choices, other) {
   return `${question}  ${parts.join(', ')}${other ? ', or say something else' : ''}.`;
 }
 
-// Map a transcript to 'a'..'d', or 'other' / null. A choice's own words win; otherwise a short reply
-// containing a letter word counts.
+// Words that may introduce a spoken letter: "say bee", "option B", "letter C".
+const LETTER_LEAD = new Set(['say', 'option', 'letter', 'choice', 'answer']);
+
+// Map a transcript to 'a'..'d', or 'other' / null. In order: the whole reply is
+// one choice's exact text (any length, so "7" matches a choice "7"); a choice's
+// text appears as words in the reply (two characters or more, longest wins); the
+// reply is only a letter word, optionally after "say", "option", "letter",
+// "choice" or "answer" ("B", "bee", "option B"). A letter word inside a longer
+// reply ("a different option", "I see") is not a letter answer.
 export function mapAnswer(transcript, choices, other) {
   const t = norm(transcript);
   if (!t) return null;
   const texts = choices.map(norm);
+  const exact = texts.findIndex((c) => c && c === t);
+  if (exact >= 0) return LETTERS[exact];
   let best = -1;
   texts.forEach((c, i) => {
-    if (c.length >= 2 && (` ${t} `.includes(` ${c} `) || c === t))
+    if (c.length >= 2 && ` ${t} `.includes(` ${c} `))
       if (best < 0 || c.length > texts[best].length) best = i;
   });
   if (best >= 0) return LETTERS[best];
   const words = t.split(' ');
-  if (words.length <= 4)
-    for (const w of words)
-      for (const [k, list] of Object.entries(LETTER_WORDS))
-        if (list.includes(w) && LETTERS.indexOf(k) < choices.length) return k;
+  while (words.length > 1 && LETTER_LEAD.has(words[0])) words.shift();
+  if (words.length === 1)
+    for (const [k, list] of Object.entries(LETTER_WORDS))
+      if (list.includes(words[0]) && LETTERS.indexOf(k) < choices.length)
+        return k;
   return other ? 'other' : null;
 }
 
@@ -108,6 +118,9 @@ export const pending = () =>
 function finish(a, patch) {
   if (!open(a)) return false;
   Object.assign(a, patch);
+  // An answered (or failed) ask must not still speak its question: cancel the
+  // prompt if it has not started publishing, and any open recording.
+  if (a.speechId) speech.cancel(a.speechId);
   a.cancel?.();
   return true;
 }
@@ -158,6 +171,7 @@ export function ask({ question, choices, other, listen, voice, level, rate }) {
     chime: true,
     chimeLevel: speech.chimeFor(level),
   });
+  a.speechId = spoken.id;
   (async () => {
     let wav = null;
     try {
@@ -165,6 +179,7 @@ export function ask({ question, choices, other, listen, voice, level, rate }) {
         if (!open(a)) return;
         const s = speech.sayStatus(spoken.id);
         if (!s || s.status === 'done') break;
+        if (s.status === 'canceled') return;
         if (s.status === 'failed') {
           finish(a, { status: 'failed', error: s.error || 'speech failed' });
           return;
