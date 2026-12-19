@@ -1,11 +1,15 @@
 // Q861: a saved-shots file that exists but cannot be read at startup must not
 // be served as an empty list or be replaced by a write, and must recover once
-// it can be read. Synthetic data in a throwaway home folder; no camera.
+// it can be read. The whole bridge and its captures live in a throwaway tree;
+// the camera is a stand-in, so startup cannot touch the checkout or camera.
 // Run: node tools/shots-startup-test.mjs
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import {
   chmodSync,
+  cpSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -15,9 +19,19 @@ import { readFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 const home = mkdtempSync(join(tmpdir(), 'gj-shots-'));
+const root = join(home, 'bridge');
+for (const name of ['src', 'web'])
+  cpSync(new URL(`../${name}`, import.meta.url), join(root, name), {
+    recursive: true,
+  });
+const captures = join(root, 'captures');
+mkdirSync(captures);
+const swept = join(captures, 'rec-112233445566.mp4');
+writeFileSync(swept, 'synthetic startup recording');
+const fake = join(root, 'camera.mjs');
+writeFileSync(fake, 'export async function shutdown() {}\n');
 const dir = join(home, '.config', 'ghostjack');
 const file = join(dir, 'shots.json');
 const TOKEN = 'test-token';
@@ -33,14 +47,17 @@ const port = await new Promise((resolve) => {
     probe.close(() => resolve(port));
   });
 });
-const bridge = spawn(
-  process.execPath,
-  [fileURLToPath(new URL('../src/server.mjs', import.meta.url))],
-  {
-    env: { ...process.env, HOME: home, PORT: String(port), HOST: '127.0.0.1' },
-    stdio: ['ignore', 'pipe', 'inherit'],
+const bridge = spawn(process.execPath, [join(root, 'src', 'server.mjs')], {
+  cwd: root,
+  env: {
+    ...process.env,
+    HOME: home,
+    PORT: String(port),
+    HOST: '127.0.0.1',
+    GJ_FAKE_CAMERA: fake,
   },
-);
+  stdio: ['ignore', 'pipe', 'inherit'],
+});
 const call = (path, options = {}) =>
   fetch(`http://127.0.0.1:${port}${path}`, {
     ...options,
@@ -57,6 +74,7 @@ try {
       await new Promise((r) => setTimeout(r, 100));
     }
   }
+  assert.ok(!existsSync(swept), 'the disposable startup sweep must run');
   // unreadable: no 200 + [], and a write is refused
   let r = await call('/api/shots');
   assert.equal(r.status, 503);
@@ -84,7 +102,11 @@ try {
   failed = true;
   console.log(`FAIL Q861: ${e.message}`);
 } finally {
-  bridge.kill('SIGKILL');
+  if (bridge.exitCode === null && bridge.signalCode === null) {
+    const exited = once(bridge, 'exit');
+    bridge.kill('SIGKILL');
+    await exited;
+  }
   try {
     chmodSync(file, 0o600);
   } catch {

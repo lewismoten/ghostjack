@@ -7606,96 +7606,132 @@ async function fillShotQuota(page) {
 }
 
 export const surveyRaceCases = [
-  ...[false, true].map((newerFirst) => [
-    `Q899/Q915/Q1062: equal-time pending captures converge with ${newerFirst ? 'newer' : 'older'} request decoded first`,
-    async (page) => {
-      const second = await shotPeers(page);
-      const holder = await holdPictureLock(page);
-      const tabs = [page, second];
-      const stamp = new Date('2035-01-01T00:00:00Z');
-      for (const [tab, color] of [
-        [page, newerFirst ? 'blue' : 'red'],
-        [second, newerFirst ? 'red' : 'blue'],
-      ]) {
-        await tab.evaluate(() => {
-          const set = Storage.prototype.setItem;
-          globalThis.probe.picWrites = 0;
-          Storage.prototype.setItem = function (key, value) {
-            if (key === 'gm-shotpics:' + location.origin + '/A:slot:1') {
-              globalThis.probe.picWrites++;
-              globalThis.probe.firstPictureWrite ??= JSON.parse(value);
-            }
-            return set.call(this, key, value);
-          };
-        });
-        await tab.clock.setFixedTime(stamp);
-        await colorSnapshots(tab, color);
-        await holdDecodes(tab, true);
-        await tab.evaluate(() => document.getElementById('shot').click());
-        await tab.waitForFunction(() => globalThis.probe.heldDecodes > 0);
-      }
-      const slot = '#keys [data-slot="1"]';
-      const before = await rawPics(page);
-      const urls = new Map();
-      const decodeOrder = newerFirst ? [second, page] : tabs;
-      for (const tab of decodeOrder) {
-        const previous = await tab
-          .locator(slot)
-          .evaluate((b) => b.style.backgroundImage);
-        await tab.evaluate(() => globalThis.probe.releaseDecodes());
-        await tab.waitForFunction(
-          ([s, previous]) => {
-            const shown = document.querySelector(s).style.backgroundImage;
-            return shown && shown !== previous;
-          },
-          [slot, previous],
+  ...[true, false].flatMap((ordered) =>
+    [false, true].map((newerFirst) => [
+      `Q1121/Q899/Q915/Q1062: equal-time two-color captures converge with ${ordered ? 'shared order' : 'unavailable counter'} and ${newerFirst ? 'newer' : 'older'} request decoded first`,
+      async (page) => {
+        if (!ordered) {
+          // Exercise the timestamp tie-breaker itself, even when the shared
+          // capture counter is unavailable. Web Locks still serialize writes.
+          await page.context().addInitScript(() => {
+            const open = IDBFactory.prototype.open;
+            IDBFactory.prototype.open = function (name, ...args) {
+              if (name === 'ghostjack-shot-order')
+                throw new DOMException(
+                  'offline counter fixture',
+                  'SecurityError',
+                );
+              return open.call(this, name, ...args);
+            };
+          });
+        }
+        const second = await shotPeers(page);
+        const holder = await holdPictureLock(page);
+        const tabs = [page, second];
+        const stamp = new Date('2035-01-01T00:00:00Z');
+        for (const [tab, color] of [
+          [page, 'red'],
+          [second, 'blue'],
+        ]) {
+          await tab.evaluate(() => {
+            const set = Storage.prototype.setItem;
+            globalThis.probe.picWrites = 0;
+            Storage.prototype.setItem = function (key, value) {
+              const base = 'gm-shotpics:' + location.origin + '/A';
+              if (key === base || key.startsWith(base + ':slot:')) {
+                if (++globalThis.probe.picWrites > 24)
+                  throw new Error(
+                    'thumbnail write loop exceeded fixture budget',
+                  );
+                const picture =
+                  key === base ? JSON.parse(value)[1] : JSON.parse(value);
+                globalThis.probe.firstPictureWrite ??= picture;
+              }
+              return set.call(this, key, value);
+            };
+          });
+          await tab.clock.setFixedTime(stamp);
+          await colorSnapshots(tab, color);
+          await holdDecodes(tab, true);
+          await tab.evaluate(() => document.getElementById('shot').click());
+          await tab.waitForFunction(() => globalThis.probe.heldDecodes > 0);
+        }
+        const slot = '#keys [data-slot="1"]';
+        const before = await rawPics(page);
+        const urls = new Map();
+        const decodeOrder = newerFirst ? [second, page] : tabs;
+        for (const tab of decodeOrder) {
+          const previous = await tab
+            .locator(slot)
+            .evaluate((b) => b.style.backgroundImage);
+          await tab.evaluate(() => globalThis.probe.releaseDecodes());
+          await tab.waitForFunction(
+            ([s, previous]) => {
+              const shown = document.querySelector(s).style.backgroundImage;
+              return shown && shown !== previous;
+            },
+            [slot, previous],
+          );
+          const css = await tab
+            .locator(slot)
+            .evaluate((b) => b.style.backgroundImage);
+          urls.set(tab, /^url\("(.+)"\)$/.exec(css)[1]);
+        }
+        assert.notEqual(urls.get(page), urls.get(second));
+        assert.ok((await rawPics(page)) === before, 'both images are pending');
+        // Shared request order wins when available; otherwise the JPEG URL is
+        // a stable tie-breaker that every tab can compare without a clock.
+        const winner = ordered
+          ? urls.get(second)
+          : [...urls.values()].sort().at(-1);
+        await holder.evaluate(() => globalThis.releasePictures());
+        await Promise.all(tabs.map(settleShotPics));
+        const firstTab = decodeOrder[0];
+        const firstWrite = await firstTab.evaluate(
+          () => globalThis.probe.firstPictureWrite,
         );
-        const css = await tab
-          .locator(slot)
-          .evaluate((b) => b.style.backgroundImage);
-        urls.set(tab, /^url\("(.+)"\)$/.exec(css)[1]);
-      }
-      assert.notEqual(urls.get(page), urls.get(second));
-      assert.ok((await rawPics(page)) === before, 'both images are pending');
-      const winner = urls.get(second); // The second request wins with either JPEG.
-      await holder.evaluate(() => globalThis.releasePictures());
-      await Promise.all(tabs.map(settleShotPics));
-      const firstTab = decodeOrder[0];
-      const firstWrite = await firstTab.evaluate(
-        () => globalThis.probe.firstPictureWrite,
-      );
-      assert.equal(firstWrite.cap, +stamp);
-      assert.ok(
-        firstWrite.u === urls.get(firstTab),
-        'the requested first flush ran first',
-      );
-      const saved = JSON.parse(await rawPics(page))[1];
-      assert.equal(saved.cap, +stamp);
-      assert.equal(saved.takenAt, +stamp);
-      assert.ok(Number.isSafeInteger(saved.order) && saved.order > 0);
-      assert.ok(
-        saved.u === winner,
-        'the exact winning JPEG must survive either flush order',
-      );
-      for (const tab of tabs)
-        await tab.waitForFunction(
-          ([s, u]) =>
-            document.querySelector(s).style.backgroundImage.includes(u),
-          [slot, winner],
+        assert.equal(firstWrite.cap, +stamp);
+        assert.ok(
+          firstWrite.u === urls.get(firstTab),
+          'the requested first flush ran first',
         );
-      const writes = () =>
-        Promise.all(
-          tabs.map((tab) => tab.evaluate(() => globalThis.probe.picWrites)),
+        const saved = JSON.parse(await rawPics(page))[1];
+        assert.equal(saved.cap, +stamp);
+        assert.equal(saved.takenAt, +stamp);
+        if (ordered)
+          assert.ok(Number.isSafeInteger(saved.order) && saved.order > 0);
+        else assert.equal(saved.order, null);
+        assert.ok(
+          saved.u === winner,
+          'the exact winning JPEG must survive either flush order',
         );
-      const firstCounts = await writes();
-      await new Promise((resolve) => setTimeout(resolve, 300));
-      assert.deepEqual(
-        await writes(),
-        firstCounts,
-        'thumbnail writes must stop',
-      );
-    },
-  ]),
+        for (const tab of tabs)
+          await tab.waitForFunction(
+            ([s, u]) =>
+              document.querySelector(s).style.backgroundImage.includes(u),
+            [slot, winner],
+          );
+        const writes = () =>
+          Promise.all(
+            tabs.map((tab) => tab.evaluate(() => globalThis.probe.picWrites)),
+          );
+        const firstCounts = await writes();
+        assert.ok(
+          firstCounts.every((count) => count <= 2),
+          'convergence needs at most two writes per tab',
+        );
+        for (const tab of tabs)
+          assert.ok(JSON.parse(await rawPics(tab))[1].u === winner);
+        // Leave both tabs idle for longer than the reported 650 ms oscillation.
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        assert.deepEqual(
+          await writes(),
+          firstCounts,
+          'thumbnail writes must stop',
+        );
+      },
+    ]),
+  ),
   [
     'Q900/Q914: numbered and survey keys wait for the peer thumbnail and destination',
     async (page) => {

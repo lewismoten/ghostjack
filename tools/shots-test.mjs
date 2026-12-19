@@ -24,7 +24,7 @@ const token = 'offline-saved-shot-test';
 export async function withBridge(
   test,
   initialShots = [shot('Original'), shot('Second')],
-  { cameraSource, mediaSource } = {},
+  { cameraSource, mediaSource, shotsSource } = {},
 ) {
   const home = await mkdtemp(join(tmpdir(), 'ghostjack-shots-'));
   const config = join(home, '.config', 'ghostjack');
@@ -43,7 +43,7 @@ export async function withBridge(
     );
     await mkdir(config, { recursive: true });
     await writeFile(join(config, 'token'), token);
-    await writeFile(file, JSON.stringify(initialShots));
+    await writeFile(file, shotsSource ?? JSON.stringify(initialShots));
     // Each test runs its own camera stand-in in the disposable bridge.
     const fake = join(home, 'camera.mjs');
     await writeFile(
@@ -171,6 +171,38 @@ async function edit(page, slot, name = null) {
 }
 
 export const savedShotCases = [
+  [
+    'Q1120: the first slot POST after truncated-file repair preserves recovered neighbors',
+    async () => {
+      await withBridge(
+        async ({ request, file, persisted }) => {
+          assert.equal((await request()).status, 503);
+          const recovered = [shot('First'), shot('Second'), shot('Third')];
+          await writeFile(file, JSON.stringify(recovered));
+          // No GET or retry wait between repairing the file and this slot edit.
+          const response = await request('/api/shots/2', {
+            method: 'POST',
+            body: JSON.stringify(shot('New')),
+          });
+          assert.equal(response.status, 200);
+          const expected = [recovered[0], shot('New'), recovered[2]];
+          assert.deepEqual(await response.json(), expected);
+          assert.deepEqual(await persisted(), expected);
+        },
+        [],
+        {
+          shotsSource: '[{"name":',
+          // Keep background recovery dormant: only the first POST can reload.
+          cameraSource: `
+          export async function shutdown() {}
+          const timeout = globalThis.setTimeout;
+          globalThis.setTimeout = (callback, delay, ...args) =>
+            timeout(callback, callback.name === 'loadShots' ? 60000 : delay, ...args);
+        `,
+        },
+      );
+    },
+  ],
   ...['reload', 'same-address form reconnect'].map((path) => [
     `Q1045: ${path} keeps transit frames out of all nine destination slots`,
     async (page) => {

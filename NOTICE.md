@@ -406,3 +406,8 @@ deadline (Q1110), and the Sphere button's accessible name (Q1111).
 
 OpenAI Codex (GPT-6) verified the sphere reconnect and bridge-switch fixes
 (Q1113–Q1114) and added browser regression tests for both.
+
+- 2026-12-19: OpenAI Codex (GPT-6) isolated startup-test bridge copies and
+  added recording-sentinel, first-edit recovery, and equal-stamp two-color
+  convergence regressions for Q1119–Q1121, verifying the existing preset
+  recovery and deterministic thumbnail ordering fixes.
