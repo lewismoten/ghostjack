@@ -318,6 +318,11 @@ async function connect(e) {
         if (!result || !Object.hasOwn(result, 'receipt'))
           throw new Error('the bridge could not confirm this travel attempt');
         const { receipt } = result;
+        if (
+          receipt &&
+          !(Number.isFinite(receipt.dx) && Number.isFinite(receipt.dy))
+        )
+          throw new Error('the bridge could not confirm this travel attempt');
         delete request.pose.travelUnconfirmed;
         if (receipt)
           acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
@@ -1176,22 +1181,23 @@ function reconcileAim(request, shared) {
     trusted: Number.isFinite(pan) && Number.isFinite(tilt),
   });
 }
-function saveAim(now) {
-  const request = poseRequest;
+function saveAim(now, request = poseRequest) {
+  if (request !== poseRequest) return;
   if (!request?.pose || (!request.ready && !request.pose.reset)) return;
   const state = request.pose;
   Object.assign(state, { pan, tilt, limits, lens });
   cachePose(state);
   clearTimeout(request.aimSaveTimer);
   if (request !== bridgeRequest || !request.ready || request.aimUnknown) return;
-  request.aimSaveTimer = setTimeout(() => flushAim(request), now ? 0 : 800);
+  if (now) return flushAim(request);
+  request.aimSaveTimer = setTimeout(() => flushAim(request), 800);
 }
 async function flushAim(request) {
   if (request !== bridgeRequest || !connected || request.aimUnknown) return;
   const state = request.pose;
   if (state.writing) {
     state.queued = request;
-    return;
+    return state.writing;
   }
   clearTimeout(request.aimSaveTimer);
   // Build the POST only when it gets its turn, using the latest pose, receipts
@@ -1218,7 +1224,11 @@ async function flushAim(request) {
   if (!request.sharedAim || revision !== undefined || tickets.length)
     body.settle = { revision: revision ?? -1, tickets, writer: aimWriter };
 
-  state.writing = true;
+  // A Find finishing during an older write waits for its queued calibration
+  // to reach the bridge before offering the automatic sweep.
+  let finish;
+  state.writing = new Promise((resolve) => (finish = resolve));
+  let saved = false;
   try {
     const { r, shared } = await postAim(body);
     if (r.status === 400) {
@@ -1255,6 +1265,7 @@ async function flushAim(request) {
       state.moves.splice(0, moves.length);
       if (state.reset === reset) delete state.reset;
       delete state.rejected;
+      saved = true;
       cachePose(state);
       showPoseLabel();
       if (state.moves.length) state.queued = request;
@@ -1266,8 +1277,9 @@ async function flushAim(request) {
     state.writing = false;
     const next = state.queued;
     delete state.queued;
-    if (next) flushAim(next);
+    finish(next ? flushAim(next) : saved);
   }
+  return saved;
 }
 // Bound both headers and JSON. Only the winner of this race reaches the pose
 // state, even if an already transmitted request completes after its deadline.
@@ -1673,6 +1685,7 @@ addEventListener('blur', () => {
 let aimRun = 0; // a new drag cancels the steps still waiting to be sent
 // A held key, pointer or Sweep may still have work queued when the line changes.
 function leaveAimSession() {
+  scanGeneration++;
   aimRun++;
   bridgeRequest?.trip?.controller.abort();
   holdStop();
@@ -1735,6 +1748,15 @@ async function aimTo(tp, tt, fast, run) {
 // Keep reading an acknowledgment across survey cancellation or a bridge switch:
 // an accepted displacement still belongs to the bridge that moved.
 class UnconfirmedTravel extends Error {}
+// An accepted travel must report its displacement and duration (Q1183). A
+// reply missing either cannot place the camera, so it is treated like a lost
+// reply: keep the last finite pose and reconcile the attempt on Jack in.
+const validTravelReceipt = (receipt) =>
+  !!receipt &&
+  Number.isFinite(receipt.dx) &&
+  Number.isFinite(receipt.dy) &&
+  Number.isFinite(receipt.ms) &&
+  receipt.ms >= 0;
 async function travelReply(dx, dy, attempt, expires) {
   const { pose, sharedAim } = bridgeRequest;
   const origin = movementOrigin(pose);
@@ -1744,8 +1766,9 @@ async function travelReply(dx, dy, attempt, expires) {
     (sharedAim?.tilt == null && origin.tilt)
   )
     body.origin = origin;
+  let receipt;
   try {
-    return await bridgeJson(
+    receipt = await bridgeJson(
       '/api/travel',
       {
         method: 'POST',
@@ -1762,6 +1785,9 @@ async function travelReply(dx, dy, attempt, expires) {
       { cause: e },
     );
   }
+  if (!validTravelReceipt(receipt))
+    throw new UnconfirmedTravel('Travel reply incomplete.');
+  return receipt;
 }
 // Reconnects inherit the bridge's physical guard, including trips whose original
 // page no longer exists. Only a fresh bridge read can release this guard.
@@ -2101,6 +2127,8 @@ function renderKeys() {
   }
 }
 const SHOT_READ_TIMEOUT_MS = 5000;
+const SHOTS_REPAIR =
+  'Repair shots.json on the bridge to contain at most nine valid saved shots.';
 async function loadShots(request, retryDelay = 1000) {
   if (request !== bridgeRequest || !connected) return;
   request.knownShotEdits ??= Array.from({ length: MAX_SHOTS }, (_, i) =>
@@ -2109,11 +2137,18 @@ async function loadShots(request, retryDelay = 1000) {
   // The connection owns the whole read, including JSON that stalls after
   // headers. Expiry aborts the HTTP request and follows the usual backoff.
   const controller = (request.shotsController = new AbortController());
-  const timeout = setTimeout(() => controller.abort(), SHOT_READ_TIMEOUT_MS);
+  let timeout;
   let problem = 'Saved shots could not be loaded.';
-  const repair =
-    'Repair shots.json on the bridge to contain at most nine valid saved shots.';
+  const repair = SHOTS_REPAIR;
   try {
+    // Fence saves an earlier connection or page load never settled before
+    // this one can edit or trust the list (Q1194).
+    if (!(await settleShotWrites())) {
+      problem = 'Waiting for the bridge to settle an earlier save.';
+      throw new Error(problem);
+    }
+    if (request !== bridgeRequest) return;
+    timeout = setTimeout(() => controller.abort(), SHOT_READ_TIMEOUT_MS);
     const r = await api('/api/shots', { signal: controller.signal });
     if (request !== bridgeRequest) return;
     if (r.status === 401) {
@@ -2166,23 +2201,105 @@ async function loadShots(request, retryDelay = 1000) {
 }
 // Each slot write carries an id, so after a timeout the page can settle what
 // happened: the bridge either applied it already or will refuse it (Q875).
+// Until the bridge gives that answer, the id stays on this tab's unsettled
+// list for its bridge, across reconnects and reloads, and is abandoned before
+// any newer slot write is sent, so a late copy can't land after it (Q1194).
+const unsettledShotWrites = new Map();
+const unsettledKey = (address) => 'gm-shotwrites:' + address;
+function unsettledWrites(address) {
+  let ids = unsettledShotWrites.get(address);
+  if (!ids) {
+    ids = new Set();
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(unsettledKey(address)));
+      if (Array.isArray(saved))
+        for (const id of saved)
+          if (typeof id === 'string' && /^[\w-]{1,64}$/.test(id)) ids.add(id);
+    } catch {
+      /* unreadable or unavailable: this tab's memory only */
+    }
+    unsettledShotWrites.set(address, ids);
+  }
+  return ids;
+}
+function markUnsettled(address, id, open) {
+  const ids = unsettledWrites(address);
+  if (open) ids.add(id);
+  else ids.delete(id);
+  try {
+    if (ids.size)
+      sessionStorage.setItem(unsettledKey(address), JSON.stringify([...ids]));
+    else sessionStorage.removeItem(unsettledKey(address));
+  } catch {
+    /* private window: this tab's memory only */
+  }
+}
 async function saveShot(n, shot, write) {
-  return bridgeJson(`/api/shots/${n}?write=${write}`, {
-    method: 'POST',
-    body: JSON.stringify(shot),
-  });
+  const address = base;
+  markUnsettled(address, write, true);
+  try {
+    const list = await bridgeJson(`/api/shots/${n}?write=${write}`, {
+      method: 'POST',
+      body: JSON.stringify(shot),
+    });
+    markUnsettled(address, write, false);
+    return list;
+  } catch (e) {
+    // An HTTP answer settles the write; a timeout or lost connection doesn't.
+    if (e.status) markUnsettled(address, write, false);
+    throw e;
+  }
+}
+// A slot write the bridge refused because its own list is unreadable or in
+// conflict (Q1182): the list this tab loaded no longer describes the bridge.
+// Drop readiness and every queued edit made against it, explain the problem
+// beside the keys, and reload through the usual load-and-retry path.
+const shotListConflict = (e) =>
+  e?.status === 409 ||
+  (e?.status === 503 &&
+    /^(Repair shots\.json|saved shots exist but cannot be read)/.test(
+      e.message,
+    ));
+function invalidateShots(request, e) {
+  if (request !== bridgeRequest || !request.shotsReady) return;
+  request.shotsReady = false;
+  request.shotList = (request.shotList ?? 0) + 1;
+  request.slotEdits = [];
+  shots = request.savedShots.slice();
+  setting = false;
+  atSlot = 0;
+  const problem =
+    typeof e?.message === 'string' && e.message.startsWith('Repair shots.json')
+      ? SHOTS_REPAIR
+      : 'Saved shots changed on the bridge.';
+  setStatus(`Shot not saved: ${problem}`, true);
+  $('shotsLoadStatus').textContent = `${problem} Reloading saved shots.`;
+  $('shotsLoadStatus').hidden = false;
+  clearTimeout(request.shotsRetryTimer);
+  renderKeys();
+  loadShots(request);
 }
 async function abandonShotSave(write) {
+  const address = base;
   try {
-    return (
-      await bridgeJson('/api/shots/abandon', {
-        method: 'POST',
-        body: JSON.stringify({ write }),
-      })
-    ).applied;
+    const { applied } = await bridgeJson('/api/shots/abandon', {
+      method: 'POST',
+      body: JSON.stringify({ write }),
+    });
+    if (typeof applied !== 'boolean') return undefined;
+    markUnsettled(address, write, false);
+    return applied;
   } catch {
     return undefined; // unknown
   }
+}
+// True once every unsettled write for the current bridge has an answer.
+async function settleShotWrites() {
+  const address = base;
+  for (const id of [...unsettledWrites(address)])
+    if (address !== base || (await abandonShotSave(id)) === undefined)
+      return false;
+  return address === base;
 }
 async function readShots() {
   try {
@@ -3223,6 +3340,7 @@ function storeShot(n, shot) {
   const request = bridgeRequest;
   if (!request?.shotsReady || !request.ready) return;
   const index = n - 1;
+  const list = request.shotList;
   const edit = { pending: !!shot, candidate: null };
   request.slotEdits[index] = edit;
   const current = () =>
@@ -3258,7 +3376,20 @@ function storeShot(n, shot) {
   // Send only this slot: another browser may have edited the shared list since
   // we loaded it. Keep this connection's writes ordered for rollback and status.
   async function write() {
-    if (!current()) return;
+    // An edit queued behind a list conflict belongs to the dropped list.
+    if (!current() || request.shotList !== list) return;
+    // A write this tab never settled must be fenced before this one (Q1194).
+    let settleDelay = 1000;
+    while (!(await settleShotWrites())) {
+      if (request !== bridgeRequest) return;
+      if (current())
+        setStatus(
+          `Shot ${n} is waiting for the bridge to settle an earlier save.`,
+        );
+      await sleep(settleDelay);
+      settleDelay = Math.min(settleDelay * 2, 30000);
+    }
+    if (!current() || request.shotList !== list) return;
     const before = request.savedShots[index];
     const previousRecord = JSON.stringify(readEdit(picsKey(), n));
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
@@ -3285,9 +3416,11 @@ function storeShot(n, shot) {
       if (request !== bridgeRequest) return;
       if (e instanceof BridgeTimeout) {
         // The bridge may have saved it and only the answer was lost (Q875).
-        if (await settleTimeout(id, e)) return finish(before);
+        if (await settleTimeout(id, e, before)) return finish(before);
         return;
       }
+      if (shotListConflict(e) && request.shotList === list)
+        return invalidateShots(request, e);
       if (!current()) return;
       shots[index] = request.savedShots[index];
       setStatus(`Shot not saved: ${e.message}`, true);
@@ -3298,7 +3431,7 @@ function storeShot(n, shot) {
     return finish(before);
   }
   // Returns true only when the slot still contains the timed-out write.
-  async function settleTimeout(id, e) {
+  async function settleTimeout(id, e, before) {
     let applied, fresh;
     let retryDelay = 1000;
     while (request === bridgeRequest) {
@@ -3321,22 +3454,24 @@ function storeShot(n, shot) {
       if (!waiting && (i !== index || current())) shots[i] = fresh[i];
     }
     renderKeys();
-    if (applied) {
+    // The bridge forgets applied ids after a restart, so judge the outcome
+    // from the list it just returned, not the bare flag (Q1196).
+    const same = (a, b) =>
+      JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+    if (same(fresh[index], definition)) return current();
+    if (!current()) return false;
+    if (applied || !same(fresh[index], before)) {
       // An applied write can already have been superseded by another device
       // or API client, with no local thumbnail record to notify this browser.
-      if (JSON.stringify(fresh[index]) !== JSON.stringify(definition)) {
-        if (current()) {
-          if (atSlot === n) atSlot = 0;
-          setStatus(
-            `Shot ${n} save superseded by another write. Reloaded from the bridge.`,
-          );
-          renderKeys();
-        }
-        return false;
-      }
-      return current();
+      if (atSlot === n) atSlot = 0;
+      setStatus(
+        applied
+          ? `Shot ${n} save superseded by another write. Reloaded from the bridge.`
+          : `Shot ${n} was changed by another write. Reloaded from the bridge.`,
+      );
+      renderKeys();
+      return false;
     }
-    if (!current()) return false;
     setStatus(`Shot ${n} not saved: ${e.message}.`, true);
     return false;
   }
@@ -4434,10 +4569,11 @@ async function grabSmall(keep, signal, expires = Infinity) {
     signal?.removeEventListener('abort', stop);
   }
 }
-async function sendStep(axis, dir, current = () => true) {
+async function sendStep(axis, dir, current, signal) {
   for (let tries = 0; tries < 5; tries++) {
     if (!current()) throw new Error('connection changed');
     const r = await api('/api/move', {
+      signal,
       method: 'POST',
       body: JSON.stringify({
         dx: axis === 'pan' ? dir * lim.STEP : 0,
@@ -4456,7 +4592,7 @@ async function sendStep(axis, dir, current = () => true) {
 }
 // One fast trip for Find limits (back over ground it already covered, and to
 // the middle at the end); resolves once two small pictures in a row match.
-async function travelFind(axis, units, current = () => true, run) {
+async function travelFind(axis, units, current, run) {
   const check = () => {
     if (!current()) throw new Error('connection changed');
   };
@@ -4467,6 +4603,7 @@ async function travelFind(axis, units, current = () => true, run) {
   }
   check();
   const r = await api('/api/travel', {
+    signal: run.controller.signal,
     method: 'POST',
     body: JSON.stringify(axis === 'pan' ? { dx: units } : { dy: units }),
   });
@@ -4477,12 +4614,12 @@ async function travelFind(axis, units, current = () => true, run) {
   const end = Date.now() + ms;
   await sleep(500);
   check();
-  let prev = await grabSmall(false, run?.controller.signal, run?.expires);
+  let prev = await grabSmall(false, run.controller.signal, run.expires);
   check();
   while (Date.now() < end) {
     await sleep(150);
     check();
-    const cur = await grabSmall(false, run?.controller.signal, run?.expires);
+    const cur = await grabSmall(false, run.controller.signal, run.expires);
     check();
     if (lim.same(lim.diff(prev, cur), 1)) break;
     prev = cur;
@@ -4532,6 +4669,7 @@ $('limitsGo').onclick = async () => {
   openSphere().catch(() => {}); // watch the room come together
   holdStop();
   const scanOwner = scanTakesCamera(); // Find uses small snapshots
+  const generation = scanGeneration;
   $('limitsGo').disabled = true;
   $('limitsStop').hidden = false;
   $('limitsBar').hidden = false;
@@ -4569,7 +4707,8 @@ $('limitsGo').onclick = async () => {
         frame: (frame, calibration) => {
           if (current()) runFrame(run, frame, calibration);
         },
-        send: (axis, dir) => owned(() => sendStep(axis, dir, current)),
+        send: (axis, dir) =>
+          owned(() => sendStep(axis, dir, current, run.controller.signal)),
         travel: (axis, units) => travelFind(axis, units, current, run),
         cancelled: () => !current(),
         wait: sleep,
@@ -4628,14 +4767,25 @@ $('limitsGo').onclick = async () => {
         tiltDegPerUnit: res.lens.tiltDegPerUnit,
       };
     }
+    showLimitsInfo();
+    showPose(true, false);
+    const saved = await saveAim(true, request);
+    if (!sameBridge() || generation !== scanGeneration) return;
+    if (!saved)
+      return setStatus(
+        'Range measured, but the bridge did not confirm the save.',
+        true,
+      );
     setStatus(`${glass.line('limitsDone')} Estimated range saved.`);
     // Find limits only looks along a cross (one row, one column); fill the
     // rest of the sphere with a sweep unless switched off.
     if (res.lens && $('limitsSweep').checked) {
       await sleep(1500);
-      if (sameBridge() && !finding) sweep();
+      if (sameBridge() && generation === scanGeneration) sweep();
     }
-  } else if (run.controller.signal.aborted && !run.timedOut) {
+    return;
+  }
+  if (run.controller.signal.aborted && !run.timedOut) {
     setStatus(
       `${glass.line('limitsStop')} The neck could be anywhere; the estimate is unchanged.`,
     );
@@ -4648,8 +4798,6 @@ $('limitsGo').onclick = async () => {
     );
   }
   showLimitsInfo();
-  showPose(true);
-  saveAim(true);
 };
 showLimitsInfo();
 

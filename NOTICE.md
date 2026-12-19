@@ -485,6 +485,22 @@ OpenAI Codex (GPT-6.2-astra) fixed saved-shot validation after a hot restore
 and aim recovery after accepted travel, and added regressions for both
 (Q1178–Q1179).
 
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) treated travel replies without
+a finite accepted displacement and duration as unconfirmed (Q1183), reloaded
+saved shots after a slot write met a list needing repair (Q1182), and added
+regressions confirming that All Shots never marks a stop it fell short of on
+both axes (Q1180) and that a stalled re-center reply ends in an unknown
+position (Q1181), both already fixed.
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) fenced saved-shot writes that
+never settled across reconnects and reloads, kept the bridge's abandoned and
+applied write ids by age instead of count, judged timed-out saves from the
+bridge's readback, and added regressions for each (Q1194–Q1196).
+
+OpenAI Codex (`gpt-6.2-astra`) fixed Find calibration persistence, automatic
+sweep ownership, stale aim writes after cancellation, and cancellation of
+motion requests. It added browser regressions for Q1186–Q1188.
+
 OpenAI Codex (`gpt-6.1-sol`) bounded Find limits fixture waits, named its
 progress indicator, strengthened overall-cap socket and held-operation coverage
 (Q1189, Q1192, Q1193), and added regressions confirming the existing
