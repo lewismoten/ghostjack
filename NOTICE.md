@@ -395,3 +395,7 @@ responses, with offline regressions for Q1080–Q1084.
 
 OpenAI Codex (GPT-6) fixed recording recovery and question polling and layout
 for Q1097–Q1101 and added browser and bridge regression tests.
+
+OpenAI Codex (GPT-6) fixed recording protocol compatibility, browser clip
+completion, download recovery, and encoder shutdown (Q1093–Q1096), and added
+offline regression tests.

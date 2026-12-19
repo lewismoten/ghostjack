@@ -1,11 +1,9 @@
-// Recording from the page. Preferred: the bridge records an MP4 (ffmpeg copies the camera's H.264 and
-// AAC, capped in length), and the page fetches it with fetch() (Authorization header, so it works from a
-// public page like the live view) and keeps it in the Tape. Fallback, when the bridge cannot record
-// (an older bridge, or the camera is busy) and the live view is playing: MediaRecorder on the <video>
-// captureStream() makes a WebM. Either way one recording at a time and a length cap.
+// Bridge captures are MP4s. When scoped recording is unavailable, a playing
+// live view can supply a WebM via MediaRecorder. Both paths save to the Tape.
 import * as tape from './tape.js';
 
 const CAP_FALLBACK = 600; // seconds, same as the bridge's default
+const DOWNLOAD_ATTEMPTS = 3;
 
 // Only the owning tab journals its handles. A connection that is still
 // finishing a Stop shares the same entries and locks with its successor.
@@ -74,6 +72,7 @@ export function createRecorder({ address, api, video, isLive, on }) {
     persist();
   }
   async function save(blob, ext, capped) {
+    if (!blob.size) throw new Error('the clip is empty');
     const name = tape.stamp(ext);
     let kept = true;
     try {
@@ -82,13 +81,16 @@ export function createRecorder({ address, api, video, isLive, on }) {
       kept = false;
       tape.download(blob, name);
     }
-    on.end({ capped, kept, name, size: blob.size });
+    return { capped, kept, name, size: blob.size };
   }
 
   async function checked(r, c) {
     if (r.ok) return r;
     if (r.status === 404) forget(c); // expired, failed, or already collected
-    throw new Error((await r.json().catch(() => ({}))).error || r.status);
+    throw Object.assign(
+      new Error((await r.json().catch(() => ({}))).error || r.status),
+      { retryable: r.status >= 500 || [408, 429].includes(r.status) },
+    );
   }
   const post = (path, body) =>
     api('/api/record/' + path, {
@@ -96,23 +98,69 @@ export function createRecorder({ address, api, video, isLive, on }) {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(15000),
     });
-  async function collect(c, stopFirst, capped = false) {
-    deactivate(c);
-    if (stopFirst) {
-      c.finish = true;
-      persist();
-      const r = await checked(await post('stop', { id: c.id }), c);
-      capped ||= (await r.json()).capped;
-    }
+  async function download(c, capped) {
     const path = '/api/record/' + c.id;
-    const r = await checked(await api(path), c);
-    await save(
-      await r.blob(),
+    let r, blob;
+    try {
+      r = await checked(await api(path), c);
+      blob = await r.blob();
+    } catch (e) {
+      e.retryable ??= true; // network or interrupted response body
+      throw e;
+    }
+    const result = await save(
+      blob,
       'mp4',
       capped || r.headers.get('X-Recording-Capped') === 'true',
     );
     forget(c);
     api(path, { method: 'DELETE' }).catch(() => {});
+    return result;
+  }
+  async function retryDownload(c, capped) {
+    if (!clips.has(c)) throw new Error('the clip has already been collected');
+    if (c.busy)
+      throw Object.assign(new Error('the clip is already being retrieved'), {
+        retryable: true,
+      });
+    c.busy = true;
+    updateControls();
+    try {
+      return await download(c, capped);
+    } finally {
+      c.busy = false;
+      updateControls();
+    }
+  }
+  async function collect(c, stopFirst, capped = false) {
+    deactivate(c);
+    if (stopFirst) {
+      c.finish = true;
+      persist();
+      const r = await checked(await post(c.id + '/stop'), c);
+      const state = await r.json();
+      if (state.status === 'failed') {
+        forget(c);
+        throw new Error(state.error || 'the recording failed');
+      }
+      capped ||= state.capped;
+    }
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const result = await download(c, capped);
+        on.end(result);
+        return result;
+      } catch (e) {
+        if (!e.retryable || attempt >= DOWNLOAD_ATTEMPTS) {
+          // Keep the journal entry for reload recovery and explicit Retrieve,
+          // but do not let status polling restart the exhausted retry loop.
+          c.retryRequired = true;
+          e.retryDownload = () => retryDownload(c, capped);
+          throw e;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+      }
+    }
   }
 
   async function reconcileStart(c) {
@@ -121,7 +169,7 @@ export function createRecorder({ address, api, video, isLive, on }) {
     if (r.status === 404) return null;
     if (!r.ok) throw new Error('could not check recording start');
     const { clip } = await r.json();
-    if (clip !== null && !clip?.id)
+    if (clip !== null && !/^[0-9a-f]{12}$/.test(clip?.id))
       throw new Error('invalid recording receipt');
     return clip;
   }
@@ -144,7 +192,8 @@ export function createRecorder({ address, api, video, isLive, on }) {
   async function restore({ reconnect = false, manual = false } = {}) {
     if (detached) return;
     for (const c of [...clips]) {
-      if (c.busy || detached || !clips.has(c)) continue;
+      if (c.busy || detached || !clips.has(c) || (c.retryRequired && !manual))
+        continue;
       c.busy = true;
       updateControls();
       try {
@@ -172,7 +221,10 @@ export function createRecorder({ address, api, video, isLive, on }) {
         }
       } catch (e) {
         if (!detached && !cur)
-          on.error(`the recording did not come through (${e.message})`);
+          on.error(
+            `the recording did not come through (${e.message})`,
+            e.retryable && e.retryDownload,
+          );
       } finally {
         c.busy = false;
         if (c.stopRequested && cur === c) {
@@ -182,6 +234,9 @@ export function createRecorder({ address, api, video, isLive, on }) {
         updateControls();
       }
     }
+    // A successor can inherit a busy or exhausted journal entry from a
+    // detached connection without taking any work in this pass.
+    updateControls();
   }
   function startFallback() {
     if (!isLive() || !video.captureStream || !window.MediaRecorder)
@@ -202,17 +257,38 @@ export function createRecorder({ address, api, video, isLive, on }) {
       mode: 'browser',
       t0: Date.now(),
       rec,
-      chunks,
       max: CAP_FALLBACK,
     };
     rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+    browser.done = new Promise((resolve) => {
+      rec.addEventListener(
+        'stop',
+        async () => {
+          deactivate(browser);
+          try {
+            const blob = new Blob(chunks, {
+              type: rec.mimeType || 'video/webm',
+            });
+            on.end(await save(blob, 'webm', browser.capped));
+          } catch (e) {
+            on.error(`the recording did not come through (${e.message})`);
+          } finally {
+            updateControls();
+            resolve();
+          }
+        },
+        { once: true },
+      );
+    });
     rec.start(1000);
     activate(browser);
   }
 
   async function requestStart(c) {
     try {
-      const r = await post('start', { attempt: c.attempt });
+      // Older bridges cannot dispatch this route; never start a legacy
+      // capture whose stop endpoint cannot guarantee clip ownership.
+      const r = await post('scoped/start', { attempt: c.attempt });
       if (!r.ok) {
         forget(c);
         if (r.status === 409)
@@ -220,7 +296,7 @@ export function createRecorder({ address, api, video, isLive, on }) {
         return null;
       }
       const state = await r.json();
-      if (typeof state?.id !== 'string' || !state.id)
+      if (!/^[0-9a-f]{12}$/.test(state?.id))
         throw new TypeError('invalid recording acknowledgement');
       return state;
     } catch (e) {
@@ -258,7 +334,7 @@ export function createRecorder({ address, api, video, isLive, on }) {
       if (state) await follow(c, state);
       else if (!detached) startFallback();
     } catch (e) {
-      on.error(e.message);
+      on.error(e.message, e.retryable && e.retryDownload);
     } finally {
       starting = false;
       c.busy = false;
@@ -279,17 +355,17 @@ export function createRecorder({ address, api, video, isLive, on }) {
     try {
       if (c.mode === 'bridge') await collect(c, true, capped);
       else {
-        const blob = await new Promise((resolve) => {
-          c.rec.onstop = () =>
-            resolve(
-              new Blob(c.chunks, { type: c.rec.mimeType || 'video/webm' }),
-            );
+        if (c.rec.state !== 'inactive') {
+          c.capped = capped;
           c.rec.stop();
-        });
-        await save(blob, 'webm', capped);
+        }
+        await c.done;
       }
     } catch (e) {
-      on.error(`the recording did not come through (${e.message})`);
+      on.error(
+        `the recording did not come through (${e.message})`,
+        e.retryable && e.retryDownload,
+      );
     } finally {
       c.busy = false;
       updateControls();

@@ -762,6 +762,8 @@ $('shotSave').onclick = async () => {
 const clock = (n) => `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
 let recorder = null;
 function detachRecorder() {
+  for (const button of document.querySelectorAll('.retryRecording'))
+    button.remove();
   const previous = recorder;
   recorder = null;
   if (previous) {
@@ -799,6 +801,8 @@ function attachRecorder() {
       end: ({ capped, kept, size }) => {
         renderTape(); // Saved clips belong to this browser across connections.
         if (!current()) return;
+        for (const button of document.querySelectorAll('.retryRecording'))
+          button.remove();
         if (!recording.active) endRec();
         if (recording.active)
           return setStatus(
@@ -813,10 +817,33 @@ function attachRecorder() {
         $('retrieveRec').hidden = !retrieve;
         $('rec').disabled = busy;
       },
-      error: (m) => {
+      error: (m, retryDownload) => {
         if (!current()) return;
         if (!recording.active) endRec();
         setStatus(`Lost the angle. Recording: ${m}.`, true);
+        if (!retryDownload) return;
+        for (const button of document.querySelectorAll('.retryRecording'))
+          button.remove();
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'retryRecording';
+        button.textContent = 'Retry clip download';
+        $('rec').after(button);
+        button.onclick = async () => {
+          button.disabled = true;
+          try {
+            const { kept } = await retryDownload();
+            button.remove();
+            renderTape();
+            if (current() && !recording.active)
+              setStatus(kept ? 'Saved to the Tape.' : 'Recording downloaded.');
+          } catch (e) {
+            if (!e.retryable) button.remove();
+            button.disabled = false;
+            if (current() && !recording.active)
+              setStatus(`Clip download failed (${e.message}).`, true);
+          }
+        };
       },
     },
   });

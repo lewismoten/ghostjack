@@ -885,8 +885,12 @@ const server = createServer(async (req, res) => {
       }
     }
     if (route === 'GET /api/record') return json(res, 200, rec.state());
+    if (route === 'POST /api/record/start')
+      return json(res, 426, {
+        error: 'update the page to start an ID-scoped recording',
+      });
     if (
-      route === 'POST /api/record/start' ||
+      route === 'POST /api/record/scoped/start' ||
       route === 'POST /api/record/reconcile'
     ) {
       const { attempt } = await readBody(req);
@@ -904,9 +908,10 @@ const server = createServer(async (req, res) => {
         throw e;
       }
     }
-    if (route === 'POST /api/record/stop') {
+    const stopRecord = /^POST \/api\/record\/([0-9a-f]{12})\/stop$/.exec(route);
+    if (stopRecord || route === 'POST /api/record/stop') {
       try {
-        const id = (await readBody(req))?.id;
+        const id = stopRecord?.[1] ?? (await readBody(req))?.id;
         if (typeof id !== 'string' || !/^[0-9a-f]{12}$/.test(id))
           return json(res, 400, { error: 'recording id needed' });
         return json(res, 200, await rec.stop(id));
