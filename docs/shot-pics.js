@@ -162,6 +162,28 @@ export const reservePictureOrder = (key) =>
     return next;
   }).catch(() => null);
 
-// The callback runs after other tabs' readwrite transactions finish.
+// A clear can precede the first durable picture while localStorage is full.
+// Keep at most one deferred edit per slot in the same database that orders
+// writers. Every merge reads these records before considering held captures.
+const deferredEdits = new Map();
+const editJournalKey = (key) => `edits:${key}`;
+export const deferredPictureEdit = (key, n) => deferredEdits.get(key)?.[n];
+export function deferPictureEdit(key, n, edit, store) {
+  if (!store) return false; // Web Locks alone cannot make a new record durable.
+  const records = { ...deferredEdits.get(key), [n]: edit };
+  store.put(records, editJournalKey(key));
+  deferredEdits.set(key, records);
+  return true;
+}
+
+// The callback runs after other tabs' readwrite transactions finish, with
+// their deferred clears available even after the tab that made them closes.
 export const serializePictureWrite = (key, write, webLocked = false) =>
-  withPictureCounter(key, write, webLocked ? write : undefined);
+  withPictureCounter(
+    editJournalKey(key),
+    (store, records) => {
+      deferredEdits.set(key, records || {});
+      return write(store);
+    },
+    webLocked ? write : undefined,
+  );

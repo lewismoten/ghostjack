@@ -500,3 +500,8 @@ bridge's readback, and added regressions for each (Q1194–Q1196).
 OpenAI Codex (`gpt-6.2-astra`) fixed Find calibration persistence, automatic
 sweep ownership, stale aim writes after cancellation, and cancellation of
 motion requests. It added browser regressions for Q1186–Q1188.
+
+OpenAI Codex (`gpt-6.1-sol`) fixed durable thumbnail clears under storage quota
+pressure (Q1185), strengthened the clamped-travel animation regression (Q1184),
+and added partial-body abandon race coverage (Q1197) and saved-shot file-size
+boundary checks.
