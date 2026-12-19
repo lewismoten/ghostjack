@@ -221,7 +221,7 @@ function loadShots() {
     if (size > SHOTS_FILE_LIMIT)
       throw Object.assign(
         new Error('Repair shots.json on the bridge: file too large.'),
-        { code: 409 },
+        { code: 503 },
       );
     const list = JSON.parse(bytes.toString('utf8', 0, size));
     if (!validSavedShots(list))
@@ -229,7 +229,7 @@ function loadShots() {
         new Error(
           'Repair shots.json on the bridge: expected up to nine valid saved shots.',
         ),
-        { code: 409 },
+        { code: 503 },
       );
     shots = list;
     shotsError = null;
@@ -254,7 +254,7 @@ function loadShots() {
 loadShots();
 function getShots() {
   if (shotsError && !loadShots()) {
-    if (shotsError.code === 409) throw shotsError;
+    if (shotsError.code === 503) throw shotsError;
     throw Object.assign(
       new Error('saved shots exist but cannot be read yet; try again soon'),
       { code: 503 },
