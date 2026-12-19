@@ -1706,10 +1706,10 @@ async function aimTo(tp, tt, fast, run) {
   showPose();
   setStatus(glass.line('moveDone'));
 }
-// Keep reading an acknowledgement across survey cancellation or a bridge switch:
+// Keep reading an acknowledgment across survey cancellation or a bridge switch:
 // an accepted displacement still belongs to the bridge that moved.
 class UnconfirmedTravel extends Error {}
-async function travelReply(dx, dy, attempt) {
+async function travelReply(dx, dy, attempt, expires) {
   try {
     return await bridgeJson(
       '/api/travel',
@@ -1717,7 +1717,7 @@ async function travelReply(dx, dy, attempt) {
         method: 'POST',
         body: JSON.stringify({ dx, dy, trackAim: true, attempt }),
       },
-      8000,
+      Math.min(8000, expires - Date.now()),
     );
   } catch (e) {
     if (e.status >= 400 && e.status < 500) throw e;
@@ -1800,6 +1800,8 @@ async function travel(
   while (current() && Date.now() - lastMove < 1100)
     await new Promise((r) => setTimeout(r, 100));
   if (!current()) return { reached: false };
+  if (Date.now() >= expires)
+    return { reached: false, error: 'the camera took too long' };
   // The bridge that took the trip owns its displacement even if the run that
   // asked for it is cancelled (a survey whose grid was closed): a trip the
   // bridge accepted still happens (Q757).
@@ -1848,7 +1850,7 @@ async function travel(
       ms,
       ticket,
       travelId,
-    } = await travelReply(dx, dy, attempt);
+    } = await travelReply(dx, dy, attempt, expires);
     acceptMovement(request, acceptedDx, acceptedDy, ticket);
     if (!current() && !mine()) return { reached: false };
     const sentAt = Date.now();
@@ -1944,7 +1946,7 @@ async function travel(
 
 // The trip estimate is only a ceiling. Watch for arrival instead: small
 // frames (the live picture, or the camera's quick sub-stream snapshot) until
-// two in a row match, which means the neck has stopped.
+// two detailed frames in a row match. A blank view cannot establish arrival.
 async function probeFrame(signal, expires, current) {
   if (!current()) throw new Error('stopped');
   if (liveOn) return liveFrame();
@@ -1997,7 +1999,14 @@ async function waitArrival(end, current, signal, expires) {
     const at = Date.now(),
       cur = await probe();
     if (!current()) return 0;
-    if (prev && cur && lim.same(lim.diff(prev, cur), liveNoise)) return prevAt;
+    if (
+      prev &&
+      cur &&
+      lim.same(lim.diff(prev, cur), liveNoise) &&
+      lim.hasContrast(prev) &&
+      lim.hasContrast(cur)
+    )
+      return prevAt;
     prev = cur;
     prevAt = at;
   }
@@ -2176,14 +2185,14 @@ async function pressSlot(n) {
     bridgeRequest?.picsRefreshing
   )
     return;
+  const me = ++aimRun; // a shot press ends a survey or sweep still running
+  stopSurvey();
+  closeGrid();
   if (setting) {
     setMode(false);
     return askName(n);
   }
-  const me = ++aimRun; // a shot press ends a survey or sweep still running
   const request = bridgeRequest;
-  stopSurvey();
-  closeGrid();
   if (request.trip) {
     atSlot = 0;
     renderKeys();
@@ -2345,7 +2354,6 @@ async function survey() {
   if (
     !connected ||
     finding ||
-    bridgeRequest?.trip ||
     !bridgeRequest?.ready ||
     !bridgeRequest?.shotsReady ||
     bridgeRequest.picsRefreshing
@@ -2399,6 +2407,11 @@ async function survey() {
     }
   }
   $('grid').hidden = false;
+  if (request.trip) {
+    setStatus('All shots: waiting for the previous move.');
+    await request.trip.finished;
+    if (!current()) return;
+  }
   const route = shortestRoute({ pan, tilt }, stops);
   setStatus(`All shots: ${route.length} stops on the shortest route.`);
   // What really happened at each stop: only a stop the camera reached and
@@ -2517,11 +2530,7 @@ async function survey() {
 }
 $('keyAll').onclick = () => survey();
 for (const b of document.querySelectorAll('#grid [data-cell]'))
-  b.onclick = () => {
-    const n = +b.dataset.cell;
-    closeGrid();
-    pressSlot(n);
-  };
+  b.onclick = () => pressSlot(+b.dataset.cell);
 $('gridClose').onclick = () => {
   aimRun++; // stop a survey still running
   stopSurvey();

@@ -49,6 +49,18 @@ const median = (a) => {
     n = s.length;
   return n ? (n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2) : NaN;
 };
+// A grayscale standard deviation below six levels gives too little detail
+// to distinguish a stationary view from a moving camera facing a blank wall.
+export function hasContrast(frame, stride = 1) {
+  const count = Math.ceil(frame.length / stride);
+  let sum = 0,
+    squares = 0;
+  for (let i = 0; i < frame.length; i += stride) {
+    sum += frame[i];
+    squares += frame[i] ** 2;
+  }
+  return squares / count - (sum / count) ** 2 >= 36;
+}
 // How far the picture slid between two 160 x 90 grays, as fractions of the frame: { sx, sy } (signed,
 // content movement), or null when the match is not clear. Brute force over offsets, mean absolute
 // difference over the overlap (every other pixel); the main axis searches +-45 percent (opts.reach), the
@@ -56,12 +68,7 @@ const median = (a) => {
 export function imageShift(a, b, axis, opts = {}) {
   const reach = opts.reach ?? 0.45,
     minOverlap = opts.minOverlap ?? 0.35;
-  let mean = 0;
-  for (let i = 0; i < a.length; i += 7) mean += a[i];
-  mean /= Math.ceil(a.length / 7);
-  let v = 0;
-  for (let i = 0; i < a.length; i += 7) v += (a[i] - mean) ** 2;
-  if (Math.sqrt(v / Math.ceil(a.length / 7)) < 6) return null; // a blank view: nothing to match
+  if (!hasContrast(a, 7)) return null;
   const mx = Math.round(HW * (axis === 'pan' ? reach : 0.08)),
     my = Math.round(HH * (axis === 'tilt' ? reach : 0.08)),
     scores = [];
