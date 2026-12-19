@@ -484,3 +484,8 @@ speaking allowance (Q1176), added an exact 30-second tone boundary regression
 OpenAI Codex (GPT-6.2-astra) fixed saved-shot validation after a hot restore
 and aim recovery after accepted travel, and added regressions for both
 (Q1178–Q1179).
+
+OpenAI Codex (`gpt-6.1-sol`) bounded Find limits fixture waits, named its
+progress indicator, strengthened overall-cap socket and held-operation coverage
+(Q1189, Q1192, Q1193), and added regressions confirming the existing
+failure-status and bitmap cleanup fixes (Q1190–Q1191).

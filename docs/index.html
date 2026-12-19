@@ -619,7 +619,13 @@
                 ><input id="limitsSweep" type="checkbox" checked /> Then fill
                 the sphere (Sweep)</label
               >
-              <progress id="limitsBar" max="1" value="0" hidden></progress>
+              <progress
+                id="limitsBar"
+                aria-label="Find limits progress"
+                max="1"
+                value="0"
+                hidden
+              ></progress>
               <p id="limitsInfo" class="hint" role="status">
                 Range not measured. Find limits steps the neck to each end in
                 small steps and looks at the picture to see where it stops.
