@@ -37,6 +37,14 @@ async function openApp(
         appSource +=
           '\nglobalThis.testSphere = sphereNow; globalThis.testSaveSphere = () => sphereKeep.save();\n';
       }
+    } else if (isolate === 'find-bitmaps') {
+      const marker = 'function runFrame(run, f, prov) {';
+      assert.ok(appSource.includes(marker));
+      appSource = appSource.replace(
+        marker,
+        marker +
+          '\n  (globalThis.probe.renderedFindBitmaps ??= []).push(f.bmp);',
+      );
     } else if (isolate === 'reject-shot-write') {
       // A rejection outside the post-acknowledgment picture work exercises
       // the queue's own recovery, independently of the picture error handler.
@@ -1007,7 +1015,7 @@ async function advanceFindUntil(page, ready) {
 }
 
 // Real HTTP is required to hold a response body after fetch has resolved.
-async function withStalledFind(page, stage, test) {
+async function withStalledFind(page, stage, test, options = {}) {
   const server = createServer((req, res) => {
     if (!req.url.startsWith('/A/api/snapshot.jpg'))
       return res.end('<!doctype html><title>Find limits tests</title>');
@@ -1033,9 +1041,27 @@ async function withStalledFind(page, stage, test) {
     await page.evaluate((url) => {
       globalThis.probe.nativeProfiled = url;
     }, url);
-    const pending = once(server, 'picture-read');
-    await page.evaluate(() => document.getElementById('limitsGo').click());
-    const [read] = await pending;
+    await options.prepare?.({ server, url });
+    const controller = new AbortController();
+    const closed = () => controller.abort();
+    const pictureTimer = setTimeout(() => controller.abort(), 2000);
+    page.once('close', closed);
+    let read;
+    try {
+      [[read]] = await Promise.all([
+        once(server, 'picture-read', { signal: controller.signal }),
+        (async () => {
+          await page.evaluate(() =>
+            document.getElementById('limitsGo').click(),
+          );
+          await options.started?.({ server, url });
+        })(),
+      ]);
+    } finally {
+      clearTimeout(pictureTimer);
+      page.off('close', closed);
+      controller.abort();
+    }
     if (stage === 'body') {
       await page.waitForFunction(
         () => globalThis.probe.profiledRead?.bodyStarted,
@@ -1058,25 +1084,29 @@ async function withStalledFind(page, stage, test) {
       await page.locator('#limitsBar').evaluate((el) => el.hidden),
       false,
     );
-    await test(connect);
+    await test(connect, read);
     // Cancellation must close the real socket, not merely abandon its result.
-    let timer;
-    try {
-      await Promise.race([
-        read.closing,
-        new Promise((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error('picture HTTP response remained open')),
-            1000,
-          );
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
+    await assertFindReadClosed(read);
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+async function assertFindReadClosed(read) {
+  let timer;
+  try {
+    await Promise.race([
+      read.closing,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('picture HTTP response remained open')),
+          1000,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -6675,6 +6705,202 @@ export const reloadCases = [
       );
     },
   ],
+  ...['missing click', 'page closure'].map((failure) => [
+    `Q1189: ${failure} rejects the Find fixture and releases its listener before the watchdog`,
+    async (page) => {
+      const target =
+        failure === 'page closure' ? await page.context().newPage() : page;
+      if (target !== page) await target.goto(page.url());
+      let server;
+      let pending;
+      let watchdog;
+      let closedAt;
+      try {
+        pending = withStalledFind(
+          target,
+          'headers',
+          () => {
+            assert.fail('a missing picture cannot enter the fixture callback');
+          },
+          {
+            prepare: async (fixture) => {
+              server = fixture.server;
+              await target.evaluate(() => {
+                document.getElementById('limitsGo').onclick = () => {};
+              });
+            },
+            started: async () => {
+              assert.equal(server.listenerCount('picture-read'), 1);
+              if (failure === 'page closure') {
+                closedAt = Date.now();
+                await target.close();
+              }
+            },
+          },
+        );
+        await assert.rejects(
+          Promise.race([
+            pending,
+            new Promise((_, reject) => {
+              watchdog = setTimeout(
+                () => reject(new Error('probe watchdog fired')),
+                5000,
+              );
+            }),
+          ]),
+          /aborted|closed/i,
+        );
+        assert.equal(server.listenerCount('picture-read'), 0);
+        assert.equal(server.listening, false);
+        if (closedAt) assert.ok(Date.now() - closedAt < 1000);
+      } finally {
+        clearTimeout(watchdog);
+        // Rescue the broken helper too, so a failed regression cannot strand
+        // the test runner's own HTTP listener.
+        if (server?.listenerCount('picture-read'))
+          server.emit('error', new Error('probe cleanup'));
+        await pending?.catch(() => {});
+        if (target !== page && !target.isClosed()) await target.close();
+      }
+    },
+  ]),
+  ...[
+    'empty image',
+    'picture deadline',
+    'featureless image',
+    'manual cancellation',
+  ].map((outcome) => [
+    `Q1190: Find limits preserves the final ${outcome} outcome`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate((outcome) => {
+        if (outcome === 'empty image')
+          globalThis.probe.snapshotFrame = new Blob([]);
+        if (outcome === 'picture deadline' || outcome === 'manual cancellation')
+          globalThis.probe.stallProfiled = 'headers';
+        document.getElementById('limitsGo').click();
+      }, outcome);
+      if (outcome === 'picture deadline' || outcome === 'manual cancellation') {
+        await page.waitForFunction(() => globalThis.probe.profiledPending);
+        if (outcome === 'picture deadline') await page.clock.fastForward(20001);
+        else
+          await page.evaluate(() =>
+            document.getElementById('limitsStop').click(),
+          );
+      } else if (outcome === 'featureless image') {
+        for (let i = 0; i < 30; i++) {
+          if (await page.locator('#limitsStop').evaluate((el) => el.hidden))
+            break;
+          await page.clock.fastForward(1500);
+          await page.waitForTimeout(20);
+        }
+      }
+      await findIdle(page);
+      const status = await page.locator('#status').textContent();
+      const expected = {
+        'empty image': /Mapping failed:.*could not be decoded/i,
+        'picture deadline': /Mapping failed:.*picture timed out/i,
+        'featureless image': /Mapping gave up.*could not tell the ends/i,
+        'manual cancellation': /The neck could be anywhere/,
+      };
+      assert.match(status, expected[outcome]);
+      if (outcome !== 'featureless image')
+        assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+      // Let cleanup continuations finish without starting a new auto-snapshot.
+      await page.evaluate(() => Promise.resolve());
+      assert.equal(await page.locator('#status').textContent(), status);
+    },
+  ]),
+  [
+    'Q1191: every Find bitmap is rendered or closed, including noise and wall returns',
+    async (page) => {
+      const connect = await openApp(page, false, false, 'find-bitmaps');
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate(() => {
+        const decode = window.createImageBitmap;
+        globalThis.probe.findBitmaps = [];
+        window.createImageBitmap = async (...args) => {
+          const bmp = await decode(...args);
+          globalThis.probe.unusedFindBitmaps =
+            (globalThis.probe.unusedFindBitmaps ?? 0) +
+            globalThis.probe.findBitmaps.filter(
+              (r) =>
+                !r.closed &&
+                !globalThis.probe.renderedFindBitmaps?.includes(r.bmp),
+            ).length;
+          const record = {
+            bmp,
+            width: args[1]?.resizeWidth ?? null,
+            closed: false,
+          };
+          globalThis.probe.findBitmaps.push(record);
+          const close = bmp.close.bind(bmp);
+          bmp.close = () => {
+            record.closed = true;
+            close();
+          };
+          return bmp;
+        };
+        document.getElementById('limitsGo').click();
+      });
+      for (let i = 0; i < 30; i++) {
+        if (await page.locator('#limitsStop').evaluate((el) => el.hidden))
+          break;
+        await page.clock.fastForward(1500);
+        await page.waitForTimeout(20);
+      }
+      await findIdle(page);
+      assert.deepEqual(
+        await page.evaluate(() => {
+          const records = globalThis.probe.findBitmaps;
+          return {
+            total: records.length,
+            unused: globalThis.probe.unusedFindBitmaps,
+            noise: records.filter((r) => r.width === null).length,
+            walk: records.filter((r) => r.width === 480).length,
+            rendered: records.filter((r) =>
+              globalThis.probe.renderedFindBitmaps.includes(r.bmp),
+            ).length,
+            open: records.filter((r) => !r.closed).length,
+          };
+        }),
+        { total: 14, unused: 0, noise: 2, walk: 12, rendered: 2, open: 0 },
+      );
+    },
+  ],
+  [
+    'Q1193: active Find limits progress has an accessible name',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = true;
+        document.querySelector('[data-tab="dials"]').click();
+        document.getElementById('limitsGo').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      assert.equal(
+        await page
+          .getByRole('progressbar', {
+            name: 'Find limits progress',
+            exact: true,
+          })
+          .count(),
+        1,
+      );
+      await page.clock.resume();
+      await checkNoticeAccessibility(page);
+      await page.evaluate(() => document.getElementById('limitsStop').click());
+      await findIdle(page);
+    },
+  ],
   ...['switch bridges', 'cancel a newer Find'].map((action) => [
     `Q1186: ${action} during the delay after Find saves its calibration`,
     async (page) => {
@@ -6843,59 +7069,123 @@ export const reloadCases = [
       'picture deadline',
       'search cap',
     ].map((action) => [
-      `Q874: ${action} releases Find limits and closes stalled HTTP ${stage}`,
+      `${action === 'search cap' ? 'Q1192' : 'Q874'}: ${action} releases Find limits and closes stalled HTTP ${stage}`,
       async (page) => {
-        await withStalledFind(page, stage, async (connect) => {
-          if (action === 'Stop') {
+        await withStalledFind(
+          page,
+          stage,
+          async (connect, read) => {
+            if (action === 'Stop') {
+              await page.evaluate(() =>
+                document.getElementById('limitsStop').click(),
+              );
+            } else if (action === 'jack-out') {
+              await page.evaluate(() =>
+                document.getElementById('jackOut').click(),
+              );
+            } else if (
+              action === 'picture deadline' ||
+              action === 'search cap'
+            ) {
+              if (action === 'search cap') {
+                const elapsed = await page.evaluate(
+                  () => Date.now() - globalThis.probe.findStartedAt,
+                );
+                assert.ok(elapsed >= 20 * 60 * 1000 - 3000);
+                await page.clock.fastForward(20 * 60 * 1000 - elapsed + 1);
+              } else await page.clock.fastForward(20001);
+            } else {
+              await connect(action === 'connect B' ? 'B' : 'A');
+              await aimReady(page);
+            }
+            await findIdle(page, action === 'jack-out');
+            assert.equal(
+              await page.evaluate(
+                () => globalThis.probe.profiledSignals.at(-1).aborted,
+              ),
+              true,
+            );
+            if (stage === 'body')
+              await page.waitForFunction(
+                () => globalThis.probe.profiledRead.bodySettled,
+              );
+            assert.equal(
+              await page.evaluate(() => globalThis.probe.moves),
+              action === 'search cap' ? 1 : 0,
+            );
+            if (action === 'search cap') {
+              assert.match(
+                await page.locator('#status').textContent(),
+                /time cap/,
+              );
+              await assertFindReadClosed(read);
+              // This request has used less than 3 seconds of its own 20-second
+              // allowance. Its closure must come from the overall run budget.
+              assert.ok(
+                await page.evaluate(
+                  () =>
+                    Date.now() - globalThis.probe.findStartedAt <=
+                    20 * 60 * 1000 + 1,
+                ),
+              );
+            }
+            // Also reproduce the review's Stop-then-reconnect sequence.
+            await page.evaluate(() => {
+              globalThis.probe.nativeProfiled = null;
+            });
+            await connect('B');
+            await aimReady(page);
+            await findIdle(page);
+            await page.clock.fastForward(21 * 60 * 1000);
+            await findIdle(page);
+            assert.equal(
+              await page.evaluate(() => globalThis.probe.moves),
+              action === 'search cap' ? 1 : 0,
+            );
+            // A fresh run can acquire the camera and can itself be stopped.
+            await page.evaluate(() => {
+              globalThis.probe.holdProfiled = true;
+              document.getElementById('limitsGo').click();
+            });
+            await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+            assert.equal(await page.locator('#limitsGo').isDisabled(), true);
             await page.evaluate(() =>
               document.getElementById('limitsStop').click(),
             );
-          } else if (action === 'jack-out') {
-            await page.evaluate(() =>
-              document.getElementById('jackOut').click(),
-            );
-          } else if (action === 'picture deadline' || action === 'search cap') {
-            await page.clock.fastForward(
-              action === 'search cap' ? 20 * 60 * 1000 : 20001,
-            );
-          } else {
-            await connect(action === 'connect B' ? 'B' : 'A');
-            await aimReady(page);
-          }
-          await findIdle(page, action === 'jack-out');
-          assert.equal(
-            await page.evaluate(
-              () => globalThis.probe.profiledSignals[0].aborted,
-            ),
-            true,
-          );
-          if (stage === 'body')
-            await page.waitForFunction(
-              () => globalThis.probe.profiledRead.bodySettled,
-            );
-          assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
-          // Also reproduce the review's Stop-then-reconnect sequence.
-          await page.evaluate(() => {
-            globalThis.probe.nativeProfiled = null;
-          });
-          await connect('B');
-          await aimReady(page);
-          await findIdle(page);
-          await page.clock.fastForward(21 * 60 * 1000);
-          await findIdle(page);
-          assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
-          // A fresh run can acquire the camera and can itself be stopped.
-          await page.evaluate(() => {
-            globalThis.probe.holdProfiled = true;
-            document.getElementById('limitsGo').click();
-          });
-          await page.waitForFunction(() => globalThis.probe.resumeProfiled);
-          assert.equal(await page.locator('#limitsGo').isDisabled(), true);
-          await page.evaluate(() =>
-            document.getElementById('limitsStop').click(),
-          );
-          await findIdle(page);
-        });
+            await findIdle(page);
+          },
+          action === 'search cap'
+            ? {
+                prepare: async () => {
+                  await page.evaluate(() => {
+                    globalThis.probe.nativeProfiled = null;
+                    globalThis.probe.holdMove = true;
+                    globalThis.probe.findStartedAt = Date.now();
+                  });
+                },
+                started: async ({ url }) => {
+                  for (let i = 0; i < 30; i++) {
+                    if (
+                      await page.evaluate(() => !!globalThis.probe.resumeMove)
+                    )
+                      break;
+                    await page.clock.fastForward(1500);
+                    await page.waitForTimeout(20);
+                  }
+                  await page.waitForFunction(() => globalThis.probe.resumeMove);
+                  const elapsed = await page.evaluate(
+                    () => Date.now() - globalThis.probe.findStartedAt,
+                  );
+                  await page.clock.fastForward(20 * 60 * 1000 - elapsed - 3000);
+                  await page.evaluate((url) => {
+                    globalThis.probe.nativeProfiled = url;
+                    globalThis.probe.resumeMove();
+                  }, url);
+                  await page.clock.fastForward(1301);
+                },
+              }
+            : {},
+        );
       },
     ]),
   ),
@@ -6960,7 +7250,7 @@ export const reloadCases = [
     },
   ]),
   [
-    'Q874: the overall search cap releases an operation that ignores cancellation',
+    'Q1192: the overall search timer releases a held non-picture operation',
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
@@ -6968,6 +7258,7 @@ export const reloadCases = [
       await aimReady(page);
       await page.evaluate(() => {
         globalThis.probe.holdMove = true;
+        globalThis.probe.findStartedAt = Date.now();
         document.getElementById('limitsGo').click();
       });
       for (let i = 0; i < 30; i++) {
@@ -6976,7 +7267,15 @@ export const reloadCases = [
         await page.waitForTimeout(20);
       }
       await page.waitForFunction(() => globalThis.probe.resumeMove);
-      await page.clock.fastForward(20 * 60 * 1000);
+      const elapsed = await page.evaluate(
+        () => Date.now() - globalThis.probe.findStartedAt,
+      );
+      await page.clock.fastForward(20 * 60 * 1000 - elapsed - 1);
+      assert.equal(
+        await page.locator('#limitsStop').evaluate((el) => el.hidden),
+        false,
+      );
+      await page.clock.fastForward(1);
       await findIdle(page);
       assert.match(await page.locator('#status').textContent(), /time cap/);
       await page.evaluate(() => globalThis.probe.resumeMove());

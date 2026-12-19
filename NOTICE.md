@@ -505,3 +505,8 @@ OpenAI Codex (`gpt-6.1-sol`) fixed durable thumbnail clears under storage quota
 pressure (Q1185), strengthened the clamped-travel animation regression (Q1184),
 and added partial-body abandon race coverage (Q1197) and saved-shot file-size
 boundary checks.
+
+OpenAI Codex (`gpt-6.1-sol`) bounded Find limits fixture waits, named its
+progress indicator, strengthened overall-cap socket and held-operation coverage
+(Q1189, Q1192, Q1193), and added regressions confirming the existing
+failure-status and bitmap cleanup fixes (Q1190–Q1191).
