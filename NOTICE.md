@@ -461,3 +461,7 @@ and test filter selection (Q1154–Q1157).
 OpenAI Codex (GPT-6) fixed shot edit cache validation and confirmed-save status
 reporting, added browser regressions for both and for rejected shot writes, and
 restored the Q872 credit (Q1158–Q1161).
+
+OpenAI Codex (GPT-6) strengthened capture isolation and restart cleanup,
+read-only initial aim rendering, movement cooldowns, and image transform error
+handling, with regressions for Q1162–Q1166.

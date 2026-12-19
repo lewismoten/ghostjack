@@ -69,6 +69,7 @@ export async function withBridge(
         HOST: '127.0.0.1',
         PORT: String(port),
         GJ_FAKE_CAMERA: fake,
+        GJ_CAPTURE_DIR: join(home, 'captures'),
       },
       stdio: ['ignore', 'pipe', 'ignore'],
     });
@@ -102,6 +103,7 @@ export async function withBridge(
       });
     await test({
       base,
+      home,
       request,
       file,
       persisted: async () => JSON.parse(await readFile(file, 'utf8')),
@@ -116,9 +118,9 @@ export async function withBridge(
   }
 }
 
-async function openClient(page, base) {
+async function openClient(page, base, withScene = false) {
   await page.clock.install();
-  await page.route('**/scene.js', (route) => route.abort());
+  if (!withScene) await page.route('**/scene.js', (route) => route.abort());
   // Shots, aim, authentication and static assets go to the real bridge.
   // Other API calls cannot reach the camera, including automatic snapshots.
   await page.route('**/api/**', (route) => {
@@ -175,6 +177,117 @@ async function edit(page, slot, name = null) {
 }
 
 export const savedShotCases = [
+  [
+    'Q1164: fresh page reads absolute aim without limits or startup writes',
+    async (page) => {
+      await withBridge(
+        async ({ base, home, request }) => {
+          const moved = await request('/api/goto', {
+            method: 'POST',
+            body: JSON.stringify({ pan: 30, tilt: 0 }),
+          });
+          assert.equal(moved.status, 200);
+          await moved.arrayBuffer();
+          const before = await (await request('/api/aim')).json();
+          assert.equal(before.pan, 30);
+          assert.equal(before.panMax, undefined);
+          let writes = 0;
+          page.on('request', (r) => {
+            if (
+              new URL(r.url()).pathname === '/api/aim' &&
+              r.method() === 'POST'
+            )
+              writes++;
+          });
+          // Hold the optional scene until after the pose is loaded, so its
+          // later initial render must also stay read-only.
+          let showScene;
+          const sceneGate = new Promise((resolve) => {
+            showScene = resolve;
+          });
+          await page.route('**/scene.js', async (route) => {
+            await sceneGate;
+            return route.fulfill({
+              contentType: 'text/javascript',
+              body: `export async function start() {
+                globalThis.testSceneStarted = true;
+                return { setPose() {}, setMoving() {}, arrive() {} };
+              }`,
+            });
+          });
+          await openClient(page, base, true);
+          await ready(page);
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.includes('Pan +30'),
+          );
+          await page.clock.runFor(2000);
+          showScene();
+          await page.clock.runFor(1500);
+          await page.waitForFunction(() => globalThis.testSceneStarted);
+          await page.clock.runFor(1000);
+          assert.equal(
+            writes,
+            0,
+            'initial page and scene rendering are read-only',
+          );
+          assert.deepEqual(await (await request('/api/aim')).json(), before);
+          assert.equal(await readFile(join(home, 'moves'), 'utf8'), '[30,0]');
+
+          // A later page write based on this read cannot replace a newer API aim.
+          let release;
+          const gate = new Promise((resolve) => {
+            release = resolve;
+          });
+          let intercepted;
+          const held = new Promise((resolve) => {
+            intercepted = resolve;
+          });
+          await page.route('**/api/aim', async (route) => {
+            if (route.request().method() !== 'POST') return route.fallback();
+            intercepted();
+            await gate;
+            return route.continue();
+          });
+          await page.locator('#recenter').click();
+          await page.clock.runFor(900);
+          await held;
+          const newer = { ...before, pan: 60 };
+          assert.equal(
+            (
+              await request('/api/aim', {
+                method: 'POST',
+                body: JSON.stringify(newer),
+              })
+            ).status,
+            200,
+          );
+          release();
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.includes('Pan +60'),
+          );
+          await page.clock.runFor(2000);
+          assert.equal((await (await request('/api/aim')).json()).pan, 60);
+        },
+        [],
+        {
+          cameraSource: `
+          import { appendFileSync } from 'node:fs';
+          export async function move(dx, dy) { appendFileSync(new URL('./moves', import.meta.url), JSON.stringify([dx, dy])); }
+          export async function snapshot() { return Buffer.from('synthetic'); }
+          export async function shutdown() {}
+        `,
+          mediaSource: `
+          export { parseCrop } from '../web/saved-shots.js';
+          export const clampWidth = () => 1280;
+          export const waitSettled = async () => true;
+          export const reshapeJpeg = async (jpg) => jpg;
+          export const children = new Set();
+          export async function cleanup() {}
+        `,
+        },
+      );
+    },
+  ],
   ...[
     ['a primitive slot', '[42]'],
     ['ten empty slots', JSON.stringify(Array(10).fill(null))],

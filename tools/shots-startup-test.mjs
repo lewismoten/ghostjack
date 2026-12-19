@@ -55,6 +55,7 @@ const bridge = spawn(process.execPath, [join(root, 'src', 'server.mjs')], {
     PORT: String(port),
     HOST: '127.0.0.1',
     GJ_FAKE_CAMERA: fake,
+    GJ_CAPTURE_DIR: captures,
   },
   stdio: ['ignore', 'pipe', 'inherit'],
 });

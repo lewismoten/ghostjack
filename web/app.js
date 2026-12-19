@@ -340,7 +340,13 @@ async function connect(e) {
         if (!current()) return;
         request.ready = request.pose.trusted;
         request.snapshotReady = true;
-        showPose(true);
+        if (request.ready) {
+          Object.assign(request.pose, { pan, tilt, limits, lens });
+          cachePose(request.pose);
+        }
+        showPose(true, false);
+        // Recover only this page's interrupted changes; a fresh read is read-only.
+        if (request.pose.moves.length || request.pose.reset) saveAim();
         updateAimControls();
         $('shot').disabled = false;
         renderKeys();
@@ -1338,7 +1344,7 @@ function showPoseLabel() {
   $('pose').textContent =
     `Pan ${sgn(pan)} · Tilt ${sgn(tilt)} (estimated${target ? ', moving' : ''}${rejected})`;
 }
-function showPose(instant) {
+function showPose(instant, persist = true) {
   if (bridgeRequest && !bridgeRequest.ready) {
     $('pose').textContent = bridgeRequest.snapshotReady
       ? 'Aim unavailable. Open Uplink and select Jack in to retry.'
@@ -1361,7 +1367,7 @@ function showPose(instant) {
   );
   showRange();
   updateArrows();
-  if (base) saveAim();
+  if (base && persist) saveAim();
 }
 // Re-center: with a known range, move to the middle of it; otherwise just zero the estimate.
 $('recenter').onclick = () => {
@@ -1375,7 +1381,7 @@ $('recenter').onclick = () => {
     };
   showPose();
 };
-showPose(true);
+showPose(true, false);
 
 // Aim speed: the step size of one nudge (and of each repeat while a control is held). Remembered.
 const STEPS = { fine: 4, normal: 10, fast: 15 }; // the bridge accepts up to 20; one step a second
@@ -4643,7 +4649,7 @@ const loadScene = () =>
     )
     .then((s) => {
       scene = s;
-      showPose(true);
+      showPose(true, false);
     })
     .catch(() => {
       $('bg').hidden = true;

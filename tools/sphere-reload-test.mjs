@@ -83,7 +83,7 @@ async function openApp(
         url.pathname !== '/vendor/three.module.js')
     )
       return route.abort();
-    // The optional 3D scene also saves aim when it starts.
+    // The optional 3D scene is omitted unless the case needs its rendering.
     if (url.pathname === '/scene.js' && !withScene) return route.abort();
     if (url.pathname === '/scene.js') {
       // A read-only observer on the real scene's trip, ring and tether (Q864).
@@ -424,12 +424,8 @@ async function openApp(
     }, bridge);
   if (!prepareReload) return connect;
   await connect('A');
-  await page.waitForFunction(
-    () => globalThis.gjSpherePainted() > 1 && globalThis.probe.posts.length,
-  );
-  assert.deepEqual(await page.evaluate(() => globalThis.probe.posts), [
-    ['A', 50],
-  ]);
+  await page.waitForFunction(() => globalThis.gjSpherePainted() > 1);
+  assert.deepEqual(await page.evaluate(() => globalThis.probe.posts), []);
   await page.evaluate(() => globalThis.probe.holdSave());
   await connect('A');
   await page.waitForFunction(() => globalThis.gjSpherePainted() === 0);
@@ -1146,8 +1142,14 @@ const aimReconciliationCases = [
             await lost;
             const first = await read();
             assert.deepEqual([first.pan, first.tilt], [30, 17]);
+            const writes = a.writes.length;
             await a.connect();
-            await a.flush();
+            await page.clock.runFor(1000);
+            assert.equal(
+              a.writes.length,
+              writes,
+              'reconciled reconnect is read-only',
+            );
             await assertAim(page, 30, 17);
             await b.connect();
             await assertAim(other, 30, 17);
@@ -1196,8 +1198,14 @@ const aimReconciliationCases = [
           assert.deepEqual([first.pan, first.tilt], [35, 17]);
           // Another writer advances the shared record after the lost response.
           assert.equal((await replace({ pan: 35, tilt: 27 })).status, 200);
+          const writes = a.writes.length;
           await a.connect();
-          await a.flush();
+          await page.clock.runFor(1000);
+          assert.equal(
+            a.writes.length,
+            writes,
+            'reconciled reconnect is read-only',
+          );
           await assertAim(page, 35, 27);
           const final = await read();
           assert.deepEqual([final.pan, final.tilt], [35, 27]);
@@ -1297,7 +1305,7 @@ const aimReconciliationCases = [
             await page.evaluate(() =>
               globalThis.probe.aimPosts.filter(([bridge]) => bridge === 'B'),
             ),
-            [['B', measuredAim]],
+            [],
           );
         }
       });
@@ -2341,7 +2349,7 @@ export const reloadCases = [
         })),
         {
           moves: [['A', { dx: 10, dy: 0, speed: 100, trackAim: true }]],
-          posts: [['B', measuredAim]],
+          posts: [],
           snapshots: ['B'],
         },
       );
@@ -2389,7 +2397,7 @@ export const reloadCases = [
     },
   ],
   [
-    'Q829: an empty browser opens and saves a pose-only bridge record',
+    'Q829/Q1164: an empty browser reads and caches a pose-only bridge record',
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
@@ -2406,9 +2414,11 @@ export const reloadCases = [
       );
       assert.equal(await page.locator('#range').isHidden(), true);
       await page.clock.runFor(1000);
-      assert.deepEqual(await page.evaluate(() => globalThis.probe.aimPosts), [
-        ['B', { pan: 31, tilt: -8 }],
-      ]);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+      assert.equal((await cachedAim(page, 'B')).pan, 31);
       assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
     },
   ],
@@ -4299,9 +4309,11 @@ export const reloadCases = [
           await page.evaluate(() => globalThis.probe.snapshotBridges),
           [successor],
         );
-        assert.deepEqual(await page.evaluate(() => globalThis.probe.posts), [
-          [successor, successor === 'A' ? 50 : 80],
-        ]);
+        assert.deepEqual(await page.evaluate(() => globalThis.probe.posts), []);
+        assert.equal(
+          (await cachedAim(page, successor)).lens.fovH,
+          successor === 'A' ? 50 : 80,
+        );
       },
     ]),
   ),
@@ -5074,9 +5086,10 @@ export const reloadCases = [
           : response === 'defaults'
             ? { pan: 0, tilt: 0 }
             : range;
-      assert.deepEqual(await page.evaluate(() => globalThis.probe.aimPosts), [
-        ['B', expected],
-      ]);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
       const { pan, tilt, panMin, panMax, tiltMin, tiltMax } = expected;
       assert.deepEqual(
         await page.evaluate(() =>
@@ -5103,14 +5116,19 @@ export const reloadCases = [
         () => !document.getElementById('shot').disabled,
       );
       await page.clock.runFor(1000);
-      assert.deepEqual(await page.evaluate(() => globalThis.probe.aimPosts), [
-        ['B', expected],
-        ['B', b],
-      ]);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+      assert.deepEqual((await cachedAim(page, 'B')).lens, {
+        fovH,
+        fovV,
+        tiltDegPerUnit,
+      });
     },
   ]),
   [
-    'Q740: aim debounce still saves normally when the bridge stays selected',
+    'Q740: aim debounce saves a user nudge when the bridge stays selected',
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
@@ -5136,9 +5154,10 @@ export const reloadCases = [
         await page.evaluate(() => globalThis.probe.aimPosts),
         [],
       );
+      await nudgeRight(page);
       await page.clock.runFor(1000);
       assert.deepEqual(await page.evaluate(() => globalThis.probe.aimPosts), [
-        ['A', aim],
+        ['A', { ...aim, pan: aim.pan + 10 }],
       ]);
     },
   ],
@@ -7297,11 +7316,8 @@ export const reloadCases = [
         { disabled, pendingPosts, posts },
         {
           disabled: true,
-          pendingPosts: [['A', 50]],
-          posts: [
-            ['A', 50],
-            ['B', 80],
-          ],
+          pendingPosts: [],
+          posts: [],
         },
       );
       assert.match(await page.locator('#limitsInfo').textContent(), /80°/);
@@ -7339,9 +7355,11 @@ export const reloadCases = [
       await connect('B');
       await aimReady(page);
       await page.clock.runFor(1000);
-      assert.deepEqual(await page.evaluate(() => globalThis.probe.aimPosts), [
-        ['B', measuredAim],
-      ]);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+      assert.equal((await cachedAim(page, 'B')).pan, measuredAim.pan);
     },
   ]),
   [

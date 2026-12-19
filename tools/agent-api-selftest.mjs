@@ -15,6 +15,7 @@ import {
   chmodSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -27,13 +28,42 @@ for (const name of ['src', 'web', 'tools/fake-camera.mjs'])
 const CAP = join(ROOT, 'captures');
 const FFMPEG = process.env.FFMPEG || '/opt/homebrew/bin/ffmpeg';
 const FFPROBE = FFMPEG.replace(/ffmpeg$/, 'ffprobe');
-const PORT = 18790; // never the real bridge's 8787
+const PORT = await new Promise((resolve, reject) => {
+  const probe = createServer();
+  probe.once('error', reject);
+  probe.listen(0, '127.0.0.1', () => {
+    const { port } = probe.address();
+    probe.close(() => resolve(port));
+  });
+});
 const BASE = `http://127.0.0.1:${PORT}`;
 mkdirSync(CAP, { recursive: true });
 const whisper = join(home, 'whisper');
 writeFileSync(whisper, '#!/bin/sh\necho "$GJ_FAKE_HEARD"\n');
 chmodSync(whisper, 0o755);
 writeFileSync(join(home, 'model.bin'), 'x');
+// A deterministic local voice fixture keeps this suite offline and portable.
+const bin = join(home, 'bin');
+mkdirSync(bin);
+writeFileSync(
+  join(bin, 'say'),
+  `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const wav = Buffer.alloc(44 + 16000);
+wav.write('RIFF'); wav.writeUInt32LE(wav.length - 8, 4);
+wav.write('WAVEfmt ', 8); wav.writeUInt32LE(16, 16);
+wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+wav.writeUInt32LE(16000, 24); wav.writeUInt32LE(32000, 28);
+wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);
+wav.write('data', 36); wav.writeUInt32LE(16000, 40);
+for (let i = 0; i < 8000; i++)
+  wav.writeInt16LE(Math.round(1000 * Math.sin(i * Math.PI / 20)), 44 + i * 2);
+process.stdin.resume();
+process.stdin.on('end', () => fs.writeFileSync(args[args.indexOf('-o') + 1], wav));
+`,
+  { mode: 0o755 },
+);
 
 let failed = 0;
 let passed = 0;
@@ -48,9 +78,11 @@ const server = spawn('node', [join(ROOT, 'src', 'server.mjs')], {
   env: {
     ...process.env,
     HOME: home,
+    PATH: `${bin}:${process.env.PATH}`,
     HOST: '127.0.0.1',
     PORT: String(PORT),
     GJ_FAKE_CAMERA: join(ROOT, 'tools', 'fake-camera.mjs'),
+    GJ_CAPTURE_DIR: CAP,
     GJ_SAY_PACE: 'fast',
     GJ_WHISPER: whisper,
     GJ_WHISPER_MODEL: join(home, 'model.bin'),
@@ -130,6 +162,7 @@ try {
   ).trim();
 
   // transcript mapping (pure function)
+  process.env.GJ_CAPTURE_DIR = CAP;
   process.env.GJ_FAKE_CAMERA = join(ROOT, 'tools', 'fake-camera.mjs');
   const { mapAnswer, promptText } = await import(
     pathToFileURL(join(ROOT, 'src', 'ask.mjs'))
