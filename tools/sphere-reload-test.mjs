@@ -4676,6 +4676,48 @@ export const reloadCases = [
       );
     },
   ],
+  [
+    "Q1143: saving slot 2 before B's first frame keeps A's pixels and late save on A",
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      const before = await switchToBBeforeFirstFrame(page, async (bridge) => {
+        if (bridge === 'B') {
+          await page.evaluate(() => (globalThis.probe.holdShotPost = 'A'));
+          await setSlot(page, 3, 'A only');
+          await page.waitForFunction(() => globalThis.probe.finishShotPost);
+        }
+        await connect(bridge);
+      });
+      await setSlot(page, 2, 'B only');
+      await statusIs(page, /^Shot 2 saved: B only/);
+      await page.evaluate(() => globalThis.probe.finishShotPost(200));
+      await page.waitForFunction(
+        () => globalThis.probe.shotLists.A?.[2]?.name === 'A only',
+      );
+      await settleShotPics(page);
+      const records = await shotPicRecords(page);
+      assert.equal(records.A[2], 'red');
+      assert.deepEqual(records.A, before.A);
+      assert.deepEqual(records.B ?? {}, {});
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A'],
+      );
+      assert.equal(
+        await page.locator('#keys [aria-current]').getAttribute('data-slot'),
+        '2',
+      );
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.shotPosts.map(([bridge, , n]) => [bridge, n]),
+        ),
+        [
+          ['A', 3],
+          ['B', 2],
+        ],
+      );
+    },
+  ],
   ...['rejected', 'frame first', 'reply first'].map((order) => [
     order === 'rejected'
       ? 'Q880: a rejected SET preserves the saved pose and its picture'
@@ -9229,15 +9271,31 @@ export const surveyRaceCases = [
       );
     },
   ]),
-  [
-    'Q1057: an unanswered travel POST ends ALL with unknown position and no retry',
+  ...['headers', 'body'].map((stage) => [
+    `Q1057/Q1146: stalled travel ${stage} end ALL with unknown position and no retry`,
     async (page) => {
       await surveyApp(page, { shots: nineShots(30), paused: true });
       await settleFirstSnapshot(page);
-      await page.evaluate(() => {
-        globalThis.probe.holdTravel = true;
+      await page.evaluate((stage) => {
+        if (stage === 'headers') globalThis.probe.holdTravel = true;
+        else {
+          const fetch = window.fetch;
+          window.fetch = async (url, options) => {
+            const response = await fetch(url, options);
+            if (url.endsWith('/api/travel')) {
+              const read = response.json.bind(response);
+              response.json = async () => {
+                await new Promise(
+                  (resolve) => (globalThis.probe.resumeTravel = resolve),
+                );
+                return read();
+              };
+            }
+            return response;
+          };
+        }
         document.getElementById('keyAll').click();
-      });
+      }, stage);
       await page.waitForFunction(() => globalThis.probe.resumeTravel);
       assert.equal((await cellState(page)).now, 9);
       await page.clock.fastForward(8001);
@@ -9260,7 +9318,7 @@ export const surveyRaceCases = [
         ['full'],
       );
     },
-  ],
+  ]),
   ...['headers', 'body', 'bridge switch'].map((stage) => [
     `Q991: a deferred recall settles safely after a lost travel reply (${stage})`,
     async (page) => {
@@ -9395,6 +9453,50 @@ export const surveyRaceCases = [
         [true, 2, ['A']],
       );
       assert.equal((await cellState(page)).fresh, 9);
+    },
+  ]),
+  ...[false, true].map((setting) => [
+    `Q1142: tapping the current survey cell ${setting ? 'in SET mode' : 'to recall it'} cancels the next stop`,
+    async (page) => {
+      const context = await page
+        .context()
+        .browser()
+        .newContext({ hasTouch: true });
+      try {
+        const touch = await context.newPage();
+        await touch.goto(page.url());
+        await surveyApp(touch, {
+          shots: nineShots((n) => (n === 1 ? 0 : 30)),
+          paused: true,
+        });
+        await settleFirstSnapshot(touch);
+        await touch.evaluate((setting) => {
+          globalThis.probe.holdProfiled = true;
+          if (setting) document.getElementById('keySet').click();
+          document.getElementById('keyAll').click();
+        }, setting);
+        await touch.waitForFunction(() => globalThis.probe.resumeProfiled);
+        await touch.locator('#grid [data-cell="1"]').tap();
+        assert.equal(await touch.locator('#grid').isHidden(), true);
+        assert.equal(await touch.locator('#shotForm').isVisible(), setting);
+        assert.equal(
+          await touch.evaluate(
+            () => globalThis.probe.profiledSignals[0].aborted,
+          ),
+          true,
+        );
+        await touch.evaluate(() => {
+          globalThis.probe.holdProfiled = false;
+          globalThis.probe.resumeProfiled();
+        });
+        await touch.clock.runFor(5000);
+        assert.deepEqual(
+          await touch.evaluate(() => globalThis.probe.travelRequests),
+          [],
+        );
+      } finally {
+        await context.close();
+      }
     },
   ]),
   ...['preset button', 'grid cell', 'numeric key'].map((input) => [
@@ -9558,17 +9660,18 @@ export const surveyRaceCases = [
     },
   ]),
   ...[
+    [0, 0, 600, 0, 480, 0],
     [-300, 0, 300, 0, 180, 0],
     [-240, 0, 241, 0, 240, 0],
     [240, 0, -241, 0, -240, 0],
     [0, -95, 0, 96, 0, 95],
     [0, 95, 0, -96, 0, -95],
   ].map(([pan, tilt, targetPan, targetTilt, endPan, endTilt]) => [
-    `Q1059: a survey requesting (${targetPan - pan}, ${targetTilt - tilt}) stops at the acknowledged endpoint`,
+    `Q1059/Q1144: a survey from (${pan}, ${tilt}) requesting (${targetPan - pan}, ${targetTilt - tilt}) stops at the acknowledged endpoint`,
     async (page) => {
       await withAimBridge(
         page,
-        { pan, tilt, panMin: -400, panMax: 400, tiltMin: -150, tiltMax: 150 },
+        { pan, tilt, panMin: -700, panMax: 700, tiltMin: -150, tiltMax: 150 },
         async (client) => {
           await page.evaluate(
             ([pan, tilt]) => {
@@ -9600,8 +9703,24 @@ export const surveyRaceCases = [
             [pan + receipt.dx, tilt + receipt.dy],
             [endPan, endTilt],
           );
-          await page.clock.resume();
-          await statusIs(page, /^No shots taken/);
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.includes('moving'),
+          );
+          // Advance directly to the ceiling, before any arrival probes. An
+          // image requested at this point would be a false destination photo.
+          await page.clock.fastForward(receipt.ms);
+          await statusIs(page, /^No shots taken.*stopped short/);
+          assert.equal(
+            await page.evaluate(
+              () => globalThis.probe.profiledSignals?.length ?? 0,
+            ),
+            0,
+          );
+          await client.flush();
+          assert.deepEqual(
+            [client.writes.at(-1)[0].pan, client.writes.at(-1)[0].tilt],
+            [endPan, endTilt],
+          );
           await assertAim(page, endPan, endTilt);
           assert.equal((await cellState(page)).fresh, 0);
           assert.equal(await page.locator('#keys [aria-current]').count(), 0);
@@ -9647,8 +9766,8 @@ export const surveyRaceCases = [
       assert.equal(await current.getAttribute('data-slot'), '3');
     },
   ]),
-  [
-    'Q757/Q1054: restarting ALL and taking a snapshot after a held acknowledgment respects the trip ceiling',
+  ...[false, true].map((closeBeforeAck) => [
+    `Q757/Q1054/Q1145: closing ALL ${closeBeforeAck ? 'before' : 'after'} acknowledgment and restarting waits for the trip ceiling`,
     async (page) => {
       await surveyApp(page, {
         shots: nineShots(30),
@@ -9663,17 +9782,18 @@ export const surveyRaceCases = [
         document.getElementById('keyAll').click();
       });
       await page.waitForFunction(() => globalThis.probe.resumeTravel);
-      await page.evaluate(() => {
-        document.getElementById('gridClose').click();
-        globalThis.probe.resumeTravel();
-      });
+      if (closeBeforeAck)
+        await page.evaluate(() => document.getElementById('gridClose').click());
+      await page.evaluate(() => globalThis.probe.resumeTravel());
       await page.waitForFunction(() =>
         /^Pan \+30 .*moving/.test(document.getElementById('pose').textContent),
       );
-      await page.evaluate(() => {
+      await page.evaluate((closeBeforeAck) => {
+        if (!closeBeforeAck) document.getElementById('gridClose').click();
         document.getElementById('keyAll').click();
-        document.getElementById('shot').click();
-      });
+      }, closeBeforeAck);
+      await statusIs(page, /waiting for the previous move/);
+      await page.evaluate(() => document.getElementById('shot').click());
       await statusIs(page, /^Hold that frame/);
       await page.clock.runFor(2599);
       const state = await cellState(page);
@@ -9691,7 +9811,6 @@ export const surveyRaceCases = [
         await page.evaluate(() => globalThis.probe.aimPosts.at(-1)?.[1].pan),
         30,
       );
-      await page.evaluate(() => document.getElementById('keyAll').click());
       await statusIs(page, /^All shots taken/);
       assert.equal((await cellState(page)).fresh, 9);
       assert.equal(
@@ -9699,7 +9818,53 @@ export const surveyRaceCases = [
         1,
       );
     },
-  ],
+  ]),
+  ...[false, true].map((detailed) => [
+    `Q1146: ${detailed ? 'matching detailed' : 'featureless black'} frames ${detailed ? 'can confirm early arrival' : 'keep the full bridge travel estimate'}`,
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(90), paused: true });
+      await settleFirstSnapshot(page);
+      await page.evaluate(async (detailed) => {
+        if (detailed) {
+          const canvas = document.createElement('canvas');
+          const g = canvas.getContext('2d');
+          g.fillStyle = 'black';
+          g.fillRect(0, 0, canvas.width, canvas.height);
+          g.fillStyle = 'white';
+          g.fillRect(0, 0, canvas.width / 2, canvas.height);
+          globalThis.probe.snapshotFrame = await new Promise((resolve) =>
+            canvas.toBlob(resolve),
+          );
+        }
+        globalThis.probe.travelMs = 6800;
+        document.getElementById('keyAll').click();
+      }, detailed);
+      await page.waitForFunction(() =>
+        /^Pan \+90 .*moving/.test(document.getElementById('pose').textContent),
+      );
+      // Allow the first two decoded probes to be compared.
+      for (let i = 1; i <= 2; i++) {
+        await page.clock.runFor(i === 1 ? 510 : 160);
+        await page.waitForFunction(
+          (n) => globalThis.probe.profiledSignals?.length >= n,
+          i,
+        );
+      }
+      if (!detailed) {
+        await page.clock.runFor(6129);
+        assert.equal((await cellState(page)).fresh, 0);
+        assert.match((await cellState(page)).pose, /moving/);
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.done ?? []),
+          [],
+        );
+        await page.clock.runFor(1);
+      }
+      await statusIs(page, /^All shots taken/);
+      assert.equal((await cellState(page)).fresh, 9);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.done), ['A']);
+    },
+  ]),
   ...['ArrowRight key', 'arrow button'].map((how) => [
     `Q757: a manual nudge (${how}) leaves a pending survey capture stale`,
     async (page) => {
