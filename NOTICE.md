@@ -393,6 +393,9 @@ OpenAI Codex (GPT-6) fixed recording and authentication handling across bridge
 sessions, bounded saved-shot fixture waits, and validated saved-shot files and
 responses, with offline regressions for Q1080–Q1084.
 
+Codex (`noreply@openai.com`) fixed question session ownership, recording stop
+ownership, and browser recording completion for Q1085–Q1087.
+
 OpenAI Codex (GPT-6) fixed recording recovery and question polling and layout
 for Q1097–Q1101 and added browser and bridge regression tests.
 
@@ -406,3 +409,7 @@ deadline (Q1110), and the Sphere button's accessible name (Q1111).
 
 OpenAI Codex (GPT-6) verified the sphere reconnect and bridge-switch fixes
 (Q1113–Q1114) and added browser regression tests for both.
+
+OpenAI Codex (GPT-6) fixed question submission feedback and contrast, recording
+stop errors, stale-answer test coverage, the agent guide, and attribution for
+Q1102–Q1107.

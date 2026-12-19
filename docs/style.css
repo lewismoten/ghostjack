@@ -1375,7 +1375,7 @@ code {
   overflow-wrap: anywhere;
   z-index: 6;
   padding: 8px 10px;
-  background: var(--panel);
+  background: var(--warn);
   border: 1px solid var(--amber);
   border-radius: 4px;
 }
