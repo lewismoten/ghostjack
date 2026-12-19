@@ -11,6 +11,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -44,7 +45,8 @@ export async function withBridge(
     );
     await mkdir(config, { recursive: true });
     await writeFile(join(config, 'token'), token);
-    await writeFile(file, shotsSource ?? JSON.stringify(initialShots));
+    if (initialShots !== null)
+      await writeFile(file, shotsSource ?? JSON.stringify(initialShots));
     if (shotsMode !== undefined) await chmod(file, shotsMode);
     // Each test runs its own camera stand-in in the disposable bridge.
     const fake = join(home, 'camera.mjs');
@@ -256,27 +258,30 @@ export const savedShotCases = [
       );
     },
   ],
-  [
-    'Q1120: the first slot POST after truncated-file repair preserves recovered neighbors',
+  ...[
+    ['Q1120', 'truncated', '[{"name":', shot('Second')],
+    ['Q1134', 'zero-byte', '', null],
+  ].map(([id, damage, shotsSource, previous]) => [
+    `${id}: the first slot POST after ${damage}-file repair preserves recovered neighbors`,
     async () => {
       await withBridge(
         async ({ request, file, persisted }) => {
           assert.equal((await request()).status, 503);
-          const recovered = [shot('First'), shot('Second'), shot('Third')];
+          const recovered = [shot('One'), previous, shot('Three')];
           await writeFile(file, JSON.stringify(recovered));
           // No GET or retry wait between repairing the file and this slot edit.
           const response = await request('/api/shots/2', {
             method: 'POST',
-            body: JSON.stringify(shot('New')),
+            body: JSON.stringify(shot('Two')),
           });
           assert.equal(response.status, 200);
-          const expected = [recovered[0], shot('New'), recovered[2]];
+          const expected = [recovered[0], shot('Two'), recovered[2]];
           assert.deepEqual(await response.json(), expected);
           assert.deepEqual(await persisted(), expected);
         },
         [],
         {
-          shotsSource: '[{"name":',
+          shotsSource,
           // Keep background recovery dormant: only the first POST can reload.
           cameraSource: `
           export async function shutdown() {}
@@ -286,6 +291,51 @@ export const savedShotCases = [
         `,
         },
       );
+    },
+  ]),
+  [
+    'Q1136: a missing file during repair keeps shots unavailable until restored',
+    async () => {
+      await withBridge(
+        async ({ request, file, persisted }) => {
+          assert.equal((await request()).status, 503);
+          await rename(file, file + '.broken');
+          assert.equal((await request()).status, 503);
+          const edit = { method: 'POST', body: JSON.stringify(shot('Two')) };
+          assert.equal((await request('/api/shots/2', edit)).status, 503);
+          await assert.rejects(readFile(file), { code: 'ENOENT' });
+
+          const owner = [shot('Owner')];
+          await writeFile(file, JSON.stringify(owner));
+          const restored = await request();
+          assert.equal(restored.status, 200);
+          assert.deepEqual(await restored.json(), owner);
+          const saved = await request('/api/shots/2', edit);
+          assert.equal(saved.status, 200);
+          const expected = [...owner, shot('Two')];
+          assert.deepEqual(await saved.json(), expected);
+          assert.deepEqual(await persisted(), expected);
+        },
+        [],
+        { shotsSource: '{' },
+      );
+    },
+  ],
+  [
+    'Q1136: a missing file on first startup allows the first save',
+    async () => {
+      await withBridge(async ({ request, file, persisted }) => {
+        const empty = await request();
+        assert.equal(empty.status, 200);
+        assert.deepEqual(await empty.json(), []);
+        await assert.rejects(readFile(file), { code: 'ENOENT' });
+        const saved = await request('/api/shots/1', {
+          method: 'POST',
+          body: JSON.stringify(shot('One')),
+        });
+        assert.equal(saved.status, 200);
+        assert.deepEqual(await persisted(), [shot('One')]);
+      }, null);
     },
   ],
   ...['reload', 'same-address form reconnect'].map((path) => [

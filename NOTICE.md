@@ -430,5 +430,9 @@ recording-sentinel, first-edit recovery, and equal-stamp two-color convergence
 regressions for Q1119–Q1121, verifying the existing preset recovery and
 deterministic thumbnail ordering fixes.
 
-OpenAI Codex (`gpt-6.3-astra`) fixed travel cancellation cleanup and saved-shot
+OpenAI Codex (GPT-6.2-astra) fixed saved-shot recovery across a temporarily
+missing file (Q1136), added a zero-byte repair regression (Q1134), and verified
+startup test recording isolation (Q1135).
+
+OpenAI Codex (GPT-6.1-sol) fixed travel cancellation cleanup and saved-shot
 availability responses and added or strengthened regressions for Q1137–Q1141.
