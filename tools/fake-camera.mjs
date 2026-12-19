@@ -3,11 +3,10 @@
 // captures/ (git-ignored; tools/agent-api-selftest.mjs deletes them). The "talk address" is a local file.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { CAPTURE_DIR as DIR } from '../src/capture-paths.mjs';
 
 const FFMPEG = process.env.FFMPEG || '/opt/homebrew/bin/ffmpeg';
-const DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'captures');
 mkdirSync(DIR, { recursive: true });
 export const files = {
   still: join(DIR, 'fake-still.jpg'),

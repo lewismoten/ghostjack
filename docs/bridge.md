@@ -232,3 +232,10 @@ the same wall test (3 steps whose measured shift is about 0, after 2 backlash
 steps), with the small-gray comparison only for blank views.
 `node tools/strip-scan-test.mjs <outdir> [--rows [--quick]]` checks a row, or
 Find limits plus a multi-row scan, against the fake room.
+
+`GJ_CAPTURE_DIR` overrides the bridge capture root (default: `captures/` beside
+the source tree). Offline test runners set it to a disposable directory shared
+by their fake camera and bridge. Agent recordings live in its bridge-owned
+`agent-media/` subdirectory; startup removes abandoned files there, including
+audio left by interrupted transcription. Do not store owner files in that
+subdirectory.

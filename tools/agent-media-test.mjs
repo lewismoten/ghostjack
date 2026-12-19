@@ -83,7 +83,11 @@ esac
 `,
     { mode: 0o755 },
   );
-  const env = { GJ_FAKE_CAMERA: path('camera.mjs'), FFMPEG: fakeFfmpeg };
+  const env = {
+    GJ_FAKE_CAMERA: path('camera.mjs'),
+    FFMPEG: fakeFfmpeg,
+    GJ_CAPTURE_DIR: path('captures'),
+  };
   async function bridge(bin = fakeFfmpeg, overrides = {}) {
     const probe = createServer().listen(0, '127.0.0.1');
     await once(probe, 'listening');
@@ -141,9 +145,14 @@ test('Q934 shutdown removes an interrupted nonempty microphone capture', async (
   f.write('recording', '');
   const { api, stop } = await f.bridge();
   const pending = api('listen', { seconds: 20 }).catch(() => null);
-  const captures = () => readdirSync(f.path('captures'));
+  const captures = () =>
+    existsSync(f.path('captures/agent-media'))
+      ? readdirSync(f.path('captures/agent-media'))
+      : [];
   await until(() =>
-    captures().some((name) => statSync(f.path('captures/' + name)).size > 0),
+    captures().some(
+      (name) => statSync(f.path('captures/agent-media/' + name)).size > 0,
+    ),
   );
   assert.deepEqual(await stop(), [0, null]);
   await pending;
@@ -460,4 +469,172 @@ test('Q941 NOTICE identifies the optional Whisper runtime and model provenance',
     'openai/whisper',
   ])
     assert.ok(notice.includes(dependency), dependency);
+});
+
+for (const signal of ['SIGTERM', 'SIGKILL']) {
+  test(`Q1163 ${signal} during transcription leaves no audio after restart`, async (t) => {
+    const f = fixture(t);
+    f.write(
+      'src/say.mjs',
+      `
+      export const capLevel = () => 0.01;
+      export const chimeFor = () => 0.01;
+      export const say = () => ({ id: 'synthetic' });
+      export const sayStatus = () => ({ status: 'done' });
+    `,
+    );
+    f.write('model.bin', 'synthetic');
+    execFileSync(ffmpeg, [
+      '-loglevel',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=f=440:d=1',
+      '-ar',
+      '16000',
+      '-ac',
+      '1',
+      f.path('stream.wav'),
+    ]);
+    writeFileSync(
+      f.path('whisper'),
+      `#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo $$ > transcribing
+exec sleep 60
+`,
+      { mode: 0o755 },
+    );
+    const { api, stop } = await f.bridge(ffmpeg, {
+      GJ_WHISPER: f.path('whisper'),
+      GJ_WHISPER_MODEL: f.path('model.bin'),
+    });
+    const response = await api('ask', {
+      question: 'Ready?',
+      choices: ['Yes', 'No'],
+      listen: 1,
+    });
+    assert.equal(response.status, 202);
+    const { id } = await response.json();
+    await until(() => existsSync(f.path('transcribing')));
+    const transcriber = Number(readFileSync(f.path('transcribing')));
+    t.after(() => {
+      try {
+        process.kill(transcriber, 'SIGKILL');
+      } catch (error) {
+        if (error.code !== 'ESRCH') throw error;
+      }
+    });
+    const files = readdirSync(f.path('captures/agent-media'));
+    assert.equal(files.length, 1);
+    const wav = f.path('captures/agent-media/' + files[0]);
+    assert.ok(statSync(wav).size > 32000);
+    assert.equal(readFileSync(wav).toString('ascii', 8, 12), 'WAVE');
+    // Simulate unrelated owner media next to the bridge-owned directory.
+    f.write('captures/owner-note.wav', 'keep');
+    await stop(signal);
+    assert.equal(existsSync(wav), signal === 'SIGKILL');
+    const restarted = await f.bridge();
+    assert.equal((await restarted.api(`ask/${id}`)).status, 404);
+    assert.equal(existsSync(f.path('captures/agent-media')), false);
+    assert.equal(
+      readFileSync(f.path('captures/owner-note.wav'), 'utf8'),
+      'keep',
+    );
+  });
+}
+
+test('Q1165 adjacent one-unit goto dispatches remain at least one second apart', async (t) => {
+  const f = fixture(t);
+  const { api } = await f.bridge();
+  const started = performance.now();
+  const first = await api('goto', { pan: 1, tilt: 0 });
+  await first.arrayBuffer();
+  assert.equal(first.status, 200);
+  await sleep(Math.max(0, 792 - (performance.now() - started)));
+  assert.ok(
+    performance.now() - started < 1000,
+    'second request precedes cooldown',
+  );
+  assert.equal((await api('goto', { pan: 2, tilt: 0 })).status, 429);
+  assert.equal(statSync(f.path('move-request')).size, 1);
+  await sleep(350);
+  assert.equal((await api('goto', { pan: 2, tilt: 0 })).status, 200);
+  assert.equal(statSync(f.path('move-request')).size, 2);
+});
+
+test('Q1166 a two-color crop succeeds, and transform failures never return a frame', async (t) => {
+  const f = fixture(t);
+  execFileSync(ffmpeg, [
+    '-loglevel',
+    'error',
+    '-f',
+    'lavfi',
+    '-i',
+    'color=c=red:s=128x64,drawbox=x=64:y=0:w=64:h=64:color=blue:t=fill',
+    '-frames:v',
+    '1',
+    '-threads',
+    '1',
+    f.path('still.jpg'),
+  ]);
+  const original = readFileSync(f.path('still.jpg'));
+  const { api, stop } = await f.bridge(ffmpeg);
+  for (const [route, body] of [
+    ['snapshot.jpg?crop=0.5,0,0.5,1&width=64', undefined],
+    ['goto', { pan: 0, tilt: 0, crop: [0.5, 0, 0.5, 1], width: 64 }],
+  ]) {
+    const response = await api(route, body);
+    assert.equal(response.status, 200);
+    const cropped = Buffer.from(await response.arrayBuffer());
+    assert.notDeepEqual(cropped, original);
+    f.write('cropped.jpg', cropped);
+    const rgb = execFileSync(ffmpeg, [
+      '-loglevel',
+      'error',
+      '-i',
+      f.path('cropped.jpg'),
+      '-f',
+      'rawvideo',
+      '-pix_fmt',
+      'rgb24',
+      '-threads',
+      '1',
+      'pipe:1',
+    ]);
+    assert.equal(rgb.length, 64 * 64 * 3);
+    for (let i = 0; i < rgb.length; i += 3)
+      assert.ok(
+        rgb[i + 2] > 200 && rgb[i] < 30,
+        'crop contains only the blue right half',
+      );
+  }
+  await stop();
+  for (const mode of ['nonzero', 'empty', 'missing']) {
+    let encoder = f.path('missing');
+    if (mode !== 'missing') {
+      encoder = f.path('bad-encoder');
+      writeFileSync(
+        encoder,
+        `#!/bin/sh
+cat >/dev/null
+${mode === 'nonzero' ? "printf 'partial'; exit 9" : 'exit 0'}
+`,
+        { mode: 0o755 },
+      );
+    }
+    const failing = await f.bridge(encoder);
+    for (const [route, body] of [
+      ['snapshot.jpg?crop=0.5,0,0.5,1&width=64', undefined],
+      ['snapshot.jpg?width=64', undefined],
+      ['goto', { pan: 0, tilt: 0, crop: [0.5, 0, 0.5, 1], width: 64 }],
+    ]) {
+      const response = await failing.api(route, body);
+      assert.equal(response.status, 502, mode + ' ' + route);
+      assert.match(response.headers.get('content-type'), /application\/json/);
+      assert.ok((await response.json()).error);
+    }
+    await failing.stop();
+  }
 });

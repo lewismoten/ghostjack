@@ -388,8 +388,12 @@ function redact(v, k = '') {
 const clamp = (n, lim) =>
   Math.max(-lim, Math.min(lim, Math.round(Number(n) || 0)));
 let movement = null;
+let lastDispatch = -Infinity;
 function checkMovement() {
-  if (movement && performance.now() < movement.until)
+  if (
+    performance.now() - lastDispatch < 1000 ||
+    (movement && performance.now() < movement.until)
+  )
     throw Object.assign(new Error('still moving'), { code: 429 });
 }
 function activeTrip() {
@@ -421,10 +425,11 @@ async function dispatchMove(dx, dy, speed, ms, travelId) {
   const owner = { until: Infinity, travelId };
   movement = owner;
   try {
+    lastDispatch = performance.now();
     await camera.move(dx, dy, speed);
   } finally {
     // An uncertain acknowledgment can still mean the camera queued the move.
-    owner.until = performance.now() + Math.max(1000, ms);
+    owner.until = performance.now() + ms;
   }
   return owner;
 }
@@ -970,6 +975,7 @@ process.on('SIGINT', stop);
 process.on('SIGTERM', stop);
 
 rec.sweep();
+media.sweep?.();
 server.listen(PORT, HOST, () =>
   console.log(`Ghost Jack bridge on http://${HOST}:${PORT}`),
 );

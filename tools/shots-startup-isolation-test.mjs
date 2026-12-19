@@ -39,6 +39,7 @@ test(
       [join(checkout, 'tools/shots-startup-test.mjs')],
       {
         cwd: checkout,
+        env: { ...process.env, GJ_CAPTURE_DIR: captures },
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );

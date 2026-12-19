@@ -5,13 +5,12 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { spawn } from 'node:child_process';
 import { mkdirSync, rmSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
+import { AGENT_MEDIA_DIR as DIR } from './capture-paths.mjs';
 import { camera } from './camera-select.mjs';
 import * as rec from './record.mjs';
 
 export const FFMPEG = process.env.FFMPEG || '/opt/homebrew/bin/ffmpeg';
-const DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'captures');
 export const children = new Set();
 
 export const clampWidth = (v, def) => {
@@ -39,9 +38,10 @@ function pipeFfmpeg(args, input, signal) {
     p.on('close', (code) => {
       signal?.removeEventListener('abort', abort);
       children.delete(p);
-      if (code !== 0 || !out.length)
+      const image = Buffer.concat(out);
+      if (code !== 0 || !image.length)
         reject(new Error('ffmpeg image conversion failed'));
-      else resolve(Buffer.concat(out));
+      else resolve(image);
     });
     p.stdin.on('error', () => {});
     p.stdin.end(input);
@@ -166,6 +166,12 @@ export function removeCapture(file) {
   captureFiles.delete(file);
 }
 
+// The directory is reserved before recording starts; no journal can be lost
+// between creating the file and registering it. Startup drops abandoned jobs.
+export function sweep() {
+  rmSync(DIR, { recursive: true, force: true });
+}
+
 export async function cleanup() {
   await activeCapture?.cancel();
   for (const file of captureFiles) removeCapture(file);
@@ -189,7 +195,7 @@ function capture(seconds, ext, outArgs) {
   const stopped = () => Object.assign(new Error('canceled'), { code: 499 });
   const done = (async () => {
     try {
-      mkdirSync(DIR, { recursive: true });
+      mkdirSync(DIR, { recursive: true, mode: 0o700 });
       const url = await camera.streamUrl();
       if (canceled) throw stopped();
       captureFiles.add(file);
