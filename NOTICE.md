@@ -438,3 +438,9 @@ OpenAI Codex (GPT-6.1-sol) fixed travel cancellation cleanup and saved-shot
 availability responses and added or strengthened regressions for Q1137–Q1141.
 
 OpenAI Codex (gpt-6.2-astra) bounded and tested blocked sphere writes (Q1092).
+
+Claude (Anthropic: Opus 5.5, `claude-opus-5-5`) verified that main already
+fixes Q1147–Q1153 (snapshot pose binding across a nudge, same-millisecond
+cross-tab capture order, stale-tab slot clears, quota-limited thumbnails, the
+survey checkpoint before a bridge switch or reload, and capture-time ordering
+of cross-tab sphere saves) and added browser regression tests for each.

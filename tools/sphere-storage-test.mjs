@@ -2465,6 +2465,57 @@ const crossTabCases = [
       );
     },
   ]),
+  ...[false, true].map((reload) => [
+    `Q1153: an older capture checkpointed after a newer one keeps the newer overlap${reload ? ' for a fresh reader' : ''}`,
+    async (page) => {
+      // Two tabs load the same empty room. The older black capture reaches
+      // storage only after the later red one: save order is the reverse of
+      // capture order, with distinct (untied) capture times.
+      await openPainter(page);
+      const other = await secondPainter(page);
+      // Black also reaches 40 degrees right, where red never painted, so its
+      // late save must merge (not skip) and rebase the overlap by capture time.
+      await page.evaluate(() =>
+        globalThis.painter.paint('black', 15, 11, true),
+      );
+      await other.evaluate(() => globalThis.painter.paint('red', 0, 22, true));
+      await other.evaluate(() => globalThis.painter.storage.save());
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        { sequence: 1, samples: [['red', 22]] },
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.painter.storage.save()),
+        true,
+      );
+      const merged = {
+        sequence: 2,
+        samples: [
+          ['red', 22],
+          [[0, 0, 0, 255], 11],
+        ],
+      };
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024, 1251])),
+        merged,
+      );
+      // The tab that saved second adopts the newer pixel instead of keeping
+      // its own older paint on screen.
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.samples([1024, 1251])),
+        merged.samples,
+      );
+      if (reload) {
+        const reader = await page.context().newPage();
+        await reader.goto(page.url());
+        await openPainter(reader);
+        assert.deepEqual(
+          await reader.evaluate(() => globalThis.painter.samples([1024, 1251])),
+          merged.samples,
+        );
+      }
+    },
+  ]),
   [
     'Q789: clearing and repainting a stale sphere removes old paint from both tabs',
     async (page) => {

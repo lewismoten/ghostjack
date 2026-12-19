@@ -7669,6 +7669,21 @@ async function fillShotQuota(page) {
   });
 }
 
+// Both tabs share one page clock, so the second tab's setup also fires the
+// first tab's initial (black) snapshot. Let it reach slot 1 before a race.
+async function initialPeerFrame(page) {
+  await page.waitForFunction(
+    () =>
+      JSON.parse(
+        globalThis.testStoredPictures(
+          'gm-shotpics:' + location.origin + '/A',
+        ) || '{}',
+      )[1]?.u,
+  );
+  await settleShotPics(page);
+  return page.evaluate(() => globalThis.probe.snapshots);
+}
+
 export const surveyRaceCases = [
   ...[true, false].flatMap((ordered) =>
     [false, true].map((newerFirst) => [
@@ -10483,6 +10498,328 @@ export const surveyRaceCases = [
     },
     20000,
   ]),
+  [
+    'Q1147: a snapshot response held across a nudge is filed at neither pose',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : 10)),
+        calibrated: true,
+        paused: true,
+      });
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.holdSnapshot = true;
+        probe.origin = document.getElementById('shot').onclick();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      await page.evaluate(() => (globalThis.probe.holdSnapshot = false));
+      await nudgeRight(page);
+      await page.waitForFunction(() =>
+        document
+          .getElementById('pose')
+          .textContent.startsWith('Pan +10 · Tilt 0 '),
+      );
+      // Release the center picture before the settled refresh at +10 runs.
+      await page.evaluate(async () => {
+        const probe = globalThis.probe;
+        probe.resumeSnapshot();
+        await probe.origin;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      await settleShotPics(page);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshotResponses),
+        1,
+      );
+      // Movement overlapped the capture: neither slot 1 (where it was asked
+      // for) nor slots 2-9 (where it arrived) may claim it, nor the sphere.
+      assert.deepEqual((await shotPicRecords(page)).A ?? {}, {});
+      assert.equal(await page.evaluate(() => globalThis.gjSpherePainted()), 0);
+      // The settled refresh at +10 files only into the +10 slots.
+      await colorSnapshots(page, 'blue');
+      await page.clock.runFor(1000);
+      await statusIs(page, /^Fresh frame/);
+      await page.waitForFunction(() => {
+        const pics = JSON.parse(
+          globalThis.testStoredPictures(
+            'gm-shotpics:' + location.origin + '/A',
+          ) || '{}',
+        );
+        return pics[9]?.u;
+      });
+      await settleShotPics(page);
+      const after = (await shotPicRecords(page)).A;
+      assert.deepEqual(Object.keys(after), [
+        '2',
+        '3',
+        '4',
+        '5',
+        '6',
+        '7',
+        '8',
+        '9',
+      ]);
+      assert.ok(Object.values(after).every((color) => color !== 'red'));
+    },
+  ],
+  [
+    'Q1148: a same-millisecond picture requested first cannot replace the later stored one',
+    async (page) => {
+      const second = await shotPeers(page);
+      const initial = await initialPeerFrame(page);
+      const stamp = new Date('2035-01-01T00:00:00Z');
+      for (const tab of [page, second]) await tab.clock.setFixedTime(stamp);
+      // The first tab asks for a black picture and its decodes stall.
+      await holdDecodes(page, true);
+      await page.evaluate(() => document.getElementById('shot').click());
+      await page.waitForFunction(() => globalThis.probe.heldDecodes >= 2);
+      // The second tab asks later in the same millisecond and stores red.
+      await colorSnapshots(second, 'red');
+      await second.evaluate(() => document.getElementById('shot').click());
+      await second.waitForFunction(
+        (stamp) =>
+          JSON.parse(
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ) || '{}',
+          )[1]?.cap === stamp,
+        +stamp,
+      );
+      await settleShotPics(second);
+      await second.waitForFunction(() => localStorage.getItem('lastFrame'));
+      const red = JSON.parse(await rawPics(page))[1];
+      assert.equal(red.cap, +stamp);
+      assert.equal((await shotPicRecords(page)).A[1], 'red');
+      assert.equal(await lastFrameColor(page), 'red');
+      await page.evaluate(async () => {
+        const probe = globalThis.probe;
+        probe.restoreDecodes();
+        probe.releaseDecodes();
+        await Promise.all(probe.decodes);
+      });
+      for (let i = 0; i < 5; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        await settleShotPics(page);
+      }
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshots),
+        initial + 1,
+      );
+      // The thumbnail and the last-frame cache agree: red is the later request.
+      assert.equal((await shotPicRecords(page)).A[1], 'red');
+      assert.equal(await lastFrameColor(page), 'red');
+      for (const tab of [page, second])
+        await tab.waitForFunction(
+          (u) =>
+            document
+              .querySelector('#keys [data-slot="1"]')
+              .style.backgroundImage.includes(u),
+          red.u,
+        );
+    },
+  ],
+  [
+    "Q1149: a stale tab's clear keeps another tab's slot and a late decode cannot restore it",
+    async (page) => {
+      const second = await shotPeers(page, 10, 20);
+      await initialPeerFrame(page);
+      // The first tab's slot 1 capture is still decoding when it clears slot 1.
+      await holdDecodes(page, true);
+      await page.evaluate(() => document.getElementById('shot').click());
+      await page.waitForFunction(() => globalThis.probe.heldDecodes >= 2);
+      await colorSnapshots(second, 'red');
+      await second.evaluate(() => document.getElementById('shot').click());
+      await second.waitForFunction(
+        () =>
+          JSON.parse(
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ) || '{}',
+          )[2]?.u,
+      );
+      await settleShotPics(second);
+      assert.deepEqual((await shotPicRecords(page)).A, {
+        1: '1,1,1',
+        2: 'red',
+      });
+      await clearShotSlot(page, 1);
+      await statusIs(page, /^Shot 1 cleared\./);
+      await settleShotPics(page);
+      assert.deepEqual((await shotPicRecords(page)).A, { 2: 'red' });
+      await page.evaluate(async () => {
+        const probe = globalThis.probe;
+        probe.restoreDecodes();
+        probe.releaseDecodes();
+        await Promise.all(probe.decodes);
+      });
+      for (let i = 0; i < 5; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        await settleShotPics(page);
+      }
+      assert.deepEqual((await shotPicRecords(page)).A, { 2: 'red' });
+      assert.equal(
+        await page
+          .locator('#keys [data-slot="1"]')
+          .evaluate((b) => b.style.backgroundImage),
+        '',
+      );
+    },
+  ],
+  [
+    'Q1150: thumbnails held in memory by a full store survive the next capture and persist later',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : 10)),
+        paused: true,
+      });
+      await page.evaluate(() => {
+        const set = Storage.prototype.setItem;
+        globalThis.probe.restoreQuota = () => (Storage.prototype.setItem = set);
+        // Only thumbnail writes fail; reads and other keys keep working.
+        Storage.prototype.setItem = function (key, value) {
+          if (key.startsWith('gm-shotpics:'))
+            throw new DOMException('full', 'QuotaExceededError');
+          return set.call(this, key, value);
+        };
+        document.querySelector('input[name="keylabel"][value="pics"]').click();
+      });
+      const shown = () =>
+        page
+          .locator('#keys [data-slot]')
+          .evaluateAll((keys) =>
+            keys
+              .filter((b) => b.style.backgroundImage)
+              .map((b) => b.dataset.slot),
+          );
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#keys [data-slot="1"]').style.backgroundImage,
+      );
+      assert.deepEqual(await shown(), ['1']);
+      await colorSnapshots(page, 'red');
+      await nudgeRight(page);
+      await page.waitForFunction(() => globalThis.probe.moves === 1);
+      await page.clock.runFor(1050);
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#keys [data-slot="2"]').style.backgroundImage,
+      );
+      await settleShotPics(page);
+      assert.deepEqual(await shown(), [
+        '1',
+        '2',
+        '3',
+        '4',
+        '5',
+        '6',
+        '7',
+        '8',
+        '9',
+      ]);
+      assert.equal(await rawPics(page), null);
+      // Once space returns, the retry writes both captures, not just the last.
+      await page.evaluate(() => globalThis.probe.restoreQuota());
+      await page.clock.runFor(31000);
+      await page.waitForFunction(
+        () =>
+          Object.keys(
+            JSON.parse(
+              globalThis.testStoredPictures(
+                'gm-shotpics:' + location.origin + '/A',
+              ) || '{}',
+            ),
+          ).length === 9,
+      );
+      const stored = (await shotPicRecords(page)).A;
+      assert.notEqual(stored[1], 'red');
+      for (let n = 2; n <= 9; n++) assert.equal(stored[n], 'red');
+      assert.deepEqual(await shown(), [
+        '1',
+        '2',
+        '3',
+        '4',
+        '5',
+        '6',
+        '7',
+        '8',
+        '9',
+      ]);
+    },
+  ],
+  [
+    'Q1151: a bridge switch after a survey with held decodes keeps the red survey in A only',
+    async (page) => {
+      const connect = await surveyApp(page, { calibrated: true, paused: true });
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(() => globalThis.gjSpherePainted() === 1);
+      assert.equal(await readSphere(page, 'A'), null);
+      await colorSnapshots(page, 'red');
+      // The survey picture's own validation decode runs; every later decode
+      // (its thumbnail and any other consumer) waits past the switch.
+      await holdDecodes(page, true);
+      await page.evaluate(() => document.getElementById('keyAll').click());
+      await statusIs(page, /^All shots taken/);
+      assert.equal(await page.evaluate(() => globalThis.gjSpherePainted()), 2);
+      // The survey's thumbnail decode is still held. Later decodes (including
+      // this test's own reads) run normally.
+      await page.waitForFunction(() => globalThis.probe.heldDecodes >= 1);
+      await page.evaluate(() => globalThis.probe.restoreDecodes());
+      // Completion is announced only after the survey is durable in A.
+      assert.equal((await readSphere(page, 'A'))?.center, 'red');
+      // Bridge B's own pictures are blue, so any red there came from A.
+      await colorSnapshots(page, 'blue');
+      await connect('B');
+      await aimReady(page);
+      await page.evaluate(async () => {
+        const probe = globalThis.probe;
+        probe.releaseDecodes();
+        await Promise.all(probe.decodes);
+      });
+      await page.clock.fastForward(5000);
+      const a = await savedSphere(page, 'A');
+      assert.equal(a.center, 'red');
+      assert.ok(a.cells > 0);
+      // B never received A's survey, black or red.
+      assert.equal(await readSphere(page, 'B'), null);
+      // A late survey thumbnail is dropped rather than written under either
+      // bridge (by design); it must never reach B.
+      const thumbnails = await shotPicRecords(page);
+      assert.ok(Object.values(thumbnails.B ?? {}).every((c) => c !== 'red'));
+      const blue = /^0,0,2\d\d$/;
+      assert.ok(Object.values(thumbnails.A ?? {}).every((c) => !blue.test(c)));
+    },
+  ],
+  [
+    'Q1152: a reload right after a red survey restores red over a stored black frame',
+    async (page) => {
+      await surveyApp(page, { calibrated: true, paused: true });
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(() => globalThis.gjSpherePainted() === 1);
+      // The first black frame reaches IndexedDB through the quiet autosave.
+      await page.clock.fastForward(4100);
+      const black = await savedSphere(page, 'A');
+      assert.equal(black.center, '0,0,0');
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => document.getElementById('keyAll').click());
+      await statusIs(page, /^All shots taken/);
+      assert.equal(await page.evaluate(() => globalThis.gjSpherePainted()), 2);
+      // Reload well inside the four-second autosave delay.
+      await page.reload();
+      assert.equal((await readSphere(page, 'A'))?.center, 'red');
+      const restored = await page.evaluate(async () => {
+        const { createSphere, keep } = await import('/sphere.js');
+        const sphere = createSphere();
+        await keep(sphere).use('gm-sphere:' + location.origin + '/A');
+        const [r, g, b, a] = sphere.canvas
+          .getContext('2d')
+          .getImageData(1024, 512, 1, 1).data;
+        return r > 240 && g < 10 && b < 10 && a === 255 ? 'red' : [r, g, b, a];
+      });
+      assert.equal(restored, 'red');
+    },
+  ],
 ];
 
 // Shared browser fixtures for the storage suite.
