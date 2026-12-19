@@ -491,3 +491,8 @@ saved shots after a slot write met a list needing repair (Q1182), and added
 regressions confirming that All Shots never marks a stop it fell short of on
 both axes (Q1180) and that a stalled re-center reply ends in an unknown
 position (Q1181), both already fixed.
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) fenced saved-shot writes that
+never settled across reconnects and reloads, kept the bridge's abandoned and
+applied write ids by age instead of count, judged timed-out saves from the
+bridge's readback, and added regressions for each (Q1194–Q1196).
