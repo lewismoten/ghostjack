@@ -9954,6 +9954,21 @@ export const surveyRaceCases = [
       await statusIs(page, /^Shot 2 cleared\./);
     },
   ],
+  [
+    'Q1114: switching before the autosave deadline saves the capture under the old bridge',
+    async (page) => {
+      const connect = await surveyApp(page, { calibrated: true, paused: true });
+      await colorSnapshots(page, 'red');
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(() => globalThis.gjSpherePainted() === 1);
+      assert.equal(await readSphere(page, 'A'), null);
+      await connect('B');
+      await page.waitForFunction(() => globalThis.gjSpherePainted() === 0);
+      // The page clock stays paused. Only the switch can have started A's save.
+      assert.equal((await savedSphere(page, 'A')).center, 'red');
+      assert.equal(await readSphere(page, 'B'), null);
+    },
+  ],
   ...['bridge switch', 'page reload'].map((action) => [
     `Q757/Q1058: the survey panorama survives an immediate ${action}`,
     async (page) => {

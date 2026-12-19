@@ -403,3 +403,6 @@ offline regression tests.
 OpenAI Codex (GPT-6) fixed expired sphere JPEG recovery on reconnect (Q1109)
 and added browser regressions for cross-tab edit ordering (Q1108), the rebase
 deadline (Q1110), and the Sphere button's accessible name (Q1111).
+
+OpenAI Codex (GPT-6) verified the sphere reconnect and bridge-switch fixes
+(Q1113–Q1114) and added browser regression tests for both.
