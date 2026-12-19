@@ -531,3 +531,9 @@ a travel reply is lost after a manual Jack out (Q1205), cleared the model's
 moving color when a canceled second touch ends a small-step drag (Q1206), and
 made the saved-shot recovery regressions fail if a retry opens a new connection
 (Q1207).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) gave a saved-shots file over
+the bridge's byte limit its own repair hint, asking to compact it to 16 KiB
+instead of trimming slots (Q1208), and kept blocked sphere writes bounded
+across reconnects and room switches by keying them by storage key (Q1209), with
+regressions for both.

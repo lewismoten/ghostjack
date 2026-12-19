@@ -235,7 +235,9 @@ function loadShots() {
     }
     if (size > SHOTS_FILE_LIMIT)
       throw Object.assign(
-        new Error('Repair shots.json on the bridge: file too large.'),
+        new Error(
+          'Repair shots.json on the bridge: file too large; compact it to 16 KiB or less.',
+        ),
         { code: shots ? 409 : 503 },
       );
     const list = JSON.parse(bytes.toString('utf8', 0, size));
