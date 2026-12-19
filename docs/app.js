@@ -1826,8 +1826,8 @@ async function travel(
     finishTrip();
     clearTimeout(ceiling);
     if (request.trip === trip) delete request.trip;
-    if (mine()) {
-      if (aim === trip) aim = null;
+    if (mine() && aim === trip) {
+      aim = null;
       scene?.arrive();
       scene?.setMoving(false);
       showPose();
