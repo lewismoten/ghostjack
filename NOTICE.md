@@ -500,3 +500,10 @@ bridge's readback, and added regressions for each (Q1194–Q1196).
 OpenAI Codex (`gpt-6.2-astra`) fixed Find calibration persistence, automatic
 sweep ownership, stale aim writes after cancellation, and cancellation of
 motion requests. It added browser regressions for Q1186–Q1188.
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) made Jack out's pose refresh
+render-only so an idle tab cannot overwrite another tab's unconfirmed-travel
+record (Q1203), and added a two-tab regression. It added bridge regressions
+confirming that a slot edit refuses an unreadable shots file byte-for-byte and
+merges into a list changed on disk since the last read (Q1204), already fixed
+by Q1178.

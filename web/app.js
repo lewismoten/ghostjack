@@ -160,7 +160,9 @@ function setConnected(on) {
     scene?.arrive();
     aim = null;
     scene?.setMoving(false);
-    if (poseRequest?.ready) showPose();
+    // Render only: an idle tab's stale estimate must not overwrite the
+    // bridge record another tab left behind (Q1203).
+    if (poseRequest?.ready) showPose(false, false);
     closeName();
     displayedShot = null;
     $('shotSave').disabled = $('shotDl').disabled = true;
