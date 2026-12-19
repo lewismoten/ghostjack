@@ -115,7 +115,7 @@ esac
     const api = (route, body) =>
       fetch(`http://127.0.0.1:${port}/api/${route}`, {
         method: body ? 'POST' : 'GET',
-        body: body && JSON.stringify(body),
+        body: typeof body === 'string' ? body : body && JSON.stringify(body),
         headers: { Authorization: 'Bearer offline-test' },
       });
     return { api, stop };
@@ -250,6 +250,24 @@ test('Q1086 a delayed stop retrieves its finished clip without stopping the next
   assert.equal((await api('record/stop', { id: 'abcdef123456' })).status, 404);
 });
 
+test('Q1104 invalid stop bodies leave the active recording running', async (t) => {
+  const f = fixture(t);
+  f.write('recording', '');
+  const { api } = await f.bridge();
+  const start = await api('record/scoped/start', {});
+  assert.equal(start.status, 202);
+  const { id } = await start.json();
+  for (const [body, expected] of [
+    ['{', 400],
+    [{ id: 'a'.repeat(4100) }, 413],
+  ]) {
+    assert.equal((await api('record/stop', body)).status, expected);
+    const { recording } = await (await api('record')).json();
+    assert.equal(recording.id, id);
+    assert.equal(recording.status, 'recording');
+  }
+});
+
 test('Q1101 a start receipt identifies the accepted clip and fences a late start', async (t) => {
   const f = fixture(t);
   f.write('stream-delay', '300');
@@ -325,12 +343,13 @@ test(
   },
 );
 
-test('Q937 manual ask answers are documented as API-only', () => {
-  for (const name of ['docs/agent-api.md', 'src/ask.mjs'])
-    assert.match(read(name), /API-only/i, name);
-  const guide = read('docs/agent-api.md');
+test('Q937/Q1106 the guide documents page and API answers', () => {
+  const guide = read('docs/agent-api.md').replace(/\s+/g, ' ');
+  assert.match(guide, /choice button/i);
+  assert.match(guide, /Another answer.*?Send or press Enter/i);
   assert.match(guide, /GET \/api\/ask\/pending/);
   assert.match(guide, /POST \/api\/ask\/<id>\/answer/);
+  assert.match(guide, /"choice":"other","text":/);
 });
 
 for (const mode of ['missing executable', 'nonzero exit']) {

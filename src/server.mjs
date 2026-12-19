@@ -93,15 +93,16 @@ const json = (res, code, obj) => {
 };
 
 async function readBody(req) {
-  let s = '';
-  for await (const c of req) {
-    s += c;
-    if (s.length > 4096) throw new Error('body too large');
+  const body = await readRaw(req, 4096);
+  if (!body.length) return {};
+  try {
+    return JSON.parse(body.toString('utf8'));
+  } catch {
+    throw Object.assign(new Error('invalid JSON'), { code: 400 });
   }
-  return s ? JSON.parse(s) : {};
 }
 
-// A raw request body (uploaded audio), at most `max` bytes.
+// A raw request body, at most `max` bytes.
 async function readRaw(req, max) {
   const parts = [];
   let n = 0;

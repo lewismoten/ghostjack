@@ -123,11 +123,14 @@ allowed) or `null`.
 
 Status goes `asking`, `listening`, then `answered` (`choice` is `a` to `d` or
 `other`), `timeout` (nothing usable heard) or `failed`. One ask at a time (409).
-Manual answers are API-only. An authenticated client can read the open question
-and choices with `GET /api/ask/pending` and submit
-`POST /api/ask/<id>/answer {"choice":"b"}` while the ask is open. The first
-spoken or submitted answer wins. A submitted answer has `source: "button"`. Poll
-every second or two and give up after about thirty.
+On the connected page, select a choice button or, when Other is allowed, type in
+the “Another answer” field and click Send or press Enter.
+
+An authenticated API client can read the open question and choices with
+`GET /api/ask/pending` and submit `POST /api/ask/<id>/answer` with
+`{"choice":"b"}` or `{"choice":"other","text":"My answer"}`. The first spoken or
+submitted answer wins. A submitted answer has `source: "button"`. Poll every
+second or two and give up after about thirty.
 
 ## What this guide cannot promise
 

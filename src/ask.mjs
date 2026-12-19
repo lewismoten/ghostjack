@@ -1,6 +1,7 @@
 // Ask the room a question: say it (with the choices) through the camera, listen on the microphone for
-// a few seconds, transcribe locally with whisper-cli and map the words to a choice. Manual answers
-// are API-only. The first answer wins. One ask at a time.
+// a few seconds, transcribe locally with whisper-cli and map the words to a choice. The page's
+// choice buttons and Other field submit answers through the same API. The first answer wins.
+// One ask at a time.
 // GJ_WHISPER and GJ_WHISPER_MODEL override the program and model. Without them, a client can still
 // submit an answer while the ask is open.
 import { spawn } from 'node:child_process';

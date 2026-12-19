@@ -216,6 +216,11 @@ Q860/Q868 atomic saved-shot slot edits and real-bridge browser regression
 tests, and Q873 missing Q804 credit: OpenAI Codex (GPT-6; exact model ID
 unavailable in session).
 
+Q861 unreadable saved-shots protection, Q864 scene trip cleanup on a bridge
+switch, Q869 thumbnail capture pose binding, Q871 cross-tab clear
+reconciliation, and their regression tests: Claude (Anthropic: Sonnet 5.5,
+`claude-sonnet-5-5`).
+
 OpenAI Codex contributed the Q867 and Q870 thumbnail storage fixes and browser
 tests for lock contention, reload recovery, and storage quota failures.
 
@@ -393,6 +398,9 @@ OpenAI Codex (GPT-6) fixed recording and authentication handling across bridge
 sessions, bounded saved-shot fixture waits, and validated saved-shot files and
 responses, with offline regressions for Q1080–Q1084.
 
+Codex (`noreply@openai.com`) fixed question session ownership, recording stop
+ownership, and browser recording completion for Q1085–Q1087.
+
 OpenAI Codex (GPT-6) fixed recording recovery and question polling and layout
 for Q1097–Q1101 and added browser and bridge regression tests.
 
@@ -407,7 +415,17 @@ deadline (Q1110), and the Sphere button's accessible name (Q1111).
 OpenAI Codex (GPT-6) verified the sphere reconnect and bridge-switch fixes
 (Q1113–Q1114) and added browser regression tests for both.
 
-- 2026-12-19: OpenAI Codex (GPT-6) isolated startup-test bridge copies and
-  added recording-sentinel, first-edit recovery, and equal-stamp two-color
-  convergence regressions for Q1119–Q1121, verifying the existing preset
-  recovery and deterministic thumbnail ordering fixes.
+OpenAI Codex (GPT-6.2-astra) fixed question submission feedback and contrast,
+recording stop errors, stale-answer test coverage, the agent guide, and
+attribution for Q1102–Q1107.
+
+Claude (Anthropic: Opus 5.5, `claude-opus-5-5`) fixed stale-tab thumbnail
+captures and reopen-after-clear pictures (Q1122, Q1124), added regression tests
+for rejected captures, saved-shot validation and read-error statuses (Q1123,
+Q1125, Q1126), strengthened the Jack out scene test (Q1127), and added the
+missing Q861/Q864/Q869/Q871 credit (Q1128).
+
+OpenAI Codex (GPT-6.1-sol) isolated startup-test bridge copies and added
+recording-sentinel, first-edit recovery, and equal-stamp two-color convergence
+regressions for Q1119–Q1121, verifying the existing preset recovery and
+deterministic thumbnail ordering fixes.
