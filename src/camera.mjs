@@ -83,30 +83,42 @@ async function signIn() {
 }
 
 // Send one ccm message from inside the page; resolves to the reply message.
-function send(name, extra) {
+function send(name, extra, timeout = 10000) {
   return page.evaluate(
-    ([sn, name, extra]) =>
+    ([sn, name, extra, timeout]) =>
       new Promise((resolve) => {
         const nid = () => acs.create_nid(acs.ctrl({ type: 'get_info' }));
+        const timer = setTimeout(
+          () => resolve({ ret: { code: 'timeout' } }),
+          timeout,
+        );
         acs.send_msg(
           name,
           { sess: { nid: nid(), sn }, ...extra },
-          (_a, msg) => resolve(msg || { ret: { code: 'empty' } }),
+          (_a, msg) => {
+            clearTimeout(timer);
+            resolve(msg || { ret: { code: 'empty' } });
+          },
           { ip: g_ref.server_device, to: 'ccm' },
         );
-        setTimeout(() => resolve({ ret: { code: 'timeout' } }), 10000);
       }),
-    [deviceId, name, extra],
+    [deviceId, name, extra, timeout],
   );
 }
 
 const failed = (msg) => !msg || (msg.ret && msg.ret.code);
 
 // Run fn(); on a failure, sign in again once and retry.
-function run(fn, signal) {
+function run(fn, { signal, deadline } = {}) {
   const next = chain.then(async () => {
     // A settling probe can expire behind another operation or during sign-in.
     signal?.throwIfAborted();
+    // A settling probe uses the session that just moved. Leave any slow
+    // reconnect to the main snapshot so the probe cannot hold the queue.
+    if (deadline !== undefined) {
+      if (!page) throw new Error('no active camera session');
+      return fn();
+    }
     if (!page) await signIn();
     signal?.throwIfAborted();
     try {
@@ -122,29 +134,42 @@ function run(fn, signal) {
   return next;
 }
 
-async function call(name, extra) {
-  const msg = await send(name, extra);
+async function call(name, extra, timeout) {
+  const msg = await send(name, extra, timeout);
   if (failed(msg))
     throw new Error(`${name} failed: ${msg.ret?.code || 'no reply'}`);
   return msg;
 }
 
-export function snapshot(profile = 'p0', { signal } = {}) {
+export function snapshot(profile = 'p0', { signal, deadline } = {}) {
   if (!['p0', 'p1'].includes(profile)) profile = 'p0';
-  return run(async () => {
-    const msg = await call('ccm_snapshot', { token: profile });
-    const url = await page.evaluate(
-      ([sn, token]) =>
-        `http://${g_ref.server_device}/ccm/ccm_pic_get.jpg?hfrom_handle=887330&dsess=1&dsess_nid=${acs.create_nid(acs.ctrl({ type: 'get_info' }))}&dsess_sn=${sn}&dtoken=${token}`,
-      [deviceId, msg.token],
-    );
+  const remaining = () => {
     signal?.throwIfAborted();
-    const res = await page.request.get(url);
-    const body = await res.body();
-    if (res.status() !== 200 || body.length < 1000)
-      throw new Error('picture download failed');
-    return body;
-  }, signal);
+    if (deadline === undefined) return undefined;
+    const ms = Math.ceil(deadline - performance.now());
+    if (ms <= 0) throw new Error('snapshot deadline expired');
+    return ms;
+  };
+  return run(
+    async () => {
+      const msg = await call(
+        'ccm_snapshot',
+        { token: profile },
+        Math.min(10000, remaining() ?? 10000),
+      );
+      const url = await page.evaluate(
+        ([sn, token]) =>
+          `http://${g_ref.server_device}/ccm/ccm_pic_get.jpg?hfrom_handle=887330&dsess=1&dsess_nid=${acs.create_nid(acs.ctrl({ type: 'get_info' }))}&dsess_sn=${sn}&dtoken=${token}`,
+        [deviceId, msg.token],
+      );
+      const res = await page.request.get(url, { timeout: remaining() });
+      const body = await res.body();
+      if (res.status() !== 200 || body.length < 1000)
+        throw new Error('picture download failed');
+      return body;
+    },
+    { signal, deadline },
+  );
 }
 
 export function move(dx, dy, speed = 100) {
