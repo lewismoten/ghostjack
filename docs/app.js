@@ -2109,11 +2109,19 @@ async function loadShots(request, retryDelay = 1000) {
   // The connection owns the whole read, including JSON that stalls after
   // headers. Expiry aborts the HTTP request and follows the usual backoff.
   const controller = (request.shotsController = new AbortController());
-  const timeout = setTimeout(() => controller.abort(), SHOT_READ_TIMEOUT_MS);
+  let timeout;
   let problem = 'Saved shots could not be loaded.';
   const repair =
     'Repair shots.json on the bridge to contain at most nine valid saved shots.';
   try {
+    // Fence saves an earlier connection or page load never settled before
+    // this one can edit or trust the list (Q1194).
+    if (!(await settleShotWrites())) {
+      problem = 'Waiting for the bridge to settle an earlier save.';
+      throw new Error(problem);
+    }
+    if (request !== bridgeRequest) return;
+    timeout = setTimeout(() => controller.abort(), SHOT_READ_TIMEOUT_MS);
     const r = await api('/api/shots', { signal: controller.signal });
     if (request !== bridgeRequest) return;
     if (r.status === 401) {
@@ -2166,23 +2174,76 @@ async function loadShots(request, retryDelay = 1000) {
 }
 // Each slot write carries an id, so after a timeout the page can settle what
 // happened: the bridge either applied it already or will refuse it (Q875).
+// Until the bridge gives that answer, the id stays on this tab's unsettled
+// list for its bridge, across reconnects and reloads, and is abandoned before
+// any newer slot write is sent, so a late copy can't land after it (Q1194).
+const unsettledShotWrites = new Map();
+const unsettledKey = (address) => 'gm-shotwrites:' + address;
+function unsettledWrites(address) {
+  let ids = unsettledShotWrites.get(address);
+  if (!ids) {
+    ids = new Set();
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(unsettledKey(address)));
+      if (Array.isArray(saved))
+        for (const id of saved)
+          if (typeof id === 'string' && /^[\w-]{1,64}$/.test(id)) ids.add(id);
+    } catch {
+      /* unreadable or unavailable: this tab's memory only */
+    }
+    unsettledShotWrites.set(address, ids);
+  }
+  return ids;
+}
+function markUnsettled(address, id, open) {
+  const ids = unsettledWrites(address);
+  if (open) ids.add(id);
+  else ids.delete(id);
+  try {
+    if (ids.size)
+      sessionStorage.setItem(unsettledKey(address), JSON.stringify([...ids]));
+    else sessionStorage.removeItem(unsettledKey(address));
+  } catch {
+    /* private window: this tab's memory only */
+  }
+}
 async function saveShot(n, shot, write) {
-  return bridgeJson(`/api/shots/${n}?write=${write}`, {
-    method: 'POST',
-    body: JSON.stringify(shot),
-  });
+  const address = base;
+  markUnsettled(address, write, true);
+  try {
+    const list = await bridgeJson(`/api/shots/${n}?write=${write}`, {
+      method: 'POST',
+      body: JSON.stringify(shot),
+    });
+    markUnsettled(address, write, false);
+    return list;
+  } catch (e) {
+    // An HTTP answer settles the write; a timeout or lost connection doesn't.
+    if (e.status) markUnsettled(address, write, false);
+    throw e;
+  }
 }
 async function abandonShotSave(write) {
+  const address = base;
   try {
-    return (
-      await bridgeJson('/api/shots/abandon', {
-        method: 'POST',
-        body: JSON.stringify({ write }),
-      })
-    ).applied;
+    const { applied } = await bridgeJson('/api/shots/abandon', {
+      method: 'POST',
+      body: JSON.stringify({ write }),
+    });
+    if (typeof applied !== 'boolean') return undefined;
+    markUnsettled(address, write, false);
+    return applied;
   } catch {
     return undefined; // unknown
   }
+}
+// True once every unsettled write for the current bridge has an answer.
+async function settleShotWrites() {
+  const address = base;
+  for (const id of [...unsettledWrites(address)])
+    if (address !== base || (await abandonShotSave(id)) === undefined)
+      return false;
+  return address === base;
 }
 async function readShots() {
   try {
@@ -3259,6 +3320,18 @@ function storeShot(n, shot) {
   // we loaded it. Keep this connection's writes ordered for rollback and status.
   async function write() {
     if (!current()) return;
+    // A write this tab never settled must be fenced before this one (Q1194).
+    let settleDelay = 1000;
+    while (!(await settleShotWrites())) {
+      if (request !== bridgeRequest) return;
+      if (current())
+        setStatus(
+          `Shot ${n} is waiting for the bridge to settle an earlier save.`,
+        );
+      await sleep(settleDelay);
+      settleDelay = Math.min(settleDelay * 2, 30000);
+    }
+    if (!current()) return;
     const before = request.savedShots[index];
     const previousRecord = JSON.stringify(readEdit(picsKey(), n));
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
@@ -3285,7 +3358,7 @@ function storeShot(n, shot) {
       if (request !== bridgeRequest) return;
       if (e instanceof BridgeTimeout) {
         // The bridge may have saved it and only the answer was lost (Q875).
-        if (await settleTimeout(id, e)) return finish(before);
+        if (await settleTimeout(id, e, before)) return finish(before);
         return;
       }
       if (!current()) return;
@@ -3298,7 +3371,7 @@ function storeShot(n, shot) {
     return finish(before);
   }
   // Returns true only when the slot still contains the timed-out write.
-  async function settleTimeout(id, e) {
+  async function settleTimeout(id, e, before) {
     let applied, fresh;
     let retryDelay = 1000;
     while (request === bridgeRequest) {
@@ -3321,22 +3394,24 @@ function storeShot(n, shot) {
       if (!waiting && (i !== index || current())) shots[i] = fresh[i];
     }
     renderKeys();
-    if (applied) {
+    // The bridge forgets applied ids after a restart, so judge the outcome
+    // from the list it just returned, not the bare flag (Q1196).
+    const same = (a, b) =>
+      JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+    if (same(fresh[index], definition)) return current();
+    if (!current()) return false;
+    if (applied || !same(fresh[index], before)) {
       // An applied write can already have been superseded by another device
       // or API client, with no local thumbnail record to notify this browser.
-      if (JSON.stringify(fresh[index]) !== JSON.stringify(definition)) {
-        if (current()) {
-          if (atSlot === n) atSlot = 0;
-          setStatus(
-            `Shot ${n} save superseded by another write. Reloaded from the bridge.`,
-          );
-          renderKeys();
-        }
-        return false;
-      }
-      return current();
+      if (atSlot === n) atSlot = 0;
+      setStatus(
+        applied
+          ? `Shot ${n} save superseded by another write. Reloaded from the bridge.`
+          : `Shot ${n} was changed by another write. Reloaded from the bridge.`,
+      );
+      renderKeys();
+      return false;
     }
-    if (!current()) return false;
     setStatus(`Shot ${n} not saved: ${e.message}.`, true);
     return false;
   }

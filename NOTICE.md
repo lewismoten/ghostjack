@@ -484,3 +484,8 @@ speaking allowance (Q1176), added an exact 30-second tone boundary regression
 OpenAI Codex (GPT-6.2-astra) fixed saved-shot validation after a hot restore
 and aim recovery after accepted travel, and added regressions for both
 (Q1178–Q1179).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) fenced saved-shot writes that
+never settled across reconnects and reloads, kept the bridge's abandoned and
+applied write ids by age instead of count, judged timed-out saves from the
+bridge's readback, and added regressions for each (Q1194–Q1196).
