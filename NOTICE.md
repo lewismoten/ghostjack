@@ -471,3 +471,8 @@ answered before publishing starts, tightened spoken-answer matching, and added
 regressions for the shared capture slot in both start orders, recovery from a
 capture directory error, and answering an open ask on the connected page by
 keyboard and touch after a reload (Q1167–Q1171).
+
+Claude Code (Claude Opus 5.5) stopped rejected voices from using the shared
+speaking allowance (Q1176), added an exact 30-second tone boundary regression
+(Q1175, already fixed by Q939), confirmed the existing whisper.cpp credit
+(Q1177), and fixed a duplicate import in the agent camera test fixture.

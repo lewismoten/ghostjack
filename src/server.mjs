@@ -839,10 +839,11 @@ const server = createServer(async (req, res) => {
       if (!text) return json(res, 400, { error: 'text needed' });
       if (text.length > 300)
         return json(res, 400, { error: 'text is 300 characters at most' });
-      if (!sayAllowed()) return json(res, 429, { error: 'ten says a minute' });
       const voice = b.voice ? String(b.voice) : '';
       if (voice && !(await speech.voices()).includes(voice))
         return json(res, 400, { error: 'unknown voice' });
+      // Charge the allowance only once the request is valid (Q1176).
+      if (!sayAllowed()) return json(res, 429, { error: 'ten says a minute' });
       const level = speech.capLevel(b.level),
         chimeLevel = speech.chimeFor(level, b.chimeLevel);
       const rate = Math.max(
