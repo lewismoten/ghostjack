@@ -221,6 +221,10 @@ switch, Q869 thumbnail capture pose binding, Q871 cross-tab clear
 reconciliation, and their regression tests: Claude (Anthropic: Sonnet 5.5,
 `claude-sonnet-5-5`).
 
+Claude (Anthropic: Sonnet 5.5, `claude-sonnet-5-5`) fixed malformed thumbnail
+record handling and shot-write queue recovery and added the Q872 browser
+regression test.
+
 OpenAI Codex contributed the Q867 and Q870 thumbnail storage fixes and browser
 tests for lock contention, reload recovery, and storage quota failures.
 
@@ -453,3 +457,7 @@ OpenAI Codex (gpt-6.1-sol) fixed survey disconnect cleanup, empty-error
 reporting, and bounded thumbnail encoding, and added regressions verifying
 reached-pose highlighting, overlapping frame coverage, Sphere accessibility,
 and test filter selection (Q1154–Q1157).
+
+OpenAI Codex (GPT-6) fixed shot edit cache validation and confirmed-save status
+reporting, added browser regressions for both and for rejected shot writes, and
+restored the Q872 credit (Q1158–Q1161).

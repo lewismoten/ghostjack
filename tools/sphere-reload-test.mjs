@@ -37,6 +37,16 @@ async function openApp(
         appSource +=
           '\nglobalThis.testSphere = sphereNow; globalThis.testSaveSphere = () => sphereKeep.save();\n';
       }
+    } else if (isolate === 'reject-shot-write') {
+      // A rejection outside the post-acknowledgment picture work exercises
+      // the queue's own recovery, independently of the picture error handler.
+      const start = '  async function write() {';
+      assert.ok(appSource.includes(start));
+      appSource = appSource.replace(
+        start,
+        start +
+          "\n    if (n === 1) throw new Error('injected shot write failure');",
+      );
     } else if (isolate === 'survey') {
       // Hold a validated response after it has won Promise.race, immediately
       // before the caller gets it. All fetch and abort checks run normally.
@@ -1295,6 +1305,35 @@ const aimReconciliationCases = [
   ]),
 ];
 
+async function checkNoticeAccessibility(page) {
+  await page.addScriptTag({ content: axe.source });
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const theme of ['dark', 'light']) {
+      await page.evaluate((theme) => {
+        if (document.documentElement.dataset.theme !== theme)
+          document.getElementById('theme').click();
+      }, theme);
+      const violations = await page.evaluate(async () =>
+        (
+          await window.axe.run({
+            runOnly: {
+              type: 'tag',
+              values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'],
+            },
+          })
+        ).violations.map(({ id }) => id),
+      );
+      assert.deepEqual(violations, []);
+      assert.ok(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      );
+    }
+  }
+}
+
 export const reloadCases = [
   ...[false, true].map((locks) => [
     `Q1072: denied order database ${locks ? 'with' : 'without'} Web Locks`,
@@ -1330,32 +1369,7 @@ export const reloadCases = [
         await page.waitForFunction(
           () => !document.getElementById('pictureNotice').hidden,
         );
-        await page.addScriptTag({ content: axe.source });
-        for (const width of [1440, 390]) {
-          await page.setViewportSize({ width, height: 900 });
-          for (const theme of ['dark', 'light']) {
-            await page.evaluate((theme) => {
-              if (document.documentElement.dataset.theme !== theme)
-                document.getElementById('theme').click();
-            }, theme);
-            const violations = await page.evaluate(async () =>
-              (
-                await window.axe.run({
-                  runOnly: {
-                    type: 'tag',
-                    values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'],
-                  },
-                })
-              ).violations.map(({ id }) => id),
-            );
-            assert.deepEqual(violations, []);
-            assert.ok(
-              await page.evaluate(
-                () => document.documentElement.scrollWidth <= innerWidth,
-              ),
-            );
-          }
-        }
+        await checkNoticeAccessibility(page);
 
         assert.equal(
           await page.evaluate((key) => globalThis.testStoredPictures(key), key),
@@ -10567,6 +10581,211 @@ export const surveyRaceCases = [
           ) === '{}',
       );
       assert.deepEqual((await shotPicRecords(page)).A, {});
+    },
+  ],
+  ...[
+    ['local', 'bad'],
+    ['session', [0.1, 'a', 0.5, 0.5]],
+    ['tombstone', 7],
+  ].map(([source, crop]) => [
+    `Q1158: an unreadable ${source} edit leaves the bridge usable on reconnect`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(
+        ([source, crop]) => {
+          const key = 'gm-shotpics:' + location.origin + '/A';
+          const picture = {
+            u: document.createElement('canvas').toDataURL(),
+            cap: 1,
+            pose: '10,0,',
+          };
+          const shot = { name: 'Wall', pan: 10, tilt: 0, crop: null };
+          const edit = { at: 9e15, shot: { ...shot, crop } };
+          document
+            .querySelector('input[name="keylabel"][value="pics"]')
+            .click();
+          globalThis.probe.shots = [shot];
+          globalThis.probe.holdSnapshot = true;
+          if (source === 'tombstone') {
+            localStorage.setItem(
+              key + ':slot:1',
+              JSON.stringify({ ...picture, cleared: edit }),
+            );
+          } else {
+            localStorage.setItem(key, JSON.stringify({ 1: picture }));
+            const storage = source === 'local' ? localStorage : sessionStorage;
+            storage.setItem('gm-shotedit:' + key + ':1', JSON.stringify(edit));
+          }
+        },
+        [source, crop],
+      );
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await connect('A');
+        await page.waitForFunction(
+          () =>
+            !document.getElementById('keySet').disabled ||
+            document
+              .getElementById('status')
+              .textContent.includes('rig did not answer'),
+        );
+        assert.doesNotMatch(
+          await page.locator('#status').textContent(),
+          /rig did not answer/,
+        );
+        const slot = page.locator('#keys [data-slot="1"]');
+        assert.equal(await slot.getAttribute('title'), '1: Wall');
+        assert.match(
+          await slot.evaluate((b) => b.style.backgroundImage),
+          /data:image/,
+        );
+        assert.equal(
+          await page
+            .getByRole('status')
+            .filter({ hasText: /browser.*shot picture data/i })
+            .isVisible(),
+          true,
+        );
+      }
+      if (source === 'local') await checkNoticeAccessibility(page);
+      await clearShotSlot(page, 1);
+      await statusIs(page, /^Shot 1 cleared/);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.shotPosts), [
+        ['A', null, 1],
+      ]);
+    },
+  ]),
+  [
+    'Q1158: a valid legacy tombstone survives malformed local and session edits',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        const key = 'gm-shotpics:' + location.origin + '/A';
+        const name = 'gm-shotedit:' + key + ':1';
+        globalThis.probe.holdSnapshot = true;
+        localStorage.setItem(name, '{');
+        sessionStorage.setItem(
+          name,
+          JSON.stringify({ at: 9e15, shot: 5, result: '0,0,' }),
+        );
+        localStorage.setItem(
+          key + ':slot:1',
+          JSON.stringify({
+            u: document.createElement('canvas').toDataURL(),
+            cap: 1,
+            pose: '0,0,',
+            cleared: { at: 2, pose: '0,0,' },
+          }),
+        );
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () =>
+          localStorage.getItem(
+            'gm-shotpics:' + location.origin + '/A:slot:1',
+          ) === 'null',
+      );
+      assert.equal(await page.locator('#keySet').isEnabled(), true);
+    },
+  ],
+  [
+    'Q1158: a picture merge exception is reported separately from bridge and shot read failures',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        const key = 'gm-shotpics:' + location.origin + '/A';
+        globalThis.probe.shots = [{ name: 'Door', pan: 10, tilt: 0 }];
+        globalThis.probe.holdSnapshot = true;
+        // A valid edit still cannot be compared with an unreadable picture pose.
+        localStorage.setItem(
+          'gm-shotedit:' + key + ':1',
+          JSON.stringify({
+            at: 1,
+            shot: globalThis.probe.shots[0],
+          }),
+        );
+        localStorage.setItem(
+          key + ':slot:1',
+          JSON.stringify({
+            u: document.createElement('canvas').toDataURL(),
+            pose: { toString: null },
+          }),
+        );
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      assert.equal(await page.locator('#shotCacheNotice').isVisible(), true);
+      assert.equal(await page.locator('#shotsLoadStatus').isVisible(), false);
+      assert.equal(
+        await page.locator('#keys [data-slot="1"]').getAttribute('title'),
+        '1: Door',
+      );
+    },
+  ],
+  [
+    'Q1159/Q1160: a confirmed save announces a picture failure and selects the saved slot',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        globalThis.probe.holdSnapshot = true;
+        // This legacy picture has no pose. Its malformed capture timestamp
+        // first participates in a freshness comparison after the bridge POST.
+        localStorage.setItem(
+          'gm-shotpics:' + location.origin + '/A',
+          JSON.stringify({
+            2: {
+              u: document.createElement('canvas').toDataURL(),
+              cap: { toString: null },
+            },
+          }),
+        );
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await setSlot(page, 2, 'Door');
+      await page.waitForFunction(() =>
+        localStorage.getItem(
+          'gm-shotedit:gm-shotpics:' + location.origin + '/A:2',
+        ),
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.shotLists.A[1].name),
+        'Door',
+      );
+      assert.match(
+        await page.locator('#status[role="status"]').textContent(),
+        /Shot 2 saved on the bridge, but its picture change could not be saved/,
+      );
+      assert.equal(
+        await page
+          .locator('#keys [data-slot="2"]')
+          .getAttribute('aria-current'),
+        'location',
+      );
+      await clearShotSlot(page, 3);
+      await statusIs(page, /^Shot 3 cleared/);
+    },
+  ],
+  [
+    'Q1160: a rejected shot write allows the next queued edit to post',
+    async (page) => {
+      const connect = await openApp(page, false, false, 'reject-shot-write');
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('keySet').disabled,
+      );
+      await clearShotSlot(page, 1);
+      await setSlot(page, 2, 'Door');
+      await statusIs(page, /^Shot 2 saved: Door/);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.shotPosts.map(([, shot, slot]) => [slot, shot.name]),
+        ),
+        [[2, 'Door']],
+      );
     },
   ],
   [

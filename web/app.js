@@ -152,6 +152,7 @@ function setConnected(on) {
     clearTimeout(bridgeRequest?.shotsRetryTimer);
     if (bridgeRequest) delete bridgeRequest.poseFrame;
     bridgeRequest = null;
+    $('shotCacheNotice').hidden = true;
     $('shotsLoadStatus').hidden = true;
     // Accepted moves cannot be stopped by dropping the line. Keep their
     // displacement, but release the target ring and moving label immediately.
@@ -252,6 +253,7 @@ async function connect(e) {
   bridgeRequest?.shotsController?.abort();
   clearTimeout(bridgeRequest?.shotsRetryTimer);
   $('shotsLoadStatus').hidden = true;
+  $('shotCacheNotice').hidden = true;
   const request = {
     ready: false, // movement needs a trusted pose for this bridge
     snapshotReady: false,
@@ -2108,7 +2110,7 @@ async function loadShots(request, retryDelay = 1000) {
     shots = Array.from({ length: MAX_SHOTS }, (_, i) => list[i] ?? null);
     request.savedShots = shots.slice();
     request.shotsReady = true;
-    if (!mergeShotPics(picsKey(), false)) reconcileShotPics();
+    loadShotPics();
     $('shotsLoadStatus').hidden = true;
   } catch {
     if (request !== bridgeRequest) return;
@@ -2554,7 +2556,13 @@ const picsKey = () => `gm-shotpics:${base}`;
 // them by bridge so a reconnect can retry them without crossing connections.
 const pendingPics = new Map();
 function loadShotPics() {
-  if (!mergeShotPics(picsKey(), false)) reconcileShotPics();
+  try {
+    if (!mergeShotPics(picsKey(), false)) reconcileShotPics();
+  } catch {
+    // Picture data is optional on both the initial connect and the shot readback.
+    shotPics = {};
+    $('shotCacheNotice').hidden = false;
+  }
 }
 // A pending slot contains either its decoded picture or the confirmed edit
 // that cleared it. Both use the same ordering when staged and when replayed.
@@ -2630,24 +2638,51 @@ function compareShotPics(a, b) {
     order(JSON.stringify(a), JSON.stringify(b))
   );
 }
+function unreadableShotEdit() {
+  $('shotCacheNotice').hidden = false;
+  return null;
+}
+function validatedEdit(edit) {
+  // Older edits have only a timestamp and the retired pose.
+  if (
+    edit &&
+    typeof edit === 'object' &&
+    !Array.isArray(edit) &&
+    Number.isFinite(edit.at) &&
+    (edit.pose == null || typeof edit.pose === 'string') &&
+    (edit.result === undefined || typeof edit.result === 'string') &&
+    (edit.target === undefined || typeof edit.target === 'string') &&
+    (edit.since === undefined || Number.isFinite(edit.since)) &&
+    (edit.clear === undefined || typeof edit.clear === 'boolean') &&
+    (edit.withoutFrame === undefined ||
+      typeof edit.withoutFrame === 'boolean') &&
+    (!Object.hasOwn(edit, 'shot') || validSavedShots([edit.shot]))
+  )
+    return edit;
+  return unreadableShotEdit();
+}
+function storedEdit(storage, name) {
+  try {
+    const raw = window[storage].getItem(name);
+    return raw === null ? null : validatedEdit(JSON.parse(raw));
+  } catch {
+    return unreadableShotEdit();
+  }
+}
 function readEdit(key, n, stored) {
   const name = editKey(key, n);
-  let edit;
+  let edit = storedEdit('localStorage', name);
   try {
-    edit = JSON.parse(localStorage.getItem(name));
     const picture = stored ? stored[n] : readPictureSlot(key, n);
-    const tombstone = picture?.cleared;
-    if (tombstone && (!edit || tombstone.at >= edit.at)) edit = tombstone;
+    if (picture && Object.hasOwn(picture, 'cleared')) {
+      const tombstone = validatedEdit(picture.cleared);
+      if (tombstone && (!edit || tombstone.at >= edit.at)) edit = tombstone;
+    }
   } catch {
-    /* The tab may still have a record from a failed shared write. */
+    unreadableShotEdit();
   }
-  try {
-    const local = JSON.parse(sessionStorage.getItem(name));
-    if (local && (!edit || local.at > edit.at)) return local;
-  } catch {
-    /* The shared record also works when session storage is unavailable. */
-  }
-  return edit;
+  const local = storedEdit('sessionStorage', name);
+  return local && (!edit || local.at > edit.at) ? local : edit;
 }
 function picturePersistenceUnavailable(error) {
   if (error?.name !== 'PictureDatabaseUnavailable' || navigator.locks)
@@ -3218,7 +3253,7 @@ function storeShot(n, shot) {
       if (request !== bridgeRequest) return;
       if (e instanceof BridgeTimeout) {
         // The bridge may have saved it and only the answer was lost (Q875).
-        if (await settleTimeout(id, e)) return finishQuietly(before);
+        if (await settleTimeout(id, e)) return finish(before);
         return;
       }
       if (!current()) return;
@@ -3228,7 +3263,7 @@ function storeShot(n, shot) {
       return;
     }
     request.savedShots[index] = shot;
-    return finishQuietly(before);
+    return finish(before);
   }
   // Returns true only when the slot still contains the timed-out write.
   async function settleTimeout(id, e) {
@@ -3273,16 +3308,27 @@ function storeShot(n, shot) {
     setStatus(`Shot ${n} not saved: ${e.message}.`, true);
     return false;
   }
-  async function finishQuietly(before) {
-    // The bridge write is confirmed; a thumbnail-cache failure after this
-    // point must not undo it or stall the edits queued behind it (Q872).
-    try {
-      await finish(before);
-    } catch {
-      /* the picture cache is best effort */
-    }
-  }
   async function finish(before) {
+    let persisted = false;
+    try {
+      persisted = await updatePicture(before);
+    } catch {
+      // The bridge already accepted the edit. Report the picture failure
+      // and highlight the confirmed position even if the cache threw (Q872).
+    }
+    if (!current()) return;
+    atSlot = shot ? n : 0;
+    setStatus(
+      persisted
+        ? shot
+          ? `Shot ${n} saved: ${shot.name}.`
+          : `Shot ${n} cleared.`
+        : `Shot ${n} ${shot ? 'saved' : 'cleared'} on the bridge, but its picture change could not be saved in browser storage.`,
+      !persisted,
+    );
+    renderKeys();
+  }
+  async function updatePicture(before) {
     if (!current()) return;
     edit.pending = false;
     const candidate = edit.candidate;
@@ -3321,16 +3367,7 @@ function storeShot(n, shot) {
       if (shot && candidate) stageShotPic(n, candidate);
       reconcileShotPics();
     }
-    atSlot = shot ? n : 0;
-    setStatus(
-      persisted
-        ? shot
-          ? `Shot ${n} saved: ${shot.name}.`
-          : `Shot ${n} cleared.`
-        : `Shot ${n} ${shot ? 'saved' : 'cleared'} on the bridge, but its picture change could not be saved in browser storage.`,
-      !persisted,
-    );
-    renderKeys();
+    return persisted;
   }
   // A rejected write must not poison the queue: the next edit still runs.
   request.shotWrite = (request.shotWrite ?? Promise.resolve())
