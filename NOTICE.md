@@ -581,3 +581,13 @@ Forget the ICE now clears the picture on the stage and revokes its address,
 whether connected or already jacked out, while Jack out still keeps the last
 picture (Q1230), with checks right after Forget, after pending decodes settle
 and after reload.
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) kept a nudge's budgeted travel
+time from supplying a preset: a manual Snapshot taken while the camera is still
+moving can be shown and saved, but SET cannot bind it, and the settled refresh
+stays owed so the slot gets the arrival frame (Q1232). It added regressions
+confirming an owed first refresh updates the caches without replacing a
+selected Tape image, before the refresh timer fires and while it is in flight
+(Q1231, already fixed by later snapshot ownership work), and made the two Q890
+SET cases start from an empty off-center slot so they fail if SET never writes
+its bound thumbnail (Q1233).

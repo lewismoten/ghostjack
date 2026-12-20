@@ -524,10 +524,15 @@ async function snapshot(auto = false, showOnStage = true) {
   stopLive();
   // A queued capture may still owe the cache a frame after Tape takes the stage.
   const generation = showOnStage ? ++displayGeneration : null;
+  // A frame asked for while a nudge is still traveling may be shown, but it
+  // cannot supply a preset, and the settled refresh stays owed (Q1232).
+  const settling = request.settlesAt > Date.now();
+  if (settling)
+    scheduleSnapshot(request.settlesAt - Date.now() + 300, true, showOnStage);
   const scanAt = scanGeneration;
   const capture = shotCapture();
   const { cap } = capture;
-  const capturePose = settledPose();
+  const capturePose = settling ? null : settledPose();
   const captureView = poseKey({ pan, tilt, crop });
   const poseGeneration = request.poseGeneration;
   // Transit snapshots may be displayed, but cannot claim a settled pose for
@@ -1527,6 +1532,8 @@ async function move(dx, dy, quiet) {
     }
     showPose();
     wallCheck(request, dx, dy, before);
+    // The camera is still traveling for this step's budget (Q1232).
+    request.settlesAt = Date.now() + TRAVEL_MS;
     if (!liveOn) scheduleSnapshot(TRAVEL_MS + 300);
     if (!quiet) setStatus('Nudged one small step.');
     return true;
