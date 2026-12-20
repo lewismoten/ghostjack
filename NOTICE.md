@@ -555,3 +555,12 @@ before the automatic sweep (Q1215, already fixed by Q1186), an unread travel
 acknowledgment past the movement guard (Q1217, already bounded by Q1057/Q1146)
 and a seeded panorama's pixels surviving a canceled Find (Q1218, already fixed
 by Q942-Q951).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) strengthened the Find takeover
+regressions: the featureless give-up now proves every step measured nothing, a
+new textured-room ending proves a measured range is saved to its owning bridge
+and starts the Sweep, and the search-cap ending holds a camera move past the
+picture deadline and checks Find 1 ms before the overall cap (Q1219). The
+held-decode gate now counts only the survey's own picture bodies (Q1220), the
+Stop ending checks the new panorama pixel at the snapshot's pose (Q1221), and
+every recovery ending checks the manual Snapshot status and request (Q1222).
