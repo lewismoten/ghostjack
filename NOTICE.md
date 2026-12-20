@@ -670,3 +670,8 @@ preferences (Q1248).
 
 OpenAI Codex preserved directional-button focus during pending nudge replies
 and added keyboard regressions for both motion preferences (Q1262).
+
+Claude Opus 5.5 (Claude Code) widened the Jack-in status deadline to cover the
+camera's own sign-in and read worst case, keeping the short hello probe and
+immediate cancellation, with slow-but-valid status regressions under both
+motion preferences (Q1263).
