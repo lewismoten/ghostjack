@@ -6570,6 +6570,68 @@ export const reloadCases = [
       },
     ]),
   ),
+  // Q1265: Jack out and Forget end the overlay even after the Jack-in has
+  // released bridgeRequest: early Jack out while a success verdict plays, and
+  // Forget while a 401's NO CARRIER plays. The overlay hides on the click's
+  // own turn and stays hidden through the old verdict's window.
+  ...['Jack out during a success verdict', 'Forget after a 401'].flatMap(
+    (path) =>
+      ['reduce', 'no-preference'].map((reducedMotion) => [
+        `Q1265: ${path} hides the overlay at once (reduced motion ${reducedMotion === 'reduce' ? 'on' : 'off'})`,
+        async (page) => {
+          await page.emulateMedia({ reducedMotion });
+          const connect = await openApp(page, false, false);
+          const forget = path.startsWith('Forget');
+          if (forget)
+            await page.evaluate(() => {
+              const fetch = window.fetch;
+              window.fetch = (url, options) =>
+                url.endsWith('/A/api/status')
+                  ? Promise.resolve(
+                      Response.json({ error: 'unauthorized' }, { status: 401 }),
+                    )
+                  : fetch(url, options);
+            });
+          // Hold the verdict: no animation frame or timer runs until the
+          // clock is advanced.
+          await page.clock.pauseAt(
+            await page.evaluate(() => Date.now() + 10000),
+          );
+          await connect('A');
+          if (forget) await statusIs(page, /^Wrong token/);
+          else
+            await page.waitForFunction(
+              () =>
+                document.getElementById('hConn').textContent === 'JACKED IN',
+            );
+          // The verdict window is open: the overlay is still on screen.
+          assert.equal((await radar(page)).hidden, false);
+          const after = await page.evaluate((forget) => {
+            const label = document.querySelector('#radar .netlabel');
+            const seen = (globalThis.probe.radarLabels = []);
+            new MutationObserver(() => seen.push(label.textContent)).observe(
+              label,
+              { childList: true, characterData: true, subtree: true },
+            );
+            document.getElementById(forget ? 'forgetIce' : 'jackOut').click();
+            return document.getElementById('radar').hidden;
+          }, forget);
+          assert.equal(after, true);
+          await statusIs(page, forget ? /^ICE forgotten/ : /^Jacked out/);
+          await page.clock.runFor(5000);
+          assert.equal((await radar(page)).hidden, true);
+          assert.deepEqual(
+            await page.evaluate(() => globalThis.probe.radarLabels),
+            [],
+          );
+          assert.equal(await page.locator('#hConn').textContent(), 'FLATLINE');
+          assert.match(
+            await page.locator('#status').textContent(),
+            forget ? /^ICE forgotten/ : /^Jacked out/,
+          );
+        },
+      ]),
+  ),
   // Q1247: a Jack-in reconciling a saved nudge waits 1.1 s after a 429.
   // Forget, or Forget and a Jack-in to another bridge, during that wait must
   // end its retries: no POST with an empty token, none to the replacement

@@ -179,6 +179,7 @@ export function netpath(host, reduced) {
       });
     },
     // Hide the overlay at once, without a verdict: the attempt was abandoned.
+    // Without an id it ends the current attempt, verdict playing or not (Q1265).
     cancel(id = attempt) {
       if (id !== attempt) return;
       attempt++;

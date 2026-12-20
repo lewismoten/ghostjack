@@ -5272,6 +5272,10 @@ else setTimeout(loadScene, 1500);
 // Jack out: drop the line without forgetting anything; Forget the ICE: remove
 // the saved token from this browser (for shared computers or a wrong paste).
 $('jackOut').onclick = () => {
+  // Both abandonments end the overlay whatever it is showing: a Jack-in that
+  // already failed or succeeded has let go of bridgeRequest, but its verdict
+  // may still be playing (Q1265).
+  net.cancel();
   setConnected(false);
   setStatus('Jacked out. Line closed.');
 };
@@ -5290,11 +5294,10 @@ $('forgetIce').onclick = () => {
   token = '';
   $('token').value = '';
   // A Jack-in waiting for status already owns a request (Q1237). Its
-  // connection overlay goes with it, without a verdict (Q1248).
-  if (bridgeRequest) {
-    net.cancel(bridgeRequest.net);
-    setConnected(false);
-  }
+  // connection overlay goes with it, without a verdict (Q1248), and so does
+  // a finished one's verdict, even after a 401 released the request (Q1265).
+  net.cancel();
+  if (bridgeRequest) setConnected(false);
   // Jack out keeps the last picture on screen; Forget removes it, connected
   // or not, and voids any capture that could still show one (Q1230).
   displayGeneration++;
