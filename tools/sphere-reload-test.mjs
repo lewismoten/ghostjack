@@ -11,6 +11,8 @@ import axe from 'axe-core';
 import { runSphereTests } from './sphere-test-runner.mjs';
 import { withBridge } from './shots-test.mjs';
 
+const cameraStatus = { night: 'auto', inNightVision: false };
+
 async function openApp(
   page,
   prepareReload = true,
@@ -145,7 +147,7 @@ async function openApp(
     await (page.nativePhase
       ? page.nativePhase('the panorama seed', seed)
       : seed());
-  await page.evaluate(async () => {
+  await page.evaluate(async (cameraStatus) => {
     const { createSphere, keep } = await import('/sphere.js');
     const key = (bridge) => 'gm-sphere:' + location.origin + '/' + bridge;
     // holdSave saves the seeded sphere again through its own storage.
@@ -201,6 +203,10 @@ async function openApp(
         if (!allowed)
           return Response.json({ error: 'unauthorized' }, { status: 401 });
       }
+      if (resource === 'status')
+        return state.statusBody === undefined
+          ? Response.json(cameraStatus)
+          : new Response(state.statusBody);
       if (
         state.realAimBridge === bridge &&
         ['aim', 'move', 'travel'].includes(resource)
@@ -506,7 +512,7 @@ async function openApp(
       }
       return Response.json(resource === 'voices' ? [] : { ok: true });
     };
-  });
+  }, cameraStatus);
   const connect = (bridge) =>
     page.evaluate((name) => {
       document.getElementById('addr').value = location.origin + '/' + name;
@@ -1755,7 +1761,7 @@ const aimReconciliationCases = [
       // in-page fetch stand-in. Reconciliation itself uses the native fetch.
       await page.route('**/A/api/{hello,status,aim}', (route) =>
         route.fulfill({
-          json: { ok: true, night: 'auto', issued: 1, openMoves: [1] },
+          json: { ok: true, ...cameraStatus, issued: 1, openMoves: [1] },
         }),
       );
       await page.route(`**/A/api/${kind}/reconcile`, (route) =>
@@ -2238,7 +2244,7 @@ const aimReconciliationCases = [
             await a.connect();
           } else {
             await page.route('**/A/api/{hello,status}', (route) =>
-              route.fulfill({ json: { ok: true, night: 'auto' } }),
+              route.fulfill({ json: { ok: true, ...cameraStatus } }),
             );
             await page.reload();
             await aimReady(page);
@@ -3523,9 +3529,12 @@ export const reloadCases = [
           if (req.url().endsWith('/aim') && req.method() === 'POST')
             posts.push(['A', req.postDataJSON()]);
           const resource = new URL(req.url()).pathname.split('/').pop();
-          const json = { aim: { updated: 0 }, shots: [], voices: [] }[
-            resource
-          ] ?? { ok: true };
+          const json = {
+            status: cameraStatus,
+            aim: { updated: 0 },
+            shots: [],
+            voices: [],
+          }[resource] ?? { ok: true };
           await route.fulfill({ json });
         });
         await page.reload();
@@ -6112,7 +6121,9 @@ export const reloadCases = [
           .pop();
         if (resource === 'snapshot.jpg') return route.abort();
         return route.fulfill({
-          json: { shots, voices: [] }[resource] ?? { ok: true },
+          json: { status: cameraStatus, shots, voices: [] }[resource] ?? {
+            ok: true,
+          },
         });
       });
       await page.reload();
@@ -6479,6 +6490,42 @@ export const reloadCases = [
       );
     },
   ],
+  ...[
+    ['an empty body', ''],
+    ['an empty object', '{}'],
+    ['null', 'null'],
+    ['a missing night mode', '{"inNightVision":false}'],
+    ['a missing infrared flag', '{"night":"auto"}'],
+    ['a non-string night mode', '{"night":false,"inNightVision":false}'],
+    ['a non-boolean infrared flag', '{"night":"auto","inNightVision":"false"}'],
+  ].map(([label, body]) => [
+    `Q1268: HTTP 200 with ${label} fails the Jack-in`,
+    async (page) => {
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate((body) => (globalThis.probe.statusBody = body), body);
+      await connect('A');
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#radar .netlabel').textContent !==
+          'TRACING ROUTE',
+      );
+      assert.deepEqual(await radar(page), {
+        hidden: false,
+        label: 'NO CARRIER',
+      });
+      assert.equal(await page.locator('#hConn').textContent(), 'FLATLINE');
+      assert.match(
+        await page.locator('#status').textContent(),
+        /Lost the angle/,
+      );
+      for (const id of ['live', 'shot', 'sayGo', 'jackOut'])
+        assert.ok(await page.locator('#' + id).isDisabled(), id);
+      await page.clock.runFor(500);
+      assert.equal((await radar(page)).hidden, true);
+    },
+  ]),
   // Q1248: each Jack-in owns its handshake reads and its connection overlay.
   // A held status body, then Forget: the overlay goes with the request, and
   // when A's body finally arrives it cannot end B's overlay as NO CARRIER.
@@ -12006,7 +12053,9 @@ export const surveyRaceCases = [
           .pop();
         if (resource === 'snapshot.jpg') return route.abort();
         return route.fulfill({
-          json: { shots, voices: [] }[resource] ?? { ok: true },
+          json: { status: cameraStatus, shots, voices: [] }[resource] ?? {
+            ok: true,
+          },
         });
       });
       await page.reload();
