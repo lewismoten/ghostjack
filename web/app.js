@@ -156,6 +156,7 @@ function setConnected(on) {
     leaveAimSession();
     closeGrid();
     clearTimeout(bridgeRequest?.aimSaveTimer);
+    bridgeRequest?.handshake.abort();
     if (bridgeRequest && !bridgeRequest.ready)
       $('pose').textContent = 'Aim unavailable';
     bridgeRequest?.snapshotController.abort();
@@ -246,6 +247,36 @@ async function bridgeJson(path, options, timeoutMs = 5000, via) {
   }
 }
 const net = netpath($('radar'), reduced);
+// One handshake read (hello or status): headers and body share one deadline,
+// and a Forget or a newer Jack-in abandons it at once (Q1248).
+async function handshakeRead(request, read, timeoutMs = 5000) {
+  const controller = new AbortController();
+  const owner = request.handshake.signal;
+  const stop = () => controller.abort();
+  if (owner.aborted) throw new Error('this Jack-in was superseded');
+  owner.addEventListener('abort', stop, { once: true });
+  let timer;
+  try {
+    return await Promise.race([
+      read(controller.signal),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new BridgeTimeout('the bridge did not answer in time')),
+          timeoutMs,
+        );
+        controller.signal.addEventListener(
+          'abort',
+          () => reject(new Error('this Jack-in was superseded')),
+          { once: true },
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+    owner.removeEventListener('abort', stop);
+    controller.abort();
+  }
+}
 
 async function connect(e) {
   e?.preventDefault();
@@ -267,6 +298,7 @@ async function connect(e) {
   scene?.setMoving(false);
   detachRecorder();
   // Reconnecting to the same address also supersedes its previous reload.
+  bridgeRequest?.handshake.abort();
   bridgeRequest?.snapshotController.abort();
   bridgeRequest?.aimController?.abort();
   bridgeRequest?.shotsController?.abort();
@@ -279,6 +311,7 @@ async function connect(e) {
     shotsReady: false,
     initialSnapshotPending: true,
     snapshotController: new AbortController(),
+    handshake: new AbortController(), // hello and status reads (Q1248)
     slotEdits: [],
     blocked: {},
     strikes: { l: 0, r: 0, u: 0, d: 0 },
@@ -302,11 +335,14 @@ async function connect(e) {
   store.set('bridge', base);
   store.set('token', token);
   setStatus('Jacking in...');
-  net.start();
+  // This Jack-in's own overlay: an older attempt cannot end it (Q1248).
+  request.net = net.start();
   let ok = false;
   try {
     try {
-      const hello = await fetch(base + '/api/hello').then((r) => r.json());
+      const hello = await handshakeRead(request, (signal) =>
+        fetch(base + '/api/hello', { signal }).then((r) => r.json()),
+      );
       if (!current()) return;
       if (!hello.ok) throw new Error('not a camera bridge');
     } catch {
@@ -319,14 +355,15 @@ async function connect(e) {
       );
     }
     try {
-      const r = await api('/api/status');
+      const { r, s } = await handshakeRead(request, async (signal) => {
+        const r = await api('/api/status', { signal });
+        return { r, s: r.status === 401 ? null : await r.json() };
+      });
       if (!current()) return;
       if (r.status === 401) {
         setConnected(false);
         return setStatus('Wrong token. The ICE held.', true);
       }
-      const s = await r.json();
-      if (!current()) return;
       if (!r.ok) throw new Error(s.error);
       const attempt = request.pose.travelUnconfirmed;
       if (attempt) {
@@ -423,7 +460,7 @@ async function connect(e) {
     }
   } finally {
     foley.clack();
-    await net.end(ok);
+    await net.end(ok, request.net);
   }
 }
 // Who has the eye: You while this page is watching live, Nobody otherwise (agents come with the voice relay).
@@ -5245,8 +5282,12 @@ $('forgetIce').onclick = () => {
   }
   token = '';
   $('token').value = '';
-  // A Jack-in waiting for status already owns a request (Q1237).
-  if (bridgeRequest) setConnected(false);
+  // A Jack-in waiting for status already owns a request (Q1237). Its
+  // connection overlay goes with it, without a verdict (Q1248).
+  if (bridgeRequest) {
+    net.cancel(bridgeRequest.net);
+    setConnected(false);
+  }
   // Jack out keeps the last picture on screen; Forget removes it, connected
   // or not, and voids any capture that could still show one (Q1230).
   displayGeneration++;

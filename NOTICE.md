@@ -661,3 +661,9 @@ consumed-move acknowledgment regressions (Q1258, Q1259).
 OpenAI Codex fixed Live startup on browsers without video frame callbacks and
 added real-media regressions for both fallback checks when the first
 `timeupdate` arrives after the deadline (Q1261).
+
+Claude Opus 5.5 (Claude Code) gave each Jack-in its own bounded, cancellable
+hello and status reads and its own connection overlay, so Forget closes a
+stalled attempt's overlay and a late reply cannot end a newer attempt's, with
+stalled-read and Forget-then-reconnect regressions under both motion
+preferences (Q1248).

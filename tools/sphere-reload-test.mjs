@@ -6434,6 +6434,97 @@ export const reloadCases = [
       );
     },
   ],
+  // Q1248: each Jack-in owns its handshake reads and its connection overlay.
+  // A held status body, then Forget: the overlay goes with the request, and
+  // when A's body finally arrives it cannot end B's overlay as NO CARRIER.
+  ...['reduce', 'no-preference'].map((reducedMotion) => [
+    `Q1248: a forgotten Jack-in's late status cannot contradict a reconnect (reduced motion ${reducedMotion === 'reduce' ? 'on' : 'off'})`,
+    async (page) => {
+      await page.emulateMedia({ reducedMotion });
+      const connect = await openApp(page, false, false);
+      await holdHandshake(page, 'status');
+      await page.evaluate(() => {
+        document.getElementById('token').value = 'token-a';
+      });
+      await connect('A');
+      await page.waitForFunction(() => globalThis.probe.releaseHandshake);
+      assert.deepEqual(await radar(page), {
+        hidden: false,
+        label: 'TRACING ROUTE',
+      });
+      await page.locator('#forgetIce').evaluate((button) => button.click());
+      await statusIs(page, /^ICE forgotten/);
+      await page.clock.runFor(60000);
+      assert.equal(await page.locator('#hConn').textContent(), 'FLATLINE');
+      assert.equal((await radar(page)).hidden, true);
+      await page.evaluate(() => {
+        document.getElementById('token').value = 'token-b';
+      });
+      await connect('B');
+      await page.waitForFunction(
+        () =>
+          document.getElementById('hConn').textContent === 'JACKED IN' &&
+          document.querySelector('#radar .netlabel').textContent ===
+            'JACKED IN',
+      );
+      // Record every label the radar shows from here on.
+      await page.evaluate(() => {
+        const label = document.querySelector('#radar .netlabel');
+        const seen = (globalThis.probe.radarLabels = []);
+        new MutationObserver(() => seen.push(label.textContent)).observe(
+          label,
+          { childList: true, characterData: true, subtree: true },
+        );
+        globalThis.probe.releaseHandshake();
+      });
+      await page.clock.runFor(5000);
+      assert.ok(
+        !(await page.evaluate(() => globalThis.probe.radarLabels)).includes(
+          'NO CARRIER',
+        ),
+      );
+      assert.deepEqual(await radar(page), { hidden: true, label: 'JACKED IN' });
+      assert.equal(await page.locator('#hConn').textContent(), 'JACKED IN');
+      assert.doesNotMatch(
+        await page.locator('#status').textContent(),
+        /Lost the angle|Nothing answered|forgotten/,
+      );
+      assert.equal(
+        await page.evaluate(() => localStorage.getItem('token')),
+        'token-b',
+      );
+    },
+  ]),
+  // Q1248: a hello or status read that never finishes is bounded: the Jack-in
+  // fails with NO CARRIER and the overlay closes.
+  ...['hello', 'status'].flatMap((resource) =>
+    ['reduce', 'no-preference'].map((reducedMotion) => [
+      `Q1248: a stalled ${resource} read ends the Jack-in (reduced motion ${reducedMotion === 'reduce' ? 'on' : 'off'})`,
+      async (page) => {
+        await page.emulateMedia({ reducedMotion });
+        const connect = await openApp(page, false, false);
+        await holdHandshake(page, resource);
+        await connect('A');
+        await page.waitForFunction(() => globalThis.probe.releaseHandshake);
+        await page.clock.runFor(5100);
+        await statusIs(
+          page,
+          resource === 'hello' ? /Nothing answered/ : /did not answer in time/,
+        );
+        assert.equal(await page.locator('#hConn').textContent(), 'FLATLINE');
+        await page.waitForFunction(
+          () =>
+            document.querySelector('#radar .netlabel').textContent ===
+            'NO CARRIER',
+        );
+        await page.clock.runFor(4000);
+        assert.deepEqual(await radar(page), {
+          hidden: true,
+          label: 'NO CARRIER',
+        });
+      },
+    ]),
+  ),
   // Q1247: a Jack-in reconciling a saved nudge waits 1.1 s after a 429.
   // Forget, or Forget and a Jack-in to another bridge, during that wait must
   // end its retries: no POST with an empty token, none to the replacement
@@ -10222,6 +10313,38 @@ async function settleFirstSnapshot(page) {
   await page.waitForFunction(() => globalThis.probe.snapshotResponses >= 1);
   await page.clock.runFor(50);
 }
+// Q1248: the connection overlay's visibility and label.
+const radar = (page) =>
+  page.evaluate(() => ({
+    hidden: document.getElementById('radar').hidden,
+    label: document.querySelector('#radar .netlabel').textContent,
+  }));
+// Q1248: hold bridge A's first hello (headers) or status (JSON body) read
+// until probe.releaseHandshake() is called.
+const holdHandshake = (page, resource) =>
+  page.evaluate((resource) => {
+    const probe = globalThis.probe;
+    const fetch = window.fetch;
+    const hold = () =>
+      new Promise((resolve) => (probe.releaseHandshake = resolve));
+    let held = false;
+    window.fetch = async (url, options) => {
+      if (held || !url.endsWith('/A/api/' + resource))
+        return fetch(url, options);
+      held = true;
+      if (resource === 'hello') await hold();
+      const response = await fetch(url, options);
+      if (resource === 'status') {
+        const json = response.json.bind(response);
+        response.json = async () => {
+          const body = await json();
+          await hold();
+          return body;
+        };
+      }
+      return response;
+    };
+  }, resource);
 const statusIs = (page, pattern) =>
   page.waitForFunction(
     ([source]) =>
