@@ -92,11 +92,9 @@ let lost = false,
 // A reply belongs to its bridge's pose across Jack-ins. An unread response
 // cannot leave a new connection free to move or capture at the old estimate.
 const moveReplyPending = (request) => !!request?.pose?.moveReplies?.size;
-const aimReady = () =>
-  connected &&
-  bridgeRequest?.ready &&
-  !bridgeRequest.trip &&
-  !moveReplyPending(bridgeRequest);
+const aimSessionReady = () =>
+  connected && bridgeRequest?.ready && !bridgeRequest.trip;
+const aimReady = () => aimSessionReady() && !moveReplyPending(bridgeRequest);
 // A Find stopped after it moved leaves the neck somewhere unmeasured (Q1216).
 const poseLost = (request) => !!request?.pose?.findInterrupted;
 const controls = [
@@ -1143,7 +1141,10 @@ function updateArrows() {
         (sx < 0 && pan <= limits.panMin) ||
         (sy > 0 && tilt >= limits.tiltMax) ||
         (sy < 0 && tilt <= limits.tiltMin));
-    b.disabled = !aimReady() || wall;
+    b.disabled = !aimSessionReady() || wall;
+    // A pending reply fences moves without blurring the keyboard user's arrow.
+    b.ariaDisabled =
+      !b.disabled && moveReplyPending(bridgeRequest) ? 'true' : null;
     b.classList.toggle('near-wall', !!near);
     b.title = wall
       ? 'At the wall (the picture stopped changing twice)'
@@ -1818,7 +1819,7 @@ for (const b of pads) {
     Math.sign(+b.dataset.dy) * stepSize(),
   ];
   b.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 || b.disabled) return;
+    if (e.button !== 0 || b.disabled || !aimReady()) return;
     b.setPointerCapture(e.pointerId);
     holdStart(...vec());
   });

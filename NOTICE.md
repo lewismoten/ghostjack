@@ -667,3 +667,6 @@ hello and status reads and its own connection overlay, so Forget closes a
 stalled attempt's overlay and a late reply cannot end a newer attempt's, with
 stalled-read and Forget-then-reconnect regressions under both motion
 preferences (Q1248).
+
+OpenAI Codex preserved directional-button focus during pending nudge replies
+and added keyboard regressions for both motion preferences (Q1262).
