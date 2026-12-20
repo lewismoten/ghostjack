@@ -546,3 +546,12 @@ travel acknowledgment (Q1211), required arrival detail spread across the frame
 (Q1212), let a survey grid press during a peer refresh end the survey (Q1213)
 and kept shots beyond the measured limits out of a survey's pictures and
 current slot (Q1214), with regressions for each.
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) marked the pose unknown when
+Find limits stops after it has moved, withholding shot thumbnails, sphere
+paint, All shots and Sweep until Find measures it again while Snapshot and
+Download keep working (Q1216), and added regressions for ALL during the delay
+before the automatic sweep (Q1215, already fixed by Q1186), an unread travel
+acknowledgment past the movement guard (Q1217, already bounded by Q1057/Q1146)
+and a seeded panorama's pixels surviving a canceled Find (Q1218, already fixed
+by Q942-Q951).

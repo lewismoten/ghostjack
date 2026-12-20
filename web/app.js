@@ -90,6 +90,8 @@ let lost = false,
   crop = null,
   lastMove = 0;
 const aimReady = () => connected && bridgeRequest?.ready && !bridgeRequest.trip;
+// A Find stopped after it moved leaves the neck somewhere unmeasured (Q1216).
+const poseLost = (request) => !!request?.pose?.findInterrupted;
 const controls = [
   'live',
   'sound',
@@ -1061,6 +1063,7 @@ function restoreLocalAim(request) {
       reset: mine?.reset,
       rejected: mine?.rejected,
       travelUnconfirmed: mine?.travelUnconfirmed,
+      findInterrupted: mine?.findInterrupted === true || undefined,
     });
   }
   const state = (request.pose = bridgePoses.get(key));
@@ -1074,6 +1077,7 @@ function cachePose(state) {
   if (state.rejected) record.rejected = state.rejected;
   if (state.travelUnconfirmed)
     record.travelUnconfirmed = state.travelUnconfirmed;
+  if (state.findInterrupted) record.findInterrupted = true;
   store.set(state.key, JSON.stringify(record));
 }
 function invalidatePoseFrames(request) {
@@ -1375,6 +1379,10 @@ function showPoseLabel() {
     $('pose').textContent = 'Position unknown';
     return;
   }
+  if (poseLost(poseRequest)) {
+    $('pose').textContent = 'Position unknown. Run Find limits to measure it.';
+    return;
+  }
   const target = bridgeRequest?.trip ?? aim;
   const rejected = poseRequest?.pose?.rejected
     ? ', not saved because the bridge rejected it'
@@ -1412,6 +1420,7 @@ $('recenter').onclick = () => {
   if (bridgeRequest && !bridgeRequest.ready) return;
   if (limits && connected) return aimTo(0, 0, true);
   pan = tilt = 0;
+  if (poseRequest) delete poseRequest.pose.findInterrupted;
   if (poseRequest)
     poseRequest.pose.reset = {
       revision: poseRequest.sharedAim?.revision,
@@ -2560,6 +2569,11 @@ async function survey() {
     bridgeRequest.picsRefreshing
   )
     return;
+  if (poseLost(bridgeRequest))
+    return setStatus(
+      'Position unknown. Run Find limits before All shots, so each picture lands on its shot.',
+      true,
+    );
   const me = ++aimRun;
   stopSurvey();
   const mySurvey = surveyGeneration,
@@ -2835,8 +2849,12 @@ const PICS_LOCK = 'gm-shotpics';
 // (Q869). A picture without a pose predates the record: kept only if newer.
 const poseKey = (s) =>
   `${s.pan},${s.tilt},${s.crop ? s.crop.map((v) => v.toFixed(4)).join(',') : ''}`;
+// After a Find stopped mid-walk the estimate is stale: Snapshot and Download
+// still work, but nothing may file the picture under a pose (Q1216).
 function settledPose() {
-  return aimReady() && !aim ? poseKey({ pan, tilt, crop }) : null;
+  return aimReady() && !aim && !poseLost(bridgeRequest)
+    ? poseKey({ pan, tilt, crop })
+    : null;
 }
 const editKey = (key, n) => `gm-shotedit:${key}:${n}`;
 // Only captures of the same view compete on freshness. Break equal capture
@@ -4135,6 +4153,7 @@ function canPaintFrame(request) {
     request === bridgeRequest &&
     request.ready &&
     request.sphereKey === `gm-sphere:${base}` &&
+    !poseLost(request) &&
     !request.trip &&
     !aim &&
     !finding &&
@@ -4179,6 +4198,8 @@ function runFrame(run, f, prov) {
 }
 // for tools/fake-room-test.mjs: how many pictures the sphere holds
 globalThis.gjSpherePainted = () => sphereObj?.painted ?? 0;
+// for tools/sphere-reload-test.mjs: the saved room's exact pixels (Q1218)
+globalThis.gjSphereCanvas = () => sphereObj?.canvas ?? null;
 // Project offscreen, then replace the room only once every frame is readable.
 function repaintRun(sp, res) {
   const { fovH, fovV, panDegPerUnit, tiltDegPerUnit } = res.lens;
@@ -4294,6 +4315,8 @@ async function sweep() {
   if (!aimReady() || finding || sweeping || stripping) return;
   if (!lens || !limits)
     return sphereView?.note('Sweep needs the lens: run Find limits first.');
+  if (poseLost(bridgeRequest))
+    return sphereView?.note('Position unknown: run Find limits first.');
   const request = bridgeRequest;
   const key = `gm-sphere:${base}`;
   if (request.sphereKey !== key) return;
@@ -4803,9 +4826,16 @@ $('limitsGo').onclick = async () => {
         frame: (frame, calibration) => {
           if (current()) runFrame(run, frame, calibration);
         },
+        // Any step or trip this run issues may move the neck (Q1216).
         send: (axis, dir) =>
-          owned(() => sendStep(axis, dir, current, run.controller.signal)),
-        travel: (axis, units) => travelFind(axis, units, current, run),
+          owned(() => {
+            run.moved = true;
+            return sendStep(axis, dir, current, run.controller.signal);
+          }),
+        travel: (axis, units) => {
+          if (units && current()) run.moved = true;
+          return travelFind(axis, units, current, run);
+        },
         cancelled: () => !current(),
         wait: sleep,
         line: (e) => glass.line(e),
@@ -4829,6 +4859,14 @@ $('limitsGo').onclick = async () => {
     for (const bmp of bitmaps) bmp.close();
     bitmaps.clear();
   }
+  // A run that moved and did not finish leaves the pose unmeasured. Snapshot
+  // and Download still work; thumbnails, the sphere, All shots and Sweep wait
+  // for the next Find to measure it (Q1216).
+  if (!res && run.moved) {
+    invalidatePoseFrames(request);
+    request.pose.findInterrupted = true;
+    cachePose(request.pose);
+  }
   if (findRun !== run) return;
   findRun = null;
   finding = false;
@@ -4848,6 +4886,7 @@ $('limitsGo').onclick = async () => {
       tiltMax: res.tilt.max,
     };
     pan = tilt = 0;
+    delete request.pose.findInterrupted;
     // A fresh measurement is worth sharing even if the bridge's copy could not be read.
     if (!request.pose.moves.length) request.aimUnknown = false;
     request.pose.reset = {
@@ -4881,17 +4920,26 @@ $('limitsGo').onclick = async () => {
     }
     return;
   }
+  const lost = run.moved
+    ? ' Position unknown: Snapshot and Download still work, but shot pictures and the sphere wait until Find limits runs again.'
+    : '';
   if (run.controller.signal.aborted && !run.timedOut) {
     setStatus(
-      `${glass.line('limitsStop')} The neck could be anywhere; the estimate is unchanged.`,
+      `${glass.line('limitsStop')} The neck could be anywhere; the estimate is unchanged.${lost}`,
     );
   } else {
     setStatus(
-      problem && !run.timedOut
+      (problem && !run.timedOut
         ? `Lost the angle. Mapping failed: ${problem}. The estimate is unchanged.`
-        : 'Mapping gave up (a step or time cap, or it could not tell the ends). The estimate is unchanged.',
+        : 'Mapping gave up (a step or time cap, or it could not tell the ends). The estimate is unchanged.') +
+        lost,
       true,
     );
+  }
+  if (run.moved) {
+    atSlot = 0;
+    renderKeys();
+    showPoseLabel();
   }
   showLimitsInfo();
 };
