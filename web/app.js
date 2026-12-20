@@ -768,30 +768,34 @@ async function startLive() {
     foley.staticBurst();
     stopLive();
   };
-  // Both the fetch/MSE path and direct playback can stall before the first picture.
-  liveStartTimer = setTimeout(() => {
-    if (me !== liveToken) return;
-    setLiveNotice('Live startup timed out. Press Go live to retry.');
-    fail('startup timed out. Press Go live to retry');
-  }, LIVE_START_TIMEOUT_MS);
   // `playing` also fires for audio-only MP4s. Only a picture can satisfy
   // this attempt's startup deadline; Stop removes its frame observer.
+  let checkFallbackFrame;
   if (v.requestVideoFrameCallback) {
     const frame = v.requestVideoFrameCallback(() => liveStarted(me));
     liveFirstFrameCancel = () => v.cancelVideoFrameCallback(frame);
   } else {
-    const firstFrame = () => {
+    checkFallbackFrame = () => {
       const frames = v.getVideoPlaybackQuality?.().totalVideoFrames;
-      if (
+      const hasPicture =
         v.videoWidth > 0 &&
-        (frames === undefined ? v.currentTime > 0 : frames > 0)
-      )
-        liveStarted(me);
+        (frames === undefined ? v.currentTime > 0 : frames > 0);
+      if (hasPicture) liveStarted(me);
+      return hasPicture;
     };
-    v.addEventListener('timeupdate', firstFrame);
-    liveFirstFrameCancel = () =>
-      v.removeEventListener('timeupdate', firstFrame);
+    v.addEventListener('playing', checkFallbackFrame);
+    v.addEventListener('timeupdate', checkFallbackFrame);
+    liveFirstFrameCancel = () => {
+      v.removeEventListener('playing', checkFallbackFrame);
+      v.removeEventListener('timeupdate', checkFallbackFrame);
+    };
   }
+  // A decoded picture can precede the next timeupdate on either stream path.
+  liveStartTimer = setTimeout(() => {
+    if (me !== liveToken || checkFallbackFrame?.()) return;
+    setLiveNotice('Live startup timed out. Press Go live to retry.');
+    fail('startup timed out. Press Go live to retry');
+  }, LIVE_START_TIMEOUT_MS);
   const url = `${base}/api/stream${liveQ === 'fast' ? '?profile=p1' : ''}`;
   // Cross-origin (the public page talking to localhost): fetch + MediaSource, because the browser can
   // block a <video src> to a private address that fetch() is allowed to reach (see live.js).

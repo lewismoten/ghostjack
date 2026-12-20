@@ -653,3 +653,7 @@ OpenAI Codex (GPT-6) tied Live startup completion to the attempt's first video
 frame and added a persistent inline timeout notice, with synthetic audio-only,
 delayed-video, callback-cancellation and snapshot/Stills browser regressions
 (Q1254, Q1255).
+
+OpenAI Codex fixed Live startup on browsers without video frame callbacks and
+added real-media regressions for both fallback checks when the first
+`timeupdate` arrives after the deadline (Q1261).

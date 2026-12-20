@@ -7561,6 +7561,65 @@ export const reloadCases = [
       ]),
     ),
   ),
+  ...[true, false].map((quality) => [
+    `Q1261: a picture before the first timeupdate keeps Live on (${quality ? 'playback quality' : 'legacy fallback'})`,
+    (page) =>
+      withStartingStream(
+        page,
+        async ({ connect, nextStream }) => {
+          const bytes = liveMediaFixture(false);
+          await connect();
+          await page.clock.pauseAt(
+            await page.evaluate(() => Date.now() + 1000),
+          );
+          const video = page.locator('#video');
+          const deadline = await video.evaluate((v, quality) => {
+            const probe = globalThis.probe;
+            // The test can observe a presented frame even though the app cannot.
+            probe.picture = new Promise((resolve) =>
+              v.requestVideoFrameCallback(() => resolve(Date.now())),
+            );
+            v.requestVideoFrameCallback = undefined;
+            if (!quality) {
+              v.getVideoPlaybackQuality = undefined;
+              // Exercise the deadline recheck independently of early media events.
+              for (const name of ['loadeddata', 'playing'])
+                v.addEventListener(name, (e) => e.stopImmediatePropagation());
+            }
+            probe.firstTimeupdate = new Promise((resolve) =>
+              v.addEventListener('timeupdate', () => resolve(Date.now()), {
+                once: true,
+              }),
+            );
+            return Date.now() + 20000;
+          }, quality);
+          const live = page.locator('#live');
+          const stream = await nextStream(() => live.press('Enter'));
+          await page.clock.fastForward(19999);
+          stream.res.write(bytes);
+          assert.ok(
+            (await page.evaluate(() => globalThis.probe.picture)) < deadline,
+          );
+          const status = page.locator('#status');
+          assert.match(
+            await status.textContent(),
+            quality ? /Sound is/ : /Starting/,
+          );
+          await page.clock.fastForward(2);
+          assert.ok(
+            (await page.evaluate(() => globalThis.probe.firstTimeupdate)) >
+              deadline,
+          );
+          assert.equal(await live.getAttribute('aria-pressed'), 'true');
+          assert.equal(await page.locator('#liveNotice').isHidden(), true);
+          assert.match(await status.textContent(), /Sound is/);
+          assert.equal(stream.closed, false);
+          await live.press('Enter');
+          await assertStreamClosed(stream, 'Stop left fallback playback open');
+        },
+        { sameOrigin: true },
+      ),
+  ]),
   [
     'Q1254: Stop cancels its frame callback and a late callback cannot settle a retry',
     (page) =>
