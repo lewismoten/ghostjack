@@ -6551,7 +6551,22 @@ export const reloadCases = [
         await holdHandshake(page, resource);
         await connect('A');
         await page.waitForFunction(() => globalThis.probe.releaseHandshake);
-        await page.clock.runFor(5100);
+        if (resource === 'status') {
+          // Q1263: status waits for real camera work (a cold sign-in and a
+          // retry), so it is still tracing well past the hello deadline.
+          // Jump (the radar's frames would make a 99 s run too slow).
+          await page.clock.fastForward(99000);
+          await page.clock.runFor(10);
+          assert.equal(
+            await page.locator('#status').textContent(),
+            'Jacking in...',
+          );
+          assert.deepEqual(await radar(page), {
+            hidden: false,
+            label: 'TRACING ROUTE',
+          });
+          await page.clock.runFor(1100);
+        } else await page.clock.runFor(5100);
         await statusIs(
           page,
           resource === 'hello' ? /Nothing answered/ : /did not answer in time/,
@@ -6567,6 +6582,43 @@ export const reloadCases = [
           hidden: true,
           label: 'NO CARRIER',
         });
+      },
+    ]),
+  ),
+  // Q1263: a slow but valid status (hello at once, status after 6.2 s, held
+  // before the headers or inside the body) still reaches JACKED IN.
+  ...['headers', 'body'].flatMap((stage) =>
+    ['reduce', 'no-preference'].map((reducedMotion) => [
+      `Q1263: a status that answers after 6.2 s still Jacks in (${stage}, reduced motion ${reducedMotion === 'reduce' ? 'on' : 'off'})`,
+      async (page) => {
+        await page.emulateMedia({ reducedMotion });
+        const connect = await openApp(page, false, false);
+        await holdHandshake(page, 'status', stage);
+        await connect('A');
+        await page.waitForFunction(() => globalThis.probe.releaseHandshake);
+        await page.clock.runFor(6200);
+        assert.equal(
+          await page.locator('#status').textContent(),
+          'Jacking in...',
+        );
+        assert.equal((await radar(page)).label, 'TRACING ROUTE');
+        await page.evaluate(() => globalThis.probe.releaseHandshake());
+        await page.waitForFunction(
+          () =>
+            document.getElementById('hConn').textContent === 'JACKED IN' &&
+            document.querySelector('#radar .netlabel').textContent ===
+              'JACKED IN',
+        );
+        assert.doesNotMatch(
+          await page.locator('#status').textContent(),
+          /did not answer in time|Nothing answered/,
+        );
+        await page.clock.runFor(5000);
+        assert.deepEqual(await radar(page), {
+          hidden: true,
+          label: 'JACKED IN',
+        });
+        assert.equal(await page.locator('#hConn').textContent(), 'JACKED IN');
       },
     ]),
   ),
@@ -10463,31 +10515,35 @@ const radar = (page) =>
     label: document.querySelector('#radar .netlabel').textContent,
   }));
 // Q1248: hold bridge A's first hello (headers) or status (JSON body) read
-// until probe.releaseHandshake() is called.
-const holdHandshake = (page, resource) =>
-  page.evaluate((resource) => {
-    const probe = globalThis.probe;
-    const fetch = window.fetch;
-    const hold = () =>
-      new Promise((resolve) => (probe.releaseHandshake = resolve));
-    let held = false;
-    window.fetch = async (url, options) => {
-      if (held || !url.endsWith('/A/api/' + resource))
-        return fetch(url, options);
-      held = true;
-      if (resource === 'hello') await hold();
-      const response = await fetch(url, options);
-      if (resource === 'status') {
-        const json = response.json.bind(response);
-        response.json = async () => {
-          const body = await json();
-          await hold();
-          return body;
-        };
-      }
-      return response;
-    };
-  }, resource);
+// until probe.releaseHandshake() is called. Q1263: `stage` 'headers' holds a
+// status read before its response arrives instead.
+const holdHandshake = (page, resource, stage) =>
+  page.evaluate(
+    ([resource, stage]) => {
+      const probe = globalThis.probe;
+      const fetch = window.fetch;
+      const hold = () =>
+        new Promise((resolve) => (probe.releaseHandshake = resolve));
+      let held = false;
+      window.fetch = async (url, options) => {
+        if (held || !url.endsWith('/A/api/' + resource))
+          return fetch(url, options);
+        held = true;
+        if (resource === 'hello' || stage === 'headers') await hold();
+        const response = await fetch(url, options);
+        if (resource === 'status' && stage !== 'headers') {
+          const json = response.json.bind(response);
+          response.json = async () => {
+            const body = await json();
+            await hold();
+            return body;
+          };
+        }
+        return response;
+      };
+    },
+    [resource, stage],
+  );
 const statusIs = (page, pattern) =>
   page.waitForFunction(
     ([source]) =>
