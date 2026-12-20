@@ -475,6 +475,17 @@ async function openApp(
       if (url.endsWith('/api/move/reconcile')) {
         // Q1227: a nudge whose reply was lost and that never reached the camera.
         (state.moveReconciles ??= []).push(bridge);
+        // Q1247: who asked, with which token, about which movement ID.
+        (state.moveReconcileAsks ??= []).push([
+          bridge,
+          options?.headers?.Authorization,
+          JSON.parse(options.body).attempt,
+        ]);
+        if (state.moveReconcileStatus)
+          return Response.json(
+            { error: 'movement guard' },
+            { status: state.moveReconcileStatus },
+          );
         return Response.json({ receipt: null });
       }
       if (resource === 'move') {
@@ -6007,6 +6018,77 @@ export const reloadCases = [
       );
     },
   ],
+  // Q1247: a Jack-in reconciling a saved nudge waits 1.1 s after a 429.
+  // Forget, or Forget and a Jack-in to another bridge, during that wait must
+  // end its retries: no POST with an empty token, none to the replacement
+  // bridge, and the nudge stays unresolved for A's next explicit Jack in.
+  ...['Forget', 'Forget then Jack in to B'].map((action) => [
+    `Q1247: ${action} during a nudge reconcile retry delay sends no retry`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        localStorage.setItem(
+          'gm-aim:' + location.origin + '/A',
+          JSON.stringify({
+            trusted: true,
+            pan: 12,
+            tilt: 3,
+            moves: [],
+            moveUnconfirmed: 'lost-a',
+          }),
+        );
+        globalThis.probe.moveReconcileStatus = 429;
+        document.getElementById('token').value = 'token-a';
+      });
+      await connect('A');
+      await page.waitForFunction(
+        () => globalThis.probe.moveReconcileAsks?.length === 1,
+      );
+      // Let the 429 settle into the retry sleep; the paused clock holds it.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await page.locator('#forgetIce').evaluate((button) => button.click());
+      await statusIs(page, /^ICE forgotten/);
+      if (action !== 'Forget') {
+        await page.evaluate(() => {
+          globalThis.probe.moveReconcileStatus = 0;
+          document.getElementById('token').value = 'token-b';
+        });
+        await connect('B');
+        await aimReady(page);
+      }
+      await page.clock.runFor(5000);
+      const asks = () =>
+        page.evaluate(() => globalThis.probe.moveReconcileAsks);
+      assert.deepEqual(await asks(), [['A', 'Bearer token-a', 'lost-a']]);
+      assert.equal((await cachedAim(page, 'A')).moveUnconfirmed, 'lost-a');
+      if (action !== 'Forget') {
+        assert.equal(await page.locator('#hConn').textContent(), 'JACKED IN');
+        assert.equal((await cachedAim(page, 'B'))?.moveUnconfirmed, undefined);
+      } else {
+        assert.equal(await page.locator('#hConn').textContent(), 'FLATLINE');
+        assert.equal(
+          await page.locator('#status').textContent(),
+          'ICE forgotten. This browser no longer holds the token.',
+        );
+      }
+      // A's next explicit Jack in checks the same movement ID on A.
+      await page.evaluate(() => {
+        globalThis.probe.moveReconcileStatus = 0;
+        document.getElementById('token').value = 'token-a';
+      });
+      await connect('A');
+      await aimReady(page);
+      assert.deepEqual(await asks(), [
+        ['A', 'Bearer token-a', 'lost-a'],
+        ['A', 'Bearer token-a', 'lost-a'],
+      ]);
+      assert.equal((await cachedAim(page, 'A')).moveUnconfirmed, undefined);
+      assert.match(
+        await page.locator('#status').textContent(),
+        /Nudge checked/,
+      );
+    },
+  ]),
   ...['same tab', 'second tab'].map((where) => [
     `Q1238: a held frame lock cannot delay Forget into a later Jack-in in the ${where}`,
     async (page) => {
