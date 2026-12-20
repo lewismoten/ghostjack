@@ -468,7 +468,14 @@ export const savedShotCases = [
             await gate;
             return route.continue();
           });
-          await page.locator('#recenter').click();
+          // A nudge's settlement is an ordinary write. (A re-center is an
+          // explicit new origin that rebases over a competing write: Q1228.)
+          await page
+            .locator('.pad [data-dx="10"][data-dy="0"]')
+            .evaluate((button) => button.click());
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.includes('Pan +40'),
+          );
           await page.clock.runFor(900);
           await held;
           const newer = { ...before, pan: 60 };
@@ -481,12 +488,26 @@ export const savedShotCases = [
             ).status,
             200,
           );
-          release();
-          await page.waitForFunction(() =>
-            document.getElementById('pose').textContent.includes('Pan +60'),
+          const rebased = page.waitForResponse(
+            (r) =>
+              new URL(r.url()).pathname === '/api/aim' &&
+              r.request().method() === 'POST' &&
+              r.status() === 200,
           );
-          await page.clock.runFor(2000);
-          assert.equal((await (await request('/api/aim')).json()).pan, 60);
+          let landed = false;
+          rebased.then(() => (landed = true));
+          release();
+          // The conflict reply arrives in real time; its retry waits on the
+          // paused clock.
+          for (let i = 0; i < 40 && !landed; i++) {
+            await page.clock.runFor(100);
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          await rebased;
+          // The nudge lands on top of the API's newer aim instead of replacing it.
+          assert.match(await page.locator('#pose').textContent(), /^Pan \+70 /);
+          const after = await (await request('/api/aim')).json();
+          assert.deepEqual([after.pan, after.openMoves], [70, []]);
         },
         [],
         {

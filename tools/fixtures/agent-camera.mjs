@@ -17,6 +17,9 @@ export async function move() {
 export async function streamUrl() {
   mark('stream-request');
   await delay('stream-delay');
+  // A gate holds the address until the test removes it.
+  while (existsSync(file('stream-gate'))) await sleep(10);
+  mark('stream-answer');
   if (existsSync(file('stream-error'))) throw new Error('stream unavailable');
   if (existsSync(file('stream.mp4'))) return fileURLToPath(file('stream.mp4'));
   return existsSync(file('stream.wav'))

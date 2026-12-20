@@ -581,3 +581,35 @@ Forget the ICE now clears the picture on the stage and revokes its address,
 whether connected or already jacked out, while Jack out still keeps the last
 picture (Q1230), with checks right after Forget, after pending decodes settle
 and after reload.
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) kept a nudge's budgeted travel
+time from supplying a preset: a manual Snapshot taken while the camera is still
+moving can be shown and saved, but SET cannot bind it, and the settled refresh
+stays owed so the slot gets the arrival frame (Q1232). It added regressions
+confirming an owed first refresh updates the caches without replacing a
+selected Tape image, before the refresh timer fires and while it is in flight
+(Q1231, already fixed by later snapshot ownership work), and made the two Q890
+SET cases start from an empty off-center slot so they fail if SET never writes
+its bound thumbnail (Q1233).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) gave every tracked nudge a
+movement ID that the bridge journals with its accepted displacement and ticket
+in a bounded part of `aim.json`, so a lost nudge reply is reconciled by that ID
+(right away, or on the next Jack in or reload) instead of being dropped, and a
+repeated or late ID never moves the camera twice. A receipt the bridge cannot
+write now still answers and is retried rather than reported as a failed move
+(Q1227). It also gave each re-center and Find limits result a reset ID the
+bridge acknowledges, so an unrelated aim write from another browser no longer
+discards a reset that hasn't been saved; the page rebases it, while a reset
+whose save reply was lost is still recognized as committed (Q1228). Both come
+with regressions against a fake camera, including a dropped reply and a failed
+receipt write.
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) made the bridge's live stream
+own the viewer's disconnect before it asks the camera for the stream address,
+so pressing Stop while that lookup is still pending no longer leaves a stream
+process running: a viewer already gone gets no process, and one that leaves
+later still has its process stopped (Q1236). Its regressions run the real
+bridge with a held address lookup and a stand-in stream process, close the
+request before and after the address arrives, and require no process left
+running either way.

@@ -334,6 +334,16 @@ async function connect(e) {
           acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
         else cachePose(request.pose);
       }
+      // A nudge whose reply was lost, or that a reload interrupted (Q1227).
+      let nudge = request.pose.moveUnconfirmed;
+      if (movesInFlight.has(nudge)) nudge = undefined;
+      if (nudge) {
+        const receipt = await reconcileMove(request.pose, nudge, 3);
+        if (!current()) return;
+        closeMove(request.pose, nudge);
+        if (receipt)
+          acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
+      }
       const first = !connected;
       ok = true;
       setConnected(true);
@@ -342,7 +352,7 @@ async function connect(e) {
       showNight(s.night);
       setIR(s.inNightVision);
       setStatus(
-        `${attempt ? 'Travel checked. Verify the camera aim. ' : ''}${lost ? 'Back in sight. ' : ''}${first ? glass.line('jackIn') : 'Jacked in.'} Night vision: ${s.night}${s.inNightVision ? ' (infrared on now)' : ''}.`,
+        `${attempt ? 'Travel checked. Verify the camera aim. ' : ''}${nudge ? 'Nudge checked. ' : ''}${lost ? 'Back in sight. ' : ''}${first ? glass.line('jackIn') : 'Jacked in.'} Night vision: ${s.night}${s.inNightVision ? ' (infrared on now)' : ''}.`,
       );
       lost = false;
       attachRecorder();
@@ -375,7 +385,11 @@ async function connect(e) {
           ? err.status === 404
             ? 'Travel unconfirmed. Update the bridge, then Jack in to check the move.'
             : `Travel unconfirmed: ${err.message}. Jack in again when the bridge is ready.`
-          : `Lost the angle. The rig did not answer: ${err.message}`,
+          : request.pose.moveUnconfirmed
+            ? err.bridgeStatus === 404
+              ? 'Nudge unconfirmed. Position unknown. Update the bridge, then Jack in to check the move.'
+              : 'Nudge unconfirmed. Position unknown. Jack in again when the bridge is ready.'
+            : `Lost the angle. The rig did not answer: ${err.message}`,
         true,
       );
     }
@@ -524,10 +538,15 @@ async function snapshot(auto = false, showOnStage = true) {
   stopLive();
   // A queued capture may still owe the cache a frame after Tape takes the stage.
   const generation = showOnStage ? ++displayGeneration : null;
+  // A frame asked for while a nudge is still traveling may be shown, but it
+  // cannot supply a preset, and the settled refresh stays owed (Q1232).
+  const settling = request.settlesAt > Date.now();
+  if (settling)
+    scheduleSnapshot(request.settlesAt - Date.now() + 300, true, showOnStage);
   const scanAt = scanGeneration;
   const capture = shotCapture();
   const { cap } = capture;
-  const capturePose = settledPose();
+  const capturePose = settling ? null : settledPose();
   const captureView = poseKey({ pan, tilt, crop });
   const poseGeneration = request.poseGeneration;
   // Transit snapshots may be displayed, but cannot claim a settled pose for
@@ -1071,6 +1090,7 @@ function restoreLocalAim(request) {
       reset: mine?.reset,
       rejected: mine?.rejected,
       travelUnconfirmed: mine?.travelUnconfirmed,
+      moveUnconfirmed: mine?.moveUnconfirmed,
       findInterrupted: mine?.findInterrupted === true || undefined,
     });
   }
@@ -1085,6 +1105,7 @@ function cachePose(state) {
   if (state.rejected) record.rejected = state.rejected;
   if (state.travelUnconfirmed)
     record.travelUnconfirmed = state.travelUnconfirmed;
+  if (state.moveUnconfirmed) record.moveUnconfirmed = state.moveUnconfirmed;
   if (state.findInterrupted) record.findInterrupted = true;
   store.set(state.key, JSON.stringify(record));
 }
@@ -1155,7 +1176,14 @@ function reconcileAim(request, shared) {
   );
   // Re-center without a range and Find limits explicitly set a new origin.
   // A newer shared revision can already include that reset and subsequent moves.
-  if (state.reset) {
+  if (state.reset?.id && Array.isArray(shared.resets)) {
+    // Q1228: only a write carrying this reset's ID commits it, even if its
+    // reply was lost. Any other newer revision is an independent write (from
+    // another browser, or this page's own earlier save): rebase onto it.
+    if (shared.resets.includes(state.reset.id)) delete state.reset;
+    else state.reset.revision = shared.revision;
+  } else if (state.reset) {
+    // Older bridges and caches have no reset IDs.
     // A timed-out write from this page may have won the preceding revision.
     // It cannot supersede a local re-center made while its response was pending.
     if (
@@ -1239,6 +1267,7 @@ async function flushAim(request) {
   const revision = request.sharedAim?.revision;
   if (!request.sharedAim || revision !== undefined || tickets.length)
     body.settle = { revision: revision ?? -1, tickets, writer: aimWriter };
+  if (body.settle && reset?.id) body.settle.reset = reset.id;
 
   // A Find finishing during an older write waits for its queued calibration
   // to reach the bridge before offering the automatic sweep.
@@ -1383,7 +1412,10 @@ async function loadAim(request, current) {
 }
 function showPoseLabel() {
   // Offline, a timed-out trip's pose is unknown until a reconnect checks it.
-  if (!bridgeRequest && poseRequest?.pose?.travelUnconfirmed) {
+  if (
+    !bridgeRequest &&
+    (poseRequest?.pose?.travelUnconfirmed || poseRequest?.pose?.moveUnconfirmed)
+  ) {
     $('pose').textContent = 'Position unknown';
     return;
   }
@@ -1431,6 +1463,7 @@ $('recenter').onclick = () => {
   if (poseRequest) delete poseRequest.pose.findInterrupted;
   if (poseRequest)
     poseRequest.pose.reset = {
+      id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
       revision: poseRequest.sharedAim?.revision,
       writer: aimWriter,
     };
@@ -1497,20 +1530,7 @@ async function move(dx, dy, quiet) {
   invalidatePoseFrames(request);
   const pendingGeneration = request.poseGeneration;
   try {
-    const r = await api('/api/move', {
-      method: 'POST',
-      body: JSON.stringify({
-        dx,
-        dy,
-        speed: 100,
-        trackAim: true,
-      }),
-    });
-    if (!r.ok)
-      throw Object.assign(new Error((await r.json()).error), {
-        status: r.status,
-      });
-    const accepted = await r.json();
+    const accepted = await trackedMove(request, dx, dy);
     acceptMovement(
       request,
       accepted.dx ?? dx,
@@ -1527,10 +1547,16 @@ async function move(dx, dy, quiet) {
     }
     showPose();
     wallCheck(request, dx, dy, before);
+    // The camera is still traveling for this step's budget (Q1232).
+    request.settlesAt = Date.now() + TRAVEL_MS;
     if (!liveOn) scheduleSnapshot(TRAVEL_MS + 300);
     if (!quiet) setStatus('Nudged one small step.');
     return true;
   } catch (e) {
+    if (e instanceof UnconfirmedMove) {
+      showUnconfirmed(request, e.message);
+      return false;
+    }
     if (request !== bridgeRequest) return false;
     // The bridge's 429 refuses dispatch before camera.move(). Only undo this
     // attempt's fence: later movement, zoom or scans must keep it invalidated.
@@ -1775,6 +1801,108 @@ async function aimTo(tp, tt, fast, run) {
   showPose();
   setStatus(glass.line('moveDone'));
 }
+// A move whose reply was lost leaves the pose unknown until a Jack in checks
+// it. Jack out before releasing a trip so no waiter can select a false pose.
+function showUnconfirmed(request, message) {
+  if (request.pose === bridgeRequest?.pose) {
+    atSlot = 0;
+    setConnected(false);
+    closeGrid();
+    $('pose').textContent = 'Position unknown';
+    setStatus(
+      `${message} Position unknown. Wait for the camera to stop, then Jack in and verify its aim.`,
+      true,
+    );
+  } else if (!bridgeRequest && request === poseRequest) {
+    // Jacked out before the reply was lost: the offline display still
+    // shows this pose, so drop its numbers instead of a stale guess.
+    atSlot = 0;
+    renderKeys();
+    $('pose').textContent = 'Position unknown';
+  }
+}
+class UnconfirmedMove extends Error {}
+const validMoveReceipt = (receipt) =>
+  !!receipt && Number.isFinite(receipt.dx) && Number.isFinite(receipt.dy);
+// Nudges this page is still waiting on. Their own reply or failure settles them.
+const movesInFlight = new Set();
+function closeMove(state, attempt) {
+  if (state.moveUnconfirmed !== attempt) return;
+  delete state.moveUnconfirmed;
+  cachePose(state);
+}
+// Q1227: every tracked nudge carries a movement ID that the bridge journals
+// with its accepted displacement and ticket. The ID is cached before sending,
+// so a lost or failed reply (or a reload) is looked up instead of guessed.
+// Resolves with the receipt. Throws with a status when the bridge refused the
+// nudge before moving, or UnconfirmedMove while the outcome is unknown.
+async function trackedMove(request, dx, dy) {
+  const state = request.pose;
+  const attempt = crypto.getRandomValues(new Uint32Array(4)).join('-');
+  state.moveUnconfirmed = attempt;
+  cachePose(state);
+  movesInFlight.add(attempt);
+  let receipt, failure;
+  try {
+    const r = await api('/api/move', {
+      method: 'POST',
+      body: JSON.stringify({ dx, dy, speed: 100, trackAim: true, attempt }),
+    });
+    if (r.status >= 400 && r.status < 500) {
+      const body = await r.json().catch(() => ({}));
+      closeMove(state, attempt);
+      throw Object.assign(new Error(body.error ?? `HTTP ${r.status}`), {
+        status: r.status,
+      });
+    }
+    if (r.ok) receipt = await r.json();
+    else failure = (await r.json()).error;
+  } catch (e) {
+    if (e.status) throw e;
+    // The reply was lost or unreadable: the camera may have moved.
+    failure ??= e.message;
+  } finally {
+    movesInFlight.delete(attempt);
+  }
+  if (!receipt || typeof receipt !== 'object') {
+    // Another address took over: its next Jack in here checks this attempt.
+    if (bridgeRequest?.pose !== state)
+      throw new UnconfirmedMove('Nudge reply lost.');
+    receipt = await reconcileMove(state, attempt);
+  }
+  closeMove(state, attempt);
+  if (!receipt)
+    throw new Error(failure || 'the nudge never reached the camera');
+  return receipt;
+}
+// Asks the bridge what became of a movement ID. A null receipt means it never
+// reached the camera; the bridge also refuses it if it arrives late.
+async function reconcileMove(state, attempt, tries = 4) {
+  let status;
+  for (let i = 0; i < tries && bridgeRequest?.pose === state; i++) {
+    if (i) await sleep(1100);
+    try {
+      const result = await bridgeJson('/api/move/reconcile', {
+        method: 'POST',
+        body: JSON.stringify({ attempt }),
+      });
+      if (
+        result &&
+        (result.receipt === null || validMoveReceipt(result.receipt))
+      )
+        return result.receipt;
+      break;
+    } catch (e) {
+      status = e.status;
+      // Wait out the bridge's movement guard; anything else is final.
+      if (e.status >= 400 && e.status !== 429) break;
+    }
+  }
+  // Not `status`: a retry on 429 must never resend an unconfirmed nudge.
+  throw Object.assign(new UnconfirmedMove('Nudge reply lost.'), {
+    bridgeStatus: status,
+  });
+}
 // Keep reading an acknowledgment across survey cancellation or a bridge switch:
 // an accepted displacement still belongs to the bridge that moved.
 class UnconfirmedTravel extends Error {}
@@ -2015,22 +2143,7 @@ async function travel(
       // Jack out before releasing the trip so no waiter can select a false pose.
       request.pose.travelUnconfirmed = attempt;
       cachePose(request.pose);
-      if (request.pose === bridgeRequest?.pose) {
-        atSlot = 0;
-        setConnected(false);
-        closeGrid();
-        $('pose').textContent = 'Position unknown';
-        setStatus(
-          `${e.message} Position unknown. Wait for the camera to stop, then Jack in and verify its aim.`,
-          true,
-        );
-      } else if (!bridgeRequest && mine()) {
-        // Jacked out before the reply was lost: the offline display still
-        // shows this pose, so drop its numbers instead of a stale guess.
-        atSlot = 0;
-        renderKeys();
-        $('pose').textContent = 'Position unknown';
-      }
+      showUnconfirmed(request, e.message);
     } else if (current()) {
       setStatus(`Lost the angle. Move failed: ${e.message}`, true);
     }
@@ -4468,13 +4581,10 @@ async function sendMove(dx, dy, signal, belongs) {
     while (current() && Date.now() - lastMove < 1100) await sleep(100);
     if (!current()) throw new DOMException('Stopped', 'AbortError');
     lastMove = Date.now();
-    const r = await api('/api/move', {
-      method: 'POST',
-      body: JSON.stringify({ dx, dy, speed: 100, trackAim: true }),
-    });
-    if (r.status !== 429) {
-      if (!r.ok) throw new Error((await r.json()).error);
-      return (await r.json()).ticket;
+    try {
+      return (await trackedMove(bridgeRequest, dx, dy)).ticket;
+    } catch (e) {
+      if (e.status !== 429) throw e;
     }
     await sleep(400);
   }
@@ -4597,6 +4707,7 @@ async function stripScan(st, o) {
     setStatus(message, current());
     stripView.note(message);
     stripView.update(lastRows, true, true); // keep what was scanned, ready to download
+    if (e instanceof UnconfirmedMove) showUnconfirmed(request, e.message);
   } finally {
     window.removeEventListener('pagehide', leaving);
     retireUnmeasuredStep();
@@ -4898,6 +5009,7 @@ $('limitsGo').onclick = async () => {
     // A fresh measurement is worth sharing even if the bridge's copy could not be read.
     if (!request.pose.moves.length) request.aimUnknown = false;
     request.pose.reset = {
+      id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
       revision: request.sharedAim?.revision,
       writer: aimWriter,
     };

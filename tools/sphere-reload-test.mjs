@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
+import { mkdir, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -472,9 +472,18 @@ async function openApp(
           ms: state.travelMs ?? 800,
         });
       }
+      if (url.endsWith('/api/move/reconcile')) {
+        // Q1227: a nudge whose reply was lost and that never reached the camera.
+        (state.moveReconciles ??= []).push(bridge);
+        return Response.json({ receipt: null });
+      }
       if (resource === 'move') {
         state.moves++;
-        (state.moveRequests ??= []).push([bridge, JSON.parse(options.body)]);
+        const body = JSON.parse(options.body);
+        // The recorded motion is independent of its random movement ID (Q1227).
+        (state.moveAttempts ??= []).push(body.attempt);
+        delete body.attempt;
+        (state.moveRequests ??= []).push([bridge, body]);
         if (state.holdMove)
           await new Promise((resolve) => (state.resumeMove = resolve));
         if (state.failMove) throw new TypeError('move response lost');
@@ -1431,7 +1440,7 @@ async function findIdle(page, disabled = false) {
 // Exercise the production aim store on a throwaway bridge. Only move, travel
 // and aim are forwarded to it. The camera is the withBridge stand-in.
 async function withAimBridge(page, start, test) {
-  await withBridge(async ({ request }) => {
+  await withBridge(async ({ request, home }) => {
     const path = '/api/aim';
     assert.equal(
       (await request(path, { method: 'POST', body: JSON.stringify(start) }))
@@ -1442,18 +1451,28 @@ async function withAimBridge(page, start, test) {
     const attach = async (p) => {
       const connect = await openApp(p, false, false);
       await p.clock.pauseAt(await p.evaluate(() => Date.now() + 10000));
-      const client = { writes: [], movements: [] };
+      const client = { writes: [], movements: [], reconciles: [] };
       await p.route('**/A/api/**', async (route) => {
         const req = route.request();
         const apiPath = new URL(req.url()).pathname.slice(2);
         const write = apiPath === path && req.method() === 'POST';
         if (apiPath === path && !write && client.failRead)
           return route.fulfill({ status: 503, json: {} });
-        const res = await request(apiPath, {
-          method: req.method(),
-          body: req.postData() ?? undefined,
-        });
-        const json = await res.json();
+        if (apiPath === '/api/move/reconcile' && client.failReconcile) {
+          client.reconciles.push([503, null]);
+          return route.fulfill({ status: 503, json: { error: 'offline' } });
+        }
+        let res, json;
+        try {
+          res = await request(apiPath, {
+            method: req.method(),
+            body: req.postData() ?? undefined,
+          });
+          json = await res.json();
+        } catch {
+          // The case ended (and its bridge stopped) while the page still ran.
+          return route.abort().catch(() => {});
+        }
         if (write) {
           client.writes.push([req.postDataJSON(), res.status]);
           if (client.dropSave && res.ok) {
@@ -1461,8 +1480,15 @@ async function withAimBridge(page, start, test) {
             return route.abort();
           }
         }
+        if (apiPath === '/api/move/reconcile')
+          client.reconciles.push([res.status, json.receipt ?? null]);
         if (apiPath === '/api/move' || apiPath === '/api/travel') {
           client.movements.push([apiPath, res.status]);
+          // The bridge accepted the move; the page never hears back.
+          if (client.dropMove && res.ok) {
+            client.dropMove = false;
+            return route.abort();
+          }
           if (client.holdMove)
             await new Promise((resolve) => {
               client.release = resolve;
@@ -1492,7 +1518,7 @@ async function withAimBridge(page, start, test) {
     };
     const replace = (pose) =>
       request(path, { method: 'POST', body: JSON.stringify(pose) });
-    await test(await attach(page), attach, read, replace);
+    await test(await attach(page), attach, read, replace, home);
   });
 }
 const jackOut = (page) =>
@@ -1723,6 +1749,328 @@ const aimReconciliationCases = [
       });
     },
   ]),
+  [
+    'Q1227: a dropped nudge reply is reconciled once by its movement ID',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { ...measuredAim, pan: 30, tilt: 4 },
+        async (a, attach, read) => {
+          await a.connect();
+          a.dropMove = true;
+          const first = page
+            .waitForResponse('**/A/api/move/reconcile', { timeout: 3000 })
+            .then(
+              () => true,
+              () => false,
+            );
+          await nudgeRight(page);
+          assert.ok(
+            await first,
+            `the page never asked about the lost nudge (status: ${await page.locator('#status').textContent()})`,
+          );
+          // The bridge's one-second movement guard runs in real time; the
+          // page's retry waits on its paused clock.
+          await new Promise((resolve) => setTimeout(resolve, 1100));
+          await page.clock.runFor(1100);
+          await page.waitForFunction(
+            () =>
+              document.getElementById('status').textContent !== 'Nudging...',
+            null,
+            { timeout: 3000 },
+          );
+          assert.match(
+            await page.locator('#status').textContent(),
+            /^Nudged one small step\./,
+          );
+          assert.deepEqual(a.movements, [['/api/move', 200]]);
+          const [status, receipt] = a.reconciles.at(-1);
+          assert.equal(status, 200);
+          assert.deepEqual(
+            [receipt?.dx, receipt?.dy, receipt?.ticket],
+            [10, 0, 1],
+            'the reconcile reported the accepted displacement and ticket',
+          );
+          const cached = await cachedAim(page, 'A');
+          assert.equal(cached.moveUnconfirmed, undefined);
+          assert.deepEqual(cached.moves, [{ dx: 10, dy: 0, ticket: 1 }]);
+          await a.flush();
+          await assertAim(page, 40, 4);
+          const final = await read();
+          assert.deepEqual([final.pan, final.tilt], [40, 4]);
+          assert.deepEqual(final.openMoves, []);
+        },
+      );
+    },
+  ],
+  [
+    'Q1227: a nudge whose reply and reconcile both fail stays unknown until Jack in finds its receipt',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { ...measuredAim, pan: 30, tilt: 4 },
+        async (a, attach, read) => {
+          await a.connect();
+          a.dropMove = a.failReconcile = true;
+          const failed = page.waitForResponse('**/A/api/move/reconcile');
+          await nudgeRight(page);
+          await failed;
+          await page.waitForFunction(
+            () =>
+              document.getElementById('pose').textContent ===
+              'Position unknown',
+            null,
+            { timeout: 3000 },
+          );
+          assert.match(
+            await page.locator('#status').textContent(),
+            /^Nudge reply lost\. Position unknown\./,
+          );
+          const pending = await cachedAim(page, 'A');
+          assert.match(pending.moveUnconfirmed ?? '', /^[\w-]+$/);
+          assert.deepEqual([pending.pan, pending.tilt], [30, 4]);
+          a.failReconcile = false;
+          await new Promise((resolve) => setTimeout(resolve, 1100));
+          await a.connect();
+          assert.deepEqual(a.reconciles.at(-1)?.[1]?.ticket, 1);
+          await a.flush();
+          await assertAim(page, 40, 4);
+          assert.equal((await cachedAim(page, 'A')).moveUnconfirmed, undefined);
+          const final = await read();
+          assert.deepEqual([final.pan, final.tilt], [40, 4]);
+          assert.deepEqual(final.openMoves, []);
+          assert.deepEqual(a.movements, [['/api/move', 200]]);
+        },
+      );
+    },
+  ],
+  [
+    'Q1227: a nudge receipt the bridge cannot write still answers, then reaches the disk',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { ...measuredAim, pan: 30, tilt: 4 },
+        async (a, attach, read, replace, home) => {
+          await a.connect();
+          const config = join(home, '.config', 'ghostjack');
+          const disk = async () =>
+            JSON.parse(await readFile(join(config, 'aim.json'), 'utf8'));
+          // The bridge's atomic write needs this path for a file.
+          await mkdir(join(config, 'aim.json.tmp'));
+          const moved = page.waitForResponse('**/A/api/move');
+          await nudgeRight(page);
+          assert.equal(
+            (await moved).status(),
+            200,
+            'an accepted move is not reported as an error',
+          );
+          await page.waitForFunction(
+            () =>
+              document.getElementById('status').textContent !== 'Nudging...',
+            null,
+            { timeout: 3000 },
+          );
+          assert.match(
+            await page.locator('#status').textContent(),
+            /^Nudged one small step\./,
+          );
+          const memory = await read();
+          assert.deepEqual([memory.issued, memory.openMoves], [1, [1]]);
+          assert.equal(memory.journal, undefined, 'the journal stays private');
+          assert.equal((await disk()).issued, 0);
+          await rm(join(config, 'aim.json.tmp'), { recursive: true });
+          let saved;
+          for (let i = 0; i < 30 && saved?.issued !== 1; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            saved = await disk();
+          }
+          assert.equal(saved.issued, 1, 'the bridge retried the write');
+          assert.deepEqual(
+            saved.journal.map(({ dx, dy, ticket }) => [dx, dy, ticket]),
+            [[10, 0, 1]],
+          );
+          assert.match(saved.journal[0].attempt, /^[\w-]+$/);
+          await a.flush();
+          await assertAim(page, 40, 4);
+          const final = await read();
+          assert.deepEqual([final.pan, final.tilt], [40, 4]);
+          assert.deepEqual(final.openMoves, []);
+        },
+      );
+    },
+  ],
+  [
+    'Q1227: the bridge journal survives restarts and aim writes, fences late attempts and keeps an unwritable travel receipt',
+    async () => {
+      const seeded = [
+        ...Array.from({ length: 63 }, (_, i) => ({
+          attempt: `old-${i}`,
+          dx: 1,
+          dy: 0,
+          ticket: 1,
+        })),
+        { attempt: 'lost-1', dx: 10, dy: 0, ticket: 5 },
+      ];
+      await withBridge(
+        async ({ request, home }) => {
+          const config = join(home, '.config', 'ghostjack');
+          const disk = async () =>
+            JSON.parse(await readFile(join(config, 'aim.json'), 'utf8'));
+          const post = async (path, body) => {
+            const r = await request(path, {
+              method: 'POST',
+              body: JSON.stringify(body),
+            });
+            return [r.status, await r.json()];
+          };
+          const reconcile = async (attempt) =>
+            (await post('/api/move/reconcile', { attempt }))[1].receipt;
+          const shared = await (await request('/api/aim')).json();
+          assert.equal(shared.journal, undefined, 'the journal stays private');
+          assert.deepEqual(shared.openMoves, [5]);
+          // A receipt written before a restart closes its ID for good.
+          const nudge = (attempt, dx = 10) =>
+            post('/api/move', { dx, dy: 0, trackAim: true, attempt });
+          assert.equal((await nudge('lost-1'))[0], 409, 'never moved twice');
+          assert.deepEqual(await reconcile('lost-1'), seeded.at(-1));
+          // A reconcile before the request arrives fences it.
+          assert.equal(await reconcile('late-1'), null);
+          assert.equal((await nudge('late-1'))[0], 409);
+          assert.equal((await (await request('/api/aim')).json()).issued, 5);
+          const [status, accepted] = await nudge('new-1', -4);
+          assert.deepEqual([status, accepted.ticket], [200, 6]);
+          const [saved, record] = await post('/api/aim', {
+            pan: 6,
+            tilt: 0,
+            settle: { revision: shared.revision, tickets: [5, 6] },
+          });
+          assert.equal(saved, 200);
+          assert.equal(record.journal, undefined);
+          await new Promise((resolve) => setTimeout(resolve, 1100));
+          assert.deepEqual(await reconcile('lost-1'), seeded.at(-1));
+          const { dx, dy, ticket } = await reconcile('new-1');
+          assert.deepEqual([dx, dy, ticket], [-4, 0, 6]);
+          // Travel accepted while the aim file can't be written.
+          await mkdir(join(config, 'aim.json.tmp'));
+          const [travel, trip] = await post('/api/travel', {
+            dx: 30,
+            dy: 0,
+            trackAim: true,
+            attempt: 'trip-1',
+          });
+          assert.equal(travel, 200, 'an accepted trip is not an error');
+          assert.deepEqual([trip.ticket, trip.aim.pan], [7, 36]);
+          assert.equal(trip.aim.journal, undefined);
+          assert.equal((await (await request('/api/aim')).json()).issued, 7);
+          assert.equal((await disk()).issued, 6);
+          await rm(join(config, 'aim.json.tmp'), { recursive: true });
+          let after;
+          for (let i = 0; i < 30 && after?.issued !== 7; i++) {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            after = await disk();
+          }
+          assert.deepEqual([after.issued, after.pan], [7, 36]);
+          assert.equal(after.journal.length, 64, 'the journal is bounded');
+          assert.deepEqual(
+            [after.journal[0].attempt, ...after.journal.slice(-3)],
+            [
+              'old-2',
+              seeded.at(-1),
+              { attempt: 'new-1', dx: -4, dy: 0, ticket: 6 },
+              { attempt: 'trip-1', dx: 30, dy: 0, ticket: 7 },
+            ],
+          );
+        },
+        undefined,
+        {
+          aimSource: JSON.stringify({
+            updated: 1,
+            revision: 3,
+            issued: 5,
+            openMoves: [5],
+            pan: 0,
+            tilt: 0,
+            journal: seeded,
+          }),
+        },
+      );
+    },
+  ],
+  [
+    'Q1228: a re-center rebases over an unrelated write that beat its save',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 30, tilt: 4 },
+        async (a, attach, read, replace) => {
+          await a.connect();
+          await page.locator('#recenter').evaluate((button) => button.click());
+          await nudgeRight(page);
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.startsWith('Pan +10 '),
+          );
+          // Another browser saves its own pose before this page's save.
+          assert.equal((await replace({ pan: 40, tilt: 0 })).status, 200);
+          await a.flush();
+          assert.equal(a.writes[0][1], 409);
+          const reset = a.writes[0][0].settle.reset;
+          assert.match(reset ?? '', /^[\w-]+$/);
+          // The conflict reply arrives in real time; the rebased save waits
+          // on the paused clock.
+          for (let i = 0; i < 40 && a.writes.length < 2; i++) {
+            await page.clock.runFor(100);
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          // Not the other browser's pan 40 plus the nudge.
+          await assertAim(page, 10, 0);
+          assert.deepEqual(
+            [a.writes[1][1], a.writes[1][0].settle.reset],
+            [200, reset],
+          );
+          const final = await read();
+          assert.deepEqual([final.pan, final.tilt], [10, 0]);
+          assert.deepEqual(final.openMoves, []);
+          assert.deepEqual(final.resets, [reset]);
+        },
+      );
+    },
+  ],
+  [
+    'Q1228: a re-center whose save reply was lost is recognized after a later unrelated write',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 30, tilt: 4 },
+        async (a, attach, read, replace) => {
+          await a.connect();
+          await page.locator('#recenter').evaluate((button) => button.click());
+          a.dropSave = true;
+          const lost = page.waitForEvent('requestfailed', {
+            predicate: (req) => req.url().endsWith('/A/api/aim'),
+          });
+          await page.clock.runFor(1000);
+          await lost;
+          const committed = await read();
+          assert.deepEqual([committed.pan, committed.tilt], [0, 0]);
+          assert.deepEqual(committed.resets, [a.writes[0][0].settle.reset]);
+          // Another browser moves on from the committed re-center.
+          assert.equal((await replace({ pan: 15, tilt: 0 })).status, 200);
+          const writes = a.writes.length;
+          await a.connect();
+          await page.clock.runFor(1000);
+          assert.equal(
+            a.writes.length,
+            writes,
+            'an acknowledged re-center is not saved again',
+          );
+          await assertAim(page, 15, 0);
+          assert.equal((await cachedAim(page, 'A')).reset, undefined);
+          const final = await read();
+          assert.deepEqual([final.pan, final.tilt], [15, 0]);
+        },
+      );
+    },
+  ],
 ];
 
 async function checkNoticeAccessibility(page) {
@@ -6124,7 +6472,22 @@ export const reloadCases = [
   [
     'Q890: SET binds the matching crop before its bridge acknowledgment',
     async (page) => {
-      await openRedSnapshot(page);
+      // Keep slot 1 off center so automatic center snapshots cannot give it
+      // the expected red thumbnail; only SET's bound capture may (Q1233).
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        globalThis.probe.shots = [{ name: 'Side view', pan: 30, tilt: 0 }];
+      });
+      await colorSnapshots(page, 'red', 'image/jpeg');
+      await connect('A');
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      assert.equal(await stageColor(page), 'red');
+      await settleShotPics(page);
+      assert.equal(
+        (await shotPicRecords(page)).A?.[1],
+        undefined,
+        'slot 1 has no thumbnail before SET',
+      );
       await page.evaluate(() => (globalThis.probe.holdShotPost = 'A'));
       await keyboardSetOne(page);
       await page.waitForFunction(() => globalThis.probe.finishShotPost);
@@ -6137,7 +6500,11 @@ export const reloadCases = [
       await statusIs(page, /^Shot 1 saved/);
       await settleFrameDecodes(page);
       await settleShotPics(page);
-      assert.equal((await shotPicRecords(page)).A[1], 'red');
+      assert.equal(
+        (await shotPicRecords(page)).A?.[1],
+        'red',
+        'SET writes its bound red capture to slot 1',
+      );
 
       // The cropped blue image stays on stage until the uncropped request answers.
       await page.evaluate(() => (globalThis.probe.holdSnapshot = true));
@@ -6435,18 +6802,211 @@ export const reloadCases = [
         );
       }),
   ]),
+  ...['before the refresh timer fires', 'while the refresh is in flight'].map(
+    (timing) => [
+      `Q1231: an owed first refresh updates caches but leaves the selected Tape image (${timing})`,
+      async (page) => {
+        const connect = await openApp(page, false, false);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+        await colorSnapshots(page, 'red', 'image/jpeg');
+        await connect('A');
+        await aimReady(page);
+        await page.clock.runFor(305);
+        await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+        assert.equal(await stageColor(page), 'red');
+        await page.locator('#shotSave').evaluate((button) => button.click());
+        await page.waitForFunction(
+          () => document.querySelectorAll('#tapeList li').length === 1,
+        );
+        const red = await page.evaluate(async () => {
+          const [item] = await (await import('/tape.js')).list();
+          return Array.from(new Uint8Array(await item.blob.arrayBuffer()));
+        });
+        const bridgeSnapshots = (bridge) =>
+          page.evaluate(
+            (b) =>
+              globalThis.probe.snapshotBridges.filter((x) => x === b).length,
+            bridge,
+          );
+        assert.equal(await bridgeSnapshots('A'), 1);
+
+        // B serves blue. Go live before its first automatic snapshot, and let
+        // that deadline pass while Live owns the stage, so B still owes it.
+        await colorSnapshots(page, 'blue', 'image/jpeg');
+        await mockLive(page);
+        await connect('B');
+        await page.waitForFunction(
+          () => !document.getElementById('keySet').disabled,
+        );
+        await page.evaluate(() => document.getElementById('live').click());
+        await page.clock.runFor(400);
+        assert.equal(await bridgeSnapshots('B'), 0, 'Live defers B snapshot');
+
+        const view = () =>
+          page
+            .locator('#tapeList button', { hasText: 'View' })
+            .evaluate((button) => button.click());
+        await trackFrameDecodes(page);
+        if (timing === 'before the refresh timer fires') {
+          // View stops Live, which re-arms the owed 300 ms refresh.
+          await view();
+          assert.equal(await stageColor(page), 'red', 'View shows red');
+          await page.clock.runFor(400);
+        } else {
+          // Stopping Live re-arms the refresh; View lands while it is pending.
+          await page.evaluate(() => {
+            globalThis.probe.holdSnapshot = true;
+            document.getElementById('live').click();
+          });
+          await page.clock.runFor(400);
+          await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+          await view();
+          assert.equal(await stageColor(page), 'red', 'View shows red');
+          await page.evaluate(() => {
+            globalThis.probe.holdSnapshot = false;
+            globalThis.probe.resumeSnapshot();
+          });
+        }
+        // A dropped refresh never answers: report it by name, not by timeout.
+        await page
+          .waitForFunction(
+            () => globalThis.probe.snapshotResponses === 2,
+            null,
+            {
+              timeout: 3000,
+            },
+          )
+          .catch(() => {});
+        await settleFrameDecodes(page);
+        await settleShotPics(page);
+        assert.equal(await bridgeSnapshots('B'), 1, 'B owed one refresh');
+        // The refresh still updated B's caches: last frame and center slot.
+        assert.equal(await lastFrameColor(page), '0,0,254', 'last frame');
+        assert.equal(
+          (await shotPicRecords(page)).B?.[1],
+          '0,0,254',
+          'B center thumbnail',
+        );
+        await page.clock.runFor(400);
+        assert.equal(await stageColor(page), 'red', 'Tape image stays');
+        assert.equal(
+          await page.locator('#snap').getAttribute('alt'),
+          await page.evaluate(
+            async () =>
+              `Saved Tape snapshot ${(await (await import('/tape.js')).list())[0].name}`,
+          ),
+        );
+        assert.doesNotMatch(
+          await page.locator('#status').textContent(),
+          /Fresh frame/,
+        );
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.snapshots),
+          2,
+          'no further snapshots',
+        );
+
+        // Save and Download still target the selected Tape item.
+        await page.locator('#shotSave').evaluate((button) => button.click());
+        await page.waitForFunction(
+          () => document.querySelectorAll('#tapeList li').length === 2,
+        );
+        const saved = await page.evaluate(async () => {
+          const [newest] = await (await import('/tape.js')).list();
+          return Array.from(new Uint8Array(await newest.blob.arrayBuffer()));
+        });
+        const downloading = page.waitForEvent('download');
+        await page.locator('#shotDl').evaluate((button) => button.click());
+        const downloaded = await readFile(await (await downloading).path());
+        assert.deepEqual(
+          {
+            saved: Buffer.from(red).equals(Buffer.from(saved)),
+            downloaded: Buffer.from(red).equals(downloaded),
+          },
+          { saved: true, downloaded: true },
+        );
+      },
+    ],
+  ),
+  [
+    'Q1232: a manual snapshot during a nudge cannot become the destination preset thumbnail',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await colorSnapshots(page, 'red', 'image/jpeg');
+      await connect('A');
+      await aimReady(page);
+      await trackFrameDecodes(page);
+      await page.clock.runFor(305);
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.equal(await stageColor(page), 'red');
+      await assertAim(page, 0, 0);
+
+      // Acknowledged nudge; no simulated travel time has passed yet.
+      await nudgeRight(page);
+      await statusIs(page, /^Nudged one small step/);
+      await assertAim(page, 10, 0);
+      // The camera is still in transit: a manual Snapshot shows blue.
+      await colorSnapshots(page, 'blue', 'image/jpeg');
+      await trackFrameDecodes(page);
+      await page.locator('#shot').evaluate((button) => button.onclick());
+      await statusIs(page, /Snapshot taken/);
+      assert.equal(await stageColor(page), 'blue');
+      await keyboardSetOne(page);
+      await statusIs(page, /^Shot 1 saved/);
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.shotPosts.at(-1)[1]),
+        { name: 'Shot 1', pan: 10, tilt: 0, crop: null },
+      );
+      assert.notEqual(
+        (await shotPicRecords(page)).A?.[1],
+        '0,0,254',
+        'a transit frame must not become the slot 1 thumbnail',
+      );
+
+      // The camera arrives: the settled refresh must still be owed.
+      await colorSnapshots(page, 'lime', 'image/jpeg');
+      await trackFrameDecodes(page);
+      await page.clock.runFor(1100);
+      await page
+        .waitForFunction(() => globalThis.probe.snapshotResponses === 3, null, {
+          timeout: 3000,
+        })
+        .catch(() => {});
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshots),
+        3,
+        'initial, manual and settled snapshots',
+      );
+      const lime = (rgb) => {
+        const [r, g, b] = String(rgb).split(',').map(Number);
+        return r < 60 && g > 200 && b < 60;
+      };
+      const pic = (await shotPicRecords(page)).A?.[1];
+      assert.ok(lime(pic), `slot 1 thumbnail is the arrival frame (${pic})`);
+      assert.ok(
+        lime((await stageColor(page)).join?.(',')),
+        'the settled frame takes the stage',
+      );
+      await statusIs(page, /^Fresh frame/);
+    },
+  ],
   ...['Tape View', 'a newer snapshot'].map((source) => [
     `Q819/Q890: ${source} keeps its exports while SET uses the matching camera capture`,
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
-      if (source === 'a newer snapshot') {
-        // Automatic snapshots refresh matching poses. Keep slot 1 off center
-        // so only the explicit save below can give it a thumbnail.
-        await page.evaluate(() => {
-          globalThis.probe.shots = [{ name: 'Side view', pan: 30, tilt: 0 }];
-        });
-      }
+      // Automatic snapshots refresh matching poses. Keep slot 1 off center
+      // so only the explicit save below can give it a thumbnail (Q1233).
+      await page.evaluate(() => {
+        globalThis.probe.shots = [{ name: 'Side view', pan: 30, tilt: 0 }];
+      });
       await connect('A');
       await page.waitForFunction(
         () => !document.getElementById('keySet').disabled,
@@ -6529,12 +7089,11 @@ export const reloadCases = [
         { saved: true, downloaded: true },
       );
       const expectedPic = source === 'Tape View' ? '0,0,254' : 'red';
-      if (source === 'Tape View')
-        assert.equal(
-          (await shotPicRecords(page)).A[1],
-          expectedPic,
-          'camera thumbnail before SET',
-        );
+      assert.equal(
+        (await shotPicRecords(page)).A?.[1],
+        undefined,
+        'no slot 1 thumbnail before SET',
+      );
       await trackFrameDecodes(page);
       await keyboardSetOne(page);
       await statusIs(page, /^Shot 1 saved/);
@@ -6883,6 +7442,9 @@ export const reloadCases = [
           // refresh the shot; only the obsolete red response was rejected.
           await colorSnapshots(page, 'blue', 'image/jpeg');
           await page.evaluate(() => (globalThis.probe.holdSnapshot = false));
+          // A just-acknowledged nudge is still in its 700 ms travel budget;
+          // a frame taken then cannot supply a preset (Q1232).
+          if (pendingMove) await page.clock.runFor(705);
           await trackFrameDecodes(page);
           await page.locator('#shot').evaluate((button) => button.onclick());
           await settleFrameDecodes(page);

@@ -120,7 +120,14 @@ async function readRaw(req, max) {
 // Shared aim state (estimated pan and tilt in move units, plus the neck's measured range), so agents and
 // other browsers see what the page learned. Kept in the owner's config folder, never in the repo.
 const AIM_FILE = join(homedir(), '.config', 'ghostjack', 'aim.json');
-let aim = { updated: 0, revision: 0, issued: 0, openMoves: [] };
+let aim = {
+  updated: 0,
+  revision: 0,
+  issued: 0,
+  openMoves: [],
+  journal: [],
+  resets: [],
+};
 try {
   Object.assign(aim, JSON.parse(readFileSync(AIM_FILE, 'utf8')));
 } catch {
@@ -137,36 +144,82 @@ function persistAim(next) {
   aim = next;
   return aim;
 }
+// What pages see: the movement journal stays on the bridge.
+function aimView(record) {
+  const shared = { ...record };
+  delete shared.journal;
+  return shared;
+}
+// A movement receipt describes a move the camera has already accepted. If the
+// disk write fails, keep it in memory (so the reply and a reconcile still
+// report it) and retry the write instead of answering with an error (Q1227).
+let aimRetry = null;
+function commitAim(next) {
+  try {
+    return persistAim(next);
+  } catch (e) {
+    aim = next;
+    console.error(`aim write failed (${e.code ?? 'error'}); retrying`);
+    retryAim();
+    return aim;
+  }
+}
+function retryAim() {
+  if (aimRetry) return;
+  aimRetry = setTimeout(() => {
+    aimRetry = null;
+    try {
+      persistAim(aim);
+    } catch {
+      retryAim();
+    }
+  }, 1000);
+  aimRetry.unref();
+}
 const MAX_OPEN_MOVES = 32;
+// Accepted movements by the page's movement ID, so a page whose reply was lost
+// can still learn the displacement and ticket, even after a restart (Q1227).
+const MAX_JOURNAL = 64;
+const journaled = (attempt) =>
+  aim.journal?.find((entry) => entry.attempt === attempt);
 // Nudges leave a ticket open for the page's measured displacement. For travel
 // the bridge already knows the displacement it sent to the camera.
-function movementReceipt(b, travel) {
+function movementReceipt(b, accepted, travel) {
   if (b.trackAim !== true) return {};
   const ticket = aim.issued + 1;
+  const journal = [
+    ...(aim.journal ?? []),
+    ...(b.attempt === undefined
+      ? []
+      : [{ attempt: b.attempt, dx: accepted.dx, dy: accepted.dy, ticket }]),
+  ].slice(-MAX_JOURNAL);
   if (travel) {
     // Travel has a known, clamped displacement. Commit the endpoint and its
     // ticket together before replying, even if the page has already gone away.
-    const shared = persistAim({
+    const shared = commitAim({
       ...aim,
-      pan: (aim.pan ?? b.origin?.pan ?? 0) + travel.dx,
-      tilt: (aim.tilt ?? b.origin?.tilt ?? 0) + travel.dy,
+      pan: (aim.pan ?? b.origin?.pan ?? 0) + accepted.dx,
+      tilt: (aim.tilt ?? b.origin?.tilt ?? 0) + accepted.dy,
       updated: Date.now(),
       revision: aim.revision + 1,
       writer: undefined,
       issued: ticket,
+      journal,
     });
-    return { ticket, aim: shared };
+    return { ticket, aim: aimView(shared) };
   }
   // A receipt whose reply was lost is never settled (Q1210). Keep only the
   // newest tickets so the record stays bounded; a page still holding a pruned
   // ticket drops it on its next read instead of replaying it.
-  persistAim({
+  commitAim({
     ...aim,
     issued: ticket,
     openMoves: [...aim.openMoves, ticket].slice(-MAX_OPEN_MOVES),
+    journal,
   });
   return { ticket };
 }
+const MAX_RESETS = 32;
 function setAim(b) {
   const { settle } = b;
   if (
@@ -176,7 +229,9 @@ function setAim(b) {
         (typeof settle.writer !== 'string' ||
           !/^[\w-]{1,64}$/.test(settle.writer))) ||
       !Array.isArray(settle.tickets) ||
-      !settle.tickets.every(Number.isSafeInteger))
+      !settle.tickets.every(Number.isSafeInteger) ||
+      (settle.reset !== undefined &&
+        (typeof settle.reset !== 'string' || !WRITE_ID.test(settle.reset))))
   )
     throw Object.assign(new Error('invalid aim settlement'), { code: 400 });
   const tickets = new Set(settle?.tickets);
@@ -192,6 +247,13 @@ function setAim(b) {
     issued: aim.issued,
     ...(settle?.writer && { writer: settle.writer }),
     openMoves: aim.openMoves.filter((id) => !tickets.has(id)),
+    journal: aim.journal ?? [],
+    // Pages recognize their own committed re-centers by these IDs, even after
+    // later writes from other browsers (Q1228).
+    resets: [
+      ...(aim.resets ?? []),
+      ...(settle?.reset ? [settle.reset] : []),
+    ].slice(-MAX_RESETS),
   };
   for (const k of AIM_KEYS) {
     if (b[k] === null || b[k] === undefined) continue;
@@ -456,7 +518,8 @@ const travelReplies = new Map();
 function reserveTravel(id) {
   if (typeof id !== 'string' || !WRITE_ID.test(id))
     throw Object.assign(new Error('attempt must be a short id'), { code: 400 });
-  if (travelReplies.has(id)) return false;
+  // A journaled movement stays closed across restarts: never move it twice.
+  if (travelReplies.has(id) || journaled(id)) return false;
   travelReplies.set(id, null);
   if (travelReplies.size > 256)
     travelReplies.delete(travelReplies.keys().next().value);
@@ -493,11 +556,20 @@ function sayAllowed() {
 const children = media.children;
 
 async function stream(req, res, profile) {
+  // Own the viewer's disconnect before the address lookup: Stop can close the
+  // response while the camera is still answering, and then no worker may start.
+  let p = null,
+    gone = false;
+  res.on('close', () => {
+    gone = true;
+    p?.kill('SIGKILL');
+  });
   const url = await camera.streamUrl(profile); // never logged or sent to the client
+  if (gone || res.destroyed) return;
   // Fragmented MP4: H.264 copied as-is (no re-encode), AAC copied. Low latency (0.1.2): no input
   // buffering, a short probe, and a fragment every 0.5 s (not only at keyframes: the camera sends one
   // about every 4.8 s, which made the picture 5 to 10 s late), each flushed as soon as it is written.
-  const p = spawn(
+  p = spawn(
     FFMPEG,
     [
       '-hide_banner',
@@ -539,7 +611,6 @@ async function stream(req, res, profile) {
     children.delete(p);
     res.end();
   });
-  res.on('close', () => p.kill('SIGKILL'));
 }
 
 // Go to an absolute pan/tilt (or a saved shot) in one travel move, wait for the picture to settle and
@@ -782,8 +853,18 @@ const server = createServer(async (req, res) => {
         dy = clamp(b.dy, 20),
         speed = Math.max(1, clamp(b.speed ?? 100, 100));
       if (!dx && !dy) return json(res, 400, { error: 'dx or dy needed' });
+      if (b.attempt !== undefined && !reserveTravel(b.attempt))
+        return json(res, 409, { error: 'move attempt already closed' });
       await dispatchMove(dx, dy, speed, 1000);
-      return json(res, 200, { ok: true, dx, dy, speed, ...movementReceipt(b) });
+      const receipt = {
+        ok: true,
+        dx,
+        dy,
+        speed,
+        ...movementReceipt(b, { dx, dy }),
+      };
+      if (travelReplies.has(b.attempt)) travelReplies.set(b.attempt, receipt);
+      return json(res, 200, receipt);
     }
     if (route === 'POST /api/travel') {
       const b = await readBody(req);
@@ -811,16 +892,23 @@ const server = createServer(async (req, res) => {
         dy,
         ms,
         travelId,
-        ...movementReceipt(b, { dx, dy }),
+        ...movementReceipt(b, { dx, dy }, true),
       };
       if (travelReplies.has(b.attempt)) travelReplies.set(b.attempt, receipt);
       return json(res, 200, receipt);
     }
-    if (route === 'POST /api/travel/reconcile') {
+    // Moves and trips share one attempt space. A missing receipt (null) means
+    // the attempt never reached the camera, and a late request is now refused.
+    if (
+      route === 'POST /api/travel/reconcile' ||
+      route === 'POST /api/move/reconcile'
+    ) {
       const { attempt } = await readBody(req);
       reserveTravel(attempt);
       checkMovement();
-      return json(res, 200, { receipt: travelReplies.get(attempt) });
+      return json(res, 200, {
+        receipt: travelReplies.get(attempt) ?? journaled(attempt) ?? null,
+      });
     }
     if (route === 'POST /api/travel/done') {
       const { travelId } = await readBody(req);
@@ -933,12 +1021,12 @@ const server = createServer(async (req, res) => {
         url.searchParams.get('profile') === 'p1' ? 'p1' : 'p0',
       );
     if (route === 'GET /api/aim')
-      return json(res, 200, { ...aim, trip: activeTrip() });
+      return json(res, 200, { ...aimView(aim), trip: activeTrip() });
     if (route === 'POST /api/aim') {
       try {
-        return json(res, 200, setAim(await readBody(req)));
+        return json(res, 200, aimView(setAim(await readBody(req))));
       } catch (e) {
-        if (e.code === 409) return json(res, 409, aim);
+        if (e.code === 409) return json(res, 409, aimView(aim));
         if (e.code === 400) return json(res, 400, { error: e.message });
         throw e;
       }
