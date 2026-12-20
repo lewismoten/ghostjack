@@ -5957,7 +5957,22 @@ export const reloadCases = [
   [
     'Q890: SET binds the matching crop before its bridge acknowledgment',
     async (page) => {
-      await openRedSnapshot(page);
+      // Keep slot 1 off center so automatic center snapshots cannot give it
+      // the expected red thumbnail; only SET's bound capture may (Q1233).
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        globalThis.probe.shots = [{ name: 'Side view', pan: 30, tilt: 0 }];
+      });
+      await colorSnapshots(page, 'red', 'image/jpeg');
+      await connect('A');
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      assert.equal(await stageColor(page), 'red');
+      await settleShotPics(page);
+      assert.equal(
+        (await shotPicRecords(page)).A?.[1],
+        undefined,
+        'slot 1 has no thumbnail before SET',
+      );
       await page.evaluate(() => (globalThis.probe.holdShotPost = 'A'));
       await keyboardSetOne(page);
       await page.waitForFunction(() => globalThis.probe.finishShotPost);
@@ -5970,7 +5985,11 @@ export const reloadCases = [
       await statusIs(page, /^Shot 1 saved/);
       await settleFrameDecodes(page);
       await settleShotPics(page);
-      assert.equal((await shotPicRecords(page)).A[1], 'red');
+      assert.equal(
+        (await shotPicRecords(page)).A?.[1],
+        'red',
+        'SET writes its bound red capture to slot 1',
+      );
 
       // The cropped blue image stays on stage until the uncropped request answers.
       await page.evaluate(() => (globalThis.probe.holdSnapshot = true));
@@ -6149,18 +6168,211 @@ export const reloadCases = [
       assert.equal(await page.locator('#shotDl').isEnabled(), true);
     },
   ],
+  ...['before the refresh timer fires', 'while the refresh is in flight'].map(
+    (timing) => [
+      `Q1231: an owed first refresh updates caches but leaves the selected Tape image (${timing})`,
+      async (page) => {
+        const connect = await openApp(page, false, false);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+        await colorSnapshots(page, 'red', 'image/jpeg');
+        await connect('A');
+        await aimReady(page);
+        await page.clock.runFor(305);
+        await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+        assert.equal(await stageColor(page), 'red');
+        await page.locator('#shotSave').evaluate((button) => button.click());
+        await page.waitForFunction(
+          () => document.querySelectorAll('#tapeList li').length === 1,
+        );
+        const red = await page.evaluate(async () => {
+          const [item] = await (await import('/tape.js')).list();
+          return Array.from(new Uint8Array(await item.blob.arrayBuffer()));
+        });
+        const bridgeSnapshots = (bridge) =>
+          page.evaluate(
+            (b) =>
+              globalThis.probe.snapshotBridges.filter((x) => x === b).length,
+            bridge,
+          );
+        assert.equal(await bridgeSnapshots('A'), 1);
+
+        // B serves blue. Go live before its first automatic snapshot, and let
+        // that deadline pass while Live owns the stage, so B still owes it.
+        await colorSnapshots(page, 'blue', 'image/jpeg');
+        await mockLive(page);
+        await connect('B');
+        await page.waitForFunction(
+          () => !document.getElementById('keySet').disabled,
+        );
+        await page.evaluate(() => document.getElementById('live').click());
+        await page.clock.runFor(400);
+        assert.equal(await bridgeSnapshots('B'), 0, 'Live defers B snapshot');
+
+        const view = () =>
+          page
+            .locator('#tapeList button', { hasText: 'View' })
+            .evaluate((button) => button.click());
+        await trackFrameDecodes(page);
+        if (timing === 'before the refresh timer fires') {
+          // View stops Live, which re-arms the owed 300 ms refresh.
+          await view();
+          assert.equal(await stageColor(page), 'red', 'View shows red');
+          await page.clock.runFor(400);
+        } else {
+          // Stopping Live re-arms the refresh; View lands while it is pending.
+          await page.evaluate(() => {
+            globalThis.probe.holdSnapshot = true;
+            document.getElementById('live').click();
+          });
+          await page.clock.runFor(400);
+          await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+          await view();
+          assert.equal(await stageColor(page), 'red', 'View shows red');
+          await page.evaluate(() => {
+            globalThis.probe.holdSnapshot = false;
+            globalThis.probe.resumeSnapshot();
+          });
+        }
+        // A dropped refresh never answers: report it by name, not by timeout.
+        await page
+          .waitForFunction(
+            () => globalThis.probe.snapshotResponses === 2,
+            null,
+            {
+              timeout: 3000,
+            },
+          )
+          .catch(() => {});
+        await settleFrameDecodes(page);
+        await settleShotPics(page);
+        assert.equal(await bridgeSnapshots('B'), 1, 'B owed one refresh');
+        // The refresh still updated B's caches: last frame and center slot.
+        assert.equal(await lastFrameColor(page), '0,0,254', 'last frame');
+        assert.equal(
+          (await shotPicRecords(page)).B?.[1],
+          '0,0,254',
+          'B center thumbnail',
+        );
+        await page.clock.runFor(400);
+        assert.equal(await stageColor(page), 'red', 'Tape image stays');
+        assert.equal(
+          await page.locator('#snap').getAttribute('alt'),
+          await page.evaluate(
+            async () =>
+              `Saved Tape snapshot ${(await (await import('/tape.js')).list())[0].name}`,
+          ),
+        );
+        assert.doesNotMatch(
+          await page.locator('#status').textContent(),
+          /Fresh frame/,
+        );
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.snapshots),
+          2,
+          'no further snapshots',
+        );
+
+        // Save and Download still target the selected Tape item.
+        await page.locator('#shotSave').evaluate((button) => button.click());
+        await page.waitForFunction(
+          () => document.querySelectorAll('#tapeList li').length === 2,
+        );
+        const saved = await page.evaluate(async () => {
+          const [newest] = await (await import('/tape.js')).list();
+          return Array.from(new Uint8Array(await newest.blob.arrayBuffer()));
+        });
+        const downloading = page.waitForEvent('download');
+        await page.locator('#shotDl').evaluate((button) => button.click());
+        const downloaded = await readFile(await (await downloading).path());
+        assert.deepEqual(
+          {
+            saved: Buffer.from(red).equals(Buffer.from(saved)),
+            downloaded: Buffer.from(red).equals(downloaded),
+          },
+          { saved: true, downloaded: true },
+        );
+      },
+    ],
+  ),
+  [
+    'Q1232: a manual snapshot during a nudge cannot become the destination preset thumbnail',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await colorSnapshots(page, 'red', 'image/jpeg');
+      await connect('A');
+      await aimReady(page);
+      await trackFrameDecodes(page);
+      await page.clock.runFor(305);
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.equal(await stageColor(page), 'red');
+      await assertAim(page, 0, 0);
+
+      // Acknowledged nudge; no simulated travel time has passed yet.
+      await nudgeRight(page);
+      await statusIs(page, /^Nudged one small step/);
+      await assertAim(page, 10, 0);
+      // The camera is still in transit: a manual Snapshot shows blue.
+      await colorSnapshots(page, 'blue', 'image/jpeg');
+      await trackFrameDecodes(page);
+      await page.locator('#shot').evaluate((button) => button.onclick());
+      await statusIs(page, /Snapshot taken/);
+      assert.equal(await stageColor(page), 'blue');
+      await keyboardSetOne(page);
+      await statusIs(page, /^Shot 1 saved/);
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.shotPosts.at(-1)[1]),
+        { name: 'Shot 1', pan: 10, tilt: 0, crop: null },
+      );
+      assert.notEqual(
+        (await shotPicRecords(page)).A?.[1],
+        '0,0,254',
+        'a transit frame must not become the slot 1 thumbnail',
+      );
+
+      // The camera arrives: the settled refresh must still be owed.
+      await colorSnapshots(page, 'lime', 'image/jpeg');
+      await trackFrameDecodes(page);
+      await page.clock.runFor(1100);
+      await page
+        .waitForFunction(() => globalThis.probe.snapshotResponses === 3, null, {
+          timeout: 3000,
+        })
+        .catch(() => {});
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshots),
+        3,
+        'initial, manual and settled snapshots',
+      );
+      const lime = (rgb) => {
+        const [r, g, b] = String(rgb).split(',').map(Number);
+        return r < 60 && g > 200 && b < 60;
+      };
+      const pic = (await shotPicRecords(page)).A?.[1];
+      assert.ok(lime(pic), `slot 1 thumbnail is the arrival frame (${pic})`);
+      assert.ok(
+        lime((await stageColor(page)).join?.(',')),
+        'the settled frame takes the stage',
+      );
+      await statusIs(page, /^Fresh frame/);
+    },
+  ],
   ...['Tape View', 'a newer snapshot'].map((source) => [
     `Q819/Q890: ${source} keeps its exports while SET uses the matching camera capture`,
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
-      if (source === 'a newer snapshot') {
-        // Automatic snapshots refresh matching poses. Keep slot 1 off center
-        // so only the explicit save below can give it a thumbnail.
-        await page.evaluate(() => {
-          globalThis.probe.shots = [{ name: 'Side view', pan: 30, tilt: 0 }];
-        });
-      }
+      // Automatic snapshots refresh matching poses. Keep slot 1 off center
+      // so only the explicit save below can give it a thumbnail (Q1233).
+      await page.evaluate(() => {
+        globalThis.probe.shots = [{ name: 'Side view', pan: 30, tilt: 0 }];
+      });
       await connect('A');
       await page.waitForFunction(
         () => !document.getElementById('keySet').disabled,
@@ -6243,12 +6455,11 @@ export const reloadCases = [
         { saved: true, downloaded: true },
       );
       const expectedPic = source === 'Tape View' ? '0,0,254' : 'red';
-      if (source === 'Tape View')
-        assert.equal(
-          (await shotPicRecords(page)).A[1],
-          expectedPic,
-          'camera thumbnail before SET',
-        );
+      assert.equal(
+        (await shotPicRecords(page)).A?.[1],
+        undefined,
+        'no slot 1 thumbnail before SET',
+      );
       await trackFrameDecodes(page);
       await keyboardSetOne(page);
       await statusIs(page, /^Shot 1 saved/);
@@ -6597,6 +6808,9 @@ export const reloadCases = [
           // refresh the shot; only the obsolete red response was rejected.
           await colorSnapshots(page, 'blue', 'image/jpeg');
           await page.evaluate(() => (globalThis.probe.holdSnapshot = false));
+          // A just-acknowledged nudge is still in its 700 ms travel budget;
+          // a frame taken then cannot supply a preset (Q1232).
+          if (pendingMove) await page.clock.runFor(705);
           await trackFrameDecodes(page);
           await page.locator('#shot').evaluate((button) => button.onclick());
           await settleFrameDecodes(page);
