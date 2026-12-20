@@ -8084,6 +8084,104 @@ export const reloadCases = [
       await statusIs(page, /^Fresh frame/);
     },
   ],
+  // The settling window is timed on the monotonic clock. A wall-clock step
+  // right after a nudge (an NTP correction) must neither stretch the window
+  // (backward) nor end it early (forward) (Q1234).
+  ...[-60000, 60000].map((step) => [
+    `Q1234: a ${step < 0 ? 'backward' : 'forward'} wall-clock step during a nudge leaves the settled refresh on schedule`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      // A calibrated lens lets settled frames paint the panorama.
+      await page.evaluate(() => {
+        globalThis.probe.aimLens = {
+          A: { fovH: 60, fovV: 40, tiltDegPerUnit: 1 },
+        };
+      });
+      await colorSnapshots(page, 'red', 'image/jpeg');
+      await connect('A');
+      await aimReady(page);
+      await trackFrameDecodes(page);
+      await page.clock.runFor(305);
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.equal(await stageColor(page), 'red');
+      await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
+
+      await nudgeRight(page);
+      await statusIs(page, /^Nudged one small step/);
+      await assertAim(page, 10, 0);
+      // The reviewer's probe: the system clock steps right after the nudge.
+      // Playwright moves Date only; timers and performance.now() keep going.
+      const wall = await page.evaluate(() => Date.now());
+      await page.clock.setSystemTime(wall + step);
+      assert.ok(
+        Math.abs((await page.evaluate(() => Date.now())) - (wall + step)) < 50,
+        'the page sees the wall-clock step',
+      );
+      // Still in transit: a manual frame is shown but cannot claim a preset.
+      await colorSnapshots(page, 'blue', 'image/jpeg');
+      await trackFrameDecodes(page);
+      await page.locator('#shot').evaluate((button) => button.onclick());
+      await statusIs(page, /Snapshot taken/);
+      assert.equal(await stageColor(page), 'blue');
+      await keyboardSetOne(page);
+      await statusIs(page, /^Shot 1 saved/);
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.equal(
+        (await shotPicRecords(page)).A?.[1],
+        undefined,
+        'a transit frame must not become the slot 1 thumbnail',
+      );
+      const paintedBefore = await page.evaluate(() =>
+        globalThis.gjSpherePainted(),
+      );
+
+      // Arrival: the settled refresh lands within the normal 700 + 300 ms
+      // budget, not shifted by the clock step.
+      await colorSnapshots(page, 'lime', 'image/jpeg');
+      await trackFrameDecodes(page);
+      await page.clock.runFor(1100);
+      await page
+        .waitForFunction(() => globalThis.probe.snapshotResponses === 3, null, {
+          timeout: 3000,
+        })
+        .catch(() => {});
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshots),
+        3,
+        'initial, manual and settled snapshots',
+      );
+      const lime = (rgb) => {
+        const [r, g, b] = String(rgb).split(',').map(Number);
+        return r < 60 && g > 200 && b < 60;
+      };
+      const pic = (await shotPicRecords(page)).A?.[1];
+      assert.ok(lime(pic), `slot 1 thumbnail is the arrival frame (${pic})`);
+      assert.ok(
+        lime((await stageColor(page)).join?.(',')),
+        'the settled frame takes the stage',
+      );
+      assert.ok(
+        (await page.evaluate(() => globalThis.gjSpherePainted())) >
+          paintedBefore,
+        'the settled frame paints the panorama',
+      );
+      await statusIs(page, /^Fresh frame/);
+
+      // Nothing is left owed: no refresh is pushed out by the step's size.
+      await page.clock.runFor(Math.abs(step) + 1000);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshots),
+        3,
+        'no late refresh after the clock step',
+      );
+    },
+  ]),
   ...['Tape View', 'a newer snapshot'].map((source) => [
     `Q819/Q890: ${source} keeps its exports while SET uses the matching camera capture`,
     async (page) => {
