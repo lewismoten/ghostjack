@@ -207,12 +207,16 @@ async function bridgeFetch(address, credential, path, opts = {}) {
   }
 }
 // Bound headers and JSON together. Only the winning read reaches its caller.
+// `via` pins the address and token of one Jack-in instead of the current ones.
 class BridgeTimeout extends Error {}
-async function bridgeJson(path, options, timeoutMs = 5000) {
+async function bridgeJson(path, options, timeoutMs = 5000, via) {
   const controller = new AbortController();
   let timer;
   async function read() {
-    const response = await api(path, { ...options, signal: controller.signal });
+    const opts = { ...options, signal: controller.signal };
+    const response = await (via
+      ? bridgeFetch(via.address, via.credential, path, opts)
+      : api(path, opts));
     const body = await response.json();
     if (!response.ok)
       throw Object.assign(new Error(body.error), { status: response.status });
@@ -283,6 +287,9 @@ async function connect(e) {
   base = $('addr').value.trim().replace(/\/+$/, '');
   restoreLocalAim(request);
   token = $('token').value.trim();
+  // This Jack-in's own line: its retries never borrow a later one (Q1247).
+  request.address = base;
+  request.credential = token;
   store.set('bridge', base);
   store.set('token', token);
   setStatus('Jacking in...');
@@ -338,7 +345,12 @@ async function connect(e) {
       let nudge = request.pose.moveUnconfirmed;
       if (movesInFlight.has(nudge)) nudge = undefined;
       if (nudge) {
-        const receipt = await reconcileMove(request.pose, nudge, 3);
+        // Only this Jack-in may check it, on its own bridge and token. A
+        // Forget or a newer Jack-in ends the retries and keeps the nudge
+        // unresolved for this bridge's next Jack in (Q1247).
+        const receipt = await reconcileMove(request.pose, nudge, 3, () =>
+          current() ? request : null,
+        );
         if (!current()) return;
         closeMove(request.pose, nudge);
         if (receipt)
@@ -1877,15 +1889,28 @@ async function trackedMove(request, dx, dy) {
 }
 // Asks the bridge what became of a movement ID. A null receipt means it never
 // reached the camera; the bridge also refuses it if it arrives late.
-async function reconcileMove(state, attempt, tries = 4) {
+// `owner` returns the request allowed to ask right now, or null. It is checked
+// after every wait, and each ask uses that request's own address and token, so
+// a Forget or another bridge's Jack-in during a retry delay sends nothing
+// (Q1247).
+async function reconcileMove(
+  state,
+  attempt,
+  tries = 4,
+  owner = () => (bridgeRequest?.pose === state ? bridgeRequest : null),
+) {
   let status;
-  for (let i = 0; i < tries && bridgeRequest?.pose === state; i++) {
+  for (let i = 0; i < tries; i++) {
     if (i) await sleep(1100);
+    const via = owner();
+    if (!via) break;
     try {
-      const result = await bridgeJson('/api/move/reconcile', {
-        method: 'POST',
-        body: JSON.stringify({ attempt }),
-      });
+      const result = await bridgeJson(
+        '/api/move/reconcile',
+        { method: 'POST', body: JSON.stringify({ attempt }) },
+        5000,
+        via,
+      );
       if (
         result &&
         (result.receipt === null || validMoveReceipt(result.receipt))

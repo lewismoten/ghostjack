@@ -630,3 +630,12 @@ including after reload (Q1246). Its regressions hold another tab's pre-Forget
 frame commit behind the frame lock and Forget with and without a reload, write
 a pre-Forget record back to storage, confirm a Jack out still shows the held
 frame, and require a new capture after Forget to be shown.
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) bound each nudge
+reconciliation to the Jack-in that started it: every retry uses that Jack-in's
+own bridge address and token, and ownership is checked again after each retry
+wait, so a Forget or a Jack-in to another bridge during the wait sends nothing
+(Q1247). Its regressions answer the first reconcile with 429, then Forget alone
+or Forget and Jack in to bridge B during the retry delay; they require exactly
+one reconcile on A, none on B, and the nudge kept unresolved until A's next
+Jack in checks it.
