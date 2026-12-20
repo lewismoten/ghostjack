@@ -604,3 +604,6 @@ discards a reset that hasn't been saved; the page rebases it, while a reset
 whose save reply was lost is still recognized as committed (Q1228). Both come
 with regressions against a fake camera, including a dropped reply and a failed
 receipt write.
+
+OpenAI Codex fixed two races between Forget and Jack-in and added browser
+regressions for a delayed status response and a held frame lock (Q1237, Q1238).

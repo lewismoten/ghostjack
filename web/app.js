@@ -5102,7 +5102,7 @@ $('jackOut').onclick = () => {
   setConnected(false);
   setStatus('Jacked out. Line closed.');
 };
-$('forgetIce').onclick = async () => {
+$('forgetIce').onclick = () => {
   lastFrameGeneration++;
   const forgotten = forgetFrame();
   try {
@@ -5112,13 +5112,16 @@ $('forgetIce').onclick = async () => {
   }
   token = '';
   $('token').value = '';
-  if (connected) setConnected(false);
+  // A Jack-in waiting for status already owns a request (Q1237).
+  if (bridgeRequest) setConnected(false);
   // Jack out keeps the last picture on screen; Forget removes it, connected
   // or not, and voids any capture that could still show one (Q1230).
   displayGeneration++;
   clearDisplayedShot();
-  await forgotten;
+  // Confirm while the token is cleared. A new Jack-in can start while the
+  // frame cleanup waits for another tab's lock (Q1238).
   setStatus('ICE forgotten. This browser no longer holds the token.');
+  return forgotten;
 };
 
 // Last known frame: a small copy of the latest snapshot, kept only in this
