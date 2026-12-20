@@ -2016,9 +2016,17 @@ async function travel(
 // The trip estimate is only a ceiling. Watch for arrival instead: small
 // frames (the live picture, or the camera's quick sub-stream snapshot) until
 // two detailed frames in a row match. A blank view cannot establish arrival.
-async function probeFrame(signal, expires, current) {
+async function probeFrame(signal, expires, current, live) {
   if (!current()) throw new Error('stopped');
-  if (liveOn) return liveFrame();
+  if (liveOn) {
+    // Only a frame the stream presented since the previous look counts. An
+    // ended, paused or stalled video keeps showing a stale picture (Q1211).
+    const v = $('video'),
+      at = v.ended || v.paused ? NaN : v.currentTime;
+    if (!(at > live.at)) return null;
+    live.at = at;
+    return liveFrame();
+  }
   try {
     return await surveyPicture(
       '/api/snapshot.jpg?profile=p1',
@@ -2035,12 +2043,15 @@ async function probeFrame(signal, expires, current) {
 async function waitArrival(end, current, signal, expires) {
   const deadline = Math.min(end, expires);
   const nap = (t) => new Promise((r) => setTimeout(r, t));
+  // Live frames must be newer than the acknowledgment.
+  const live = { at: $('video').currentTime };
   const probe = async () => {
     try {
       return await probeFrame(
         signal,
         Math.min(deadline, Date.now() + SURVEY_SHOT_MS),
         current,
+        live,
       );
     } catch (e) {
       // Reaching the trip ceiling settles the estimate; reaching a survey's
@@ -2072,8 +2083,8 @@ async function waitArrival(end, current, signal, expires) {
       prev &&
       cur &&
       lim.same(lim.diff(prev, cur), liveNoise) &&
-      lim.hasContrast(prev) &&
-      lim.hasContrast(cur)
+      lim.hasDetail(prev) &&
+      lim.hasDetail(cur)
     )
       return prevAt;
     prev = cur;
@@ -2338,13 +2349,17 @@ function sameShot(a, b) {
   );
 }
 async function pressSlot(n) {
-  if (
-    !connected ||
-    !bridgeRequest?.ready ||
-    !bridgeRequest?.shotsReady ||
-    bridgeRequest?.picsRefreshing
-  )
+  if (!connected || !bridgeRequest?.ready || !bridgeRequest?.shotsReady) return;
+  if (bridgeRequest.picsRefreshing) {
+    // The destination may be changing, so stay put, but a press on a running
+    // survey's grid still ends that survey and its next stop (Q1213).
+    if (surveyController) {
+      aimRun++;
+      stopSurvey();
+      closeGrid();
+    }
     return;
+  }
   const me = ++aimRun; // a shot press ends a survey or sweep still running
   cancelSweep();
   stopSurvey();
@@ -2543,16 +2558,24 @@ async function survey() {
   const stops = [];
   for (let n = 1; n <= 9; n++) {
     let s = shots[n - 1] ?? CENTER;
+    // A shot beyond the measured limits cannot be reached. Its clamped stop
+    // is a different view, so it is never pictured or selected (Q1214).
+    const beyond =
+      !!limits &&
+      (s.pan < limits.panMin ||
+        s.pan > limits.panMax ||
+        s.tilt < limits.tiltMin ||
+        s.tilt > limits.tiltMax);
     if (limits)
       s = {
         ...s,
         pan: Math.max(limits.panMin, Math.min(limits.panMax, s.pan)),
         tilt: Math.max(limits.tiltMin, Math.min(limits.tiltMax, s.tilt)),
       };
-    const key = `${s.pan},${s.tilt},${s.crop ?? ''}`;
+    const key = `${s.pan},${s.tilt},${s.crop ?? ''}${beyond ? ',beyond' : ''}`;
     const have = stops.find((x) => x.key === key);
     if (have) have.slots.push(n);
-    else stops.push({ ...s, key, slots: [n] });
+    else stops.push({ ...s, key, beyond, slots: [n] });
     const b = gridCell(n);
     b.querySelector('span').textContent =
       `${n} ${shots[n - 1]?.name ?? 'center'}`;
@@ -2575,7 +2598,10 @@ async function survey() {
     await request.trip.finished;
     if (!current()) return;
   }
-  const route = shortestRoute({ pan, tilt }, stops);
+  const route = shortestRoute(
+    { pan, tilt },
+    stops.filter((st) => !st.beyond),
+  );
   setStatus(`All shots: ${route.length} stops on the shortest route.`);
   // What really happened at each stop: only a stop the camera reached and
   // answered with a readable picture counts as taken.
@@ -2675,6 +2701,11 @@ async function survey() {
       setStatus(`All shots: ${k + 1} of ${route.length}.`);
     }
   }
+  for (const st of stops)
+    if (st.beyond) {
+      failed.push(...st.slots);
+      lastWhy = 'the shot is beyond the measured limits';
+    }
   if (current()) {
     // The keeper freezes this connection's pixels and storage key together.
     const saved = painted ? await sphereKeep.checkpoint() : undefined;

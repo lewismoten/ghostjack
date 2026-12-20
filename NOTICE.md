@@ -525,3 +525,12 @@ record (Q1203), and added a two-tab regression. It added bridge regressions
 confirming that a slot edit refuses an unreadable shots file byte-for-byte and
 merges into a list changed on disk since the last read (Q1204), already fixed
 by Q1178.
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) bounded the bridge's open
+nudge tickets so lost acknowledgments cannot grow `aim.json` forever, and added
+a reload regression confirming an accepted ALL trip is not sent twice (Q1210,
+already fixed by Q1178/Q1179). It required newly presented live frames after a
+travel acknowledgment (Q1211), required arrival detail spread across the frame
+(Q1212), let a survey grid press during a peer refresh end the survey (Q1213)
+and kept shots beyond the measured limits out of a survey's pictures and
+current slot (Q1214), with regressions for each.

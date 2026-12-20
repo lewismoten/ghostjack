@@ -137,6 +137,7 @@ function persistAim(next) {
   aim = next;
   return aim;
 }
+const MAX_OPEN_MOVES = 32;
 // Nudges leave a ticket open for the page's measured displacement. For travel
 // the bridge already knows the displacement it sent to the camera.
 function movementReceipt(b, travel) {
@@ -156,7 +157,14 @@ function movementReceipt(b, travel) {
     });
     return { ticket, aim: shared };
   }
-  persistAim({ ...aim, issued: ticket, openMoves: [...aim.openMoves, ticket] });
+  // A receipt whose reply was lost is never settled (Q1210). Keep only the
+  // newest tickets so the record stays bounded; a page still holding a pruned
+  // ticket drops it on its next read instead of replaying it.
+  persistAim({
+    ...aim,
+    issued: ticket,
+    openMoves: [...aim.openMoves, ticket].slice(-MAX_OPEN_MOVES),
+  });
   return { ticket };
 }
 function setAim(b) {
