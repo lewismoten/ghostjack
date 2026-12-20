@@ -1792,7 +1792,7 @@ const aimReconciliationCases = [
             'the reconcile reported the accepted displacement and ticket',
           );
           const cached = await cachedAim(page, 'A');
-          assert.equal(cached.moveUnconfirmed, undefined);
+          assert.equal(cached.pendingMoves, undefined);
           assert.deepEqual(cached.moves, [{ dx: 10, dy: 0, ticket: 1 }]);
           await a.flush();
           await assertAim(page, 40, 4);
@@ -1827,7 +1827,8 @@ const aimReconciliationCases = [
             /^Nudge reply lost\. Position unknown\./,
           );
           const pending = await cachedAim(page, 'A');
-          assert.match(pending.moveUnconfirmed ?? '', /^[\w-]+$/);
+          assert.equal(pending.pendingMoves.length, 1);
+          assert.match(pending.pendingMoves[0], /^[\w-]+$/);
           assert.deepEqual([pending.pan, pending.tilt], [30, 4]);
           a.failReconcile = false;
           await new Promise((resolve) => setTimeout(resolve, 1100));
@@ -1835,7 +1836,7 @@ const aimReconciliationCases = [
           assert.deepEqual(a.reconciles.at(-1)?.[1]?.ticket, 1);
           await a.flush();
           await assertAim(page, 40, 4);
-          assert.equal((await cachedAim(page, 'A')).moveUnconfirmed, undefined);
+          assert.equal((await cachedAim(page, 'A')).pendingMoves, undefined);
           const final = await read();
           assert.deepEqual([final.pan, final.tilt], [40, 4]);
           assert.deepEqual(final.openMoves, []);
@@ -1844,6 +1845,99 @@ const aimReconciliationCases = [
       );
     },
   ],
+  ...[
+    'Jack in',
+    'bridge switch',
+    'reload',
+    'reload with both replies lost',
+  ].map((ending) => [
+    `Q1235: overlapping nudges recover each displacement once on ${ending}`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { ...measuredAim, pan: 0, tilt: 4 },
+        async (a, attach, read) => {
+          await page.locator('#token').fill('test');
+          await a.connect();
+          const reconcile = '**/A/api/move/reconcile';
+          const attempts = [];
+          page.on('request', (req) => {
+            if (req.url().endsWith('/A/api/move'))
+              attempts.push(req.postDataJSON().attempt);
+          });
+          // Keep the lost reply in its retry loop while the next nudge moves.
+          await page.route(reconcile, (route) =>
+            route.fulfill({ status: 429, json: { error: 'still moving' } }),
+          );
+          a.dropMove = true;
+          const checking = page.waitForResponse(reconcile);
+          await nudgeRight(page);
+          await checking;
+          // The bridge's dispatch guard uses real time, the page's uses its clock.
+          await new Promise((resolve) => setTimeout(resolve, 1100));
+          await page.clock.runFor(1150);
+          const bothLost = ending === 'reload with both replies lost';
+          a.dropMove = bothLost;
+          const secondCheck = bothLost
+            ? page.waitForResponse(
+                (r) =>
+                  r.url().endsWith('/move/reconcile') &&
+                  r.request().postDataJSON().attempt === attempts[1],
+              )
+            : null;
+          await nudgeRight(page);
+          if (bothLost) await secondCheck;
+          else await statusIs(page, /^Nudged one small step/);
+          assert.equal(attempts.length, 2);
+          assert.notEqual(attempts[0], attempts[1]);
+          assert.deepEqual(
+            (await cachedAim(page, 'A')).pendingMoves,
+            bothLost ? attempts : [attempts[0]],
+          );
+          await new Promise((resolve) => setTimeout(resolve, 1100));
+          await page.unroute(reconcile);
+          if (ending === 'Jack in') {
+            // The original poll still owns its ID across this reconnect.
+            await a.connect();
+            const recovered = page.waitForResponse(reconcile);
+            await page.clock.runFor(1100);
+            await recovered;
+          } else if (ending === 'bridge switch') {
+            await a.connect('B');
+            await page.clock.runFor(1150);
+            assert.deepEqual(
+              await page.evaluate(() => globalThis.probe.moveReconciles ?? []),
+              [],
+              "B must not answer for A's pending nudge",
+            );
+            await a.connect();
+          } else {
+            await page.route('**/A/api/{hello,status}', (route) =>
+              route.fulfill({ json: { ok: true, night: 'auto' } }),
+            );
+            await page.reload();
+            await aimReady(page);
+          }
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.startsWith('Pan +20 '),
+          );
+          await assertAim(page, 20, 4);
+          assert.equal((await cachedAim(page, 'A')).pendingMoves, undefined);
+          await a.flush();
+          const final = await read();
+          assert.deepEqual(
+            [final.pan, final.tilt, final.openMoves],
+            [20, 4, []],
+          );
+          assert.deepEqual(a.movements, [
+            ['/api/move', 200],
+            ['/api/move', 200],
+          ]);
+        },
+      );
+    },
+    20000, // Two real bridge guard windows plus reconnects or navigation.
+  ]),
   [
     'Q1227: a nudge receipt the bridge cannot write still answers, then reaches the disk',
     async (page) => {

@@ -630,3 +630,7 @@ including after reload (Q1246). Its regressions hold another tab's pre-Forget
 frame commit behind the frame lock and Forget with and without a reload, write
 a pre-Forget record back to storage, confirm a Jack out still shows the held
 frame, and require a new capture after Forget to be shown.
+
+OpenAI Codex (GPT-6) preserved each overlapping nudge's movement ID until its
+receipt settles and added browser regressions for Jack-in and reload while
+those receipts are pending (Q1235).
