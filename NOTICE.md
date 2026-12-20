@@ -571,3 +571,13 @@ paused the startup clock before the first connection in the manual-snapshot
 count tests and the Q872 shot-clear test (Q1225, Q1226), and gave the browser
 tests' panorama seed its own bounded native-encode budget after measuring it
 (Q1226).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) gave each cross-origin Go live
+its own abort signal, so Stop and Tape View close a stream that is still
+waiting for headers, the init segment or the source to open, and the bridge
+stops its stream process (Q1229), with a two-origin loopback regression that
+waits for the server to see the response close and then starts Live again.
+Forget the ICE now clears the picture on the stage and revokes its address,
+whether connected or already jacked out, while Jack out still keeps the last
+picture (Q1230), with checks right after Forget, after pending decodes settle
+and after reload.

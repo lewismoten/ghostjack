@@ -226,6 +226,25 @@ async function openApp(
         };
         return response;
       }
+      if (resource === 'stream' && state.nativeStream) {
+        // Q1229: real HTTP to a second (cross-origin) loopback bridge. Count
+        // the bytes the page's reader takes from each response body.
+        const signals = (state.streamSignals ??= []);
+        const reads = (state.streamReads ??= []);
+        const i = signals.push(options.signal) - 1;
+        reads[i] = 0;
+        const response = await nativeFetch(url, options);
+        const counted = new TransformStream({
+          transform(chunk, controller) {
+            reads[i] += chunk.length;
+            controller.enqueue(chunk);
+          },
+        });
+        return new Response(response.body.pipeThrough(counted), {
+          status: response.status,
+          headers: response.headers,
+        });
+      }
       if (resource === 'snapshot.jpg') {
         state.snapshotCrop = new URL(url).searchParams.get('crop');
         const responseFrame = state.snapshotFrame ?? frame;
@@ -1016,6 +1035,113 @@ async function assertShotReadClosed(read) {
     clearTimeout(timeout);
   }
 }
+
+// Q1229: a second loopback origin answers /A/api/stream with HTTP 200 and a
+// lone 8-byte ftyp box, then holds the response before moov, like a camera
+// that is slow to send its init segment. The page's other bridge calls stay
+// mocked. Each request records when the server sees its response close.
+async function withStartingStream(page, test) {
+  const pageOrigin = new URL(page.url()).origin;
+  const server = createServer((req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', pageOrigin);
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization');
+    res.setHeader('Access-Control-Allow-Private-Network', 'true');
+    if (req.method === 'OPTIONS') return res.end();
+    if (!req.url.startsWith('/A/api/stream')) {
+      res.statusCode = 404;
+      return res.end();
+    }
+    const stream = { res, closed: false, auth: req.headers.authorization };
+    stream.closing = new Promise((resolve) => {
+      res.once('close', () => {
+        stream.closed = true;
+        resolve();
+      });
+    });
+    res.writeHead(200, { 'Content-Type': 'video/mp4' });
+    res.write(mp4Box('ftyp'));
+    server.emit('stream', stream);
+  });
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const bridge = `http://127.0.0.1:${server.address().port}`;
+    assert.notEqual(bridge, pageOrigin);
+    // As the owner does for the public page: allow this page to reach the
+    // loopback bridge under Chromium's Local Network Access rules.
+    await page
+      .context()
+      .grantPermissions(['local-network-access'], { origin: pageOrigin });
+    const connect = await openApp(page, false, false);
+    await page.route(bridge + '/**', (route) => route.continue());
+    const nextStream = async (action) => {
+      const [[stream]] = await Promise.all([
+        once(server, 'stream', { signal: AbortSignal.timeout(3000) }),
+        action(),
+      ]);
+      return stream;
+    };
+    await test({ bridge, connect, nextStream });
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+// An empty top-level MP4 box of the given type (8 bytes).
+const mp4Box = (type) =>
+  Buffer.concat([Buffer.from([0, 0, 0, 8]), Buffer.from(type, 'latin1')]);
+
+async function assertStreamClosed(stream, message) {
+  let timeout;
+  try {
+    await Promise.race([
+      stream.closing,
+      new Promise((_, reject) => {
+        timeout = setTimeout(() => reject(new Error(message)), 1000);
+      }),
+    ]);
+    assert.equal(stream.closed, true);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// Q1230: what Forget leaves on the main stage. `url` is the blob URL that was
+// displayed before Forget; a revoked URL can no longer be fetched.
+async function forgottenStage(page, url) {
+  return page.evaluate(async (url) => {
+    const snap = document.getElementById('snap');
+    let revoked = true;
+    try {
+      await fetch(url);
+      revoked = false;
+    } catch {
+      /* revoked */
+    }
+    return {
+      snapHidden: snap.hidden,
+      src: snap.getAttribute('src'),
+      storedUrl: snap.dataset.url ?? null,
+      revoked,
+      placeholder: !document.getElementById('placeholder').hidden,
+      save: document.getElementById('shotSave').disabled,
+      download: document.getElementById('shotDl').disabled,
+      connection: document.getElementById('hConn').textContent,
+      lastFrame: localStorage.getItem('lastFrame'),
+    };
+  }, url);
+}
+const forgottenExpected = {
+  snapHidden: true,
+  src: null,
+  storedUrl: null,
+  revoked: true,
+  placeholder: true,
+  save: true,
+  download: true,
+  connection: 'FLATLINE',
+  lastFrame: null,
+};
 
 // A textured surface with hard stops gives the real Find algorithm a known
 // range and measurable lens. Only the fake camera changes its crop.
@@ -6097,23 +6223,52 @@ export const reloadCases = [
       assert.deepEqual(file, Buffer.from(expected));
     },
   ],
-  [
-    'Q892: Forget during thumbnail decode leaves no frame on disconnected reload',
+  ...['connected', 'jacked out'].map((state) => [
+    `Q892/Q1230: Forget while ${state} during thumbnail decode clears the stage and leaves no frame on reload`,
     async (page) => {
       await openRedSnapshot(page);
       await colorSnapshots(page, 'blue', 'image/jpeg');
       await holdFrameCache(page);
       assert.equal(await stageColor(page), 'blue');
       assert.equal(await lastFrameColor(page), 'red');
+      const shown = await page.locator('#snap').getAttribute('data-url');
+      assert.match(shown, /^blob:/);
+      if (state === 'jacked out') {
+        // Jack out keeps the last picture on screen, unchanged.
+        await page.locator('#jackOut').evaluate((button) => button.click());
+        assert.equal(await page.locator('#hConn').textContent(), 'FLATLINE');
+        assert.equal(await stageColor(page), 'blue');
+        assert.equal(
+          await page.locator('#snap').getAttribute('data-url'),
+          shown,
+        );
+      }
       await page.locator('#forgetIce').evaluate((button) => button.click());
       assert.equal(await lastFrameColor(page), 'none');
+      // Inspect before any reload: Forget itself must clear the stage (Q1230).
+      assert.deepEqual(
+        await forgottenStage(page, shown),
+        forgottenExpected,
+        'Forget left the last camera image on the stage',
+      );
       await settleFrameDecodes(page);
+      await page.clock.runFor(1000);
+      assert.deepEqual(
+        await forgottenStage(page, shown),
+        forgottenExpected,
+        'a pending decode put a camera image back after Forget',
+      );
       assert.deepEqual(await disconnectedFrame(page), {
         cached: 'none',
         shown: 'none',
       });
+      assert.deepEqual(
+        await forgottenStage(page, shown),
+        forgottenExpected,
+        'a camera image was on the stage after reload',
+      );
     },
-  ],
+  ]),
   ...['response', 'decode'].map((race) => [
     `Q893: a late ${race} leaves the newer frame on disconnected reload`,
     async (page) => {
@@ -6190,6 +6345,96 @@ export const reloadCases = [
       assert.equal(await page.locator('#shotDl').isEnabled(), true);
     },
   ],
+  ...['Tape View', 'Stop live'].map((stopper) => [
+    `Q1229: ${stopper} closes a cross-origin live stream that is still starting, and Go live works after it`,
+    (page) =>
+      withStartingStream(page, async ({ bridge, nextStream }) => {
+        await colorSnapshots(page, 'red', 'image/jpeg');
+        await page.evaluate((bridge) => {
+          globalThis.probe.nativeStream = true;
+          document.getElementById('token').value = 'live-test-token';
+          document.getElementById('addr').value = bridge + '/A';
+          document.getElementById('conn').requestSubmit();
+        }, bridge);
+        await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+        assert.equal(await stageColor(page), 'red');
+        await page.locator('#shotSave').press('Enter');
+        const liveState = () =>
+          page.locator('#live').evaluate((b) => ({
+            text: b.textContent,
+            pressed: b.getAttribute('aria-pressed'),
+          }));
+        const goLive = async (n) => {
+          const stream = await nextStream(() =>
+            page.locator('#live').press('Enter'),
+          );
+          assert.equal(stream.auth, 'Bearer live-test-token');
+          // The page's own reader has taken the ftyp box and awaits moov.
+          await page.waitForFunction(
+            (n) => globalThis.probe.streamReads?.[n] === 8,
+            n,
+          );
+          assert.deepEqual(await liveState(), {
+            text: 'Stop live',
+            pressed: 'true',
+          });
+          return stream;
+        };
+        const first = await goLive(0);
+        if (stopper === 'Tape View') {
+          await page.locator('#tab-tape').click();
+          await page
+            .locator('#tapeList')
+            .getByRole('button', { name: 'View' })
+            .press('Enter');
+          assert.equal(await stageColor(page), 'red');
+        } else await page.locator('#live').press('Enter');
+        assert.deepEqual(await liveState(), {
+          text: 'Go live',
+          pressed: 'false',
+        });
+        await assertStreamClosed(
+          first,
+          `${stopper} left the starting live stream open (the bridge saw no close)`,
+        );
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.streamSignals[0].aborted),
+          true,
+          `${stopper} did not abort the starting stream's fetch`,
+        );
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.streamReads[0]),
+          8,
+        );
+        // A later Go live opens its own stream; the cancelled start's
+        // rejection must not stop it or report a failure.
+        const second = await goLive(1);
+        await page.waitForTimeout(300);
+        assert.deepEqual(await liveState(), {
+          text: 'Stop live',
+          pressed: 'true',
+        });
+        assert.doesNotMatch(
+          await page.locator('#status').textContent(),
+          /Lost the angle/,
+        );
+        assert.equal(second.closed, false);
+        second.res.write(mp4Box('free'));
+        await page.waitForFunction(
+          () => globalThis.probe.streamReads[1] === 16,
+        );
+        // Stop also cancels this start while it still awaits moov.
+        await page.locator('#live').press('Enter');
+        await assertStreamClosed(
+          second,
+          'Stop live left the second starting stream open',
+        );
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.streamSignals.length),
+          2,
+        );
+      }),
+  ]),
   ...['Tape View', 'a newer snapshot'].map((source) => [
     `Q819/Q890: ${source} keeps its exports while SET uses the matching camera capture`,
     async (page) => {
