@@ -2006,6 +2006,59 @@ const aimReconciliationCases = [
     20000, // Two real bridge guard windows plus reconnects or navigation.
   ]),
   [
+    'Q1252: a successful second nudge preserves the first ID through exhausted reconcile retries',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        localStorage.setItem(
+          'gm-aim:' + location.origin + '/A',
+          JSON.stringify({ trusted: true, pan: 12, tilt: 3 }),
+        );
+        document.getElementById('token').value = 'token-a';
+        globalThis.probe.failMove = true;
+        globalThis.probe.moveReconcileStatus = 429;
+      });
+      await connect('A');
+      await aimReady(page);
+      await nudgeRight(page);
+      await page.waitForFunction(
+        () => globalThis.probe.moveReconcileAsks?.length === 1,
+      );
+      await page.evaluate(() => (globalThis.probe.failMove = false));
+      await page.clock.runFor(1200);
+      await nudgeRight(page);
+      await statusIs(page, /^Nudged one small step/);
+      await page.clock.runFor(6000);
+
+      const { moveAttempts, moveReconcileAsks } = await page.evaluate(() => ({
+        moveAttempts: globalThis.probe.moveAttempts,
+        moveReconcileAsks: globalThis.probe.moveReconcileAsks,
+      }));
+      assert.equal(moveAttempts.length, 2);
+      const [first, second] = moveAttempts;
+      assert.notEqual(first, second);
+      const ask = ['A', 'Bearer token-a', first];
+      assert.deepEqual(moveReconcileAsks, [ask, ask, ask, ask]);
+      assert.equal(
+        await page.locator('#pose').textContent(),
+        'Position unknown',
+      );
+      assert.deepEqual((await cachedAim(page, 'A')).pendingMoves, [first]);
+
+      // A healthy Jack-in checks the lost nudge and leaves the settled one alone.
+      await page.evaluate(() => (globalThis.probe.moveReconcileStatus = 0));
+      await connect('A');
+      await aimReady(page);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.moveReconcileAsks),
+        [...moveReconcileAsks, ask],
+      );
+      assert.equal((await cachedAim(page, 'A')).pendingMoves, undefined);
+      await assertAim(page, 22, 3);
+    },
+  ],
+  [
     'Q1227: a nudge receipt the bridge cannot write still answers, then reaches the disk',
     async (page) => {
       await withAimBridge(
