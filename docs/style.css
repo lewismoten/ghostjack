@@ -286,17 +286,18 @@ button {
     box-shadow 0.2s,
     transform 0.1s;
 }
-button:hover:not(:disabled) {
+button:hover:not(:disabled, [aria-disabled='true']) {
   box-shadow: var(--glow);
 }
-button:active:not(:disabled) {
+button:active:not(:disabled, [aria-disabled='true']) {
   transform: translateY(1px);
 }
 button.ghost {
   border-color: var(--line);
   color: var(--fg);
 }
-button:disabled {
+button:disabled,
+button[aria-disabled='true'] {
   opacity: 0.5;
   cursor: not-allowed;
   border-color: var(--line);
@@ -756,14 +757,15 @@ code {
   opacity: 0.6;
   transition: opacity 0.2s;
 }
-.pad button:hover:not(:disabled),
-.pad button:focus-visible {
-  opacity: 1;
-}
-.pad button:disabled {
+.pad button:disabled,
+.pad button[aria-disabled='true'] {
   opacity: 0.28;
   color: var(--cyan);
   border-color: var(--cyan);
+}
+.pad button:hover:not(:disabled, [aria-disabled='true']),
+.pad button:focus-visible {
+  opacity: 1;
 }
 .pad .up {
   top: 10px;

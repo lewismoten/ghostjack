@@ -876,6 +876,10 @@ async function setSlot(page, slot, name) {
 
 const aimReady = (page) =>
   page.waitForFunction(() => !document.getElementById('shot').disabled);
+const assertArrowsDisabled = async (page) => {
+  const arrows = page.locator('.pad').getByRole('button', { disabled: true });
+  assert.equal(await arrows.count(), 4);
+};
 const emptySnapshotFailed = () =>
   document.getElementById('status').textContent ===
   'Lost the angle. Snapshot failed: empty snapshot response';
@@ -1604,6 +1608,47 @@ async function assertAim(page, pan, tilt, moving = false) {
 }
 
 const aimReconciliationCases = [
+  ...['no-preference', 'reduce'].flatMap((reducedMotion) =>
+    ['wait', 'Space', 'Tab'].map((duringReply) => [
+      `Q1262: keyboard nudge with ${duringReply} during the reply (motion: ${reducedMotion})`,
+      async (page) => {
+        await page.emulateMedia({ reducedMotion });
+        const connect = await openApp(page, false, false);
+        await connect('A');
+        await aimReady(page);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+        await page.evaluate(() => (globalThis.probe.holdMove = true));
+        const arrow = page.locator('.pad [data-dx="10"][data-dy="0"]');
+        const focused = (button) =>
+          button.evaluate((b) => b === document.activeElement);
+        await arrow.focus();
+        await page.keyboard.press('Enter');
+        await page.waitForFunction(() => globalThis.probe.resumeMove);
+        await page.clock.runFor(1500);
+        assert.equal(await focused(arrow), true);
+        assert.equal(await arrow.getAttribute('aria-disabled'), 'true');
+
+        if (duringReply !== 'wait') await page.keyboard.press(duringReply);
+        const expectedFocus =
+          duringReply === 'Tab'
+            ? page.locator('.pad [data-dx="0"][data-dy="-10"]')
+            : arrow;
+        assert.equal(await focused(expectedFocus), true);
+        assert.equal(await page.evaluate(() => globalThis.probe.moves), 1);
+        await page.evaluate(() => {
+          globalThis.probe.holdMove = false;
+          globalThis.probe.resumeMove();
+        });
+        await statusIs(page, /^Nudged one small step\.$/);
+        assert.equal(await arrow.isEnabled(), true);
+        assert.equal(await focused(expectedFocus), true);
+
+        await page.keyboard.press('Enter');
+        assert.equal(await page.evaluate(() => globalThis.probe.moves), 2);
+        assert.equal(await focused(expectedFocus), true);
+      },
+    ]),
+  ),
   ...['headers', 'JSON body'].map((stage) => [
     `Q1258: a stalled nudge ${stage} is bounded across same-bridge Jack-in`,
     async (page) => {
@@ -1653,7 +1698,7 @@ const aimReconciliationCases = [
             false,
           );
           assert.equal(await page.locator('#shot').isDisabled(), true);
-          assert.equal(await page.locator('.pad button:enabled').count(), 0);
+          await assertArrowsDisabled(page);
           await nudgeRight(page);
           assert.equal(a.movements.length, 1);
 
@@ -1943,7 +1988,7 @@ const aimReconciliationCases = [
             reconnect = a.connect();
             await reading;
             assert.equal(await page.locator('#shot').isDisabled(), true);
-            assert.equal(await page.locator('.pad button:enabled').count(), 0);
+            await assertArrowsDisabled(page);
           }
         }
         const received = page.waitForEvent('requestfinished', {
@@ -8321,7 +8366,7 @@ export const reloadCases = [
       await page.locator('.pad [data-dx="10"][data-dy="0"]').press('Enter');
       await page.waitForFunction(() => globalThis.probe.resumeMove);
       assert.equal(await page.locator('#shot').isDisabled(), true);
-      assert.equal(await page.locator('.pad button:enabled').count(), 0);
+      await assertArrowsDisabled(page);
       // Even a programmatic click cannot capture at an unknown pose.
       await page.locator('#shot').evaluate((button) => button.onclick());
       assert.equal(await page.evaluate(() => globalThis.probe.snapshots), 0);
@@ -8393,7 +8438,7 @@ export const reloadCases = [
       if (later) {
         await page.waitForFunction(() => globalThis.probe.resumeMove);
         assert.equal(await page.locator('#shot').isDisabled(), true);
-        assert.equal(await page.locator('.pad button:enabled').count(), 0);
+        await assertArrowsDisabled(page);
         // A later move must wait for this refusal. It still invalidates the
         // restored thumbnail, whether its reply is accepted or uncertain.
         await page.evaluate(() => {
@@ -14545,7 +14590,7 @@ export const surveyRaceCases = [
       await page.waitForFunction(() => globalThis.probe.resumeMove);
       assert.equal(await moves(), 1);
       assert.equal((await indicators()).moving, true, 'the drag is moving');
-      assert.equal(await page.locator('.pad button:enabled').count(), 0);
+      await assertArrowsDisabled(page);
       // A second touch starts before the last step is sent, then cancels.
       await touch('touchStart', [{ x, y }]);
       await touch('touchCancel', []);

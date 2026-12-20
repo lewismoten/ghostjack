@@ -661,3 +661,6 @@ consumed-move acknowledgment regressions (Q1258, Q1259).
 OpenAI Codex fixed Live startup on browsers without video frame callbacks and
 added real-media regressions for both fallback checks when the first
 `timeupdate` arrives after the deadline (Q1261).
+
+OpenAI Codex preserved directional-button focus during pending nudge replies
+and added keyboard regressions for both motion preferences (Q1262).
