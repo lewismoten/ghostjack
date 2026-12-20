@@ -639,3 +639,7 @@ wait, so a Forget or a Jack-in to another bridge during the wait sends nothing
 or Forget and Jack in to bridge B during the retry delay; they require exactly
 one reconcile on A, none on B, and the nudge kept unresolved until A's next
 Jack in checks it.
+
+OpenAI Codex (GPT-6) preserved each overlapping nudge's movement ID until its
+receipt settles and added browser regressions for Jack-in and reload while
+those receipts are pending (Q1235).

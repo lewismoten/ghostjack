@@ -342,9 +342,10 @@ async function connect(e) {
         else cachePose(request.pose);
       }
       // A nudge whose reply was lost, or that a reload interrupted (Q1227).
-      let nudge = request.pose.moveUnconfirmed;
-      if (movesInFlight.has(nudge)) nudge = undefined;
-      if (nudge) {
+      const nudges = [...request.pose.pendingMoves].filter(
+        (id) => !movesInFlight.has(id),
+      );
+      for (const nudge of nudges) {
         // Only this Jack-in may check it, on its own bridge and token. A
         // Forget or a newer Jack-in ends the retries and keeps the nudge
         // unresolved for this bridge's next Jack in (Q1247).
@@ -364,7 +365,7 @@ async function connect(e) {
       showNight(s.night);
       setIR(s.inNightVision);
       setStatus(
-        `${attempt ? 'Travel checked. Verify the camera aim. ' : ''}${nudge ? 'Nudge checked. ' : ''}${lost ? 'Back in sight. ' : ''}${first ? glass.line('jackIn') : 'Jacked in.'} Night vision: ${s.night}${s.inNightVision ? ' (infrared on now)' : ''}.`,
+        `${attempt ? 'Travel checked. Verify the camera aim. ' : ''}${nudges.length ? 'Nudge checked. ' : ''}${lost ? 'Back in sight. ' : ''}${first ? glass.line('jackIn') : 'Jacked in.'} Night vision: ${s.night}${s.inNightVision ? ' (infrared on now)' : ''}.`,
       );
       lost = false;
       attachRecorder();
@@ -397,7 +398,7 @@ async function connect(e) {
           ? err.status === 404
             ? 'Travel unconfirmed. Update the bridge, then Jack in to check the move.'
             : `Travel unconfirmed: ${err.message}. Jack in again when the bridge is ready.`
-          : request.pose.moveUnconfirmed
+          : request.pose.pendingMoves.size
             ? err.bridgeStatus === 404
               ? 'Nudge unconfirmed. Position unknown. Update the bridge, then Jack in to check the move.'
               : 'Nudge unconfirmed. Position unknown. Jack in again when the bridge is ready.'
@@ -1102,7 +1103,13 @@ function restoreLocalAim(request) {
       reset: mine?.reset,
       rejected: mine?.rejected,
       travelUnconfirmed: mine?.travelUnconfirmed,
-      moveUnconfirmed: mine?.moveUnconfirmed,
+      pendingMoves: new Set(
+        Array.isArray(mine?.pendingMoves)
+          ? mine.pendingMoves
+          : mine?.moveUnconfirmed
+            ? [mine.moveUnconfirmed] // single-ID caches from Q1227
+            : [],
+      ),
       findInterrupted: mine?.findInterrupted === true || undefined,
     });
   }
@@ -1117,7 +1124,7 @@ function cachePose(state) {
   if (state.rejected) record.rejected = state.rejected;
   if (state.travelUnconfirmed)
     record.travelUnconfirmed = state.travelUnconfirmed;
-  if (state.moveUnconfirmed) record.moveUnconfirmed = state.moveUnconfirmed;
+  if (state.pendingMoves.size) record.pendingMoves = [...state.pendingMoves];
   if (state.findInterrupted) record.findInterrupted = true;
   store.set(state.key, JSON.stringify(record));
 }
@@ -1426,7 +1433,8 @@ function showPoseLabel() {
   // Offline, a timed-out trip's pose is unknown until a reconnect checks it.
   if (
     !bridgeRequest &&
-    (poseRequest?.pose?.travelUnconfirmed || poseRequest?.pose?.moveUnconfirmed)
+    (poseRequest?.pose?.travelUnconfirmed ||
+      poseRequest?.pose?.pendingMoves.size)
   ) {
     $('pose').textContent = 'Position unknown';
     return;
@@ -1839,9 +1847,7 @@ const validMoveReceipt = (receipt) =>
 // Nudges this page is still waiting on. Their own reply or failure settles them.
 const movesInFlight = new Set();
 function closeMove(state, attempt) {
-  if (state.moveUnconfirmed !== attempt) return;
-  delete state.moveUnconfirmed;
-  cachePose(state);
+  if (state.pendingMoves.delete(attempt)) cachePose(state);
 }
 // Q1227: every tracked nudge carries a movement ID that the bridge journals
 // with its accepted displacement and ticket. The ID is cached before sending,
@@ -1851,9 +1857,17 @@ function closeMove(state, attempt) {
 async function trackedMove(request, dx, dy) {
   const state = request.pose;
   const attempt = crypto.getRandomValues(new Uint32Array(4)).join('-');
-  state.moveUnconfirmed = attempt;
+  state.pendingMoves.add(attempt);
   cachePose(state);
+  // Keep ownership through reconciliation so Jack in cannot apply it twice.
   movesInFlight.add(attempt);
+  try {
+    return await moveReceipt(state, attempt, dx, dy);
+  } finally {
+    movesInFlight.delete(attempt);
+  }
+}
+async function moveReceipt(state, attempt, dx, dy) {
   let receipt, failure;
   try {
     const r = await api('/api/move', {
@@ -1873,8 +1887,6 @@ async function trackedMove(request, dx, dy) {
     if (e.status) throw e;
     // The reply was lost or unreadable: the camera may have moved.
     failure ??= e.message;
-  } finally {
-    movesInFlight.delete(attempt);
   }
   if (!receipt || typeof receipt !== 'object') {
     // Another address took over: its next Jack in here checks this attempt.
