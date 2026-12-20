@@ -492,25 +492,58 @@ async function releaseSave(page) {
 
 // Hold image decodes until probe.releaseDecodes() runs. Existing persistence
 // races allow snapshot validation through so their downstream guards are tested.
-async function holdDecodes(page, afterValidation = false) {
-  await page.evaluate((afterValidation) => {
-    const probe = globalThis.probe;
-    const decode = window.createImageBitmap;
-    probe.restoreDecodes = () => (window.createImageBitmap = decode);
-    const gate = new Promise((resolve) => (probe.releaseDecodes = resolve));
-    probe.heldDecodes = 0;
-    probe.decodes = [];
-    window.createImageBitmap = (...args) => {
-      if (afterValidation) {
-        afterValidation = false;
-        return decode(...args);
-      }
-      probe.heldDecodes++;
-      const p = gate.then(() => decode(...args));
-      probe.decodes.push(p.catch(() => {}));
-      return p;
-    };
-  }, afterValidation);
+// profiledOnly gates by request identity (Q1220): only bodies of quick
+// sub-stream snapshots requested after the gate is installed are held, so a
+// late startup decode (first frame, its thumbnails or sphere paint) can never
+// be miscounted as a survey decode.
+async function holdDecodes(
+  page,
+  afterValidation = false,
+  { profiledOnly = false } = {},
+) {
+  await page.evaluate(
+    ([afterValidation, profiledOnly]) => {
+      const probe = globalThis.probe;
+      const decode = window.createImageBitmap;
+      const fetch = window.fetch;
+      const profiled = new WeakSet();
+      probe.restoreDecodes = () => {
+        window.createImageBitmap = decode;
+        if (profiledOnly) window.fetch = fetch;
+      };
+      const gate = new Promise((resolve) => (probe.releaseDecodes = resolve));
+      probe.heldDecodes = 0;
+      probe.passedDecodes = 0;
+      probe.decodes = [];
+      if (profiledOnly)
+        window.fetch = async (url, options) => {
+          const response = await fetch(url, options);
+          if (!/\/api\/snapshot\.jpg\?profile=/.test(url)) return response;
+          const blob = response.blob.bind(response);
+          response.blob = async () => {
+            const body = await blob();
+            profiled.add(body);
+            return body;
+          };
+          return response;
+        };
+      window.createImageBitmap = (...args) => {
+        if (profiledOnly && !profiled.has(args[0])) {
+          probe.passedDecodes++;
+          return decode(...args);
+        }
+        if (afterValidation) {
+          afterValidation = false;
+          return decode(...args);
+        }
+        probe.heldDecodes++;
+        const p = gate.then(() => decode(...args));
+        probe.decodes.push(p.catch(() => {}));
+        return p;
+      };
+    },
+    [afterValidation, profiledOnly],
+  );
 }
 
 // A bridge acknowledgment can precede its thumbnail write. Wait behind any
@@ -8289,36 +8322,47 @@ const statusIs = (page, pattern) =>
     [pattern.source],
   );
 // Read the durable panorama independently of the page that painted it.
-function readSphere(page, bridge) {
-  return page.evaluate(async (bridge) => {
-    const db = await new Promise((resolve, reject) => {
-      const r = indexedDB.open('ghostjack-sphere', 1);
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
-    });
-    const record = await new Promise((resolve, reject) => {
-      const r = db
-        .transaction('spheres')
-        .objectStore('spheres')
-        .get('gm-sphere:' + location.origin + '/' + bridge);
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
-    });
-    db.close();
-    if (!record) return null;
-    const bmp = await createImageBitmap(record.blob);
-    const c = document.createElement('canvas');
-    c.width = bmp.width;
-    c.height = bmp.height;
-    const g = c.getContext('2d');
-    g.drawImage(bmp, 0, 0);
-    const [r, gr, b] = g.getImageData(c.width / 2, c.height / 2, 1, 1).data;
-    bmp.close();
-    return {
-      cells: record.ages.filter(Boolean).length,
-      center: r > 200 && gr < 60 && b < 60 ? 'red' : `${r},${gr},${b}`,
-    };
-  }, bridge);
+// `center` is the pixel at yaw 0 and `at` the one at the given yaw (degrees),
+// both on the horizon (pitch 0).
+function readSphere(page, bridge, yaw = 0) {
+  return page.evaluate(
+    async ([bridge, yaw]) => {
+      const db = await new Promise((resolve, reject) => {
+        const r = indexedDB.open('ghostjack-sphere', 1);
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+      });
+      const record = await new Promise((resolve, reject) => {
+        const r = db
+          .transaction('spheres')
+          .objectStore('spheres')
+          .get('gm-sphere:' + location.origin + '/' + bridge);
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+      });
+      db.close();
+      if (!record) return null;
+      const bmp = await createImageBitmap(record.blob);
+      const c = document.createElement('canvas');
+      c.width = bmp.width;
+      c.height = bmp.height;
+      const g = c.getContext('2d');
+      g.drawImage(bmp, 0, 0);
+      const pixel = (x) => {
+        const [r, gr, b] = g.getImageData(x, c.height / 2, 1, 1).data;
+        return r > 200 && gr < 60 && b < 60 ? 'red' : `${r},${gr},${b}`;
+      };
+      const center = pixel(c.width / 2);
+      const at = pixel(Math.floor((yaw / 360 + 0.5) * c.width));
+      bmp.close();
+      return {
+        cells: record.ages.filter(Boolean).length,
+        center,
+        at,
+      };
+    },
+    [bridge, yaw],
+  );
 }
 // A bridge's saved sphere once it reaches storage (real time: the save is an
 // encode and a transaction, which the paused page clock does not drive).
@@ -9172,135 +9216,379 @@ export const surveyRaceCases = [
       );
     },
   ]),
-  ...['Stop', 'completion', 'search cap'].map((ending) => [
-    `Q852/Q853: Find limits ${ending} settles a travelling survey with a held decode`,
-    async (page) => {
-      await surveyApp(page, {
-        shots: nineShots(30),
-        calibrated: true,
-        paused: true,
-      });
-      await settleFirstSnapshot(page);
-      // HTTP completion precedes the initial sphere bitmap decode (Q854).
-      await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
-      const priorPaint = await page.evaluate(() =>
-        globalThis.gjSpherePainted(),
-      );
-      assert.ok(priorPaint > 0);
-      await holdDecodes(page);
-      await page.evaluate(() => {
-        globalThis.probe.travelMs = 2000;
-        document.getElementById('keyAll').click();
-      });
-      await page.waitForFunction(() =>
-        /^Pan \+30 .*moving/.test(document.getElementById('pose').textContent),
-      );
-      assert.deepEqual(
-        await page.evaluate(() => globalThis.probe.travelRequests),
-        [{ dx: 30, dy: 0, trackAim: true }],
-      );
-      // Q854 keeps Find from taking a neck that is physically still moving.
-      assert.equal(await page.locator('#limitsGo').isDisabled(), true);
-      await page.clock.runFor(510);
-      await page.waitForFunction(() => globalThis.probe.heldDecodes === 1);
-      // The trip ceiling releases movement even while its decode is held.
-      // The survey then waits on its final picture: Find can take over here.
-      await page.clock.runFor(1500);
-      await page.waitForFunction(() => globalThis.probe.heldDecodes === 2);
-      assert.deepEqual(await page.evaluate(() => globalThis.probe.done), ['A']);
-      assert.doesNotMatch((await cellState(page)).pose, /moving/);
-      assert.equal((await cellState(page)).now, 9);
-      await page.evaluate(() => {
-        const probe = globalThis.probe;
-        probe.surveyPictureSignal = probe.profiledSignals.at(-1);
-        probe.restoreDecodes();
-        probe.holdProfiled = true;
-        document.getElementById('limitsGo').click();
-      });
-      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
-      assert.equal(
-        await page.evaluate(() => globalThis.probe.surveyPictureSignal.aborted),
-        true,
-        'Find must abort the pending survey picture when it takes ownership',
-      );
-      assert.equal((await cellState(page)).now, 0);
-      assert.equal(
-        await page.locator('#grid').evaluate((el) => el.hidden),
-        true,
-      );
-      const status = (await cellState(page)).status;
-      // Actually resolve both old decodes; a late survey cannot reclaim Find's
-      // status, grid, sphere or thumbnails after ownership changes.
-      await page.evaluate(async () => {
-        globalThis.probe.releaseDecodes();
-        await Promise.all(globalThis.probe.decodes);
-      });
-      await page.clock.runFor(50);
-      assert.equal((await cellState(page)).status, status);
-      assert.equal((await cellState(page)).fresh, 0);
-      assert.equal(await rawPics(page), null);
-      // Find previews in a separate sphere. The original room must retain its
-      // first picture and receive nothing from the superseded survey.
-      assert.equal(
-        await page.evaluate(() => globalThis.gjSpherePainted()),
-        priorPaint,
-      );
-      if (ending === 'Stop')
-        await page.evaluate(() =>
-          document.getElementById('limitsStop').click(),
+  ...['Stop', 'featureless give-up', 'search cap', 'measured range'].map(
+    (ending) => [
+      `Q852/Q853: Find limits ${ending} settles a travelling survey with a held decode`,
+      async (page) => {
+        await surveyApp(page, {
+          shots: nineShots(30),
+          calibrated: true,
+          paused: true,
+        });
+        await settleFirstSnapshot(page);
+        // HTTP completion precedes the initial sphere bitmap decode (Q854).
+        await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
+        const priorPaint = await page.evaluate(() =>
+          globalThis.gjSpherePainted(),
         );
-      else if (ending === 'search cap')
-        await page.clock.fastForward(20 * 60 * 1000);
-      await page.evaluate(() => {
-        globalThis.probe.holdProfiled = false;
-        globalThis.probe.resumeProfiled();
-      });
-      if (ending === 'completion') {
-        for (let i = 0; i < 30; i++) {
-          if (await page.locator('#limitsStop').evaluate((el) => el.hidden))
-            break;
-          await page.clock.fastForward(1500);
-          await page.waitForTimeout(20);
-        }
-      }
-      await findIdle(page);
-      assert.match(
-        (await cellState(page)).status,
-        ending === 'Stop'
-          ? /The neck could be anywhere/
-          : ending === 'search cap'
-            ? /time cap/
-            : /could not tell the ends/,
-      );
-      assert.doesNotMatch((await cellState(page)).pose, /moving/);
-      // The featureless walk steps the neck before it gives up, so its pose
-      // is no longer measured; the other endings never move (Q1216).
-      const moved = await page.evaluate(() => globalThis.probe.moves);
-      assert.equal(moved > 0, ending === 'completion');
-      await colorSnapshots(page, 'red');
-      await page.evaluate(() => document.getElementById('shot').click());
-      await statusIs(page, /^Hold that frame\. Snapshot taken\./);
-      if (moved) {
+        assert.ok(priorPaint > 0);
+        // Q1220: hold only the survey's own picture bodies. A startup decode
+        // that lands after the gate (here forced on purpose) passes through
+        // instead of being counted as a survey decode.
+        await holdDecodes(page, false, { profiledOnly: true });
+        await page.evaluate(async () => {
+          const canvas = document.createElement('canvas');
+          const blob = await new Promise((r) => canvas.toBlob(r));
+          globalThis.probe.lateDecode = createImageBitmap(blob);
+        });
+        assert.deepEqual(
+          await page.evaluate(() => [
+            globalThis.probe.heldDecodes,
+            globalThis.probe.passedDecodes,
+          ]),
+          [0, 1],
+          'a late non-survey decode must not count as a held survey decode',
+        );
+        await page.evaluate(async () =>
+          (await globalThis.probe.lateDecode).close(),
+        );
+        await page.evaluate(() => {
+          globalThis.probe.travelMs = 2000;
+          document.getElementById('keyAll').click();
+        });
+        await page.waitForFunction(() =>
+          /^Pan \+30 .*moving/.test(
+            document.getElementById('pose').textContent,
+          ),
+        );
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.travelRequests),
+          [{ dx: 30, dy: 0, trackAim: true }],
+        );
+        // Q854 keeps Find from taking a neck that is physically still moving.
+        assert.equal(await page.locator('#limitsGo').isDisabled(), true);
+        await page.clock.runFor(510);
+        await page.waitForFunction(() => globalThis.probe.heldDecodes === 1);
+        // The trip ceiling releases movement even while its decode is held.
+        // The survey then waits on its final picture: Find can take over here.
+        await page.clock.runFor(1500);
+        await page.waitForFunction(() => globalThis.probe.heldDecodes === 2);
+        assert.deepEqual(await page.evaluate(() => globalThis.probe.done), [
+          'A',
+        ]);
+        assert.doesNotMatch((await cellState(page)).pose, /moving/);
+        assert.equal((await cellState(page)).now, 9);
+        const infoBefore = await page.locator('#limitsInfo').textContent();
+        const aimPostsBefore = await page.evaluate(
+          () => globalThis.probe.aimPosts.length,
+        );
+        await page.evaluate(() => {
+          const probe = globalThis.probe;
+          probe.surveyPictureSignal = probe.profiledSignals.at(-1);
+          probe.restoreDecodes();
+        });
+        // Q1219: one ending succeeds in a textured room, so the handoff is
+        // proven to reach a measured range, its save and the Sweep.
+        if (ending === 'measured range') {
+          await page.evaluate(() => (globalThis.probe.travelMs = 800));
+          await installFindRoom(page);
+        } else
+          await page.evaluate(() => {
+            const probe = globalThis.probe;
+            probe.holdProfiled = true;
+            // Every walk's progress line reports its measured steps.
+            probe.walkSteps = [];
+            new MutationObserver((records) => {
+              for (const record of records)
+                for (const node of record.addedNodes) {
+                  const m = /: (\d+) steps\.$/.exec(node.textContent);
+                  if (m) probe.walkSteps.push(Number(m[1]));
+                }
+            }).observe(document.getElementById('limitsInfo'), {
+              childList: true,
+              characterData: true,
+              subtree: true,
+            });
+          });
+        await page.evaluate(() => {
+          globalThis.probe.findStartedAt = Date.now();
+          document.getElementById('limitsGo').click();
+        });
+        if (ending !== 'measured range')
+          await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+        assert.equal(
+          await page.evaluate(
+            () => globalThis.probe.surveyPictureSignal.aborted,
+          ),
+          true,
+          'Find must abort the pending survey picture when it takes ownership',
+        );
+        assert.equal((await cellState(page)).now, 0);
+        assert.equal(
+          await page.locator('#grid').evaluate((el) => el.hidden),
+          true,
+        );
+        const status = (await cellState(page)).status;
+        // Actually resolve both old decodes; a late survey cannot reclaim
+        // Find's status, grid, sphere or thumbnails after ownership changes.
+        await page.evaluate(async () => {
+          globalThis.probe.releaseDecodes();
+          await Promise.all(globalThis.probe.decodes);
+        });
         await page.clock.runFor(50);
-        await settleShotPics(page);
+        assert.equal((await cellState(page)).status, status);
+        assert.equal((await cellState(page)).fresh, 0);
         assert.equal(await rawPics(page), null);
-        assert.match((await cellState(page)).pose, /^Position unknown/);
-        return;
-      }
-      await page.waitForFunction(() => {
-        const pics = JSON.parse(
-          globalThis.testStoredPictures(
-            'gm-shotpics:' + location.origin + '/A',
-          ) || '{}',
+        // Find previews in a separate sphere. The original room must retain
+        // its first picture and receive nothing from the superseded survey.
+        assert.equal(
+          await page.evaluate(() => globalThis.gjSpherePainted()),
+          priorPaint,
         );
-        return Object.keys(pics).length === 9;
-      });
-      assert.deepEqual(
-        (await shotPicRecords(page)).A,
-        Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [n, 'red'])),
-      );
-    },
-  ]),
+        if (ending === 'measured range') {
+          await advanceFindUntil(page, async () =>
+            (await page.locator('#status').textContent()).includes(
+              'Estimated range saved',
+            ),
+          );
+          const saved = await page.evaluate(() =>
+            globalThis.probe.aimPosts.at(-1),
+          );
+          assert.equal(saved?.[0], 'A', 'the owning bridge saves the range');
+          const {
+            panMin,
+            panMax,
+            tiltMin,
+            tiltMax,
+            fovH,
+            fovV,
+            tiltDegPerUnit,
+          } = saved[1];
+          assert.deepEqual(
+            [panMin, panMax, tiltMin, tiltMax],
+            [-60, 60, -20, 20],
+          );
+          // A 40-pixel shift per 10 pan units measures a roughly 96-degree lens.
+          assert.ok(Math.abs(fovH - 96) < 2, `measured fovH ${fovH}`);
+          assert.deepEqual((await cachedAim(page, 'A')).lens, {
+            fovH,
+            fovV,
+            tiltDegPerUnit,
+          });
+          assert.match(
+            await page.locator('#limitsInfo').textContent(),
+            /pan 12 steps of 10/,
+          );
+          // The superseded survey still left no thumbnails behind.
+          assert.equal(await rawPics(page), null);
+          // After its pause, the Sweep fills the rest of A's room.
+          const trips = await page.evaluate(
+            () => globalThis.probe.travels.length,
+          );
+          await page.clock.fastForward(1500);
+          let travels = trips;
+          for (let i = 0; i < 40 && travels === trips; i++) {
+            await page.waitForTimeout(50);
+            travels = await page.evaluate(
+              () => globalThis.probe.travels.length,
+            );
+          }
+          assert.ok(travels > trips, 'the Sweep must start after the save');
+          const sweepTrip = await page.evaluate(
+            (n) => globalThis.probe.travels[n],
+            trips,
+          );
+          assert.equal(sweepTrip[0], 'A', 'the Sweep runs on the owner');
+          // It starts at one end of the measured range: the left column.
+          assert.equal(sweepTrip[1].dx, -60);
+          return;
+        }
+        if (ending === 'Stop')
+          await page.evaluate(() =>
+            document.getElementById('limitsStop').click(),
+          );
+        else if (ending === 'search cap')
+          // A camera move that never answers, held well past the 20 s
+          // picture deadline: only the overall 20-minute cap can end it.
+          await page.evaluate(() => (globalThis.probe.holdMove = true));
+        await page.evaluate(() => {
+          globalThis.probe.holdProfiled = false;
+          globalThis.probe.resumeProfiled();
+        });
+        if (ending === 'search cap') {
+          for (let i = 0; i < 30; i++) {
+            if (await page.evaluate(() => !!globalThis.probe.resumeMove)) break;
+            await page.clock.fastForward(1500);
+            await page.waitForTimeout(20);
+          }
+          await page.waitForFunction(() => globalThis.probe.resumeMove);
+          const heldAt = await page.evaluate(() => Date.now());
+          const elapsed =
+            heldAt -
+            (await page.evaluate(() => globalThis.probe.findStartedAt));
+          await page.clock.fastForward(20 * 60 * 1000 - elapsed - 1);
+          // Just before expiry: Find still owns the camera.
+          assert.equal(
+            await page.locator('#limitsStop').evaluate((el) => el.hidden),
+            false,
+            'Find must still run 1 ms before its overall cap',
+          );
+          assert.equal(await page.locator('#limitsGo').isDisabled(), true);
+          assert.equal((await cellState(page)).status, status);
+          assert.ok(
+            (await page.evaluate(() => Date.now())) - heldAt > 20000,
+            'the held move outlasted the picture deadline',
+          );
+          await page.clock.fastForward(1);
+        }
+        if (ending === 'featureless give-up') {
+          for (let i = 0; i < 30; i++) {
+            if (await page.locator('#limitsStop').evaluate((el) => el.hidden))
+              break;
+            await page.clock.fastForward(1500);
+            await page.waitForTimeout(20);
+          }
+        }
+        await findIdle(page);
+        assert.match(
+          (await cellState(page)).status,
+          ending === 'Stop'
+            ? /The neck could be anywhere/
+            : /^Mapping gave up \(a step or time cap/,
+        );
+        // Stop came before any step; the other two endings sent steps, so
+        // their pose is no longer measured (Q1216).
+        const moved = ending !== 'Stop';
+        if (ending === 'search cap') {
+          assert.equal(
+            (await page.evaluate(() => Date.now())) -
+              (await page.evaluate(() => globalThis.probe.findStartedAt)),
+            20 * 60 * 1000,
+            'the overall search cap, not a picture deadline, ended Find',
+          );
+          assert.equal(await page.evaluate(() => globalThis.probe.moves), 1);
+          await page.evaluate(() => {
+            globalThis.probe.holdMove = false;
+            globalThis.probe.resumeMove();
+          });
+          await page.clock.fastForward(2000);
+          assert.equal(await page.evaluate(() => globalThis.probe.moves), 1);
+        }
+        if (ending === 'featureless give-up') {
+          // Featureless pictures: every small step measured zero movement.
+          // Each walk stops at its third still step past the backlash; that
+          // fifth step returns before reporting, so 10 steps leave 8 lines.
+          assert.deepEqual(
+            await page.evaluate(() => globalThis.probe.walkSteps),
+            Array(8).fill(0),
+          );
+          assert.equal(await page.evaluate(() => globalThis.probe.moves), 10);
+        }
+        if (ending === 'Stop')
+          assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+        // Nothing was measured: no trip back, no saved range, no new info.
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.travelRequests),
+          [{ dx: 30, dy: 0, trackAim: true }],
+        );
+        // The page may re-share its pose, but never a new range or lens.
+        for (const [bridge, aim] of await page.evaluate(
+          (n) => globalThis.probe.aimPosts.slice(n),
+          aimPostsBefore,
+        ))
+          assert.deepEqual(
+            [
+              bridge,
+              aim.panMin,
+              aim.panMax,
+              aim.tiltMin,
+              aim.tiltMax,
+              aim.fovH,
+            ],
+            ['A', -100, 100, -20, 20, 60],
+          );
+        assert.equal(
+          await page.locator('#limitsInfo').textContent(),
+          infoBefore,
+        );
+        assert.doesNotMatch((await cellState(page)).pose, /moving/);
+        if (moved) {
+          assert.match((await cellState(page)).status, /Position unknown/);
+          assert.match(
+            (await cellState(page)).pose,
+            /^Position unknown\. Run Find limits/,
+          );
+        } else assert.match((await cellState(page)).pose, /^Pan \+30 · Tilt 0/);
+        // Q1222: the explicit manual Snapshot, not a quiet refresh.
+        const snapshots = await page.evaluate(() => globalThis.probe.snapshots);
+        assert.doesNotMatch((await cellState(page)).status, /Snapshot taken/);
+        await colorSnapshots(page, 'red');
+        await page.evaluate(() => document.getElementById('shot').click());
+        await statusIs(page, /Snapshot taken|^Fresh frame/);
+        assert.match(
+          (await cellState(page)).status,
+          /^Hold that frame\. Snapshot taken\.$/,
+          'the Snapshot button must take the manual path',
+        );
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.snapshots),
+          snapshots + 1,
+        );
+        if (moved) {
+          // Q1216: the picture is shown and kept for Download, but it is
+          // filed neither into thumbnails nor into the room.
+          await page.clock.runFor(50);
+          await settleShotPics(page);
+          assert.equal(await rawPics(page), null);
+          assert.equal(
+            await page.evaluate(() => globalThis.gjSpherePainted()),
+            priorPaint,
+          );
+          assert.equal(await page.locator('#shotDl').isDisabled(), false);
+          return;
+        }
+        // The durable thumbnails prove the manual press captured a picture.
+        await page.waitForFunction(() => {
+          const pics = JSON.parse(
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ) || '{}',
+          );
+          return Object.keys(pics).length === 9;
+        });
+        assert.deepEqual(
+          (await shotPicRecords(page)).A,
+          Object.fromEntries(
+            [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [n, 'red']),
+          ),
+        );
+        // Q1221: the same capture is painted into the room at its known pose
+        // (pan +30 of a 350-degree, 200-unit range: yaw 52.5 degrees). The
+        // first picture at yaw 0 stays.
+        let painted = priorPaint;
+        for (let i = 0; i < 20 && painted === priorPaint; i++) {
+          await page.waitForTimeout(50);
+          painted = await page.evaluate(() => globalThis.gjSpherePainted());
+        }
+        assert.equal(
+          painted,
+          priorPaint + 1,
+          'the manual snapshot must paint the panorama',
+        );
+        await page.clock.fastForward(4001); // the panorama's quiet autosave
+        let stored = null;
+        for (let i = 0; i < 40 && stored?.at !== 'red'; i++) {
+          await page.waitForTimeout(100);
+          stored = await readSphere(page, 'A', 52.5);
+        }
+        assert.equal(stored?.at, 'red', 'new panorama pixel at yaw 52.5');
+        assert.notEqual(stored.center, 'red');
+      },
+      // Room for the paint, autosave and Sweep waits to reach their own
+      // assertions instead of the default 10 s case limit.
+      30000,
+    ],
+  ),
   ...['after its first accepted step', 'before its first move'].map(
     (moment) => [
       `Q1216: Cancel ${moment} decides whether Snapshot may file the view under the shown pose`,
@@ -9457,7 +9745,8 @@ export const surveyRaceCases = [
         });
       const before = await seeded();
       assert.ok(before.lit > 0);
-      await holdDecodes(page);
+      // Hold only survey picture bodies, never a late startup decode (Q1220).
+      await holdDecodes(page, false, { profiledOnly: true });
       await page.evaluate(() => {
         globalThis.probe.travelMs = 2000;
         document.getElementById('keyAll').click();
