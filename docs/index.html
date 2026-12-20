@@ -330,7 +330,13 @@
             <button type="button" id="shotCancel" class="ghost">Cancel</button>
           </form>
           <div class="row controls">
-            <button id="live" type="button" disabled aria-pressed="false">
+            <button
+              id="live"
+              type="button"
+              disabled
+              aria-pressed="false"
+              aria-describedby="liveNotice"
+            >
               Go live
             </button>
             <button id="sound" type="button" disabled aria-pressed="false">
@@ -379,6 +385,7 @@
             >
             <button id="zoomReset" type="button" disabled>Reset zoom</button>
           </div>
+          <p id="liveNotice" class="hint" role="status" hidden></p>
           <form
             id="sayForm"
             class="saybar"

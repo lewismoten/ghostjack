@@ -109,6 +109,7 @@ function setStatus(t, bad) {
   if (bad) snd.sfx.error();
 }
 function setConnected(on) {
+  setLiveNotice();
   const was = connected;
   connected = on;
   $('device').hidden = !on; // the header shows the camera only when one is jacked in
@@ -241,6 +242,7 @@ const net = netpath($('radar'), reduced);
 
 async function connect(e) {
   e?.preventDefault();
+  setLiveNotice();
   hideAsk();
   closeGrid();
   closeName();
@@ -649,9 +651,14 @@ let liveOn = false,
   liveHandle = null,
   liveLoop = null,
   liveStartTimer = 0,
+  liveFirstFrameCancel = null,
   liveToken = 0, // a new Go live or a stop cancels a start that is still waiting
   liveStart = null; // aborts the cross-origin stream request of that start (Q1229)
 let projectorNext = false;
+function setLiveNotice(message = '') {
+  $('liveNotice').textContent = message;
+  $('liveNotice').hidden = !message;
+}
 // Live quality: the 1080p main stream, or the small sub-stream (p1) that starts faster and runs lighter.
 // Recording and snapshots always use the main stream.
 let liveQ = store.get('gm-liveq', 'hd') === 'fast' ? 'fast' : 'hd';
@@ -667,6 +674,8 @@ for (const r of document.querySelectorAll('input[name="lq"]')) {
 }
 function stopLive() {
   clearTimeout(liveStartTimer);
+  liveFirstFrameCancel?.();
+  liveFirstFrameCancel = null;
   // A start still awaiting headers, the init segment or the source has no
   // handle yet. Close its request so the bridge stops streaming (Q1229).
   liveStart?.abort();
@@ -707,9 +716,11 @@ function scanReleasesCamera(request, owner) {
   if (request === bridgeRequest) scheduleInitialSnapshot();
 }
 // The picture is really playing: settle the loop sound, then Glassmouth says so.
-function liveStarted() {
-  if (!liveOn) return;
+function liveStarted(me) {
+  if (!liveOn || me !== liveToken) return;
   clearTimeout(liveStartTimer);
+  liveFirstFrameCancel?.();
+  liveFirstFrameCancel = null;
   setTimeout(() => {
     // the picture's noise with nothing aimed: two frames apart, for wall detection
     const a = liveFrame();
@@ -724,6 +735,7 @@ function liveStarted() {
   );
 }
 async function startLive() {
+  setLiveNotice();
   // Live owns the stage only while it is on. Keep a pending snapshot eligible
   // if Live stops or fails before that picture arrives (Q820), provided its
   // pose, crop and movement generation still match (Q993).
@@ -750,7 +762,6 @@ async function startLive() {
     setStatus('Lost the angle. Live view stopped.', true);
     stopLive();
   };
-  v.onplaying = liveStarted;
   const fail = (m) => {
     if (me !== liveToken) return;
     setStatus(`Lost the angle. Live view stopped: ${m}.`, true);
@@ -758,10 +769,29 @@ async function startLive() {
     stopLive();
   };
   // Both the fetch/MSE path and direct playback can stall before the first picture.
-  liveStartTimer = setTimeout(
-    () => fail('startup timed out. Press Go live to retry'),
-    LIVE_START_TIMEOUT_MS,
-  );
+  liveStartTimer = setTimeout(() => {
+    if (me !== liveToken) return;
+    setLiveNotice('Live startup timed out. Press Go live to retry.');
+    fail('startup timed out. Press Go live to retry');
+  }, LIVE_START_TIMEOUT_MS);
+  // `playing` also fires for audio-only MP4s. Only a picture can satisfy
+  // this attempt's startup deadline; Stop removes its frame observer.
+  if (v.requestVideoFrameCallback) {
+    const frame = v.requestVideoFrameCallback(() => liveStarted(me));
+    liveFirstFrameCancel = () => v.cancelVideoFrameCallback(frame);
+  } else {
+    const firstFrame = () => {
+      const frames = v.getVideoPlaybackQuality?.().totalVideoFrames;
+      if (
+        v.videoWidth > 0 &&
+        (frames === undefined ? v.currentTime > 0 : frames > 0)
+      )
+        liveStarted(me);
+    };
+    v.addEventListener('timeupdate', firstFrame);
+    liveFirstFrameCancel = () =>
+      v.removeEventListener('timeupdate', firstFrame);
+  }
   const url = `${base}/api/stream${liveQ === 'fast' ? '?profile=p1' : ''}`;
   // Cross-origin (the public page talking to localhost): fetch + MediaSource, because the browser can
   // block a <video src> to a private address that fetch() is allowed to reach (see live.js).

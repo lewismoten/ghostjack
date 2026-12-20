@@ -1056,15 +1056,21 @@ async function assertShotReadClosed(read) {
   }
 }
 
-// A second loopback origin holds /A/api/stream open. The case controls when
+// A loopback bridge holds /A/api/stream open. The case controls when
 // headers and MP4 boxes arrive and can observe when the server sees a close.
-async function withStartingStream(page, test) {
-  const pageOrigin = new URL(page.url()).origin;
+async function withStartingStream(
+  page,
+  test,
+  { sameOrigin = false, initialSnapshot = true } = {},
+) {
+  let pageOrigin = new URL(page.url()).origin;
   const server = createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', pageOrigin);
     res.setHeader('Access-Control-Allow-Headers', 'Authorization');
     res.setHeader('Access-Control-Allow-Private-Network', 'true');
     if (req.method === 'OPTIONS') return res.end();
+    if (sameOrigin && req.url === '/')
+      return res.end('<!doctype html><title>Live startup tests</title>');
     if (!req.url.startsWith('/A/api/stream')) {
       res.statusCode = 404;
       return res.end();
@@ -1082,14 +1088,17 @@ async function withStartingStream(page, test) {
   try {
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     const bridge = `http://127.0.0.1:${server.address().port}`;
-    assert.notEqual(bridge, pageOrigin);
+    if (sameOrigin) {
+      await page.goto(bridge);
+      pageOrigin = bridge;
+    } else assert.notEqual(bridge, pageOrigin);
     // As the owner does for the public page: allow this page to reach the
     // loopback bridge under Chromium's Local Network Access rules.
     await page
       .context()
       .grantPermissions(['local-network-access'], { origin: pageOrigin });
     await openApp(page, false, false);
-    await page.route(bridge + '/**', (route) => route.continue());
+    await page.route(bridge + '/A/api/stream*', (route) => route.continue());
     const nextStream = async (action) => {
       const [[stream]] = await Promise.all([
         once(server, 'stream', { signal: AbortSignal.timeout(3000) }),
@@ -1104,7 +1113,9 @@ async function withStartingStream(page, test) {
         document.getElementById('addr').value = bridge + '/A';
         document.getElementById('conn').requestSubmit();
       }, bridge);
-      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      if (initialSnapshot)
+        await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      else await aimReady(page);
     };
     await test({ connect, nextStream });
   } finally {
@@ -1118,6 +1129,45 @@ function mp4Box(type, payload = Buffer.alloc(0)) {
   header.writeUInt32BE(header.length + payload.length);
   header.write(type, 4, 'ascii');
   return Buffer.concat([header, payload]);
+}
+
+const liveMedia = new Map();
+function liveMediaFixture(audioOnly) {
+  if (!liveMedia.has(audioOnly)) {
+    // Synthetic silence or blue pixels only; no camera or recorded home media.
+    const result = spawnSync(
+      'ffmpeg',
+      [
+        '-v',
+        'error',
+        '-f',
+        'lavfi',
+        '-i',
+        audioOnly ? 'anullsrc=r=48000:cl=mono' : 'color=c=blue:s=32x32:r=5',
+        '-t',
+        '60',
+        ...(audioOnly ? ['-c:a', 'aac'] : ['-c:v', 'libx264', '-g', '5']),
+        '-movflags',
+        'empty_moov+default_base_moof',
+        '-frag_duration',
+        '500000',
+        '-f',
+        'mp4',
+        'pipe:1',
+      ],
+      { maxBuffer: 4 * 1024 * 1024 },
+    );
+    assert.equal(
+      result.status,
+      0,
+      result.error?.message ?? result.stderr.toString(),
+    );
+    liveMedia.set(
+      audioOnly,
+      Buffer.concat([result.stdout, mp4Box('free', Buffer.alloc(256 * 1024))]),
+    );
+  }
+  return liveMedia.get(audioOnly);
 }
 
 async function assertStreamClosed(stream, message) {
@@ -7388,6 +7438,235 @@ export const reloadCases = [
       assert.equal(await stageColor(page, '#video'), 'blue');
     },
   ],
+  ...[true, false].flatMap((sameOrigin) =>
+    [false, true].flatMap((fallback) =>
+      [true, false].map((audioOnly) => [
+        `Q1254: ${sameOrigin ? 'direct' : 'MSE reader'} ${audioOnly ? 'audio-only times out' : 'delayed video cancels deadline'} (${fallback ? 'timeupdate' : 'frame callback'})`,
+        (page) =>
+          withStartingStream(
+            page,
+            async ({ connect, nextStream }) => {
+              const bytes = liveMediaFixture(audioOnly);
+              await connect();
+              await page.clock.pauseAt(
+                await page.evaluate(() => Date.now() + 1000),
+              );
+              await page.locator('#video').evaluate((v, fallback) => {
+                if (fallback) v.requestVideoFrameCallback = undefined;
+                v.addEventListener('playing', () => {
+                  globalThis.probe.playing = true;
+                });
+              }, fallback);
+              const first = await nextStream(() =>
+                page.locator('#live').press('Enter'),
+              );
+              assert.equal(Boolean(first.auth), !sameOrigin);
+              if (!audioOnly) {
+                // Real media arrives late, within the original 20 s budget.
+                await page.clock.fastForward(18500);
+                assert.match(
+                  await page.locator('#status').textContent(),
+                  /Starting/,
+                );
+              }
+              let playback = first;
+              if (audioOnly && !sameOrigin) {
+                // The real MSE reader rejects an audio-only init, then the
+                // app tries the same bytes through the direct-playback path.
+                playback = await nextStream(() => first.res.write(bytes));
+                await assertStreamClosed(
+                  first,
+                  'unsupported MSE reader stayed open',
+                );
+                assert.equal(playback.auth, undefined);
+                playback.res.write(bytes);
+              } else first.res.write(bytes);
+              await page.waitForFunction(() => {
+                const v = document.getElementById('video');
+                return globalThis.probe.playing && v.currentTime > 0.05;
+              });
+              const picture = await page.locator('#video').evaluate((v) => ({
+                width: v.videoWidth,
+                frames: v.getVideoPlaybackQuality().totalVideoFrames,
+              }));
+              if (audioOnly) {
+                assert.deepEqual(picture, { width: 0, frames: 0 });
+                assert.match(
+                  await page.locator('#status').textContent(),
+                  /Starting/,
+                );
+                await page.clock.fastForward(19999);
+                assert.equal(playback.closed, false);
+                await page.clock.fastForward(1);
+                await assertStreamClosed(
+                  playback,
+                  'audio-only playback escaped deadline',
+                );
+                assert.equal(
+                  await page.locator('#live').textContent(),
+                  'Go live',
+                );
+                assert.equal(
+                  await page.locator('#liveNotice').isVisible(),
+                  true,
+                );
+                assert.match(
+                  await page.locator('#liveNotice').textContent(),
+                  /Go live to retry/,
+                );
+              } else {
+                assert.ok(picture.width > 0 && picture.frames > 0);
+                await page.waitForFunction(() =>
+                  /Sound is/.test(
+                    document.getElementById('status').textContent,
+                  ),
+                );
+                const pixel = await stageColor(page, '#video');
+                assert.ok(
+                  pixel === 'blue' ||
+                    (Array.isArray(pixel) &&
+                      pixel[2] > 240 &&
+                      pixel[0] < 20 &&
+                      pixel[1] < 20),
+                  `expected a blue video frame, got ${JSON.stringify(pixel)}`,
+                );
+                const startedAt = await page
+                  .locator('#video')
+                  .evaluate((v) => v.currentTime);
+                await page.waitForFunction(
+                  (startedAt) =>
+                    document.getElementById('video').currentTime >
+                    startedAt + 0.05,
+                  startedAt,
+                );
+                await page.clock.fastForward(2000);
+                assert.equal(playback.closed, false);
+                assert.equal(
+                  await page.locator('#live').getAttribute('aria-pressed'),
+                  'true',
+                );
+                assert.equal(
+                  await page.locator('#liveNotice').isHidden(),
+                  true,
+                );
+                await page.locator('#live').press('Enter');
+                await assertStreamClosed(
+                  playback,
+                  'Stop left valid playback open',
+                );
+              }
+            },
+            { sameOrigin },
+          ),
+      ]),
+    ),
+  ),
+  [
+    'Q1254: Stop cancels its frame callback and a late callback cannot settle a retry',
+    (page) =>
+      withStartingStream(page, async ({ connect, nextStream }) => {
+        await connect();
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+        await page.locator('#video').evaluate((v) => {
+          const callbacks = (globalThis.probe.frameCallbacks = []);
+          globalThis.probe.cancelledFrames = [];
+          v.requestVideoFrameCallback = (callback) => callbacks.push(callback);
+          v.cancelVideoFrameCallback = (id) =>
+            globalThis.probe.cancelledFrames.push(id);
+        });
+        const first = await nextStream(() =>
+          page.locator('#live').press('Enter'),
+        );
+        await page.locator('#live').press('Enter');
+        await assertStreamClosed(first, 'Stop left the first attempt open');
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.cancelledFrames),
+          [1],
+        );
+        const retry = await nextStream(() =>
+          page.locator('#live').press('Enter'),
+        );
+        await page.evaluate(() => globalThis.probe.frameCallbacks[0]());
+        assert.match(await page.locator('#status').textContent(), /Starting/);
+        await page.clock.fastForward(20000);
+        await assertStreamClosed(
+          retry,
+          'old frame callback cancelled the retry deadline',
+        );
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.cancelledFrames),
+          [1, 2],
+        );
+      }),
+  ],
+  ...[false, true].map((stills) => [
+    `Q1255: Live timeout notice survives ${stills ? 'periodic Stills' : 'the owed first snapshot'}`,
+    (page) =>
+      withStartingStream(
+        page,
+        async ({ connect, nextStream }) => {
+          await page.clock.pauseAt(
+            await page.evaluate(() => Date.now() + 1000),
+          );
+          await connect();
+          assert.equal(
+            await page.evaluate(() => globalThis.probe.snapshots),
+            0,
+          );
+          if (stills) {
+            await page.selectOption('#stills', '1');
+            await page.waitForFunction(() =>
+              /Stills every.*Frame 1/.test(
+                document.getElementById('status').textContent,
+              ),
+            );
+          }
+          const before = await page.evaluate(() => globalThis.probe.snapshots);
+          const first = await nextStream(() =>
+            page.locator('#live').press('Enter'),
+          );
+          await page.clock.fastForward(20000);
+          await assertStreamClosed(first, 'timeout left held headers open');
+          const notice = page.locator('#liveNotice');
+          const message = 'Live startup timed out. Press Go live to retry.';
+          assert.equal(await notice.textContent(), message);
+          assert.equal(await notice.isVisible(), true);
+          await page.clock.runFor(stills ? 1500 : 500);
+          await page.waitForFunction(
+            (before) => globalThis.probe.snapshots > before,
+            before,
+          );
+          await page.waitForFunction((stills) => {
+            const status = document.getElementById('status').textContent;
+            return stills
+              ? /Stills every.*Frame 2/.test(status)
+              : status === 'Fresh frame.';
+          }, stills);
+          assert.equal(await notice.textContent(), message);
+          assert.equal(await notice.isVisible(), true);
+          assert.equal(await page.locator('#snap').isVisible(), true);
+          if (stills) {
+            // UI checks run on a resumed clock so axe's own timers can finish.
+            await page.clock.resume();
+            await checkNoticeAccessibility(page);
+            await page.evaluate(() =>
+              document.getElementById('conn').requestSubmit(),
+            );
+          } else {
+            const retry = await nextStream(() =>
+              page.locator('#live').press('Enter'),
+            );
+            assert.equal(await notice.isHidden(), true);
+            assert.equal(await notice.textContent(), '');
+            await page.locator('#live').press('Enter');
+            await assertStreamClosed(retry, 'Stop left the retry open');
+          }
+          assert.equal(await notice.isHidden(), true);
+          assert.equal(await notice.textContent(), '');
+        },
+        { initialSnapshot: false },
+      ),
+  ]),
   ...['before the refresh timer fires', 'while the refresh is in flight'].map(
     (timing) => [
       `Q1231: an owed first refresh updates caches but leaves the selected Tape image (${timing})`,

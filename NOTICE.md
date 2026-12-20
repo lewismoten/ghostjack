@@ -648,3 +648,8 @@ Jack in checks it.
 OpenAI Codex (GPT-6) preserved each overlapping nudge's movement ID until its
 receipt settles and added browser regressions for Jack-in and reload while
 those receipts are pending (Q1235).
+
+OpenAI Codex (GPT-6) tied Live startup completion to the attempt's first video
+frame and added a persistent inline timeout notice, with synthetic audio-only,
+delayed-video, callback-cancellation and snapshot/Stills browser regressions
+(Q1254, Q1255).
