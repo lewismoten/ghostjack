@@ -616,3 +616,7 @@ running either way.
 
 OpenAI Codex fixed two races between Forget and Jack-in and added browser
 regressions for a delayed status response and a held frame lock (Q1237, Q1238).
+
+OpenAI Codex handled live-stream worker spawn errors and added a regression
+showing that a missing ffmpeg returns 503 and the bridge still serves aim
+requests (Q1244).

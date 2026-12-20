@@ -602,11 +602,19 @@ async function stream(req, res, profile) {
     { stdio: ['ignore', 'pipe', 'ignore'] },
   );
   children.add(p);
-  res.writeHead(200, {
-    'Content-Type': 'video/mp4',
-    'Cache-Control': 'no-store',
+  p.on('error', () => {
+    children.delete(p);
+    if (res.destroyed || res.writableEnded) return;
+    if (res.headersSent) res.end();
+    else json(res, 503, { error: 'stream unavailable' });
   });
-  p.stdout.pipe(res);
+  p.once('spawn', () => {
+    res.writeHead(200, {
+      'Content-Type': 'video/mp4',
+      'Cache-Control': 'no-store',
+    });
+    p.stdout.pipe(res);
+  });
   p.on('exit', () => {
     children.delete(p);
     res.end();
