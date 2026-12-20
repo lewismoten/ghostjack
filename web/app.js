@@ -1153,6 +1153,9 @@ function acceptMovement(request, dx, dy, ticket, shared) {
     !state.sharedAim.openMoves?.includes(ticket)
   )
     return;
+  // An open ticket can already be counted locally while its aim save is pending.
+  if (ticket != null && state.moves.some((move) => move.ticket === ticket))
+    return;
   // Adopt the committed travel directly on its live connection. If a save is
   // in flight, let its existing revision check order the receipt and the save.
   if (shared && request === bridgeRequest && request.ready && !state.writing) {
