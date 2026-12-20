@@ -25,6 +25,7 @@ async function recordFixture(page, failure) {
     const req = route.request();
     const path = new URL(req.url()).pathname.split('/api/')[1];
     const json = (body, status = 200) => route.fulfill({ json: body, status });
+    if (path === 'status') return json({ night: 'auto', inNightVision: false });
     if (!path.startsWith('record'))
       return json(path === 'voices' ? [] : { ok: true });
     const body = req.postDataJSON();

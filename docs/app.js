@@ -363,6 +363,8 @@ async function connect(e) {
         return setStatus('Wrong token. The ICE held.', true);
       }
       if (!r.ok) throw new Error(s.error);
+      if (typeof s?.night !== 'string' || typeof s.inNightVision !== 'boolean')
+        throw new Error('the bridge returned an invalid camera status');
       const attempt = request.pose.travelUnconfirmed;
       if (attempt) {
         // Fence a late POST and wait for the physical guard before restoring
