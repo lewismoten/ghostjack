@@ -1056,10 +1056,8 @@ async function assertShotReadClosed(read) {
   }
 }
 
-// Q1229: a second loopback origin answers /A/api/stream with HTTP 200 and a
-// lone 8-byte ftyp box, then holds the response before moov, like a camera
-// that is slow to send its init segment. The page's other bridge calls stay
-// mocked. Each request records when the server sees its response close.
+// A second loopback origin holds /A/api/stream open. The case controls when
+// headers and MP4 boxes arrive and can observe when the server sees a close.
 async function withStartingStream(page, test) {
   const pageOrigin = new URL(page.url()).origin;
   const server = createServer((req, res) => {
@@ -1078,8 +1076,7 @@ async function withStartingStream(page, test) {
         resolve();
       });
     });
-    res.writeHead(200, { 'Content-Type': 'video/mp4' });
-    res.write(mp4Box('ftyp'));
+    res.setHeader('Content-Type', 'video/mp4');
     server.emit('stream', stream);
   });
   try {
@@ -1091,7 +1088,7 @@ async function withStartingStream(page, test) {
     await page
       .context()
       .grantPermissions(['local-network-access'], { origin: pageOrigin });
-    const connect = await openApp(page, false, false);
+    await openApp(page, false, false);
     await page.route(bridge + '/**', (route) => route.continue());
     const nextStream = async (action) => {
       const [[stream]] = await Promise.all([
@@ -1100,16 +1097,28 @@ async function withStartingStream(page, test) {
       ]);
       return stream;
     };
-    await test({ bridge, connect, nextStream });
+    const connect = async () => {
+      await page.evaluate((bridge) => {
+        globalThis.probe.nativeStream = true;
+        document.getElementById('token').value = 'live-test-token';
+        document.getElementById('addr').value = bridge + '/A';
+        document.getElementById('conn').requestSubmit();
+      }, bridge);
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+    };
+    await test({ connect, nextStream });
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
 }
 
-// An empty top-level MP4 box of the given type (8 bytes).
-const mp4Box = (type) =>
-  Buffer.concat([Buffer.from([0, 0, 0, 8]), Buffer.from(type, 'latin1')]);
+function mp4Box(type, payload = Buffer.alloc(0)) {
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(header.length + payload.length);
+  header.write(type, 4, 'ascii');
+  return Buffer.concat([header, payload]);
+}
 
 async function assertStreamClosed(stream, message) {
   let timeout;
@@ -7113,15 +7122,9 @@ export const reloadCases = [
   ...['Tape View', 'Stop live'].map((stopper) => [
     `Q1229: ${stopper} closes a cross-origin live stream that is still starting, and Go live works after it`,
     (page) =>
-      withStartingStream(page, async ({ bridge, nextStream }) => {
+      withStartingStream(page, async ({ connect, nextStream }) => {
         await colorSnapshots(page, 'red', 'image/jpeg');
-        await page.evaluate((bridge) => {
-          globalThis.probe.nativeStream = true;
-          document.getElementById('token').value = 'live-test-token';
-          document.getElementById('addr').value = bridge + '/A';
-          document.getElementById('conn').requestSubmit();
-        }, bridge);
-        await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+        await connect();
         assert.equal(await stageColor(page), 'red');
         await page.locator('#shotSave').press('Enter');
         const liveState = () =>
@@ -7133,6 +7136,7 @@ export const reloadCases = [
           const stream = await nextStream(() =>
             page.locator('#live').press('Enter'),
           );
+          stream.res.write(mp4Box('ftyp'));
           assert.equal(stream.auth, 'Bearer live-test-token');
           // The page's own reader has taken the ftyp box and awaits moov.
           await page.waitForFunction(
@@ -7200,6 +7204,90 @@ export const reloadCases = [
         );
       }),
   ]),
+  ...['headers', 'init segment', 'sourceopen'].map((phase) => [
+    `Q1241: a Live startup stalled at ${phase} closes its fetch and can retry`,
+    (page) =>
+      withStartingStream(page, async ({ connect, nextStream }) => {
+        await connect();
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+        if (phase === 'sourceopen') {
+          await page.evaluate(() => {
+            window.MediaSource = class extends MediaSource {
+              constructor() {
+                super();
+                this.addEventListener('sourceopen', (event) => {
+                  event.stopImmediatePropagation();
+                  globalThis.probe.heldOpen = true;
+                });
+              }
+            };
+          });
+        }
+
+        const live = page.locator('#live');
+        const start = () => nextStream(() => live.press('Enter'));
+        const first = await start();
+        if (phase !== 'headers') {
+          first.res.write(mp4Box('ftyp'));
+          await page.waitForFunction(
+            () => globalThis.probe.streamReads[0] === 8,
+          );
+        }
+        if (phase === 'sourceopen') {
+          // Just enough codec metadata for live.js to attach the MediaSource.
+          first.res.write(
+            mp4Box('moov', mp4Box('avcC', Buffer.from([1, 0x42, 0, 0x1e]))),
+          );
+          await page.waitForFunction(() => globalThis.probe.heldOpen);
+        }
+        await page.clock.fastForward(19999);
+        assert.match(await page.locator('#status').textContent(), /Starting/);
+        assert.equal(first.closed, false);
+        await page.clock.fastForward(1);
+        await assertStreamClosed(
+          first,
+          'the startup deadline left the request open',
+        );
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.streamSignals[0].aborted),
+          true,
+        );
+        assert.equal(await live.getAttribute('aria-pressed'), 'false');
+        assert.equal(await page.locator('#video').getAttribute('src'), null);
+        assert.match(
+          await page.locator('#status').textContent(),
+          /timed out.*Go live to retry/i,
+        );
+
+        const retry = await start();
+        await page.clock.fastForward(10000);
+        await live.press('Enter');
+        await assertStreamClosed(retry, 'Stop left the retry open');
+        const replacement = await start();
+        await page.clock.fastForward(10001);
+        assert.equal(replacement.closed, false);
+        assert.equal(await live.getAttribute('aria-pressed'), 'true');
+        assert.match(await page.locator('#status').textContent(), /Starting/);
+        await live.press('Enter');
+        await assertStreamClosed(replacement, 'Stop left the replacement open');
+      }),
+  ]),
+  [
+    'Q1241: a playing Live view stays open past its startup deadline',
+    async (page) => {
+      await openRedSnapshot(page);
+      await playBlueVideo(page);
+      const playing = await page.locator('#status').textContent();
+      assert.match(playing, /Sound is/);
+      await page.clock.fastForward(60000);
+      assert.equal(
+        await page.locator('#live').getAttribute('aria-pressed'),
+        'true',
+      );
+      assert.equal(await page.locator('#status').textContent(), playing);
+      assert.equal(await stageColor(page, '#video'), 'blue');
+    },
+  ],
   ...['before the refresh timer fires', 'while the refresh is in flight'].map(
     (timing) => [
       `Q1231: an owed first refresh updates caches but leaves the selected Tape image (${timing})`,

@@ -644,9 +644,11 @@ async function snapshot(auto = false, showOnStage = true) {
   }
 }
 
+const LIVE_START_TIMEOUT_MS = 20000;
 let liveOn = false,
   liveHandle = null,
   liveLoop = null,
+  liveStartTimer = 0,
   liveToken = 0, // a new Go live or a stop cancels a start that is still waiting
   liveStart = null; // aborts the cross-origin stream request of that start (Q1229)
 let projectorNext = false;
@@ -664,6 +666,7 @@ for (const r of document.querySelectorAll('input[name="lq"]')) {
   };
 }
 function stopLive() {
+  clearTimeout(liveStartTimer);
   // A start still awaiting headers, the init segment or the source has no
   // handle yet. Close its request so the bridge stops streaming (Q1229).
   liveStart?.abort();
@@ -706,6 +709,7 @@ function scanReleasesCamera(request, owner) {
 // The picture is really playing: settle the loop sound, then Glassmouth says so.
 function liveStarted() {
   if (!liveOn) return;
+  clearTimeout(liveStartTimer);
   setTimeout(() => {
     // the picture's noise with nothing aimed: two frames apart, for wall detection
     const a = liveFrame();
@@ -753,6 +757,11 @@ async function startLive() {
     foley.staticBurst();
     stopLive();
   };
+  // Both the fetch/MSE path and direct playback can stall before the first picture.
+  liveStartTimer = setTimeout(
+    () => fail('startup timed out. Press Go live to retry'),
+    LIVE_START_TIMEOUT_MS,
+  );
   const url = `${base}/api/stream${liveQ === 'fast' ? '?profile=p1' : ''}`;
   // Cross-origin (the public page talking to localhost): fetch + MediaSource, because the browser can
   // block a <video src> to a private address that fetch() is allowed to reach (see live.js).
