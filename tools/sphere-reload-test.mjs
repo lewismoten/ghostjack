@@ -5956,6 +5956,107 @@ export const reloadCases = [
     },
   ],
   [
+    'Q1237: Forget keeps a pending Jack-in flatlined after its status body arrives',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.auth = [];
+        document.getElementById('token').value = 'expired-test-token';
+        const fetch = window.fetch;
+        window.fetch = async (url, options) => {
+          const response = await fetch(url, options);
+          if (url.endsWith('/api/status') && response.ok) {
+            const json = response.json.bind(response);
+            response.json = async () => {
+              const body = await json();
+              await new Promise((resolve) => (probe.releaseStatus = resolve));
+              return body;
+            };
+          }
+          return response;
+        };
+      });
+      await connect('A');
+      await page.waitForFunction(() => globalThis.probe.releaseStatus);
+      await page.locator('#forgetIce').evaluate((button) => button.click());
+      await statusIs(page, /^ICE forgotten/);
+      await page.evaluate(() => globalThis.probe.releaseStatus());
+      await page.clock.runFor(3500);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.auth), [
+        {
+          resource: 'status',
+          bearer: 'Bearer expired-test-token',
+          allowed: true,
+        },
+      ]);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.handshakes), [
+        'A',
+      ]);
+      assert.equal(await page.locator('#hConn').textContent(), 'FLATLINE');
+      for (const id of ['live', 'shot', 'sayGo', 'keySet', 'jackOut'])
+        assert.ok(await page.locator('#' + id).isDisabled(), id);
+      assert.equal(
+        await page.evaluate(() => localStorage.getItem('token')),
+        null,
+      );
+      assert.equal(await page.locator('#token').inputValue(), '');
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'ICE forgotten. This browser no longer holds the token.',
+      );
+    },
+  ],
+  ...['same tab', 'second tab'].map((where) => [
+    `Q1238: a held frame lock cannot delay Forget into a later Jack-in in the ${where}`,
+    async (page) => {
+      const connectA = await openApp(page, false, false);
+      const next = where === 'same tab' ? page : await page.context().newPage();
+      let connectB = connectA;
+      if (next !== page) {
+        await next.goto(new URL(page.url()).origin);
+        connectB = await openApp(next, false, false);
+      }
+      await page.evaluate(() => {
+        document.getElementById('token').value = 'first-session';
+      });
+      await connectA('A');
+      await aimReady(page);
+      await page.clock.fastForward(305);
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      await page.evaluate(() => {
+        navigator.locks.request(
+          'ghostjack-last-frame',
+          () =>
+            new Promise(
+              (resolve) => (globalThis.probe.releaseFrameLock = resolve),
+            ),
+        );
+      });
+      await page.waitForFunction(() => globalThis.probe.releaseFrameLock);
+      await page.locator('#forgetIce').evaluate((button) => button.click());
+      await next.clock.pauseAt(await next.evaluate(() => Date.now() + 10000));
+      await next.evaluate(() => {
+        document.getElementById('token').value = 'second-session';
+      });
+      await connectB('B');
+      await aimReady(next);
+      const status = await next.locator('#status').textContent();
+      assert.match(status, /Night vision:/);
+      const previous = await page.locator('#status').textContent();
+      await page.evaluate(() => globalThis.probe.releaseFrameLock());
+      await frameLockIdle(page);
+      assert.equal(await next.locator('#status').textContent(), status);
+      assert.equal(await page.locator('#status').textContent(), previous);
+      assert.equal(await next.locator('#hConn').textContent(), 'JACKED IN');
+      assert.ok(await next.locator('#shot').isEnabled());
+      assert.equal(
+        await next.evaluate(() => localStorage.getItem('token')),
+        'second-session',
+      );
+    },
+  ]),
+  [
     'Forget the ICE prevents a pending frame decode from restoring lastFrame after reload',
     async (page) => {
       const connect = await openApp(page, false);

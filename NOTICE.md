@@ -613,3 +613,6 @@ later still has its process stopped (Q1236). Its regressions run the real
 bridge with a held address lookup and a stand-in stream process, close the
 request before and after the address arrives, and require no process left
 running either way.
+
+OpenAI Codex fixed two races between Forget and Jack-in and added browser
+regressions for a delayed status response and a held frame lock (Q1237, Q1238).
