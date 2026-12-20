@@ -131,11 +131,21 @@ export function netpath(host, reduced) {
   }
   function finish() {
     cancelAnimationFrame(raf);
+    clearTimeout(hideTimer);
     host.hidden = true;
-    resolveDone?.();
+    const done = resolveDone;
+    resolveDone = null;
+    done?.();
   }
+  // Each start() is one attempt. Only the latest attempt may end or cancel the
+  // overlay; an older one's end resolves at once and changes nothing (Q1248).
+  let attempt = 0;
+  let hideTimer;
   return {
+    // Returns this attempt's id for end() and cancel().
     start() {
+      finish();
+      attempt++;
       host.hidden = false;
       result = null;
       label.classList.remove('bad');
@@ -143,30 +153,36 @@ export function netpath(host, reduced) {
       if (reduced) {
         cv.hidden = true;
         host.classList.add('static');
-        return;
+        return attempt;
       }
       host.classList.remove('static');
       cv.hidden = false;
       t0 = performance.now();
       raf = requestAnimationFrame(draw);
+      return attempt;
     },
     // ok: true shows the jacked-in moment, false the no-carrier one. Resolves when it has played.
-    end(ok) {
+    end(ok, id = attempt) {
+      if (id !== attempt) return Promise.resolve();
       result = ok;
       if (reduced) {
         label.textContent = ok ? 'JACKED IN' : 'NO CARRIER';
-        return new Promise((r) =>
-          setTimeout(() => {
-            host.hidden = true;
-            r();
-          }, 500),
-        );
+        return new Promise((r) => {
+          resolveDone = r;
+          hideTimer = setTimeout(finish, 500);
+        });
       }
       const wait = Math.max(0, MIN_MS - (performance.now() - t0));
       return new Promise((r) => {
         resolveDone = r;
         doneAt = performance.now() + wait;
       });
+    },
+    // Hide the overlay at once, without a verdict: the attempt was abandoned.
+    cancel(id = attempt) {
+      if (id !== attempt) return;
+      attempt++;
+      finish();
     },
   };
 }
