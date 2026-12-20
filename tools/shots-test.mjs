@@ -1628,7 +1628,10 @@ export const savedShotCases = [
         const attempt = 'late-travel';
         const read = await post('/api/travel/reconcile', { attempt });
         assert.equal(read.status, 200);
-        assert.deepEqual(await read.json(), { receipt: null });
+        assert.deepEqual(await read.json(), {
+          outcome: 'not-dispatched',
+          receipt: null,
+        });
         const late = await post('/api/travel', {
           attempt,
           dx: 30,

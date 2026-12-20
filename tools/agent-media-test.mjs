@@ -225,6 +225,122 @@ test('Q935 a stale arrival cannot shorten another trip', async (t) => {
   assert.ok(second.travelId && second.travelId !== first.travelId);
 });
 
+for (const endpoint of ['move', 'travel']) {
+  test(`Q1259 ${endpoint} preserves an unknown dispatch after a consumed move loses its acknowledgment and the bridge restarts`, async (t) => {
+    const f = fixture(t);
+    const attempt = `${endpoint}-lost-ack`;
+    f.write(
+      'camera.mjs',
+      `
+      import assert from 'node:assert/strict';
+      import { readFileSync, writeFileSync } from 'node:fs';
+      const file = (name) => new URL(name, import.meta.url);
+      export async function move(dx, dy) {
+        const fences = JSON.parse(readFileSync(file('.config/ghostjack/movement-dispatches.json')));
+        assert.ok(fences.includes('${attempt}'), 'fence is durable before the camera consumes the move');
+        writeFileSync(file('displacement.json'), JSON.stringify({ pan: dx, tilt: dy }));
+        throw new Error('simulated acknowledgment lost after camera queued move');
+      }
+      export const shutdown = async () => {};
+    `,
+    );
+    const first = await f.bridge();
+    const response = await first.api(endpoint, {
+      dx: 10,
+      dy: 0,
+      trackAim: true,
+      attempt,
+    });
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error, /acknowledgment lost/);
+    assert.deepEqual(JSON.parse(readFileSync(f.path('displacement.json'))), {
+      pan: 10,
+      tilt: 0,
+    });
+    await sleep(endpoint === 'travel' ? 1300 : 1100);
+    const check = async (api) => {
+      const result = await api(`${endpoint}/reconcile`, { attempt });
+      assert.equal(result.status, 200);
+      assert.deepEqual(await result.json(), {
+        outcome: 'unknown',
+        receipt: null,
+      });
+      const aim = await (await api('aim')).json();
+      assert.deepEqual([aim.issued, aim.openMoves], [0, []]);
+      assert.equal((await api(endpoint, { dx: 10, attempt })).status, 409);
+    };
+    await check(first.api);
+    await first.stop('SIGKILL');
+    const second = await f.bridge();
+    await check(second.api);
+    assert.deepEqual(JSON.parse(readFileSync(f.path('displacement.json'))), {
+      pan: 10,
+      tilt: 0,
+    });
+  });
+}
+
+test('Q1259 a failed durable dispatch fence never calls the camera and reconciles as not-dispatched', async (t) => {
+  const f = fixture(t);
+  mkdirSync(f.path('.config/ghostjack/movement-dispatches.json.tmp'));
+  const { api } = await f.bridge();
+  const attempt = 'fence-write-failed';
+  assert.equal(
+    (await api('move', { dx: 10, trackAim: true, attempt })).status,
+    502,
+  );
+  assert.equal(existsSync(f.path('move-request')), false);
+  const result = await api('move/reconcile', { attempt });
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), {
+    outcome: 'not-dispatched',
+    receipt: null,
+  });
+});
+
+test('Q1259 an accepted receipt is explicit and an unwritten receipt cannot retire its durable fence', async (t) => {
+  const f = fixture(t);
+  mkdirSync(f.path('.config/ghostjack/aim.json.tmp'));
+  const first = await f.bridge();
+  const accepted = await first.api('move', {
+    dx: 10,
+    trackAim: true,
+    attempt: 'accepted-memory-only',
+  });
+  assert.equal(accepted.status, 200);
+  const receipt = await accepted.json();
+  await sleep(1100);
+  const result = await first.api('move/reconcile', {
+    attempt: 'accepted-memory-only',
+  });
+  assert.deepEqual(await result.json(), { outcome: 'accepted', receipt });
+  assert.equal(
+    (
+      await first.api('move', {
+        dx: 10,
+        trackAim: true,
+        attempt: 'second-memory-only',
+      })
+    ).status,
+    200,
+  );
+  assert.deepEqual(
+    JSON.parse(
+      readFileSync(f.path('.config/ghostjack/movement-dispatches.json')),
+    ),
+    ['accepted-memory-only', 'second-memory-only'],
+  );
+  await first.stop('SIGKILL');
+  const second = await f.bridge();
+  const restored = await second.api('move/reconcile', {
+    attempt: 'accepted-memory-only',
+  });
+  assert.deepEqual(await restored.json(), {
+    outcome: 'unknown',
+    receipt: null,
+  });
+});
+
 test('Q936 recording startup reserves the stream and releases it on failure and completion', async (t) => {
   const f = fixture(t);
   f.write('stream-delay', '400');

@@ -1604,6 +1604,156 @@ async function assertAim(page, pan, tilt, moving = false) {
 }
 
 const aimReconciliationCases = [
+  ...['headers', 'JSON body'].map((stage) => [
+    `Q1258: a stalled nudge ${stage} is bounded across same-bridge Jack-in`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { ...measuredAim, pan: 30, tilt: 4 },
+        async (a, attach, read) => {
+          await a.connect();
+          await page.evaluate((stage) => {
+            const fetch = window.fetch;
+            window.fetch = async (url, options) => {
+              if (!url.endsWith('/api/move')) return fetch(url, options);
+              globalThis.probe.nudgeSignal = options.signal;
+              const response = await fetch(url, options);
+              if (stage === 'JSON body') {
+                const json = response.json.bind(response);
+                response.json = async () => {
+                  await new Promise(
+                    (resolve) => (globalThis.probe.releaseNudgeBody = resolve),
+                  );
+                  return json();
+                };
+              }
+              return response;
+            };
+          }, stage);
+          const held = new Promise((resolve) => (a.held = resolve));
+          a.holdMove = stage === 'headers';
+          await nudgeRight(page);
+          if (a.holdMove) await held;
+          else
+            await page.waitForFunction(() => globalThis.probe.releaseNudgeBody);
+          const pending = (await cachedAim(page, 'A')).pendingMoves;
+          assert.equal(pending.length, 1);
+          assert.deepEqual((await read()).openMoves, [1]);
+          const reading = page.waitForResponse('**/A/api/aim');
+          const reconnected = a.connect();
+          await reading;
+          await page.waitForFunction(
+            () =>
+              document.getElementById('pose').textContent ===
+              'Position unknown',
+          );
+          assert.equal(a.reconciles.length, 0);
+          assert.equal(
+            await page.evaluate(() => globalThis.probe.nudgeSignal.aborted),
+            false,
+          );
+          assert.equal(await page.locator('#shot').isDisabled(), true);
+          assert.equal(await page.locator('.pad button:enabled').count(), 0);
+          await nudgeRight(page);
+          assert.equal(a.movements.length, 1);
+
+          // The real bridge's guard expires in wall time; the page's five
+          // second response deadline uses its paused clock.
+          await new Promise((resolve) => setTimeout(resolve, 1100));
+          const recovered = page.waitForResponse('**/A/api/move/reconcile');
+          await page.clock.fastForward(5001);
+          assert.equal((await recovered).status(), 200);
+          await reconnected;
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.startsWith('Pan +40 '),
+          );
+          assert.equal(
+            await page.evaluate(() => globalThis.probe.nudgeSignal.aborted),
+            true,
+          );
+          assert.equal((await cachedAim(page, 'A')).pendingMoves, undefined);
+          await a.flush();
+          await assertAim(page, 40, 4);
+          assert.deepEqual((await read()).openMoves, []);
+          // A late original response must not apply the displacement twice.
+          a.release?.();
+          await page.evaluate(() => globalThis.probe.releaseNudgeBody?.());
+          await page.clock.runFor(60000);
+          await assertAim(page, 40, 4);
+          assert.deepEqual(a.movements, [['/api/move', 200]]);
+          assert.equal(a.reconciles.length, 1);
+        },
+      );
+    },
+    20000,
+  ]),
+  ...['move', 'travel'].map((kind) => [
+    `Q1259: an unknown ${kind} dispatch stays unknown across Jack-in and reload`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate((kind) => {
+        globalThis.probe.realAimBridge = 'A';
+        localStorage.setItem(
+          'gm-aim:' + location.origin + '/A',
+          JSON.stringify({
+            trusted: true,
+            pan: 30,
+            tilt: 4,
+            ...(kind === 'move'
+              ? { pendingMoves: ['lost-ack'] }
+              : { travelUnconfirmed: 'lost-ack' }),
+          }),
+        );
+      }, kind);
+      // Keep bridge protocol routes working after reload discards openApp's
+      // in-page fetch stand-in. Reconciliation itself uses the native fetch.
+      await page.route('**/A/api/{hello,status,aim}', (route) =>
+        route.fulfill({
+          json: { ok: true, night: 'auto', issued: 1, openMoves: [1] },
+        }),
+      );
+      await page.route(`**/A/api/${kind}/reconcile`, (route) =>
+        route.fulfill({ json: { outcome: 'unknown', receipt: null } }),
+      );
+      for (let i = 0; i < 2; i++) {
+        await connect('A');
+        await statusIs(page, /(?:Nudge|Travel) unconfirmed/);
+        assert.equal(
+          await page.locator('#pose').textContent(),
+          'Position unknown',
+        );
+        assert.equal(await page.locator('#shot').isDisabled(), true);
+        assert.equal(await page.locator('.pad button:enabled').count(), 0);
+        const cached = await cachedAim(page, 'A');
+        assert.deepEqual([cached.pan, cached.tilt], [30, 4]);
+        assert.deepEqual(
+          kind === 'move' ? cached.pendingMoves : cached.travelUnconfirmed,
+          kind === 'move' ? ['lost-ack'] : 'lost-ack',
+        );
+        await page.clock.runFor(60000);
+      }
+      await page.reload();
+      await connect('A');
+      await statusIs(page, /(?:Nudge|Travel) unconfirmed/);
+      assert.equal(
+        await page.locator('#pose').textContent(),
+        'Position unknown',
+      );
+      assert.equal(await page.locator('#shot').isDisabled(), true);
+      assert.equal(await page.locator('.pad button:enabled').count(), 0);
+      // A trustworthy later receipt can recover the original displacement.
+      await page.unroute(`**/A/api/${kind}/reconcile`);
+      await page.route(`**/A/api/${kind}/reconcile`, (route) =>
+        route.fulfill({
+          json: { outcome: 'accepted', receipt: { dx: 10, dy: 0, ticket: 1 } },
+        }),
+      );
+      await connect('A');
+      await aimReady(page);
+      await assertAim(page, 40, 4);
+    },
+  ]),
   [
     'Aim reconciliation Q883: two browsers reconcile separate axes and a lost save response once',
     async (page) => {
@@ -1783,12 +1933,25 @@ const aimReconciliationCases = [
           await a.connect('B');
           await page.clock.runFor(1000);
         }
-        if (order === 'same address' || order === 'A-B-A') await a.connect();
+        let reconnect;
+        if (order === 'same address' || order === 'A-B-A') {
+          if (travel) await a.connect();
+          else {
+            // Q1258: this Jack-in can load aim, but its pose controls must
+            // wait for the outstanding nudge reply rather than permit a move.
+            const reading = page.waitForResponse('**/A/api/aim');
+            reconnect = a.connect();
+            await reading;
+            assert.equal(await page.locator('#shot').isDisabled(), true);
+            assert.equal(await page.locator('.pad button:enabled').count(), 0);
+          }
+        }
         const received = page.waitForEvent('requestfinished', {
           predicate: (req) => /\/api\/(move|travel)$/.test(req.url()),
         });
         a.release();
         await received;
+        await reconnect;
         if (order === 'on B') {
           assert.match(
             await page.locator('#pose').textContent(),
@@ -8080,7 +8243,7 @@ export const reloadCases = [
     },
   ]),
   [
-    'Q998: a snapshot requested during a pending nudge survives its definite refusal',
+    'Q998/Q1258: Snapshot waits for a pending nudge to be definitely refused',
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
@@ -8098,14 +8261,20 @@ export const reloadCases = [
       await page.locator('#live').press('Enter');
       await page.locator('.pad [data-dx="10"][data-dy="0"]').press('Enter');
       await page.waitForFunction(() => globalThis.probe.resumeMove);
+      assert.equal(await page.locator('#shot').isDisabled(), true);
+      assert.equal(await page.locator('.pad button:enabled').count(), 0);
+      // Even a programmatic click cannot capture at an unknown pose.
+      await page.locator('#shot').evaluate((button) => button.onclick());
+      assert.equal(await page.evaluate(() => globalThis.probe.snapshots), 0);
+      await page.evaluate(() => globalThis.probe.resumeMove());
+      await statusIs(page, /Lost the angle\. Move failed:/);
+      assert.equal(await page.locator('#shot').isEnabled(), true);
       await page.evaluate(() => {
         globalThis.probe.pendingSnapshot = document
           .getElementById('shot')
           .onclick();
       });
       await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
-      await page.evaluate(() => globalThis.probe.resumeMove());
-      await statusIs(page, /Lost the angle\. Move failed:/);
       await trackFrameDecodes(page);
       await page.evaluate(async () => {
         globalThis.probe.resumeSnapshot();
@@ -8164,10 +8333,20 @@ export const reloadCases = [
       await nudge(10);
       if (later) {
         await page.waitForFunction(() => globalThis.probe.resumeMove);
+        assert.equal(await page.locator('#shot').isDisabled(), true);
+        assert.equal(await page.locator('.pad button:enabled').count(), 0);
+        // A later move must wait for this refusal. It still invalidates the
+        // restored thumbnail, whether its reply is accepted or uncertain.
+        await page.evaluate(() => {
+          globalThis.probe.moveError = 'earlier nudge refused';
+          globalThis.probe.resumeMove();
+        });
+        await statusIs(page, /Move failed: earlier nudge refused/);
         await page.evaluate((outcome) => {
           globalThis.probe.holdMove = false;
           globalThis.probe.moveStatus =
             outcome === 'later uncertainty' ? 502 : 0;
+          globalThis.probe.moveError = 'later nudge uncertain';
         }, outcome);
         await page.clock.runFor(1150);
         await nudge(10);
@@ -8179,18 +8358,15 @@ export const reloadCases = [
           await statusIs(page, /^Nudged one small step/);
           await assertAim(page, 0, 0);
         } else await statusIs(page, /Lost the angle\. Move failed:/);
-        await page.evaluate(() => {
-          globalThis.probe.moveStatus = 429;
-          globalThis.probe.moveError = 'earlier nudge refused';
-          globalThis.probe.resumeMove();
-        });
       }
       await statusIs(
         page,
         outcome === 'network error'
           ? /Lost the angle\. Move failed:.*browser/
           : later
-            ? /Lost the angle\. Move failed: earlier nudge refused/
+            ? outcome === 'later movement'
+              ? /^Nudged one small step/
+              : /Lost the angle\. Move failed: later nudge uncertain/
             : /Lost the angle\. Move failed: rate limited/,
       );
       await page.locator('#live').press('Enter');
@@ -14269,6 +14445,7 @@ export const surveyRaceCases = [
       const connect = await openApp(page, false, false, '', true);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
       await page.evaluate(() => {
+        globalThis.probe.holdMove = true;
         globalThis.probe.aimLens = {
           A: { fovH: 60, fovV: 40, tiltDegPerUnit: 1 },
         };
@@ -14306,15 +14483,21 @@ export const surveyRaceCases = [
       await touch('touchMove', [{ x: x + 30, y }]);
       await touch('touchMove', [{ x: x + 60, y }]);
       await touch('touchEnd', []);
-      await page.waitForFunction(() => globalThis.probe.moveRequests?.length);
+      await page.waitForFunction(() => globalThis.probe.resumeMove);
       assert.equal(await moves(), 1);
-      assert.equal((await indicators()).moving, true);
+      assert.equal((await indicators()).moving, true, 'the drag is moving');
+      assert.equal(await page.locator('.pad button:enabled').count(), 0);
       // A second touch starts before the last step is sent, then cancels.
       await touch('touchStart', [{ x, y }]);
       await touch('touchCancel', []);
       assert.equal(
         await page.evaluate(() => globalThis.probe.touchCanceled),
         true,
+        'the second touch delivers pointercancel',
+      );
+      await page.evaluate(() => globalThis.probe.resumeMove());
+      await page.waitForFunction(() =>
+        document.getElementById('pose').textContent.startsWith('Pan +10 '),
       );
       await page.clock.fastForward(5000);
       assert.equal(await moves(), 1, 'the interrupted drag sends no more');
