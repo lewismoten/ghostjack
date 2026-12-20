@@ -1040,3 +1040,12 @@ http.ServerResponse.prototype.emit = function (event, ...rest) {
     // The bridge still answers after Stop.
     assert.equal((await api('aim')).status, 200);
   });
+
+test('Q1244 missing ffmpeg returns 503 and leaves the bridge serving aim', async (t) => {
+  const f = fixture(t);
+  const { api } = await f.bridge(f.path('no-such-ffmpeg'));
+  const stream = await api('stream');
+  assert.equal(stream.status, 503);
+  assert.deepEqual(await stream.json(), { error: 'stream unavailable' });
+  assert.equal((await api('aim')).status, 200);
+});
