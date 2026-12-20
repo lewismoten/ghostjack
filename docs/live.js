@@ -64,10 +64,35 @@ export const canUse = (base) => {
 
 // Starts the live view. Resolves { stop } once the first fragment is queued; rejects with an Error
 // whose .unsupported is true when the browser cannot play this stream by MSE (the caller then falls
-// back to <video src>). onError(message) is called if the stream dies later.
-export async function start(video, url, token, onError) {
-  // url may carry ?profile=p1 (the sub-stream) for the Fast live quality.
+// back to <video src>). onError(message) is called if the stream dies later. Aborting `signal` cancels
+// a start that is still waiting for headers, the init segment or the source to open (Q1229): the
+// request closes (so the bridge stops its stream process) and start() rejects with an AbortError.
+// Once start() has resolved, only the returned stop() ends the stream.
+export async function start(video, url, token, onError, signal) {
   const ac = new AbortController();
+  const cancel = () => ac.abort(signal.reason);
+  signal?.addEventListener('abort', cancel, { once: true });
+  if (signal?.aborted) cancel();
+  const held = { objUrl: '' };
+  try {
+    return await begin(video, url, token, onError, ac, held);
+  } catch (e) {
+    ac.abort();
+    if (held.objUrl) {
+      if (video.src === held.objUrl) {
+        video.removeAttribute('src');
+        video.load();
+      }
+      URL.revokeObjectURL(held.objUrl);
+    }
+    throw e;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
+async function begin(video, url, token, onError, ac, held) {
+  // url may carry ?profile=p1 (the sub-stream) for the Fast live quality.
   const res = await fetch(url, {
     headers: { Authorization: `Bearer ${token}` },
     signal: ac.signal,
@@ -115,11 +140,15 @@ export async function start(video, url, token, onError) {
     });
   }
   const ms = new MediaSource();
-  const objUrl = URL.createObjectURL(ms);
+  const objUrl = (held.objUrl = URL.createObjectURL(ms));
   video.src = objUrl;
-  await new Promise((r) =>
-    ms.addEventListener('sourceopen', r, { once: true }),
-  );
+  await new Promise((resolve, reject) => {
+    ms.addEventListener('sourceopen', resolve, { once: true });
+    ac.signal.addEventListener('abort', () => reject(ac.signal.reason), {
+      once: true,
+    });
+  });
+  ac.signal.throwIfAborted();
   const sb = ms.addSourceBuffer(mime);
   const queue = [initBytes];
   let stopped = false;

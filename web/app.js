@@ -615,7 +615,8 @@ async function snapshot(auto = false, showOnStage = true) {
 let liveOn = false,
   liveHandle = null,
   liveLoop = null,
-  liveToken = 0; // a new Go live or a stop cancels a start that is still waiting
+  liveToken = 0, // a new Go live or a stop cancels a start that is still waiting
+  liveStart = null; // aborts the cross-origin stream request of that start (Q1229)
 let projectorNext = false;
 // Live quality: the 1080p main stream, or the small sub-stream (p1) that starts faster and runs lighter.
 // Recording and snapshots always use the main stream.
@@ -631,6 +632,10 @@ for (const r of document.querySelectorAll('input[name="lq"]')) {
   };
 }
 function stopLive() {
+  // A start still awaiting headers, the init segment or the source has no
+  // handle yet. Close its request so the bridge stops streaming (Q1229).
+  liveStart?.abort();
+  liveStart = null;
   if (!liveOn) return;
   liveOn = false;
   scene?.setLive(false);
@@ -720,8 +725,9 @@ async function startLive() {
   // Cross-origin (the public page talking to localhost): fetch + MediaSource, because the browser can
   // block a <video src> to a private address that fetch() is allowed to reach (see live.js).
   if (live.canUse(base)) {
+    const starting = (liveStart = new AbortController());
     try {
-      const h = await live.start(v, url, token, fail);
+      const h = await live.start(v, url, token, fail, starting.signal);
       if (me !== liveToken) return h.stop();
       liveHandle = h;
       v.play().catch(() => fail('the browser would not start playback'));
@@ -733,6 +739,8 @@ async function startLive() {
         return fail(e.message);
       }
       // No MSE for this stream: fall through to the plain <video src>.
+    } finally {
+      if (liveStart === starting) liveStart = null;
     }
   }
   v.src = `${url}${liveQ === 'fast' ? '&' : '?'}token=${encodeURIComponent(token)}`;
@@ -4993,6 +5001,10 @@ $('forgetIce').onclick = async () => {
   token = '';
   $('token').value = '';
   if (connected) setConnected(false);
+  // Jack out keeps the last picture on screen; Forget removes it, connected
+  // or not, and voids any capture that could still show one (Q1230).
+  displayGeneration++;
+  clearDisplayedShot();
   await forgotten;
   setStatus('ICE forgotten. This browser no longer holds the token.');
 };

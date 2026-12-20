@@ -564,3 +564,13 @@ picture deadline and checks Find 1 ms before the overall cap (Q1219). The
 held-decode gate now counts only the survey's own picture bodies (Q1220), the
 Stop ending checks the new panorama pixel at the snapshot's pose (Q1221), and
 every recovery ending checks the manual Snapshot status and request (Q1222).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) gave each cross-origin Go live
+its own abort signal, so Stop and Tape View close a stream that is still
+waiting for headers, the init segment or the source to open, and the bridge
+stops its stream process (Q1229), with a two-origin loopback regression that
+waits for the server to see the response close and then starts Live again.
+Forget the ICE now clears the picture on the stage and revokes its address,
+whether connected or already jacked out, while Jack out still keeps the last
+picture (Q1230), with checks right after Forget, after pending decodes settle
+and after reload.
