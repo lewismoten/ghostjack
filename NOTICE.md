@@ -537,3 +537,12 @@ the bridge's byte limit its own repair hint, asking to compact it to 16 KiB
 instead of trimming slots (Q1208), and kept blocked sphere writes bounded
 across reconnects and room switches by keying them by storage key (Q1209), with
 regressions for both.
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) marked the pose unknown when
+Find limits stops after it has moved, withholding shot thumbnails, sphere
+paint, All shots and Sweep until Find measures it again while Snapshot and
+Download keep working (Q1216), and added regressions for ALL during the delay
+before the automatic sweep (Q1215, already fixed by Q1186), an unread travel
+acknowledgment past the movement guard (Q1217, already bounded by Q1057/Q1146)
+and a seeded panorama's pixels surviving a canceled Find (Q1218, already fixed
+by Q942-Q951).

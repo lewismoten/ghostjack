@@ -7041,8 +7041,8 @@ export const reloadCases = [
       await findIdle(page);
     },
   ],
-  ...['switch bridges', 'cancel a newer Find'].map((action) => [
-    `Q1186: ${action} during the delay after Find saves its calibration`,
+  ...['switch bridges', 'cancel a newer Find', 'press ALL'].map((action) => [
+    `${action === 'press ALL' ? 'Q1186/Q1215' : 'Q1186'}: ${action} during the delay after Find saves its calibration`,
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
@@ -7065,6 +7065,12 @@ export const reloadCases = [
       if (action === 'switch bridges') {
         await connect('B');
         await aimReady(page);
+      } else if (action === 'press ALL') {
+        // Q1215: ALL on the same bridge takes the camera during the delay.
+        // Its nine center shots are where Find left the neck: no trip, one
+        // picture. A late automatic Sweep would travel and orphan the grid.
+        await page.locator('#keyAll').evaluate((b) => b.click());
+        assert.equal(await page.locator('#grid').isHidden(), false);
       } else {
         await page.locator('#limitsGo').evaluate((b) => b.click());
         await page.locator('#limitsStop').evaluate((b) => b.click());
@@ -7078,6 +7084,15 @@ export const reloadCases = [
         [],
         'no automatic travel after the handoff',
       );
+      if (action === 'press ALL') {
+        await page.waitForFunction(
+          () => document.querySelectorAll('#grid .fresh').length === 9,
+        );
+        const grid = await cellState(page);
+        assert.equal(grid.now, 0, 'no shot is left in progress');
+        assert.doesNotMatch(grid.status, /sweep/i);
+        assert.doesNotMatch(grid.pose, /moving/);
+      }
       assert.equal(before.saved?.[0], 'A', 'A saved before reporting success');
       const { panMin, panMax, tiltMin, tiltMax, fovH, fovV, tiltDegPerUnit } =
         before.saved[1];
@@ -9189,9 +9204,20 @@ export const surveyRaceCases = [
             : /could not tell the ends/,
       );
       assert.doesNotMatch((await cellState(page)).pose, /moving/);
+      // The featureless walk steps the neck before it gives up, so its pose
+      // is no longer measured; the other endings never move (Q1216).
+      const moved = await page.evaluate(() => globalThis.probe.moves);
+      assert.equal(moved > 0, ending === 'completion');
       await colorSnapshots(page, 'red');
       await page.evaluate(() => document.getElementById('shot').click());
       await statusIs(page, /^Hold that frame\. Snapshot taken\./);
+      if (moved) {
+        await page.clock.runFor(50);
+        await settleShotPics(page);
+        assert.equal(await rawPics(page), null);
+        assert.match((await cellState(page)).pose, /^Position unknown/);
+        return;
+      }
       await page.waitForFunction(() => {
         const pics = JSON.parse(
           globalThis.testStoredPictures(
@@ -9206,6 +9232,193 @@ export const surveyRaceCases = [
       );
     },
   ]),
+  ...['after its first accepted step', 'before its first move'].map(
+    (moment) => [
+      `Q1216: Cancel ${moment} decides whether Snapshot may file the view under the shown pose`,
+      async (page) => {
+        const moved = moment === 'after its first accepted step';
+        await surveyApp(page, {
+          shots: nineShots(0),
+          calibrated: true,
+          paused: true,
+        });
+        // Blue is the view at pan 0, where all nine shots point.
+        await colorSnapshots(page, 'blue');
+        await settleFirstSnapshot(page);
+        // Thumbnails are re-encoded: name each by its dominant channel.
+        const tints = async () =>
+          Object.fromEntries(
+            Object.entries((await shotPicRecords(page)).A ?? {}).map(
+              ([n, c]) => {
+                if (c === 'red') return [n, 'red'];
+                const [r, g, b] = c.split(',').map(Number);
+                return [
+                  n,
+                  b > 200 && r < 60 && g < 60
+                    ? 'blue'
+                    : g > 200 && r < 60 && b < 60
+                      ? 'green'
+                      : c,
+                ];
+              },
+            ),
+          );
+        const nine = (tint) =>
+          Object.fromEntries([1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => [n, tint]));
+        const blue = nine('blue');
+        await page.waitForFunction(
+          () =>
+            Object.keys(
+              JSON.parse(
+                globalThis.testStoredPictures(
+                  'gm-shotpics:' + location.origin + '/A',
+                ) || '{}',
+              ),
+            ).length === 9,
+        );
+        await settleShotPics(page);
+        assert.deepEqual(await tints(), blue);
+        await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
+        const painted = await page.evaluate(() => globalThis.gjSpherePainted());
+        if (moved) {
+          await page.locator('#limitsGo').evaluate((b) => b.click());
+          for (let i = 0; i < 40; i++) {
+            if (await page.evaluate(() => globalThis.probe.moves)) break;
+            await page.clock.fastForward(100);
+            await page.waitForTimeout(10);
+          }
+        } else {
+          await page.evaluate(() => {
+            globalThis.probe.holdProfiled = true;
+            document.getElementById('limitsGo').click();
+          });
+          await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+        }
+        await page.locator('#limitsStop').evaluate((b) => b.click());
+        await page.evaluate(() => {
+          globalThis.probe.holdProfiled = false;
+          globalThis.probe.resumeProfiled?.();
+        });
+        await findIdle(page);
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.moveRequests ?? []),
+          moved ? [['A', { dx: -10, dy: 0, speed: 100 }]] : [],
+        );
+        // The neck now sees red (one step left of 0). Unmoved, it still
+        // looks at 0, which a later picture shows in green.
+        await colorSnapshots(page, moved ? 'red' : 'lime');
+        const state = await cellState(page);
+        if (moved) {
+          assert.match(state.status, /could be anywhere.*Position unknown/);
+          assert.match(state.status, /Snapshot and Download still work/);
+          assert.match(state.status, /Find limits/);
+          assert.match(state.pose, /^Position unknown\. Run Find limits/);
+        } else {
+          assert.doesNotMatch(state.status, /Position unknown/);
+          assert.match(state.pose, /^Pan 0 /);
+        }
+        await page.evaluate(() => document.getElementById('shot').click());
+        await statusIs(page, /^Hold that frame\. Snapshot taken\./);
+        // A manual Snapshot is always kept for Download.
+        assert.equal(await page.locator('#shotDl').isDisabled(), false);
+        assert.deepEqual(await stageColor(page), moved ? 'red' : [0, 255, 0]);
+        if (moved) {
+          await page.clock.runFor(50);
+          await page.waitForTimeout(50);
+          await settleShotPics(page);
+          assert.deepEqual(
+            await tints(),
+            blue,
+            'no pan 0 thumbnail may take the view one step away',
+          );
+          assert.equal(
+            await page.evaluate(() => globalThis.gjSpherePainted()),
+            painted,
+            'the panorama may not paint the view at the stale pose',
+          );
+          assert.equal((await cachedAim(page, 'A')).findInterrupted, true);
+          // ALL travels relative to the stale pose: refused until Find.
+          await page.locator('#keyAll').evaluate((b) => b.click());
+          await statusIs(page, /Position unknown\. Run Find limits/);
+          assert.deepEqual(
+            await page.evaluate(() => globalThis.probe.travelRequests),
+            [],
+          );
+        } else {
+          await page.waitForFunction(
+            (painted) => globalThis.gjSpherePainted() > painted,
+            painted,
+          );
+          for (let i = 0; i < 20; i++) {
+            const pics = await tints();
+            if (Object.values(pics).every((c) => c === 'green')) break;
+            await page.clock.runFor(50);
+            await page.waitForTimeout(20);
+          }
+          assert.deepEqual(await tints(), nine('green'));
+          assert.equal((await cachedAim(page, 'A')).findInterrupted, undefined);
+        }
+      },
+    ],
+  ),
+  [
+    'Q1218: Cancel before the first Find move keeps a seeded panorama through a late survey decode',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(30),
+        calibrated: true,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(() => globalThis.gjSpherePainted() > 0);
+      // Exact pixels and coverage of the room before anything else runs.
+      const seeded = () =>
+        page.evaluate(() => {
+          const canvas = globalThis.gjSphereCanvas();
+          const data = canvas
+            .getContext('2d')
+            .getImageData(0, 0, canvas.width, canvas.height).data;
+          let hash = 2166136261,
+            lit = 0;
+          for (let i = 0; i < data.length; i++) {
+            hash = Math.imul(hash ^ data[i], 16777619) >>> 0;
+            if (i % 4 === 3 && data[i]) lit++;
+          }
+          return { hash, lit, painted: globalThis.gjSpherePainted() };
+        });
+      const before = await seeded();
+      assert.ok(before.lit > 0);
+      await holdDecodes(page);
+      await page.evaluate(() => {
+        globalThis.probe.travelMs = 2000;
+        document.getElementById('keyAll').click();
+      });
+      await page.clock.runFor(510);
+      await page.waitForFunction(() => globalThis.probe.heldDecodes === 1);
+      await page.clock.runFor(1500);
+      await page.waitForFunction(() => globalThis.probe.heldDecodes === 2);
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.restoreDecodes();
+        probe.holdProfiled = true;
+        document.getElementById('limitsGo').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      await page.evaluate(() => document.getElementById('limitsStop').click());
+      // The old survey's held decodes finish after Cancel.
+      await page.evaluate(async () => {
+        globalThis.probe.releaseDecodes();
+        await Promise.all(globalThis.probe.decodes);
+        globalThis.probe.holdProfiled = false;
+        globalThis.probe.resumeProfiled();
+      });
+      await findIdle(page);
+      await page.clock.runFor(50);
+      await page.waitForTimeout(50);
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+      assert.deepEqual(await seeded(), before);
+    },
+  ],
   [
     'Q867: a held thumbnail lock allows both slot POSTs and cleanup after reload',
     async (page) => {
@@ -10327,6 +10540,52 @@ export const surveyRaceCases = [
       );
     },
   ]),
+  [
+    'Q1217: an unread travel acknowledgment past the 20 s guard cannot block Find',
+    async (page) => {
+      const connect = await surveyApp(page, {
+        shots: nineShots(30),
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdTravel = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      assert.equal((await cellState(page)).now, 9);
+      // Past the movement guard's 20 s release, the reply is still unread.
+      await page.clock.fastForward(20001);
+      await statusIs(page, /Travel reply timed out.*Position unknown.*Jack in/);
+      const state = await cellState(page);
+      assert.equal(state.pose, 'Position unknown');
+      assert.equal(state.now, 0);
+      assert.equal(await page.locator('#grid').isHidden(), true);
+      await page.clock.fastForward(20 * 60 * 1000);
+      assert.deepEqual(await cellState(page), state);
+      // Jack in reconciles the attempt (no receipt) instead of resending it.
+      await connect('A');
+      await page.waitForFunction(
+        () => !document.getElementById('limitsGo').disabled,
+      );
+      await statusIs(page, /^Travel checked\. Verify the camera aim\./);
+      assert.match((await cellState(page)).pose, /^Pan 0 .*estimated/);
+      assert.doesNotMatch((await cellState(page)).pose, /moving/);
+      // The original reply arrives late: it cannot move, retry or re-guard.
+      await page.evaluate(() => globalThis.probe.resumeTravel());
+      await page.clock.fastForward(120000);
+      assert.match((await cellState(page)).pose, /^Pan 0 .*estimated/);
+      assert.equal(await page.locator('#limitsGo').isDisabled(), false);
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          travels: globalThis.probe.travelRequests.length,
+          reconciles: globalThis.probe.reconciles,
+        })),
+        { travels: 1, reconciles: ['A'] },
+      );
+    },
+    20000,
+  ],
   [
     'Q1205: jacking out before a lost travel reply shows Position unknown',
     async (page) => {
