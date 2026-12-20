@@ -515,19 +515,66 @@ function activeTrip() {
 // A timeout may precede the POST itself. Reserving its id on readback
 // fences that late request; an accepted trip keeps its actual displacement.
 const travelReplies = new Map();
+// Write the uncertainty fence before calling the camera: an exception (or a
+// bridge restart) cannot tell us whether it queued the move. Keep this separate
+// from aim.json so a failed receipt write still reports an accepted move.
+const DISPATCH_FILE = join(dirname(AIM_FILE), 'movement-dispatches.json');
+let uncertainDispatches;
+try {
+  const ids = JSON.parse(readFileSync(DISPATCH_FILE, 'utf8'));
+  if (
+    !Array.isArray(ids) ||
+    !ids.every((id) => typeof id === 'string' && WRITE_ID.test(id))
+  )
+    throw new Error('invalid movement dispatch fences');
+  uncertainDispatches = new Set(ids);
+} catch (e) {
+  if (e.code !== 'ENOENT') throw e;
+  uncertainDispatches = new Set();
+}
+function fenceDispatch(attempt) {
+  if (attempt === undefined) return;
+  // Only acknowledged entries can be retired. Never evict unresolved moves to
+  // make room: that would turn an unknown outcome into "never dispatched".
+  let durable = new Set();
+  try {
+    durable = new Set(
+      JSON.parse(readFileSync(AIM_FILE, 'utf8')).journal?.map(
+        (entry) => entry.attempt,
+      ),
+    );
+  } catch {
+    // An in-memory receipt whose write failed cannot retire a durable fence.
+  }
+  const next = new Set(
+    [...uncertainDispatches].filter((id) => !durable.has(id)),
+  );
+  if (next.size >= 256)
+    throw Object.assign(new Error('too many unresolved movement attempts'), {
+      code: 503,
+    });
+  next.add(attempt);
+  mkdirSync(dirname(DISPATCH_FILE), { recursive: true, mode: 0o700 });
+  const tmp = DISPATCH_FILE + '.tmp';
+  writeFileSync(tmp, JSON.stringify([...next]), { mode: 0o600 });
+  renameSync(tmp, DISPATCH_FILE);
+  uncertainDispatches = next;
+}
 function reserveTravel(id) {
   if (typeof id !== 'string' || !WRITE_ID.test(id))
     throw Object.assign(new Error('attempt must be a short id'), { code: 400 });
   // A journaled movement stays closed across restarts: never move it twice.
-  if (travelReplies.has(id) || journaled(id)) return false;
+  if (travelReplies.has(id) || journaled(id) || uncertainDispatches.has(id))
+    return false;
   travelReplies.set(id, null);
   if (travelReplies.size > 256)
     travelReplies.delete(travelReplies.keys().next().value);
   return true;
 }
 
-async function dispatchMove(dx, dy, speed, ms, travelId) {
+async function dispatchMove(dx, dy, speed, ms, travelId, attempt) {
   checkMovement();
+  fenceDispatch(attempt);
   const owner = { until: Infinity, travelId };
   movement = owner;
   try {
@@ -863,7 +910,7 @@ const server = createServer(async (req, res) => {
       if (!dx && !dy) return json(res, 400, { error: 'dx or dy needed' });
       if (b.attempt !== undefined && !reserveTravel(b.attempt))
         return json(res, 409, { error: 'move attempt already closed' });
-      await dispatchMove(dx, dy, speed, 1000);
+      await dispatchMove(dx, dy, speed, 1000, undefined, b.attempt);
       const receipt = {
         ok: true,
         dx,
@@ -893,7 +940,7 @@ const server = createServer(async (req, res) => {
         return json(res, 409, { error: 'travel attempt already closed' });
       const ms = travelMs(dx, dy);
       const travelId = randomBytes(6).toString('hex');
-      await dispatchMove(dx, dy, 100, ms, travelId);
+      await dispatchMove(dx, dy, 100, ms, travelId, b.attempt);
       const receipt = {
         ok: true,
         dx,
@@ -905,8 +952,8 @@ const server = createServer(async (req, res) => {
       if (travelReplies.has(b.attempt)) travelReplies.set(b.attempt, receipt);
       return json(res, 200, receipt);
     }
-    // Moves and trips share one attempt space. A missing receipt (null) means
-    // the attempt never reached the camera, and a late request is now refused.
+    // Moves and trips share one attempt space. A null receipt is definitive
+    // only with not-dispatched; unknown means the camera may have moved.
     if (
       route === 'POST /api/travel/reconcile' ||
       route === 'POST /api/move/reconcile'
@@ -914,9 +961,13 @@ const server = createServer(async (req, res) => {
       const { attempt } = await readBody(req);
       reserveTravel(attempt);
       checkMovement();
-      return json(res, 200, {
-        receipt: travelReplies.get(attempt) ?? journaled(attempt) ?? null,
-      });
+      const receipt = travelReplies.get(attempt) ?? journaled(attempt) ?? null;
+      const outcome = receipt
+        ? 'accepted'
+        : uncertainDispatches.has(attempt)
+          ? 'unknown'
+          : 'not-dispatched';
+      return json(res, 200, { outcome, receipt });
     }
     if (route === 'POST /api/travel/done') {
       const { travelId } = await readBody(req);

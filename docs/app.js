@@ -89,7 +89,14 @@ let lost = false,
   autoSnapTimer = 0,
   crop = null,
   lastMove = 0;
-const aimReady = () => connected && bridgeRequest?.ready && !bridgeRequest.trip;
+// A reply belongs to its bridge's pose across Jack-ins. An unread response
+// cannot leave a new connection free to move or capture at the old estimate.
+const moveReplyPending = (request) => !!request?.pose?.moveReplies?.size;
+const aimReady = () =>
+  connected &&
+  bridgeRequest?.ready &&
+  !bridgeRequest.trip &&
+  !moveReplyPending(bridgeRequest);
 // A Find stopped after it moved leaves the neck somewhere unmeasured (Q1216).
 const poseLost = (request) => !!request?.pose?.findInterrupted;
 const controls = [
@@ -330,7 +337,11 @@ async function connect(e) {
           body: JSON.stringify({ attempt }),
         });
         if (!current()) return;
-        if (!result || !Object.hasOwn(result, 'receipt'))
+        if (
+          !result ||
+          result.outcome === 'unknown' ||
+          !Object.hasOwn(result, 'receipt')
+        )
           throw new Error('the bridge could not confirm this travel attempt');
         const { receipt } = result;
         if (
@@ -384,7 +395,7 @@ async function connect(e) {
         // Recover only this page's interrupted changes; a fresh read is read-only.
         if (request.pose.moves.length || request.pose.reset) saveAim();
         updateAimControls();
-        $('shot').disabled = false;
+        $('shot').disabled = moveReplyPending(request);
         renderKeys();
         showLimitsInfo();
         scheduleInitialSnapshot();
@@ -395,6 +406,8 @@ async function connect(e) {
       if (!current()) return;
       setConnected(false);
       lost = true;
+      if (request.pose.travelUnconfirmed || request.pose.pendingMoves.size)
+        $('pose').textContent = 'Position unknown';
       setStatus(
         request.pose.travelUnconfirmed
           ? err.status === 404
@@ -545,7 +558,7 @@ function scheduleInitialSnapshot() {
 // from a usable capture and from an attempt superseded by another display.
 async function snapshot(auto = false, showOnStage = true) {
   const request = bridgeRequest;
-  if (!request?.snapshotReady) return;
+  if (!request?.snapshotReady || moveReplyPending(request)) return;
   const { signal } = request.snapshotController;
   if (request.initialSnapshotPending) request.initialSnapshotSignal = signal;
   clearTimeout(autoSnapTimer);
@@ -1064,7 +1077,11 @@ function room(dx, dy) {
   ];
 }
 function updateAimControls() {
-  $('recenter').disabled = !!bridgeRequest && !bridgeRequest.ready;
+  $('recenter').disabled =
+    !!bridgeRequest &&
+    (!bridgeRequest.ready || moveReplyPending(bridgeRequest));
+  if (bridgeRequest?.snapshotReady)
+    $('shot').disabled = moveReplyPending(bridgeRequest);
   $('limitsGo').disabled = !aimReady() || finding || stripping;
   updateArrows();
 }
@@ -1474,9 +1491,10 @@ async function loadAim(request, current) {
 function showPoseLabel() {
   // Offline, a timed-out trip's pose is unknown until a reconnect checks it.
   if (
-    !bridgeRequest &&
-    (poseRequest?.pose?.travelUnconfirmed ||
-      poseRequest?.pose?.pendingMoves.size)
+    moveReplyPending(poseRequest) ||
+    (!bridgeRequest &&
+      (poseRequest?.pose?.travelUnconfirmed ||
+        poseRequest?.pose?.pendingMoves.size))
   ) {
     $('pose').textContent = 'Position unknown';
     return;
@@ -1519,7 +1537,11 @@ function showPose(instant, persist = true) {
 }
 // Re-center: with a known range, move to the middle of it; otherwise just zero the estimate.
 $('recenter').onclick = () => {
-  if (bridgeRequest && !bridgeRequest.ready) return;
+  if (
+    bridgeRequest &&
+    (!bridgeRequest.ready || moveReplyPending(bridgeRequest))
+  )
+    return;
   if (limits && connected) return aimTo(0, 0, true);
   pan = tilt = 0;
   if (poseRequest) delete poseRequest.pose.findInterrupted;
@@ -1890,6 +1912,8 @@ const validMoveReceipt = (receipt) =>
 const movesInFlight = new Set();
 function closeMove(state, attempt) {
   if (state.pendingMoves.delete(attempt)) cachePose(state);
+  state.moveReplies?.delete(attempt);
+  if (bridgeRequest?.pose === state) updateAimControls();
 }
 // Q1227: every tracked nudge carries a movement ID that the bridge journals
 // with its accepted displacement and ticket. The ID is cached before sending,
@@ -1911,24 +1935,27 @@ async function trackedMove(request, dx, dy) {
 }
 async function moveReceipt(state, attempt, dx, dy) {
   let receipt, failure;
+  (state.moveReplies ??= new Set()).add(attempt);
+  updateAimControls();
   try {
-    const r = await api('/api/move', {
+    receipt = await bridgeJson('/api/move', {
       method: 'POST',
       body: JSON.stringify({ dx, dy, speed: 100, trackAim: true, attempt }),
     });
-    if (r.status >= 400 && r.status < 500) {
-      const body = await r.json().catch(() => ({}));
-      closeMove(state, attempt);
-      throw Object.assign(new Error(body.error ?? `HTTP ${r.status}`), {
-        status: r.status,
-      });
-    }
-    if (r.ok) receipt = await r.json();
-    else failure = (await r.json()).error;
   } catch (e) {
-    if (e.status) throw e;
+    if (e.status >= 400 && e.status < 500) {
+      closeMove(state, attempt);
+      throw e;
+    }
     // The reply was lost or unreadable: the camera may have moved.
-    failure ??= e.message;
+    failure = e.message;
+    // A timeout or server error may hide a dispatched move. Keep its pose
+    // controls fenced through reconciliation; a lost connection follows the
+    // existing receipt-retry path.
+    if (!(e instanceof BridgeTimeout) && !(e.status >= 500)) {
+      state.moveReplies.delete(attempt);
+      if (bridgeRequest?.pose === state) updateAimControls();
+    }
   }
   if (!receipt || typeof receipt !== 'object') {
     // Another address took over: its next Jack in here checks this attempt.
@@ -1941,8 +1968,8 @@ async function moveReceipt(state, attempt, dx, dy) {
     throw new Error(failure || 'the nudge never reached the camera');
   return receipt;
 }
-// Asks the bridge what became of a movement ID. A null receipt means it never
-// reached the camera; the bridge also refuses it if it arrives late.
+// Asks the bridge what became of a movement ID. A null receipt is definitive
+// only if the outcome is not unknown; the bridge also fences late dispatch.
 // `owner` returns the request allowed to ask right now, or null. It is checked
 // after every wait, and each ask uses that request's own address and token, so
 // a Forget or another bridge's Jack-in during a retry delay sends nothing
@@ -1967,6 +1994,7 @@ async function reconcileMove(
       );
       if (
         result &&
+        result.outcome !== 'unknown' &&
         (result.receipt === null || validMoveReceipt(result.receipt))
       )
         return result.receipt;
@@ -3909,7 +3937,25 @@ document.addEventListener('keydown', (e) => {
         );
   m.addEventListener('pointerdown', (e) => {
     e.stopPropagation();
-    if (!aimReady()) return;
+    if (!aimReady()) {
+      // A pending reply blocks new movement, but a second touch can still
+      // cancel the remaining unsent steps of a drag. Capture it so its
+      // cancellation stays on the model, without starting another preview.
+      if (
+        connected &&
+        bridgeRequest?.ready &&
+        !bridgeRequest.trip &&
+        moveReplyPending(bridgeRequest) &&
+        aim
+      ) {
+        aimRun++;
+        aim = null;
+        scene?.setMoving(false);
+        m.setPointerCapture(e.pointerId);
+        showPose(true);
+      }
+      return;
+    }
     aimRun++; // stop sending the steps of an earlier drag
     from = {
       request: bridgeRequest,
