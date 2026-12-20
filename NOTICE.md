@@ -657,3 +657,7 @@ delayed-video, callback-cancellation and snapshot/Stills browser regressions
 OpenAI Codex bounded nudge replies across reconnects and preserved uncertain
 camera dispatch outcomes for nudges and travel, with stalled-response and
 consumed-move acknowledgment regressions (Q1258, Q1259).
+
+OpenAI Codex fixed Live startup on browsers without video frame callbacks and
+added real-media regressions for both fallback checks when the first
+`timeupdate` arrives after the deadline (Q1261).
