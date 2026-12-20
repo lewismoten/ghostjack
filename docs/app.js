@@ -603,9 +603,14 @@ async function snapshot(auto = false, showOnStage = true) {
   const generation = showOnStage ? ++displayGeneration : null;
   // A frame asked for while a nudge is still traveling may be shown, but it
   // cannot supply a preset, and the settled refresh stays owed (Q1232).
-  const settling = request.settlesAt > Date.now();
-  if (settling)
-    scheduleSnapshot(request.settlesAt - Date.now() + 300, true, showOnStage);
+  // Travel is timed on the monotonic clock, so a wall-clock step can't stretch
+  // it, and what is left can never exceed one step's budget (Q1234).
+  const settleLeft = Math.min(
+    TRAVEL_MS,
+    (request.settlesAt ?? 0) - performance.now(),
+  );
+  const settling = settleLeft > 0;
+  if (settling) scheduleSnapshot(settleLeft + 300, true, showOnStage);
   const scanAt = scanGeneration;
   const capture = shotCapture();
   const { cap } = capture;
@@ -1673,8 +1678,9 @@ async function move(dx, dy, quiet) {
     }
     showPose();
     wallCheck(request, dx, dy, before);
-    // The camera is still traveling for this step's budget (Q1232).
-    request.settlesAt = Date.now() + TRAVEL_MS;
+    // The camera is still traveling for this step's budget (Q1232), timed on
+    // the monotonic clock (Q1234).
+    request.settlesAt = performance.now() + TRAVEL_MS;
     if (!liveOn) scheduleSnapshot(TRAVEL_MS + 300);
     if (!quiet) setStatus('Nudged one small step.');
     return true;
