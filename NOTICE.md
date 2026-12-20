@@ -243,8 +243,7 @@ per-pixel capture times, with its regression test: Claude (Anthropic: Opus 5.5,
 `claude-opus-5-5`).
 
 Q852 Find limits survey handoff cleanup and Q853 real-travel, held-decode
-browser regression tests: OpenAI Codex (GPT-6; exact model ID unavailable in
-session).
+browser regression tests: OpenAI Codex (`gpt-6.2-astra`).
 
 OpenAI Codex (GPT-6) fixed the Q878 shot-slot labels, expanded the keypad
 regression tests and corrected the Q879 investigation and fix credits.
@@ -555,3 +554,11 @@ before the automatic sweep (Q1215, already fixed by Q1186), an unread travel
 acknowledgment past the movement guard (Q1217, already bounded by Q1057/Q1146)
 and a seeded panorama's pixels surviving a canceled Find (Q1218, already fixed
 by Q942-Q951).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) recorded the exact Codex model
+for the Q852/Q853 credit (Q1223), made the keypad accessible-name test find all
+nine shot slots through the accessibility tree in both SET states (Q1224),
+paused the startup clock before the first connection in the manual-snapshot
+count tests and the Q872 shot-clear test (Q1225, Q1226), and gave the browser
+tests' panorama seed its own bounded native-encode budget after measuring it
+(Q1226).

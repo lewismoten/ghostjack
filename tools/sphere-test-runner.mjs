@@ -3,6 +3,12 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
 
+// Native image work (canvas JPEG encodes, bitmap decodes) runs on the
+// browser's own threads and ignores the simulated clock, so a loaded host
+// slows it independently of the case's logic. A case may spend at most this
+// much extra time in phases it marks with page.nativePhase (Q1226).
+export const NATIVE_BUDGET_MS = 10000;
+
 export async function runSphereTests(cases, timeoutMs = 10000) {
   // GJ_ONLY selects a substring of the case name. SPHERE_TEST_FILTER is
   // its older alias. An explicit GJ_ONLY takes precedence when both are set.
@@ -71,13 +77,45 @@ export async function runSphereTests(cases, timeoutMs = 10000) {
         const page = await context.newPage();
         page.setDefaultTimeout(caseTimeoutMs);
         await page.goto(`http://127.0.0.1:${server.address().port}/`);
+        let deadline = performance.now() + caseTimeoutMs;
+        let nativeMs = 0;
+        let phase = '';
+        let expire;
+        const arm = () => {
+          clearTimeout(timeout);
+          timeout = setTimeout(
+            () =>
+              expire(
+                new Error(
+                  `test timed out${phase ? ` during ${phase}` : ''}${nativeMs ? ` (native phases used ${Math.round(nativeMs)} of ${NATIVE_BUDGET_MS} ms)` : ''}`,
+                ),
+              ),
+            Math.max(0, deadline - performance.now()),
+          );
+        };
+        // While the work runs, the case may overrun by the unused native
+        // budget; afterwards it keeps only the time the work took.
+        page.nativePhase = async (label, work) => {
+          const allowance = NATIVE_BUDGET_MS - nativeMs;
+          const start = performance.now();
+          phase = label;
+          deadline += allowance;
+          arm();
+          try {
+            return await work();
+          } finally {
+            phase = '';
+            const spent = Math.min(performance.now() - start, allowance);
+            nativeMs += spent;
+            deadline -= allowance - spent;
+            arm();
+          }
+        };
         await Promise.race([
           test(page),
           new Promise((_, reject) => {
-            timeout = setTimeout(
-              () => reject(new Error('test timed out')),
-              caseTimeoutMs,
-            );
+            expire = reject;
+            arm();
           }),
         ]);
         console.log(`PASS ${name}`);

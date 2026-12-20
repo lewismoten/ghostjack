@@ -120,22 +120,39 @@ async function openApp(
     });
   });
   await page.goto(origin + '/index.html');
-  await page.evaluate(async (seed) => {
+  // Seeding encodes two full-size panorama JPEGs. In the app's page each
+  // encode measured 0.3-1.3 s on an idle host and the pair up to 8 s under
+  // load, so it runs as a native phase with its own bounded budget (Q1226).
+  const seed = () =>
+    page.evaluate(async () => {
+      const { createSphere, keep } = await import('/sphere.js');
+      const key = (bridge) => 'gm-sphere:' + location.origin + '/' + bridge;
+      const sphere = createSphere();
+      const storage = keep(sphere);
+      for (const [bridge, fovH] of [
+        ['B', 80],
+        ['A', 50],
+      ]) {
+        await storage.use(key(bridge));
+        sphere.painted = 1;
+        sphere.ages.fill(17);
+        sphere.calib = { fovH, fovV: 40, tiltDegPerUnit: 1 };
+        await storage.save();
+      }
+      globalThis.gjSeeded = { sphere, storage };
+    });
+  if (seedSpheres)
+    await (page.nativePhase
+      ? page.nativePhase('the panorama seed', seed)
+      : seed());
+  await page.evaluate(async () => {
     const { createSphere, keep } = await import('/sphere.js');
     const key = (bridge) => 'gm-sphere:' + location.origin + '/' + bridge;
-    const sphere = createSphere();
-    const storage = keep(sphere);
-    for (const [bridge, fovH] of seed
-      ? [
-          ['B', 80],
-          ['A', 50],
-        ]
-      : []) {
-      await storage.use(key(bridge));
-      sphere.painted = 1;
-      sphere.ages.fill(17);
-      sphere.calib = { fovH, fovV: 40, tiltDegPerUnit: 1 };
-      await storage.save();
+    // holdSave saves the seeded sphere again through its own storage.
+    let { sphere, storage } = globalThis.gjSeeded ?? {};
+    if (!sphere) {
+      sphere = createSphere();
+      storage = keep(sphere);
     }
     const canvas = document.createElement('canvas');
     canvas.getContext('2d').fillRect(0, 0, canvas.width, canvas.height);
@@ -450,7 +467,7 @@ async function openApp(
       }
       return Response.json(resource === 'voices' ? [] : { ok: true });
     };
-  }, seedSpheres);
+  });
   const connect = (bridge) =>
     page.evaluate((name) => {
       document.getElementById('addr').value = location.origin + '/' + name;
@@ -2441,6 +2458,30 @@ export const reloadCases = [
               await keys.locator('[data-slot="1"] span').textContent(),
               setting ? 'save here' : 'Kitchen',
             );
+            // Text content survives aria-hidden or role changes, so find each
+            // slot through the accessibility tree by its computed role and
+            // name, and check that the match is the right slot (Q1224).
+            for (let n = 1; n <= 9; n++) {
+              const what = n === 1 ? 'Kitchen' : 'center (empty)';
+              const caption = setting
+                ? 'save here'
+                : n === 1
+                  ? 'Kitchen'
+                  : 'center';
+              const action = setting
+                ? `save this view as shot ${n} (${what})`
+                : `go to shot ${n}${n === 1 ? '' : ' (empty)'}`;
+              const slot = keys.getByRole('button', {
+                name: `${n} ${caption}: ${action}`,
+                exact: true,
+              });
+              assert.equal(
+                await slot.count(),
+                1,
+                `slot ${n} must be one button named "${n} ${caption}: ${action}" in the accessibility tree (SET ${setting ? 'on' : 'off'})`,
+              );
+              assert.equal(await slot.getAttribute('data-slot'), String(n));
+            }
             const result = await page.evaluate(async () => {
               const { violations, passes, incomplete } = await window.axe.run(
                 '#keys',
@@ -6815,6 +6856,11 @@ export const reloadCases = [
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
       );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        [],
+        'the paused initial refresh must not capture before the manual click',
+      );
       await page.evaluate((failure) => {
         globalThis.probe.failSnapshot = failure;
         document.getElementById('shot').click();
@@ -6830,14 +6876,28 @@ export const reloadCases = [
     "a manual snapshot before supersession and the new bridge's initial frame each fire once",
     async (page) => {
       const connect = await openApp(page, false);
+      // Pause before connecting so A's 300 ms initial refresh can't fire
+      // ahead of the manual click on a loaded host (Q1225).
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
       await connect('A');
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
       );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        [],
+        'the paused initial refresh must not capture before the manual click',
+      );
       await page.evaluate(() => document.getElementById('shot').click());
+      await page.waitForFunction(() => globalThis.probe.snapshots === 1);
       await connect('B');
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A'],
+        "B's initial frame must wait for its timer",
       );
       await page.clock.fastForward(1000);
       assert.deepEqual(
@@ -7904,9 +7964,17 @@ export const reloadCases = [
     'a pending initial timer waits for the newly selected bridge to finish reload',
     async (page) => {
       const connect = await openApp(page, false);
+      // Pause before connecting so A's initial timer is still pending when B
+      // is selected, instead of racing it on a loaded host (Q1225).
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
       await connect('A');
       await page.waitForFunction(
         () => !document.getElementById('shot').disabled,
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        [],
+        "A's initial timer must still be pending when B is selected",
       );
       await page.evaluate(() => (globalThis.probe.holdAim = 'B'));
       await connect('B');
@@ -11918,9 +11986,17 @@ export const surveyRaceCases = [
           crop: null,
         }));
       });
+      // Pause before connecting: a live initial refresh landing after the
+      // clears would replace their status with "Fresh frame." (Q1226).
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
       await connect('A');
       await page.waitForFunction(
         () => !document.getElementById('keySet').disabled,
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshots),
+        0,
+        'the paused initial refresh must not capture before the clears',
       );
       await page.evaluate(() => {
         for (const n of [1, 2]) {
