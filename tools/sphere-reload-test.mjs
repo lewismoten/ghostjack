@@ -6056,6 +6056,127 @@ export const reloadCases = [
       );
     },
   ]),
+  // Q1246: another tab holds a pre-Forget frame commit behind the frame lock.
+  // Forget's locked cleanup is cancelled by a reload in `reload`, runs after
+  // the commit in `no reload`, and a plain Jack out is the control that shows
+  // such a commit still reaches the FLATLINE screen when nothing was forgotten.
+  ...[
+    ['forgetIce', 'reload'],
+    ['forgetIce', 'no reload'],
+    ['jackOut', 'reload'],
+  ].map(([action, variant]) => [
+    `Q1246: ${action} with a held frame commit in another tab (${variant})`,
+    async (page) => {
+      const connectA = await openApp(page, false, false);
+      await connectA('A');
+      await aimReady(page);
+      await page.clock.fastForward(305);
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      const preForget = await page.evaluate(() =>
+        localStorage.getItem('lastFrame'),
+      );
+      const other = await page.context().newPage();
+      await other.goto(new URL(page.url()).origin);
+      const connectB = await openApp(other, false, false);
+      await colorSnapshots(other, 'blue');
+      // Hold the lock once B has reserved its frame order (the reservation
+      // precedes the snapshot's validation decode), so its commit queues.
+      await other.evaluate(() => {
+        const decode = window.createImageBitmap;
+        window.createImageBitmap = (...args) => {
+          window.createImageBitmap = decode;
+          navigator.locks.request(
+            'ghostjack-last-frame',
+            () =>
+              new Promise(
+                (resolve) => (globalThis.probe.releaseFrameLock = resolve),
+              ),
+          );
+          return decode(...args);
+        };
+      });
+      await connectB('A');
+      await aimReady(other);
+      await other.clock.fastForward(305);
+      await other.waitForFunction(() => globalThis.probe.releaseFrameLock);
+      await other.evaluate(async () => {
+        for (let i = 0; i < 10000; i++) {
+          const { pending } = await navigator.locks.query();
+          if (pending.some((lock) => lock.name === 'ghostjack-last-frame'))
+            return;
+        }
+        throw new Error('the pre-Forget frame commit never queued');
+      });
+      assert.equal(
+        await other.evaluate(() => localStorage.lastFrame),
+        preForget,
+      );
+      await page.locator('#' + action).evaluate((button) => button.click());
+      await statusIs(
+        page,
+        action === 'forgetIce' ? /^ICE forgotten/ : /^Jacked out/,
+      );
+      if (variant === 'reload') {
+        await page.reload();
+        await page.waitForFunction(
+          () => document.getElementById('hConn').textContent === 'FLATLINE',
+        );
+      }
+      await other.evaluate(() => globalThis.probe.releaseFrameLock());
+      await frameLockIdle(other);
+      if (action === 'jackOut') {
+        const frame = await disconnectedFrame(page);
+        assert.notEqual(frame.cached, 'none');
+        assert.equal(frame.shown, 'blue');
+        assert.ok(await page.locator('#lastBar').isVisible());
+        return;
+      }
+      assert.deepEqual(await disconnectedFrame(page), {
+        cached: 'none',
+        shown: 'none',
+      });
+      assert.ok(await page.locator('#lastBar').isHidden());
+      assert.equal(
+        await page.evaluate(() => localStorage.getItem('token')),
+        null,
+      );
+      // Display-time check: a pre-Forget record that still reached storage
+      // (a commit that read a stale generation) is never shown after reload.
+      await page.evaluate(
+        (raw) => localStorage.setItem('lastFrame', raw),
+        preForget,
+      );
+      assert.deepEqual(
+        {
+          shown: (await disconnectedFrame(page)).shown,
+          bar: await page.locator('#lastBar').isVisible(),
+        },
+        { shown: 'none', bar: false },
+      );
+      // A genuinely new capture after Forget is still remembered and shown.
+      const generation = await page.evaluate(() =>
+        localStorage.getItem('ghostjack-forget-generation'),
+      );
+      assert.ok(generation);
+      await other.waitForFunction(
+        (value) =>
+          localStorage.getItem('ghostjack-forget-generation') === value,
+        generation,
+      );
+      await colorSnapshots(other, 'red');
+      await other.evaluate(() => document.getElementById('shot').onclick());
+      await other.waitForFunction(
+        (raw) => localStorage.getItem('lastFrame') !== raw,
+        preForget,
+      );
+      await frameLockIdle(other);
+      assert.deepEqual(await disconnectedFrame(page), {
+        cached: 'red',
+        shown: 'red',
+      });
+      assert.ok(await page.locator('#lastBar').isVisible());
+    },
+  ]),
   [
     'Forget the ICE prevents a pending frame decode from restoring lastFrame after reload',
     async (page) => {

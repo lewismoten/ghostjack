@@ -620,3 +620,13 @@ regressions for a delayed status response and a held frame lock (Q1237, Q1238).
 OpenAI Codex handled live-stream worker spawn errors and added a regression
 showing that a missing ffmpeg returns 503 and the bridge still serves aim
 requests (Q1244).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) made Forget the ICE write a
+new shared Forget generation to this browser's storage before it confirms, so a
+reload can no longer cancel the invalidation along with Forget's locked frame
+cleanup. Every capture carries the generation it was issued under; a frame from
+an older generation is neither stored nor shown on the FLATLINE screen,
+including after reload (Q1246). Its regressions hold another tab's pre-Forget
+frame commit behind the frame lock and Forget with and without a reload, write
+a pre-Forget record back to storage, confirm a Jack out still shows the held
+frame, and require a new capture after Forget to be shown.
