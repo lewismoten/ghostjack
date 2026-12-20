@@ -591,3 +591,16 @@ selected Tape image, before the refresh timer fires and while it is in flight
 (Q1231, already fixed by later snapshot ownership work), and made the two Q890
 SET cases start from an empty off-center slot so they fail if SET never writes
 its bound thumbnail (Q1233).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) gave every tracked nudge a
+movement ID that the bridge journals with its accepted displacement and ticket
+in a bounded part of `aim.json`, so a lost nudge reply is reconciled by that ID
+(right away, or on the next Jack in or reload) instead of being dropped, and a
+repeated or late ID never moves the camera twice. A receipt the bridge cannot
+write now still answers and is retried rather than reported as a failed move
+(Q1227). It also gave each re-center and Find limits result a reset ID the
+bridge acknowledges, so an unrelated aim write from another browser no longer
+discards a reset that hasn't been saved; the page rebases it, while a reset
+whose save reply was lost is still recognized as committed (Q1228). Both come
+with regressions against a fake camera, including a dropped reply and a failed
+receipt write.
