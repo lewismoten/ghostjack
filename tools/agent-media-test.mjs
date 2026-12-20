@@ -5,6 +5,7 @@ import childProcess, { spawn, execFileSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { once } from 'node:events';
 import {
+  chmodSync,
   copyFileSync,
   cpSync,
   existsSync,
@@ -129,9 +130,10 @@ esac
     };
     servers.push(stop);
     await once(child.stdout, 'data');
-    const api = (route, body) =>
+    const api = (route, body, signal) =>
       fetch(`http://127.0.0.1:${port}/api/${route}`, {
         method: body ? 'POST' : 'GET',
+        signal,
         body: typeof body === 'string' ? body : body && JSON.stringify(body),
         headers: { Authorization: 'Bearer offline-test' },
       });
@@ -976,3 +978,65 @@ test('Q1174 early video EOF returns a clear error and releases the capture', asy
     assert.ok((await complete.arrayBuffer()).byteLength > 500);
   }
 });
+
+// Stop can close the live response before the camera answers with the stream
+// address, or after the worker has started. Either way, no worker may outlive it.
+for (const order of ['before', 'after'])
+  test(`Q1236 Stop ${order} the stream address leaves no stream worker`, async (t) => {
+    const f = fixture(t);
+    // The worker double records its process and runs until it is killed.
+    f.write(
+      'stream-ffmpeg',
+      '#!/bin/sh\necho $$ >> "$(dirname "$0")/stream-pids"\nexec sleep 30\n',
+    );
+    chmodSync(f.path('stream-ffmpeg'), 0o755);
+    // Logs the bridge's own response-close event for the live stream.
+    f.write(
+      'close-log.cjs',
+      `const http = require('node:http');
+const emit = http.ServerResponse.prototype.emit;
+http.ServerResponse.prototype.emit = function (event, ...rest) {
+  if (event === 'close' && this.req?.url?.startsWith('/api/stream'))
+    require('node:fs').appendFileSync(__dirname + '/stream-closed', '1');
+  return emit.call(this, event, ...rest);
+};
+`,
+    );
+    const pids = () =>
+      existsSync(f.path('stream-pids'))
+        ? readFileSync(f.path('stream-pids'), 'utf8').trim().split('\n')
+        : [];
+    const alive = (pid) => {
+      try {
+        process.kill(Number(pid), 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    if (order === 'before') f.write('stream-gate', '');
+    const { api } = await f.bridge(f.path('stream-ffmpeg'), {
+      NODE_OPTIONS: `--require ${f.path('close-log.cjs')}`,
+    });
+    const stop = new AbortController();
+    const live = api('stream', undefined, stop.signal).catch(() => null);
+    if (order === 'before') {
+      await until(() => existsSync(f.path('stream-request')));
+      stop.abort();
+      await until(() => existsSync(f.path('stream-closed')));
+      rmSync(f.path('stream-gate'));
+      await until(() => existsSync(f.path('stream-answer')));
+      // Give a wrongly started worker time to record itself.
+      await sleep(500);
+      assert.deepEqual(pids(), []);
+    } else {
+      await until(() => pids().length === 1);
+      stop.abort();
+      await until(() => existsSync(f.path('stream-closed')));
+      await until(() => !alive(pids()[0]));
+    }
+    await live;
+    assert.equal(pids().filter(alive).length, 0);
+    // The bridge still answers after Stop.
+    assert.equal((await api('aim')).status, 200);
+  });

@@ -604,3 +604,12 @@ discards a reset that hasn't been saved; the page rebases it, while a reset
 whose save reply was lost is still recognized as committed (Q1228). Both come
 with regressions against a fake camera, including a dropped reply and a failed
 receipt write.
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) made the bridge's live stream
+own the viewer's disconnect before it asks the camera for the stream address,
+so pressing Stop while that lookup is still pending no longer leaves a stream
+process running: a viewer already gone gets no process, and one that leaves
+later still has its process stopped (Q1236). Its regressions run the real
+bridge with a held address lookup and a stand-in stream process, close the
+request before and after the address arrives, and require no process left
+running either way.

@@ -556,11 +556,20 @@ function sayAllowed() {
 const children = media.children;
 
 async function stream(req, res, profile) {
+  // Own the viewer's disconnect before the address lookup: Stop can close the
+  // response while the camera is still answering, and then no worker may start.
+  let p = null,
+    gone = false;
+  res.on('close', () => {
+    gone = true;
+    p?.kill('SIGKILL');
+  });
   const url = await camera.streamUrl(profile); // never logged or sent to the client
+  if (gone || res.destroyed) return;
   // Fragmented MP4: H.264 copied as-is (no re-encode), AAC copied. Low latency (0.1.2): no input
   // buffering, a short probe, and a fragment every 0.5 s (not only at keyframes: the camera sends one
   // about every 4.8 s, which made the picture 5 to 10 s late), each flushed as soon as it is written.
-  const p = spawn(
+  p = spawn(
     FFMPEG,
     [
       '-hide_banner',
@@ -602,7 +611,6 @@ async function stream(req, res, profile) {
     children.delete(p);
     res.end();
   });
-  res.on('close', () => p.kill('SIGKILL'));
 }
 
 // Go to an absolute pan/tilt (or a saved shot) in one travel move, wait for the picture to settle and
