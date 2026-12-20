@@ -1824,6 +1824,53 @@ const aimReconciliationCases = [
     },
   ],
   [
+    'Q1251: Jack in to the same bridge during a nudge retry applies its ticket once',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { ...measuredAim, pan: 30, tilt: 4 },
+        async (a, attach, read) => {
+          await a.connect();
+          a.dropMove = true;
+          const reconcile = '**/A/api/move/reconcile';
+          // Hold the guard through Jack in, regardless of host speed.
+          await page.route(reconcile, (route) =>
+            route.fulfill({ status: 429, json: { error: 'still moving' } }),
+          );
+          const guarded = page.waitForResponse(reconcile);
+          await nudgeRight(page);
+          assert.equal((await guarded).status(), 429);
+
+          // Jack in either reads aim or joins the guarded receipt lookup.
+          // Let it reach that point before waking either caller's retry.
+          const reconnectRead = page.waitForResponse((r) =>
+            /\/A\/api\/(aim|move\/reconcile)$/.test(r.url()),
+          );
+          const connected = a.connect();
+          await reconnectRead;
+          await new Promise((resolve) => setTimeout(resolve, 1100));
+          await page.unroute(reconcile);
+          await page.clock.runFor(1200);
+          await connected;
+          await page.waitForFunction(
+            () =>
+              !document
+                .getElementById('pose')
+                .textContent.startsWith('Pan +30 '),
+          );
+          await a.flush();
+          await assertAim(page, 40, 4);
+          const final = await read();
+          assert.deepEqual(
+            [final.pan, final.tilt, final.openMoves],
+            [40, 4, []],
+          );
+          assert.deepEqual(a.movements, [['/api/move', 200]]);
+        },
+      );
+    },
+  ],
+  [
     'Q1227: a nudge whose reply and reconcile both fail stays unknown until Jack in finds its receipt',
     async (page) => {
       await withAimBridge(
