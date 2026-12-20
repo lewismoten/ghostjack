@@ -5104,7 +5104,11 @@ $('jackOut').onclick = () => {
 };
 $('forgetIce').onclick = () => {
   lastFrameGeneration++;
+  // forgetFrame removes the stored frame synchronously, which also frees room
+  // for the shared Forget generation. Persist that before anything confirms:
+  // a reload can drop the locked cleanup, but not this (Q1246).
   const forgotten = forgetFrame();
+  advanceForgetGeneration();
   try {
     localStorage.removeItem('token');
   } catch {
@@ -5134,13 +5138,37 @@ let lastFrameWritten = 0; // capture stamp of the newest frame stored
 // The durable counter also invalidates captures when Forget removes the image.
 const frameLock = 'ghostjack-last-frame';
 const frameOrderKey = 'ghostjack-last-frame-order';
+// Every tab's Forget writes a new generation here synchronously, outside the
+// lock. Captures carry the generation they were issued under; a commit or a
+// stored frame from an older generation is never kept or shown (Q1246).
+// Hoisted: the start-up FLATLINE screen reads it before this line runs.
+function forgetGeneration() {
+  try {
+    return localStorage.getItem('ghostjack-forget-generation') || '';
+  } catch {
+    return null;
+  }
+}
+function advanceForgetGeneration() {
+  // Unique rather than counted: two tabs forgetting at once must not agree
+  // on a value a capture between them already read.
+  const next = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+  try {
+    localStorage.setItem('ghostjack-forget-generation', next);
+  } catch {
+    /* private window: nothing is remembered either */
+  }
+}
 async function reserveFrameOrder() {
   if (!navigator.locks) return null;
+  const forget = forgetGeneration();
+  if (forget === null) return null;
   try {
     return await navigator.locks.request(frameLock, () => {
+      if (forget !== forgetGeneration()) return null;
       const next = Number(localStorage.getItem(frameOrderKey) || 0) + 1;
       localStorage.setItem(frameOrderKey, String(next));
-      return next;
+      return { order: next, forget };
     });
   } catch {
     return null;
@@ -5166,8 +5194,9 @@ function forgetFrame() {
 // (Q753).
 async function rememberFrame(blob, scanAt, request, frameOrderPromise, order) {
   const generation = lastFrameGeneration;
-  const frameOrder = await frameOrderPromise;
-  if (frameOrder === null) return;
+  const reserved = await frameOrderPromise;
+  if (reserved === null) return;
+  const { order: frameOrder, forget } = reserved;
   try {
     const bmp = await createImageBitmap(blob);
     const w = 640;
@@ -5187,22 +5216,31 @@ async function rememberFrame(blob, scanAt, request, frameOrderPromise, order) {
     await navigator.locks.request(frameLock, () => {
       if (
         frameOrder !== Number(localStorage.getItem(frameOrderKey)) ||
+        forget !== forgetGeneration() ||
         generation !== lastFrameGeneration ||
         scanAt !== scanGeneration ||
         request !== bridgeRequest ||
         order < lastFrameWritten
       )
         return;
-      localStorage.setItem('lastFrame', JSON.stringify({ at: order, data }));
+      localStorage.setItem(
+        'lastFrame',
+        JSON.stringify({ at: order, data, forget }),
+      );
       lastFrameWritten = order;
     });
   } catch {
     /* storage full or private window: just don't remember */
   }
 }
+// A frame stored under an older Forget generation stays hidden, even if a
+// commit slipped past a Forget whose locked cleanup a reload cancelled
+// (Q1246). Frames from before generations existed count as never forgotten.
 function lastFrame() {
   try {
-    return JSON.parse(localStorage.getItem('lastFrame') || 'null');
+    const frame = JSON.parse(localStorage.getItem('lastFrame') || 'null');
+    if (!frame || (frame.forget ?? '') !== forgetGeneration()) return null;
+    return frame;
   } catch {
     return null;
   }
