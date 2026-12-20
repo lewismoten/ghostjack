@@ -564,3 +564,16 @@ picture deadline and checks Find 1 ms before the overall cap (Q1219). The
 held-decode gate now counts only the survey's own picture bodies (Q1220), the
 Stop ending checks the new panorama pixel at the snapshot's pose (Q1221), and
 every recovery ending checks the manual Snapshot status and request (Q1222).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) gave every tracked nudge a
+movement ID that the bridge journals with its accepted displacement and ticket
+in a bounded part of `aim.json`, so a lost nudge reply is reconciled by that ID
+(right away, or on the next Jack in or reload) instead of being dropped, and a
+repeated or late ID never moves the camera twice. A receipt the bridge cannot
+write now still answers and is retried rather than reported as a failed move
+(Q1227). It also gave each re-center and Find limits result a reset ID the
+bridge acknowledges, so an unrelated aim write from another browser no longer
+discards a reset that hasn't been saved; the page rebases it, while a reset
+whose save reply was lost is still recognized as committed (Q1228). Both come
+with regressions against a fake camera, including a dropped reply and a failed
+receipt write.
