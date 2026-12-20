@@ -1831,9 +1831,23 @@ for (const b of pads) {
   });
   for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture'])
     b.addEventListener(ev, holdStop);
+  // A Space press that starts on a pending (aria-disabled) arrow must not nudge on release, even if
+  // the reply lands while Space is still down: the operator never pressed it while it was available.
+  let spoiledSpace = false;
+  b.addEventListener('keydown', (e) => {
+    if (!e.repeat) spoiledSpace = e.key === ' ' && b.ariaDisabled === 'true';
+    if (spoiledSpace && e.key === ' ') e.preventDefault();
+  });
+  b.addEventListener('keyup', (e) => {
+    if (e.key !== ' ' || !spoiledSpace) return;
+    e.preventDefault();
+    // The browser may still synthesize the click after this listener; let it see the flag.
+    setTimeout(() => (spoiledSpace = false));
+  });
+  b.addEventListener('blur', () => (spoiledSpace = false));
   // Keyboard activation (Enter or Space on a focused arrow) has no pointer: one step.
   b.addEventListener('click', (e) => {
-    if (e.detail === 0) move(...vec());
+    if (e.detail === 0 && !spoiledSpace) move(...vec());
   });
 }
 const keys = {

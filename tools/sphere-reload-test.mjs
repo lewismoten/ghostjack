@@ -1649,6 +1649,56 @@ const aimReconciliationCases = [
       },
     ]),
   ),
+  ...['no-preference', 'reduce'].flatMap((reducedMotion) =>
+    ['same arrow', 'next arrow'].map((target) => [
+      `Q1269: Space held on a pending ${target} across the reply sends nothing (motion: ${reducedMotion})`,
+      async (page) => {
+        await page.emulateMedia({ reducedMotion });
+        const connect = await openApp(page, false, false);
+        await connect('A');
+        await aimReady(page);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+        await page.evaluate(() => (globalThis.probe.holdMove = true));
+        const right = page.locator('.pad [data-dx="10"][data-dy="0"]');
+        const arrow =
+          target === 'same arrow'
+            ? right
+            : page.locator('.pad [data-dx="0"][data-dy="-10"]');
+        const focused = () =>
+          arrow.evaluate((b) => b === document.activeElement);
+        const moves = () =>
+          page.evaluate(() =>
+            globalThis.probe.moveRequests.map(([, b]) => [b.dx, b.dy]),
+          );
+        await right.focus();
+        await page.keyboard.press('Enter');
+        await page.waitForFunction(() => globalThis.probe.resumeMove);
+        await page.clock.runFor(1500);
+        if (target === 'next arrow') await page.keyboard.press('Tab');
+        assert.equal(await focused(), true);
+        assert.equal(await arrow.getAttribute('aria-disabled'), 'true');
+
+        await page.keyboard.down('Space');
+        await page.evaluate(() => {
+          globalThis.probe.holdMove = false;
+          globalThis.probe.resumeMove();
+        });
+        await statusIs(page, /^Nudged one small step\.$/);
+        assert.equal(await arrow.getAttribute('aria-disabled'), null);
+        assert.deepEqual(await moves(), [[10, 0]]);
+        await page.keyboard.up('Space');
+        await page.clock.runFor(1500);
+        assert.deepEqual(await moves(), [[10, 0]]);
+        assert.equal(await focused(), true);
+
+        // A fresh press on the now-available arrow still nudges once.
+        const step = target === 'same arrow' ? [10, 0] : [0, -10];
+        await page.keyboard.press('Space');
+        assert.deepEqual(await moves(), [[10, 0], step]);
+        assert.equal(await focused(), true);
+      },
+    ]),
+  ),
   ...['headers', 'JSON body'].map((stage) => [
     `Q1258: a stalled nudge ${stage} is bounded across same-bridge Jack-in`,
     async (page) => {
