@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import axe from 'axe-core';
 import { runSphereTests } from './sphere-test-runner.mjs';
@@ -12520,6 +12521,305 @@ export const surveyRaceCases = [
         await page.evaluate(() => globalThis.probe.shotPosts.length),
         2,
       );
+    },
+  ],
+  [
+    'Q1210: a reload after the bridge accepts an ALL trip never repeats that trip',
+    async (page) => {
+      await withAimBridge(
+        page,
+        {
+          pan: 0,
+          tilt: 0,
+          panMin: -200,
+          panMax: 200,
+          tiltMin: -20,
+          tiltMax: 20,
+        },
+        async (client, attach, read) => {
+          const shots = nineShots(90);
+          await page.evaluate((s) => (globalThis.probe.shots = s), shots);
+          await client.connect();
+          await page.waitForFunction(
+            () => !document.getElementById('keyAll').disabled,
+          );
+          // The bridge accepts the trip; the page never reads the receipt.
+          client.holdMove = true;
+          const held = new Promise((resolve) => (client.held = resolve));
+          await page.locator('#keyAll').click();
+          await held;
+          assert.deepEqual(client.movements, [['/api/travel', 200]]);
+          // Navigate the same tab, then connect and press ALL during the trip.
+          const again = await attach(page);
+          await page.evaluate((s) => (globalThis.probe.shots = s), shots);
+          await again.connect();
+          await page.waitForFunction(
+            () => !document.getElementById('keyAll').disabled,
+          );
+          await page.locator('#keyAll').click();
+          // Outlast the bridge's real 6,800 ms guard. The page's paused clock
+          // then drives its recovery reads, which answer in real time.
+          await new Promise((resolve) => setTimeout(resolve, 7200));
+          for (let i = 0; i < 60; i++) {
+            const status = await page.locator('#status').textContent();
+            if (/^All shots taken/.test(status)) break;
+            await page.clock.runFor(500);
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+          assert.deepEqual(again.movements, []);
+          await statusIs(page, /^All shots taken/);
+          const final = await read();
+          assert.deepEqual([final.pan, final.tilt], [90, 0]);
+          assert.deepEqual(final.openMoves, []);
+          await assertAim(page, 90, 0);
+        },
+      );
+    },
+    30000,
+  ],
+  [
+    'Q1210: lost nudge acknowledgments cannot grow the shared aim record forever',
+    async () => {
+      // Forty receipts whose pages went away before settling them.
+      const lost = Array.from({ length: 40 }, (_, i) => i + 1);
+      await withBridge(
+        async ({ request, home }) => {
+          const file = join(home, '.config', 'ghostjack', 'aim.json');
+          const r = await request('/api/move', {
+            method: 'POST',
+            body: JSON.stringify({ dx: 10, dy: 0, trackAim: true }),
+          });
+          assert.equal(r.status, 200);
+          assert.equal((await r.json()).ticket, 41);
+          const saved = JSON.parse(await readFile(file, 'utf8'));
+          assert.equal(saved.issued, 41);
+          assert.ok(
+            saved.openMoves.length <= 32,
+            `${saved.openMoves.length} open tickets kept`,
+          );
+          assert.equal(saved.openMoves.at(-1), 41);
+          assert.deepEqual(
+            saved.openMoves,
+            [...saved.openMoves].sort((a, b) => a - b),
+          );
+        },
+        undefined,
+        {
+          aimSource: JSON.stringify({
+            updated: 1,
+            revision: 40,
+            issued: 40,
+            openMoves: lost,
+            pan: 0,
+            tilt: 0,
+          }),
+        },
+      );
+    },
+  ],
+  [
+    'Q1211: an ended live stream cannot confirm arrival from its last frame',
+    async (page) => {
+      // A short, detailed recording made where real time runs.
+      const maker = await page.context().newPage();
+      const bytes = await maker.evaluate(async () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 64;
+        canvas.height = 36;
+        const ctx = canvas.getContext('2d');
+        const draw = () => {
+          ctx.fillStyle = 'black';
+          ctx.fillRect(0, 0, 64, 36);
+          ctx.fillStyle = 'white';
+          ctx.fillRect(0, 0, 32, 36);
+        };
+        const stream = canvas.captureStream(15);
+        const recording = new MediaRecorder(stream, {
+          mimeType: 'video/webm',
+        });
+        const chunk = new Promise((resolve) => {
+          recording.ondataavailable = (event) => resolve(event.data);
+        });
+        recording.start();
+        draw();
+        const timer = setInterval(draw, 60);
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        recording.stop();
+        clearInterval(timer);
+        stream.getTracks().forEach((track) => track.stop());
+        return Array.from(new Uint8Array(await (await chunk).arrayBuffer()));
+      });
+      await maker.close();
+      await surveyApp(page, { shots: nineShots(90) });
+      await page.route('**/A/api/stream*', (route) =>
+        route.fulfill({ contentType: 'video/webm', body: Buffer.from(bytes) }),
+      );
+      await page.locator('#live').press('Enter');
+      await page.waitForFunction(() => {
+        const v = document.getElementById('video');
+        return v.ended && v.readyState >= 2;
+      });
+      assert.equal(
+        await page.locator('#live').getAttribute('aria-pressed'),
+        'true',
+      );
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+      await page.evaluate(() => (globalThis.probe.travelMs = 6800));
+      await page.keyboard.press('1');
+      await page.waitForFunction(() =>
+        /^Pan \+90 .*moving/.test(document.getElementById('pose').textContent),
+      );
+      for (let i = 0; i < 67; i++) await page.clock.runFor(100);
+      await page.clock.runFor(99);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.done ?? []),
+        [],
+      );
+      assert.match((await cellState(page)).pose, /moving/);
+      await page.clock.runFor(2);
+      await page.waitForFunction(
+        () => !/moving/.test(document.getElementById('pose').textContent),
+      );
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.done), ['A']);
+    },
+    20000,
+  ],
+  ...['advancing', 'still'].map((motion) => [
+    `Q1212: a single ${motion} bright pixel on black keeps the full travel estimate`,
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(90), paused: true });
+      await settleFirstSnapshot(page);
+      await page.evaluate(async (motion) => {
+        const frames = [];
+        for (let x = 0; x < 32; x++) {
+          const canvas = document.createElement('canvas');
+          canvas.width = 32;
+          canvas.height = 18;
+          const g = canvas.getContext('2d');
+          g.fillStyle = 'black';
+          g.fillRect(0, 0, 32, 18);
+          g.fillStyle = 'white';
+          g.fillRect(motion === 'still' ? 8 : x, 9, 1, 1);
+          frames.push(await new Promise((r) => canvas.toBlob(r)));
+        }
+        let next = 0;
+        Object.defineProperty(globalThis.probe, 'snapshotFrame', {
+          get: () => frames[next++ % frames.length],
+          configurable: true,
+        });
+        globalThis.probe.travelMs = 6800;
+        document.getElementById('keyAll').click();
+      }, motion);
+      await page.waitForFunction(() =>
+        /^Pan \+90 .*moving/.test(document.getElementById('pose').textContent),
+      );
+      for (let i = 1; i <= 2; i++) {
+        await page.clock.runFor(i === 1 ? 510 : 160);
+        await page.waitForFunction(
+          (n) => globalThis.probe.profiledSignals?.length >= n,
+          i,
+        );
+      }
+      await page.clock.runFor(6129);
+      assert.equal((await cellState(page)).fresh, 0);
+      assert.match((await cellState(page)).pose, /moving/);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.done ?? []),
+        [],
+      );
+      await page.clock.runFor(1);
+      await statusIs(page, /^All shots taken/);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.done), ['A']);
+    },
+  ]),
+  [
+    "Q1213: tapping a survey cell during a peer's thumbnail refresh ends the survey",
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : 90)),
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      // A peer tab holds the picture lock and writes a thumbnail record, so
+      // this tab receives a real storage event and starts refreshing.
+      const peer = await holdPictureLock(page);
+      await peer.evaluate(() =>
+        localStorage.setItem(
+          'gm-shotpics:' + location.origin + '/A:slot:9',
+          'null',
+        ),
+      );
+      await page.waitForFunction(
+        () => document.getElementById('keyAll').disabled,
+      );
+      assert.equal(
+        await page.locator('#grid [data-cell="1"]').isEnabled(),
+        true,
+      );
+      await page.locator('#grid [data-cell="1"]').click();
+      assert.equal(await page.locator('#grid').isHidden(), true);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.profiledSignals[0].aborted),
+        true,
+      );
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = false;
+        globalThis.probe.resumeProfiled();
+      });
+      await page.clock.runFor(5000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travelRequests),
+        [],
+      );
+      await peer.evaluate(() => globalThis.releasePictures());
+    },
+  ],
+  [
+    'Q1214: a shot beyond the measured limit is never pictured at the clamped stop',
+    async (page) => {
+      // Slot 1 is exactly at the +100 limit; slots 2 to 9 are at +600.
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 100 : 600)),
+        panLimit: 100,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await settleShotPics(page);
+      await page.evaluate(() => document.getElementById('keyAll').click());
+      await page.waitForFunction(() => globalThis.probe.travelRequests.length);
+      await page.clock.runFor(1000);
+      await statusIs(page, /^(All|Only \d+ of 9|No) shots taken/);
+      assert.match(
+        (await cellState(page)).status,
+        /^Only 1 of 9 shots taken\. 8 failed .*beyond the measured limits/,
+      );
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.travelRequests.map((t) => t.dx),
+        ),
+        [100],
+      );
+      await assertAim(page, 100, 0);
+      const state = await cellState(page);
+      assert.equal(state.fresh, 1);
+      assert.equal(
+        await page
+          .locator('#grid [data-cell="1"]')
+          .evaluate((b) => b.classList.contains('fresh')),
+        true,
+      );
+      await settleShotPics(page);
+      const pics = await storedPics(page);
+      assert.deepEqual(Object.keys(pics), ['1']);
+      assert.equal(pics[1].pose, '100,0,');
+      const current = page.locator('#keys [aria-current]');
+      assert.equal(await current.count(), 1);
+      assert.equal(await current.getAttribute('data-slot'), '1');
     },
   ],
 ];

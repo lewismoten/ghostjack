@@ -31,6 +31,7 @@ export async function withBridge(
     mediaSource,
     shotsSource,
     shotsMode,
+    aimSource,
     observeBody = false,
   } = {},
 ) {
@@ -68,6 +69,8 @@ export async function withBridge(
     if (initialShots !== null)
       await writeFile(file, shotsSource ?? JSON.stringify(initialShots));
     if (shotsMode !== undefined) await chmod(file, shotsMode);
+    if (aimSource !== undefined)
+      await writeFile(join(config, 'aim.json'), aimSource);
     // Each test runs its own camera stand-in in the disposable bridge.
     const fake = join(home, 'camera.mjs');
     await writeFile(

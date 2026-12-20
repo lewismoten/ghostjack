@@ -61,6 +61,24 @@ export function hasContrast(frame, stride = 1) {
   }
   return squares / count - (sum / count) ** 2 >= 36;
 }
+// Detail must also be spread out: a lone bright speck on a blank view, or
+// detail confined to one small area, looks the same whether the camera is
+// still or moving (Q1212). Split the 32 x 18 gray into twelve 8 x 6 blocks
+// and require at least three of them to hold two or more pixels well away
+// from the frame's median level.
+export function hasDetail(frame) {
+  if (!frame || frame.length !== W * H || !hasContrast(frame)) return false;
+  const mid = median(frame),
+    blocks = new Map();
+  for (let i = 0; i < frame.length; i++) {
+    if (Math.abs(frame[i] - mid) < 24) continue;
+    const b = Math.floor((i % W) / 8) + 4 * Math.floor(Math.floor(i / W) / 6);
+    blocks.set(b, (blocks.get(b) ?? 0) + 1);
+  }
+  let detailed = 0;
+  for (const n of blocks.values()) if (n >= 2) detailed++;
+  return detailed >= 3;
+}
 // How far the picture slid between two 160 x 90 grays, as fractions of the frame: { sx, sy } (signed,
 // content movement), or null when the match is not clear. Brute force over offsets, mean absolute
 // difference over the overlap (every other pixel); the main axis searches +-45 percent (opts.reach), the
