@@ -13906,6 +13906,100 @@ export const surveyRaceCases = [
       }
     },
   ]),
+  // Q1314: an open naming form is bound to the shot it showed. A peer's
+  // unverified edit to that slot holds Save and Clear; once verified, the
+  // replacement is shown before either can act. Other slots stay usable.
+  ...['same', 'none', 'other'].map((peerSlot) => [
+    `Q1314: an open Clear form ${
+      {
+        same: 'holds through a peer replacement and 503 until it shows it',
+        none: 'clears and saves its slot with no peer edit',
+        other: 'stays usable when a peer edits another slot',
+      }[peerSlot]
+    }`,
+    async (page) => {
+      const peer = await shotPeers(page, 10, 30);
+      await initialPeerFrame(page);
+      const shared = () => peer.evaluate(() => globalThis.peerShots());
+      await page.evaluate(() => {
+        const fetch = window.fetch;
+        const probe = globalThis.probe;
+        probe.peerReadStatus = 503;
+        window.fetch = (url, options) => {
+          if (
+            url.endsWith('/A/api/shots') &&
+            !options.method &&
+            probe.peerReadStatus
+          )
+            return Promise.resolve(
+              new Response(null, { status: probe.peerReadStatus }),
+            );
+          return fetch(url, options);
+        };
+        document.getElementById('keySet').click();
+        document.querySelector('#keys [data-slot="1"]').click();
+      });
+      const form = page.locator('#shotForm');
+      const clear = page.locator('#shotClear');
+      const save = page.locator('#shotSubmit');
+      assert.equal(await page.locator('#shotName').inputValue(), 's1');
+      if (peerSlot === 'none') {
+        assert.ok(await clear.isEnabled());
+        await clear.click();
+        await statusIs(page, /^Shot 1 cleared\.$/);
+        assert.equal((await shared())[0], null);
+        await setSlot(page, 1, 'again');
+        await statusIs(page, /^Shot 1 saved: again\.$/);
+        assert.equal((await shared())[0].name, 'again');
+        return;
+      }
+      const slot = peerSlot === 'same' ? 1 : 2;
+      await setSlot(peer, slot, 'replacement');
+      await statusIs(peer, new RegExp(`^Shot ${slot} saved`));
+      const notice = page.locator('#shotsLoadStatus');
+      await notice.waitFor({ state: 'visible' });
+      assert.match(await notice.textContent(), /Retrying in \d+ seconds?\./);
+      assert.ok(await page.locator('#keyAll').isDisabled());
+      assert.equal((await shared())[slot - 1].name, 'replacement');
+      if (peerSlot === 'other') {
+        assert.ok(await clear.isEnabled());
+        assert.ok(await save.isEnabled());
+        await clear.click();
+        await statusIs(page, /^Shot 1 cleared\.$/);
+        const list = await shared();
+        assert.equal(list[0], null);
+        assert.equal(list[1].name, 'replacement');
+        return;
+      }
+      assert.ok(await clear.isDisabled(), 'Clear waits for verification');
+      assert.ok(await save.isDisabled(), 'Save waits for verification');
+      await statusIs(page, /^Shot 1 was changed in another window\. Checking/);
+      // Even a programmatic tap or submit is refused while unverified.
+      await page.evaluate(() => {
+        document.getElementById('shotClear').onclick();
+        document.getElementById('shotForm').requestSubmit();
+      });
+      await page.clock.runFor(500);
+      assert.equal((await shared())[0].name, 'replacement');
+      assert.ok(await form.isVisible());
+      // Verification lands: the form shows the replacement before acting.
+      await page.evaluate(() => (globalThis.probe.peerReadStatus = 0));
+      await page.clock.fastForward(31000);
+      await page.waitForFunction(
+        () => !document.getElementById('shotClear').disabled,
+      );
+      assert.equal(await page.locator('#shotName').inputValue(), 'replacement');
+      await statusIs(
+        page,
+        /^Shot 1 was changed in another window: now replacement\./,
+      );
+      assert.equal((await shared())[0].name, 'replacement');
+      // Having seen it, a deliberate Clear now applies.
+      await clear.click();
+      await statusIs(page, /^Shot 1 cleared\.$/);
+      assert.equal((await shared())[0], null);
+    },
+  ]),
   ...['rename', 'pan', 'crop'].map((change) => [
     `Q1301: peer ${change} revalidates the recalled shot's current marker`,
     async (page) => {
