@@ -762,3 +762,8 @@ verdict cache (Q1307), and strengthened the Q1291 regression to check the
 cache's exact keys and records, reject token, alias and text material, and
 replay a kept verdict through an equivalent URL with a replacement token, so
 keying the cache by the credential-bearing identity now fails it (Q1306).
+
+OpenAI Codex (gpt-6.2-astra) fixed speech verdict ordering across submissions,
+selected the current verdict after Jack-in reconciliation, and kept bridge
+diagnostics out of replay while wrapping live status in the Speak form. It
+added browser regressions for Q1303, Q1304, and Q1305.

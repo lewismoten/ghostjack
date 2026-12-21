@@ -122,8 +122,19 @@ function setConnectionState(state, first = false) {
   const label = on ? 'Jacked in' : offline ? 'Flatline' : 'Connecting';
   if (!on) clearRig();
   for (const id of controls) $(id).disabled = !on;
+  if (on) {
+    // Reconciliation may have waited since restoreSay read the tab receipt.
+    connected.sayJob = pendingSays.get(connected.sayIdentity);
+    if (connected.sayJob) resumeSay(connected, true);
+    else {
+      const verdict = sayOutcomes.get(connected.sayPlace);
+      if (verdict) {
+        $('sayStatus').textContent = verdict.line;
+        sayOutcomes.delete(connected.sayPlace);
+      }
+    }
+  }
   $('sayGo').disabled = !on || !!connected.sayJob;
-  if (on && connected.sayJob) resumeSay(connected, true);
   $('jackOut').disabled = offline;
   renderKeys();
   clearTimeout(stillsTimer);
@@ -4536,6 +4547,7 @@ $('sayLevel').oninput = () => {
 // A pending POST belongs to this document. Once accepted, its ID can also
 // survive a reload in this tab, under a fingerprint of the exact connection.
 const pendingSays = new Map();
+let sayOrder = 0;
 // A job that ends while no Jack-in shows it leaves pendingSays, and its tab
 // receipt, at once (Q1291). Only its verdict line stays, for its endpoint,
 // without its text or credential: the newest few, each shown once to the next
@@ -4550,7 +4562,6 @@ async function restoreSay(request) {
   const identity = JSON.stringify([endpoint.href, request.credential]);
   request.sayIdentity = identity;
   request.sayPlace = endpoint.href;
-  request.sayJob = pendingSays.get(identity);
   try {
     const digest = await crypto.subtle.digest(
       'SHA-256',
@@ -4560,16 +4571,18 @@ async function restoreSay(request) {
     request.sayReceiptKey =
       sayReceiptPrefix + btoa(String.fromCharCode(...new Uint8Array(digest)));
     const id = sessionStorage.getItem(request.sayReceiptKey);
-    if (id && !request.sayJob) {
-      request.sayJob = { ...sayOwner(request), id, line: waitingForSay };
-      pendingSays.set(identity, request.sayJob);
+    if (id && !pendingSays.has(identity)) {
+      // This receipt predates any submission from this document.
+      pendingSays.set(identity, {
+        ...sayOwner(request),
+        id,
+        order: 0,
+        line: waitingForSay,
+      });
     }
   } catch {
     /* Storage or Web Crypto unavailable: keep following jobs in memory. */
   }
-  if (request !== bridgeRequest) return;
-  // A finished job's verdict waits until this Jack-in connects (Q1291).
-  request.sayJob ??= sayOutcomes.get(request.sayPlace);
 }
 // Where a job is tracked, so it can leave that tracking without a Jack-in.
 // Only the canonical endpoint (sayPlace), never the address as typed: an alias
@@ -4596,47 +4609,58 @@ const SAY_READ_TIMEOUT_MS = 10_000;
 const sayWithin = (job) =>
   Math.min(SAY_READ_TIMEOUT_MS, job.deadline - Date.now());
 const quietLine = $('sayStatus').textContent;
-function showSay(job, line, finished = false) {
+function showSay(job, line) {
   job.line = line;
-  job.finished = finished;
-  const shown = connected?.sayJob === job;
-  // A finished job leaves pending tracking and its tab receipt at once, seen
-  // or not (Q1291). One Forget already dropped is not tracked here any more.
-  const tracked = finished && pendingSays.get(job.identity) === job;
-  if (tracked) {
-    pendingSays.delete(job.identity);
-    storeSayReceipt(job.receiptKey, null);
+  if (connected?.sayJob === job) {
+    $('sayStatus').textContent = line;
+    $('sayGo').disabled = true;
   }
-  if (!shown) {
-    if (!tracked) return;
-    // Keep only the verdict, in a fresh record under the canonical endpoint:
-    // no text, credential, typed address or anything derived from them
-    // (Q1307). The original job is scrubbed too, in case something still
-    // holds it.
+}
+function finishSay(job, verdict, liveLine = verdict) {
+  if (pendingSays.get(job.identity) !== job) return; // Forget dropped it.
+  pendingSays.delete(job.identity);
+  storeSayReceipt(job.receiptKey, null);
+  const shown = connected?.sayJob === job;
+  if (shown) {
+    $('sayStatus').textContent = liveLine;
+    $('sayGo').disabled = false;
+    connected.sayJob = null;
+  } else {
+    // Scrub the original job too, in case something still holds it (Q1307).
+    // Its place and order stay: they fence older verdicts below (Q1303).
     delete job.text;
     delete job.identity;
     delete job.receiptKey;
     delete job.id;
-    sayOutcomes.delete(job.place);
-    sayOutcomes.set(job.place, { place: job.place, line, finished });
-    for (const place of sayOutcomes.keys()) {
-      if (sayOutcomes.size <= SAY_OUTCOMES_MAX) break;
-      sayOutcomes.delete(place);
-    }
-    return;
   }
-  $('sayStatus').textContent = line;
-  $('sayGo').disabled = !finished;
-  if (finished) {
-    if (sayOutcomes.get(job.place) === job) sayOutcomes.delete(job.place);
-    connected.sayJob = null;
+
+  // Even after a newer verdict is consumed or evicted, a slower POST must
+  // not bring back an older verdict. Keep that fence only on unfinished jobs.
+  if (job.superseded || sayOutcomes.get(job.place)?.order > job.order) return;
+  for (const pending of pendingSays.values()) {
+    if (pending.place === job.place && pending.order < job.order)
+      pending.superseded = true;
+  }
+  sayOutcomes.delete(job.place);
+  if (!shown) {
+    // Keep only the verdict, in a fresh record under the canonical endpoint:
+    // no text, credential, typed address or anything derived from them
+    // (Q1307), and only page-owned text, never a bridge diagnostic (Q1305).
+    sayOutcomes.set(job.place, {
+      place: job.place,
+      order: job.order,
+      line: verdict,
+      finished: true,
+    });
+    if (sayOutcomes.size > SAY_OUTCOMES_MAX)
+      sayOutcomes.delete(sayOutcomes.keys().next().value);
   }
 }
 async function resumeSay(request, restart = false) {
   const job = request.sayJob;
   if (restart) job.deadline = Date.now() + SAY_DEADLINE_MS;
-  showSay(job, job.line, job.finished);
-  if (job.finished || !job.id) return;
+  showSay(job, job.line);
+  if (!job.id) return;
   try {
     for (;;) {
       await sleep(1000);
@@ -4653,15 +4677,15 @@ async function resumeSay(request, restart = false) {
       else if (s.status === 'queued')
         showSay(job, `Waiting for the floor. ${s.ahead} ahead.`);
       else if (s.status === 'done') {
-        showSay(job, 'Done. Said it.', true);
+        finishSay(job, 'Done. Said it.');
         snd.sfx.relay();
         if ($('sayText').value.trim() === job.text) $('sayText').value = '';
         return;
       } else if (s.status === 'failed' || s.status === 'canceled') {
-        showSay(
+        finishSay(
           job,
+          "Line's busy. It did not go out.",
           `Line's busy. It did not go out (${s.error || s.status}).`,
-          true,
         );
         snd.sfx.error();
         return;
@@ -4670,7 +4694,11 @@ async function resumeSay(request, restart = false) {
     throw new Error('no word back from the rig');
   } catch (err) {
     if (request !== connected || request.line.signal.aborted) return;
-    showSay(job, `Speech outcome unknown. ${err.message}.`, true);
+    finishSay(
+      job,
+      'Speech outcome unknown.',
+      `Speech outcome unknown. ${err.message}.`,
+    );
     snd.sfx.error();
   }
 }
@@ -4681,6 +4709,7 @@ $('sayForm').addEventListener('submit', async (e) => {
   if (!request || !text || request.sayJob) return;
   const job = {
     ...sayOwner(request),
+    order: ++sayOrder,
     text,
     deadline: Date.now() + SAY_DEADLINE_MS,
   };
@@ -4718,7 +4747,7 @@ $('sayForm').addEventListener('submit', async (e) => {
   } catch (err) {
     const reason = err.status ? "Line's busy." : 'Speech outcome unknown.';
     if (connected?.sayJob === job) snd.sfx.error();
-    showSay(job, `${reason} ${err.message}`, true);
+    finishSay(job, reason, `${reason} ${err.message}`);
   }
 });
 
