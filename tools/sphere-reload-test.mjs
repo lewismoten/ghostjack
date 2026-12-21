@@ -6756,7 +6756,8 @@ export const reloadCases = [
             hidden: false,
             label: 'TRACING ROUTE',
           });
-          await page.clock.runFor(1100);
+          await page.clock.fastForward(26000);
+          await page.clock.runFor(100);
         } else await page.clock.runFor(5100);
         await statusIs(
           page,
@@ -6875,6 +6876,41 @@ export const reloadCases = [
       },
     ]),
   ),
+  ...['slow retry', 'permanent stall'].map((scenario) => [
+    `Q1271: camera status ${scenario} gets a bounded Jack-in verdict`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 5000));
+      await installTimedCamera(page, scenario);
+      await connect('A');
+      const header = page.locator('#hConn');
+      // Both cold sign-ins use the camera's two settles and session wait.
+      const signIn = [4000, 19700, 1500, 14700, 1500];
+      for (const ms of [...signIn, 10000, 800, ...signIn, 6400])
+        await page.clock.fastForward(ms);
+      // At the former 100 s deadline the retry still has 3.5 s to go.
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'Jacking in...',
+      );
+      assert.equal((await radar(page)).label, 'TRACING ROUTE');
+      if (scenario === 'slow retry') {
+        await page.clock.fastForward(3500);
+        assert.equal(await header.textContent(), 'JACKED IN');
+      } else {
+        // The camera never answers. The bridge's own error must reach the UI
+        // before the browser falls back to its transport timeout.
+        await page.clock.fastForward(20000);
+        await statusIs(page, /the camera did not answer in time/);
+        assert.equal(await header.textContent(), 'FLATLINE');
+        // Even a read that ignores browser.close() must release the queue.
+        assert.equal(await page.evaluate(() => globalThis.probe.closed), 2);
+        await connect('A');
+        for (const ms of signIn) await page.clock.fastForward(ms);
+        assert.equal(await header.textContent(), 'JACKED IN');
+      }
+    },
+  ]),
   // Q1247: a Jack-in reconciling a saved nudge waits 1.1 s after a 429.
   // Forget, or Forget and a Jack-in to another bridge, during that wait must
   // end its retries: no POST with an empty token, none to the replacement
@@ -10798,6 +10834,82 @@ const holdHandshake = (page, resource, stage, bridge = 'A') =>
     },
     [resource, stage, bridge],
   );
+// Run the real serialized camera adapter on the same simulated clock as the UI.
+// Only the Keychain, Playwright and HTTP boundaries are synthetic.
+async function installTimedCamera(page, scenario) {
+  const source = await readFile(
+    new URL('../src/camera.mjs', import.meta.url),
+    'utf8',
+  );
+  await page.route('**/timed-camera.js', (route) =>
+    route.fulfill({
+      contentType: 'text/javascript',
+      body: source
+        .replace(
+          "import { execFile } from 'node:child_process';",
+          `const execFile = (_cmd, _args, _opts, done) => done(null, '"acct"<blob>="fixture"');`,
+        )
+        .replace(
+          "import { chromium } from 'playwright-core';",
+          'const chromium = globalThis.probe.chromium;',
+        )
+        .replace('process.env.CAMERA_IP', 'undefined'),
+    }),
+  );
+  await page.evaluate(async (scenario) => {
+    const probe = globalThis.probe;
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    let reads = 0;
+    probe.closed = 0;
+    probe.chromium = {
+      async launch() {
+        await wait(4000);
+        return {
+          async close() {
+            probe.closed++;
+          },
+          async newPage() {
+            return {
+              goto: () => wait(19700),
+              waitForTimeout: wait,
+              isEnabled: () => true,
+              fill() {},
+              click() {},
+              waitForFunction: () => wait(14700),
+              async evaluate(_fn, args) {
+                if (!args) return wait(800); // logout
+                if (args[1] !== 'ccm_video_srcs_get')
+                  throw new Error('unexpected camera read');
+                if (++reads === 1) {
+                  await wait(args[3]);
+                  return { ret: { code: 'timeout' } };
+                }
+                if (reads === 2) {
+                  if (scenario === 'permanent stall')
+                    return new Promise(() => {});
+                  await wait(9900);
+                }
+                return {
+                  vss: [{ extension: { conf: { mode: '', day_or_night: 1 } } }],
+                };
+              },
+            };
+          },
+        };
+      },
+    };
+    const camera = await import('/timed-camera.js');
+    const fetch = window.fetch;
+    window.fetch = async (url, options) => {
+      if (!url.endsWith('/A/api/status')) return fetch(url, options);
+      try {
+        return Response.json(await camera.status());
+      } catch (error) {
+        return Response.json({ error: error.message }, { status: 502 });
+      }
+    };
+  }, scenario);
+}
 const statusIs = (page, pattern) =>
   page.waitForFunction(
     ([source]) =>

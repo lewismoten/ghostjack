@@ -619,7 +619,7 @@ for (const stage of ['snapshot', 'thumbnail']) {
 }
 
 test('Q940 expired camera reads skip sign-in in the shared queue', async (t) => {
-  const security = t.mock.method(childProcess, 'execFileSync', () => {
+  const security = t.mock.method(childProcess, 'execFile', () => {
     throw new Error('unexpected sign-in');
   });
   syncBuiltinESMExports();
@@ -1038,8 +1038,8 @@ for (const stage of ['camera reply', 'download']) {
       };
       const keychain = t.mock.method(
         childProcess,
-        'execFileSync',
-        () => '"acct"<blob>="fixture"',
+        'execFile',
+        (_cmd, _args, _options, done) => done(null, '"acct"<blob>="fixture"'),
       );
       syncBuiltinESMExports();
       t.mock.method(chromium, 'launch', async () => ({
