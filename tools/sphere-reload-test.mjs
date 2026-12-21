@@ -6883,6 +6883,99 @@ export const reloadCases = [
       );
     },
   ],
+  ...[
+    'same Jack-in identity',
+    'different address',
+    'different token',
+    'late receipt',
+  ].map((scenario) => [
+    `Q1278: speech job survives reconnect (${scenario})`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await statusIs(page, /Night vision:/);
+      await page.evaluate((hold) => {
+        const probe = globalThis.probe;
+        const fetch = window.fetch;
+        probe.sayPosts = [];
+        probe.sayPolls = [];
+        probe.sayReply = { status: 'speaking' };
+        window.fetch = async (url, options) => {
+          const path = new URL(url).pathname;
+          const call = [path, options?.headers?.Authorization];
+          if (path.endsWith('/api/say')) {
+            probe.sayPosts.push(call);
+            if (hold)
+              await new Promise((resolve) => (probe.acceptSay = resolve));
+            return Response.json({ id: '0123456789ab' }, { status: 202 });
+          }
+          if (path.includes('/api/say/')) {
+            probe.sayPolls.push(call);
+            return Response.json(probe.sayReply, {
+              status: probe.sayReply.error ? 404 : 200,
+            });
+          }
+          return fetch(url, options);
+        };
+        document.getElementById('sayText').value = 'Test line';
+        document.getElementById('sayForm').requestSubmit();
+      }, scenario === 'late receipt');
+      const speak = page.locator('#sayGo');
+      const status = page.locator('#sayStatus');
+      const text = page.locator('#sayText');
+      if (scenario !== 'late receipt') {
+        await page.clock.runFor(1000);
+        assert.equal(await status.textContent(), 'On air.');
+      }
+      if (scenario === 'different address' || scenario === 'different token') {
+        if (scenario === 'different token')
+          await page.evaluate(
+            () => (document.getElementById('token').value = 'other-token'),
+          );
+        await connect(scenario === 'different address' ? 'B' : 'A');
+        await statusIs(page, /Night vision:/);
+        await page.clock.runFor(1100);
+        assert.equal(await status.textContent(), 'Quiet on the line.');
+        assert.ok(await speak.isEnabled());
+        await page.evaluate(
+          () => (document.getElementById('token').value = ''),
+        );
+      }
+      await connect('A');
+      await statusIs(page, /Night vision:/);
+      assert.ok(await speak.isDisabled());
+      assert.equal(await text.inputValue(), 'Test line');
+      // Both an ordinary press and an independent form submission stay fenced.
+      await speak.evaluate((button) => {
+        button.click();
+        button.form.requestSubmit();
+      });
+      const polls = () => page.evaluate(() => globalThis.probe.sayPolls);
+      const before = (await polls()).length;
+      await page.evaluate((late) => {
+        globalThis.probe.sayReply = late
+          ? { error: 'no such say' }
+          : { status: 'done' };
+        globalThis.probe.acceptSay?.();
+      }, scenario === 'late receipt');
+      await page.clock.runFor(1100);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.sayPosts), [
+        ['/A/api/say', 'Bearer '],
+      ]);
+      assert.deepEqual(
+        await polls(),
+        Array(before + 1).fill(['/A/api/say/0123456789ab', 'Bearer ']),
+      );
+      if (scenario === 'late receipt') {
+        assert.match(await status.textContent(), /outcome unknown/i);
+        assert.equal(await text.inputValue(), 'Test line');
+      } else {
+        assert.equal(await status.textContent(), 'Done. Said it.');
+        assert.equal(await text.inputValue(), '');
+      }
+      assert.ok(await speak.isEnabled());
+    },
+  ]),
   ...['Forget', 'finish Jack-in'].map((action) => [
     `Q1272: switch from A with B's status held, then ${action}`,
     async (page) => {
@@ -6897,6 +6990,10 @@ export const reloadCases = [
         const fetch = window.fetch;
         window.fetch = (url, options) => {
           const path = new URL(url).pathname;
+          if (path === '/A/api/say')
+            return Promise.resolve(
+              Response.json({ id: '0123456789ab' }, { status: 202 }),
+            );
           if (path.startsWith('/B/api/')) probe.bCalls.push(path);
           if (path === '/B/api/night') {
             probe.nightPost = [

@@ -680,3 +680,7 @@ Claude Opus 5.5 (Claude Code) kept a nudge's reconcile retries with the Jack-in
 that sent it, so a pending same-address Jack-in no longer inherits them or
 their failure; it waits for an in-flight ask, then checks the movement ID
 itself, with held-status and held-ask regressions (Q1277).
+
+OpenAI Codex fixed duplicate speech submission across Jack-ins and added
+synthetic browser tests for reconnects, address and token changes, and a
+delayed speech receipt (Q1278).

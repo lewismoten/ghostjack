@@ -121,7 +121,8 @@ function setConnectionState(state, first = false) {
   const label = on ? 'Jacked in' : offline ? 'Flatline' : 'Connecting';
   $('device').hidden = !on; // the header shows the camera only when one is jacked in
   for (const id of controls) $(id).disabled = !on;
-  $('sayGo').disabled = !on;
+  $('sayGo').disabled = !on || !!connected.sayJob;
+  if (on && connected.sayJob) resumeSay(connected);
   $('jackOut').disabled = offline;
   renderKeys();
   if (on && Number($('stills').value)) setTimeout(stillsTick, 1500);
@@ -338,6 +339,10 @@ async function connect(e) {
   // This Jack-in's own line: its retries never borrow a later one (Q1247).
   request.address = base;
   request.credential = token;
+  request.sayJob = [...pendingSays].find(
+    (job) => job.address === base && job.credential === token,
+  );
+  $('sayStatus').textContent = request.sayJob?.line ?? quietLine;
   store.set('bridge', base);
   store.set('token', token);
   setStatus('Jacking in...');
@@ -4472,59 +4477,101 @@ $('sayChime').oninput = () => {
 $('sayLevel').oninput = () => {
   $('sayLevelOut').textContent = (+$('sayLevel').value).toFixed(3);
 };
-const sayLine = (t) => {
-  $('sayStatus').textContent = t;
-};
+// The bridge owns an accepted job across Jack-ins. Keep its pending POST
+// or job ID in memory until its owner can see the outcome.
+const pendingSays = new Set();
+const quietLine = $('sayStatus').textContent;
+function showSay(job, line, finished = false) {
+  job.line = line;
+  job.finished = finished;
+  if (connected?.sayJob !== job) return;
+  $('sayStatus').textContent = line;
+  $('sayGo').disabled = !finished;
+  if (finished) {
+    pendingSays.delete(job);
+    connected.sayJob = null;
+  }
+}
+async function resumeSay(request) {
+  const job = request.sayJob;
+  showSay(job, job.line, job.finished);
+  if (job.finished || !job.id) return;
+  try {
+    for (let i = 0; i < 90; i++) {
+      await sleep(1000);
+      if (request !== connected) return;
+      const s = await bridgeJson(
+        `/api/say/${encodeURIComponent(job.id)}`,
+        {},
+        5000,
+        request,
+      );
+      if (request !== connected) return;
+      if (s.status === 'speaking') showSay(job, 'On air.');
+      else if (s.status === 'queued')
+        showSay(job, `Waiting for the floor. ${s.ahead} ahead.`);
+      else if (s.status === 'done') {
+        showSay(job, 'Done. Said it.', true);
+        snd.sfx.relay();
+        if ($('sayText').value.trim() === job.text) $('sayText').value = '';
+        return;
+      } else if (s.status === 'failed' || s.status === 'canceled') {
+        showSay(
+          job,
+          `Line's busy. It did not go out (${s.error || s.status}).`,
+          true,
+        );
+        snd.sfx.error();
+        return;
+      } else throw new Error('unrecognized speech status');
+    }
+    throw new Error('no word back from the rig');
+  } catch (err) {
+    if (request !== connected) return;
+    showSay(job, `Speech outcome unknown. ${err.message}.`, true);
+    snd.sfx.error();
+  }
+}
 $('sayForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const request = connected;
   const text = $('sayText').value.trim();
-  if (!request || !text || request.saying) return;
-  request.saying = true;
-  $('sayGo').disabled = true;
-  sayLine(glass.line('say'));
+  if (!request || !text || request.sayJob) return;
+  const job = {
+    address: request.address,
+    credential: request.credential,
+    text,
+  };
+  request.sayJob = job;
+  pendingSays.add(job);
+  showSay(job, glass.line('say'));
   try {
-    const r = await cameraFetch(request, '/api/say', {
-      method: 'POST',
-      body: JSON.stringify({
-        text,
-        voice: $('sayVoice').value || undefined,
-        level: +$('sayLevel').value,
-        chimeLevel: +$('sayChime').value,
-      }),
-    });
-    const j = await r.json();
-    if (request !== connected) return;
-    if (!r.ok) throw new Error(j.error);
-    snd.sfx.relay();
-    sayLine('Line open. Waiting for the floor.');
-    for (let i = 0; i < 90; i++) {
-      await new Promise((ok) => setTimeout(ok, 1000));
-      if (request !== connected) return;
-      const s = await (await cameraFetch(request, `/api/say/${j.id}`)).json();
-      if (request !== connected) return;
-      if (s.status === 'speaking') sayLine('On air.');
-      else if (s.status === 'queued')
-        sayLine(`Waiting for the floor. ${s.ahead} ahead.`);
-      else if (s.status === 'done') {
-        sayLine('Done. Said it.');
-        snd.sfx.relay();
-        $('sayText').value = '';
-        return;
-      } else {
-        sayLine(`Line's busy. It did not go out (${s.error || 'failed'}).`);
-        snd.sfx.error();
-        return;
-      }
+    const receipt = await bridgeJson(
+      '/api/say',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          text,
+          voice: $('sayVoice').value || undefined,
+          level: +$('sayLevel').value,
+          chimeLevel: +$('sayChime').value,
+        }),
+      },
+      5000,
+      request,
+    );
+    if (typeof receipt?.id !== 'string' || !receipt.id)
+      throw new Error('no speech job ID');
+    job.id = receipt.id;
+    job.line = 'Line open. Waiting for the floor.';
+    if (connected?.sayJob === job) {
+      snd.sfx.relay();
+      resumeSay(connected);
     }
-    sayLine("Line's busy. Static, no word back; check the rig.");
   } catch (err) {
-    if (request !== connected) return;
-    sayLine(`Line's busy. ${err.message}`);
-    snd.sfx.error();
-  } finally {
-    request.saying = false;
-    if (request === connected) $('sayGo').disabled = false;
+    const reason = err.status ? "Line's busy." : 'Speech outcome unknown.';
+    if (connected?.sayJob === job) snd.sfx.error();
+    showSay(job, `${reason} ${err.message}`, true);
   }
 });
 
@@ -5407,6 +5454,10 @@ $('forgetIce').onclick = () => {
     /* private window */
   }
   token = '';
+  $('sayStatus').textContent = pendingSays.size
+    ? 'Speech outcome unknown. Job tracking cleared.'
+    : quietLine;
+  pendingSays.clear();
   $('token').value = '';
   // A Jack-in waiting for status already owns a request (Q1237). Its
   // connection overlay goes with it, without a verdict (Q1248), and so does
