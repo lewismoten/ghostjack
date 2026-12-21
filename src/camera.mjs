@@ -244,7 +244,7 @@ async function readStatus() {
 // form waits. One budget covers those steps, the retry and any queue wait.
 const STATUS_BUDGET_MS = 120_000;
 
-export async function status() {
+export async function status({ signal } = {}) {
   const end = performance.now() + STATUS_BUDGET_MS;
   const error = new Error('the camera did not answer in time');
   let timedOut = false;
@@ -265,7 +265,7 @@ export async function status() {
       remaining(); // If we expired while queued, leave the current session alone.
       try {
         const result = await Promise.race([
-          withSession(readStatus, { remaining }),
+          withSession(readStatus, { signal, remaining }),
           expired,
         ]);
         remaining();

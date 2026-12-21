@@ -860,8 +860,13 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { name: 'ghostjack-bridge', ok: true });
     if (!authorized(req)) return json(res, 401, { error: 'token needed' });
     const route = `${req.method} ${url.pathname}`;
-    if (route === 'GET /api/status')
-      return json(res, 200, await camera.status());
+    if (route === 'GET /api/status') {
+      const client = new AbortController();
+      res.once('close', () => client.abort());
+      const status = await camera.status({ signal: client.signal });
+      if (res.destroyed) return;
+      return json(res, 200, status);
+    }
     if (route === 'GET /api/snapshot.jpg') {
       const q = url.searchParams;
       const jpg = await camera.snapshot(q.get('profile') || 'p0');
@@ -1151,6 +1156,7 @@ const server = createServer(async (req, res) => {
     }
     json(res, 404, { error: 'no such route' });
   } catch (e) {
+    if (res.destroyed) return;
     if (!res.headersSent)
       json(
         res,

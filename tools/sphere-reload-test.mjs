@@ -6995,6 +6995,33 @@ export const reloadCases = [
       },
     ]),
   ),
+  [
+    'Q1273: a replacement status client gets the next camera read after a disconnect',
+    async () => {
+      const fixture = new URL('./fixtures/status-camera.mjs', import.meta.url);
+      await withBridge(
+        async ({ request }) => {
+          const deadline = AbortSignal.timeout(5000);
+          const info = async () =>
+            (await request('/api/info', { signal: deadline })).json();
+          const first = new AbortController();
+          const abandoned = request('/api/status', { signal: first.signal });
+          try {
+            assert.deepEqual(await info(), { reads: 1, launches: 1 });
+          } finally {
+            first.abort();
+            await assert.rejects(abandoned, { name: 'AbortError' });
+          }
+          const live = await request('/api/status', { signal: deadline });
+          assert.equal(live.status, 200);
+          assert.equal((await live.json()).night, 'read-2');
+          assert.deepEqual(await info(), { reads: 2, launches: 1 });
+        },
+        undefined,
+        { cameraSource: `export * from ${JSON.stringify(fixture.href)};` },
+      );
+    },
+  ],
   ...['slow retry', 'permanent stall'].map((scenario) => [
     `Q1271: camera status ${scenario} gets a bounded Jack-in verdict`,
     async (page) => {
