@@ -308,7 +308,9 @@ const lineJson = (request, path, timeoutMs, opts) =>
 
 async function connect(e) {
   e?.preventDefault();
-  const first = !connected;
+  // A pending Jack-in has no working connection yet, so a resubmission
+  // inherits whether the sequence began from one (Q1283).
+  const first = connected ? false : (bridgeRequest?.first ?? true);
   hideAsk();
   closeGrid();
   closeName();
@@ -335,6 +337,7 @@ async function connect(e) {
   $('shotsLoadStatus').hidden = true;
   $('shotCacheNotice').hidden = true;
   const request = {
+    first, // no working connection before this Jack-in sequence
     ready: false, // movement needs a trusted pose for this bridge
     snapshotReady: false,
     shotsReady: false,
