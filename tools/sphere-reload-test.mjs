@@ -4007,31 +4007,49 @@ export const reloadCases = [
           assert.equal(visibleLabel, mode === 'names' ? 'SPH sphere' : 'SPH');
           // A role locator computes the accessible name, including any ARIA
           // references; checking aria-label alone would miss a broken override.
-          const namedButton = page.getByRole('button', {
-            name: new RegExp(
-              `^${visibleLabel}\\b.*the room as a photo sphere, painted from every picture\\. Key O$`,
-            ),
-          });
-          assert.equal(await namedButton.count(), 1);
-          assert.equal(await namedButton.getAttribute('id'), 'keySphere');
           // SET and ALL take their names from their contents, so axe skips them
           // unless an ARIA override is present. Check their computed names too.
-          for (const [id, name] of [
-            ['keySet', mode === 'names' ? 'SET save' : 'SET'],
-            ['keyAll', mode === 'names' ? 'ALL grid' : 'ALL'],
-          ]) {
-            const control = keys.getByRole('button', { name, exact: true });
-            assert.equal(await control.getAttribute('id'), id);
-          }
+          // Each read returns the ids of every match, so one round trip proves
+          // both the match count and the element, and the independent reads
+          // run together instead of one after another (Q1242).
+          const named = [
+            [
+              'keySphere',
+              page.getByRole('button', {
+                name: new RegExp(
+                  `^${visibleLabel}\\b.*the room as a photo sphere, painted from every picture\\. Key O$`,
+                ),
+              }),
+            ],
+            [
+              'keySet',
+              keys.getByRole('button', {
+                name: mode === 'names' ? 'SET save' : 'SET',
+                exact: true,
+              }),
+            ],
+            [
+              'keyAll',
+              keys.getByRole('button', {
+                name: mode === 'names' ? 'ALL grid' : 'ALL',
+                exact: true,
+              }),
+            ],
+          ];
+          const namedIds = await Promise.all(
+            named.map(([, control]) =>
+              control.evaluateAll((els) => els.map((el) => el.id)),
+            ),
+          );
+          named.forEach(([id], i) =>
+            assert.deepEqual(namedIds[i], [id], `${id} by its computed name`),
+          );
           for (const setting of [false, true]) {
-            assert.equal(
-              await keys.locator('[data-slot="1"] span').textContent(),
-              setting ? 'save here' : 'Kitchen',
-            );
             // Text content survives aria-hidden or role changes, so find each
             // slot through the accessibility tree by its computed role and
             // name, and check that the match is the right slot (Q1224).
-            for (let n = 1; n <= 9; n++) {
+            const __t0 = performance.now();
+            const slotNames = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => {
               const what = n === 1 ? 'Kitchen' : 'center (empty)';
               const caption = setting
                 ? 'save here'
@@ -4041,17 +4059,27 @@ export const reloadCases = [
               const action = setting
                 ? `save this view as shot ${n} (${what})`
                 : `go to shot ${n}${n === 1 ? '' : ' (empty)'}`;
-              const slot = keys.getByRole('button', {
-                name: `${n} ${caption}: ${action}`,
-                exact: true,
-              });
-              assert.equal(
-                await slot.count(),
-                1,
-                `slot ${n} must be one button named "${n} ${caption}: ${action}" in the accessibility tree (SET ${setting ? 'on' : 'off'})`,
-              );
-              assert.equal(await slot.getAttribute('data-slot'), String(n));
-            }
+              return `${n} ${caption}: ${action}`;
+            });
+            const [caption, ...slotMatches] = await Promise.all([
+              keys.locator('[data-slot="1"] span').textContent(),
+              ...slotNames.map((name) =>
+                keys
+                  .getByRole('button', { name, exact: true })
+                  .evaluateAll((els) => els.map((el) => el.dataset.slot)),
+              ),
+            ]);
+            assert.equal(caption, setting ? 'save here' : 'Kitchen');
+            slotNames.forEach((name, i) =>
+              assert.deepEqual(
+                slotMatches[i],
+                [String(i + 1)],
+                `slot ${i + 1} must be one button named "${name}" in the accessibility tree (SET ${setting ? 'on' : 'off'})`,
+              ),
+            );
+            console.log(
+              `PHASE slots ${mode} ${setting} ${(performance.now() - __t0).toFixed(0)}ms`,
+            );
             const result = await page.evaluate(async () => {
               const { violations, passes, incomplete } = await window.axe.run(
                 '#keys',
@@ -4082,6 +4110,23 @@ export const reloadCases = [
             'the page must not scroll horizontally',
           );
         }
+        // Negative control: the batched role read must lose a slot that is
+        // hidden from the accessibility tree, though its text is unchanged.
+        await page.evaluate(() =>
+          document
+            .querySelector('#keys [data-slot="2"]')
+            .setAttribute('aria-hidden', 'true'),
+        );
+        assert.deepEqual(
+          await keys
+            .getByRole('button', {
+              name: '2 center: go to shot 2 (empty)',
+              exact: true,
+            })
+            .evaluateAll((els) => els.map((el) => el.dataset.slot)),
+          [],
+          'an aria-hidden slot must not be found by role',
+        );
       },
     ]),
   ),
@@ -10586,8 +10631,10 @@ export const reloadCases = [
         await p.evaluate(() => document.getElementById('shot').click());
       }),
   ],
-  ...[false, true].map((fail) => [
-    `manual snapshot ${fail ? 'failure' : 'success'} consumes the initial obligation`,
+  ...['success', 'failure', 'dead click'].map((outcome) => [
+    outcome === 'dead click'
+      ? 'Q1239: a dead Snapshot button leaves the paused initial refresh unclaimed'
+      : `manual snapshot ${outcome} consumes the initial obligation`,
     async (page) => {
       const connect = await openApp(page, false);
       // Keep the 300 ms initial refresh pending until the manual action, even
@@ -10602,14 +10649,60 @@ export const reloadCases = [
         [],
         'the paused initial refresh must not capture before the manual click',
       );
-      await page.evaluate((failure) => {
-        globalThis.probe.failSnapshot = failure;
-        document.getElementById('shot').click();
-      }, fail);
+      const failure = outcome === 'failure';
+      const clicks = await page.evaluate(
+        ([failure, dead]) => {
+          globalThis.probe.failSnapshot = failure;
+          const shot = document.getElementById('shot');
+          // Negative control: a no-op handler that only counts clicks, while
+          // the automatic refresh stays intact (Q1239).
+          if (dead) {
+            globalThis.probe.deadClicks = 0;
+            shot.onclick = () => globalThis.probe.deadClicks++;
+          }
+          shot.click();
+          return dead ? globalThis.probe.deadClicks : null;
+        },
+        [failure, outcome === 'dead click'],
+      );
+      if (outcome === 'dead click') {
+        assert.equal(clicks, 1, 'the no-op handler must see the click');
+        // Give a live handler ample real time to reach the bridge. The clock
+        // stays paused, so the 300 ms timer cannot stand in for the click.
+        await page.waitForTimeout(500);
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.snapshotBridges),
+          [],
+          'a dead button must not produce a request while the clock is paused',
+        );
+        // This is the old, too-weak assertion: the timer alone satisfies it.
+        await page.clock.fastForward(1000);
+        await statusIs(page, /^Fresh frame\.$/);
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.snapshotBridges),
+          ['A'],
+        );
+        return;
+      }
+      // The clock is still paused, so this request and its status can only
+      // come from the click, not from the 300 ms initial refresh (Q1239).
+      await page.waitForFunction(() => globalThis.probe.snapshots === 1);
+      await statusIs(
+        page,
+        failure
+          ? /^Lost the angle\. Snapshot failed: failed$/
+          : /^Hold that frame\. Snapshot taken\.$/,
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotBridges),
+        ['A'],
+      );
+      // Past the 300 ms deadline, the consumed obligation must not fire again.
       await page.clock.fastForward(1000);
       assert.deepEqual(
         await page.evaluate(() => globalThis.probe.snapshotBridges),
         ['A'],
+        'the initial refresh must not capture after a manual snapshot',
       );
     },
   ]),

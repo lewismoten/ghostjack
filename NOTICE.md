@@ -697,3 +697,10 @@ keyboard focus stay put, with a two-Enter regression (Q1283).
 
 OpenAI Codex fixed the handoff of pending movement IDs during Jack-in and added
 browser regressions for a lost POST reply and an HTTP 503 (Q1285).
+
+Claude Code (Claude Opus 5.5, `claude-opus-5-5`) made the manual-snapshot count
+tests require the click's own request and status while the startup clock is
+still paused, with a dead-button negative control (Q1239), and batched the
+keypad accessible-name test's role reads so each one proves match count and
+slot identity in a single round trip, with an aria-hidden negative control
+(Q1242).
