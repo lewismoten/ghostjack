@@ -2088,7 +2088,7 @@ const aimReconciliationCases = [
     },
   ],
   [
-    'Q1251: Jack in to the same bridge during a nudge retry applies its ticket once',
+    'Q1251: Jack in recovers an already-counted open nudge ticket exactly once',
     async (page) => {
       await withAimBridge(
         page,
@@ -2097,33 +2097,52 @@ const aimReconciliationCases = [
           await a.connect();
           a.dropMove = true;
           const reconcile = '**/A/api/move/reconcile';
-          // Hold the guard through Jack in, regardless of host speed.
-          await page.route(reconcile, (route) =>
-            route.fulfill({ status: 429, json: { error: 'still moving' } }),
+          // Let the bridge's real-time motion guard expire. The paused page
+          // clock keeps the recovered ticket's debounced aim save on hold.
+          await page.route(
+            reconcile,
+            async (route) => {
+              await new Promise((resolve) => setTimeout(resolve, 1100));
+              await route.fallback();
+            },
+            { times: 1 },
           );
-          const guarded = page.waitForResponse(reconcile);
+          const recovered = page.waitForResponse(reconcile);
           await nudgeRight(page);
-          assert.equal((await guarded).status(), 429);
+          const first = await recovered;
+          assert.equal(first.status(), 200);
+          const { attempt } = first.request().postDataJSON();
+          const { receipt } = await first.json();
+          await statusIs(page, /^Nudged one small step\./);
+          const move = { dx: 10, dy: 0, ticket: 1 };
+          assert.deepEqual((await cachedAim(page, 'A')).moves, [move]);
+          assert.deepEqual((await read()).openMoves, [move.ticket]);
 
-          // Jack in either reads aim or joins the guarded receipt lookup.
-          // Let it reach that point before waking either caller's retry.
-          const reconnectRead = page.waitForResponse((r) =>
-            /\/A\/api\/(aim|move\/reconcile)$/.test(r.url()),
+          // Replay the lookup on Jack-in by restoring just the pending ID
+          // alongside the move the page actually counted before reload.
+          await page.evaluate((attempt) => {
+            const key = 'gm-aim:' + location.origin + '/A';
+            const cached = JSON.parse(localStorage.getItem(key));
+            cached.pendingMoves = [attempt];
+            localStorage.setItem(key, JSON.stringify(cached));
+          }, attempt);
+          // Reload discards openApp's in-page camera status stand-in.
+          await page.route('**/A/api/status', (route) =>
+            route.fulfill({ json: cameraStatus }),
           );
-          const connected = a.connect();
-          await reconnectRead;
-          await new Promise((resolve) => setTimeout(resolve, 1100));
-          await page.unroute(reconcile);
-          await page.clock.runFor(1200);
-          await connected;
-          await page.waitForFunction(
-            () =>
-              !document
-                .getElementById('pose')
-                .textContent.startsWith('Pan +30 '),
+          await page.reload();
+          const replayed = page.waitForResponse(reconcile);
+          await a.connect();
+          const second = await replayed;
+          assert.equal(second.request().postDataJSON().attempt, attempt);
+          assert.equal(second.status(), 200);
+          assert.deepEqual((await second.json()).receipt, receipt);
+          assert.deepEqual(
+            { dx: receipt.dx, dy: receipt.dy, ticket: receipt.ticket },
+            move,
           );
-          await a.flush();
           await assertAim(page, 40, 4);
+          await a.flush();
           const final = await read();
           assert.deepEqual(
             [final.pan, final.tilt, final.openMoves],
