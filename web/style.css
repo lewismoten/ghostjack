@@ -967,6 +967,15 @@ code {
   .eyepanel {
     min-height: 0;
   }
+  /* The page does not scroll here, so a tall status would take its height
+     from the camera preview. Show at most four lines (Q1308). */
+  #sayStatus {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 4;
+    line-clamp: 4;
+    overflow: hidden;
+  }
 }
 @media (min-width: 900px) and (max-height: 760px) {
   .top .lede {
