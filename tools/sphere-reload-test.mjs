@@ -211,6 +211,8 @@ async function openApp(
       }
       if (resource === 'status' && state.nativeStatus)
         return nativeFetch(url, options);
+      if (resource === 'say' && state.nativeSay)
+        return nativeFetch(url, options);
       if (resource === 'status')
         return state.statusBody === undefined
           ? Response.json(cameraStatus)
@@ -1085,6 +1087,102 @@ async function withStalledShots(
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
+}
+
+// Q1280: a loopback bridge answers the Jack-in's status in full, then holds
+// every later infrared status read and speech job read after the first JSON
+// byte. The first `queued` job reads are answered (queued, `ahead` counting
+// up) before the holding starts. The server records each held response and
+// when it sees it close.
+async function withHeldLine(page, test, { queued = 0 } = {}) {
+  const held = [];
+  let statuses = 0;
+  let jobReads = 0;
+  const server = createServer((req, res) => {
+    const json = (status, body) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (req.url === '/A/api/status' && ++statuses === 1)
+      return json(200, cameraStatus);
+    if (req.url === '/A/api/say' && req.method === 'POST') {
+      req.resume();
+      return json(202, { id: 'q1280' });
+    }
+    if (req.url === '/A/api/say/q1280' && ++jobReads <= queued)
+      return json(200, { status: 'queued', ahead: jobReads });
+    if (req.url !== '/A/api/status' && req.url !== '/A/api/say/q1280')
+      return res.end('<!doctype html><title>Held line tests</title>');
+    const read = { path: req.url, closed: false };
+    read.closing = new Promise((resolve) => {
+      res.once('close', () => {
+        read.closed = true;
+        resolve();
+      });
+    });
+    held.push(read);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.flushHeaders();
+    res.write('{');
+    server.emit('held', read);
+  });
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${server.address().port}`;
+    await page.goto(origin);
+    const connect = await openApp(page, false, false);
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+    await page.route(origin + '/A/api/{status,say,say/q1280}', (route) =>
+      route.continue(),
+    );
+    await page.evaluate(() => {
+      globalThis.probe.nativeStatus = globalThis.probe.nativeSay = true;
+    });
+    await connect('A');
+    await page.waitForFunction(
+      () => document.getElementById('hConn').textContent === 'JACKED IN',
+    );
+    // Arm the listener before the action that should start a held read.
+    const nextHeld = async (action) => {
+      const [[read]] = await Promise.all([
+        once(server, 'held', { signal: AbortSignal.timeout(2000) }),
+        action(),
+      ]);
+      return read;
+    };
+    await test({ held, nextHeld, jobReads: () => jobReads });
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+// The server itself must see the held response close within a second.
+async function assertHeldClosed(read, what) {
+  await Promise.race([
+    read.closing,
+    new Promise((_, reject) =>
+      setTimeout(
+        () => reject(new Error(`${what} HTTP response remained open`)),
+        1000,
+      ).unref(),
+    ),
+  ]);
+  assert.equal(read.closed, true);
+}
+// Let the browser deliver any request or close a timer just caused.
+const settle = () => new Promise((resolve) => setTimeout(resolve, 300));
+// Q1280: hold the infrared poll, then speak one line and wait for its receipt.
+async function speakOnHeldLine(page, nextHeld) {
+  // Hold the infrared poll first so it cannot be miscounted.
+  await nextHeld(() => page.clock.fastForward(3000));
+  await page.evaluate(() => {
+    document.getElementById('sayText').value = 'Testing.';
+    document.getElementById('sayForm').requestSubmit();
+  });
+  await page.waitForFunction(() =>
+    document.getElementById('sayStatus').textContent.startsWith('Line open.'),
+  );
+  assert.equal(await page.locator('#sayGo').isDisabled(), true);
 }
 
 async function assertShotReadClosed(read) {
@@ -7452,6 +7550,154 @@ export const reloadCases = [
       assert.deepEqual(await counts(), [3, 1]);
     },
   ],
+  // Q1280: an infrared status read whose body stalls holds at most one poll,
+  // ends at its deadline (the server sees the close), and Jack out closes
+  // the next one at once; no poll starts after Jack out.
+  [
+    'Q1280: a stalled infrared poll body is single, bounded and closed by Jack out',
+    async (page) => {
+      await withHeldLine(page, async ({ held, nextHeld }) => {
+        const first = await nextHeld(() => page.clock.fastForward(3000));
+        assert.equal(first.path, '/A/api/status');
+        // Two night vision changes each ask for a poll 3 s later.
+        await page.evaluate(() => {
+          const night = document.getElementById('night');
+          night.checked = false;
+          night.dispatchEvent(new Event('change'));
+          night.dispatchEvent(new Event('change'));
+        });
+        await settle();
+        await page.clock.fastForward(3500);
+        await settle();
+        assert.equal(held.length, 1);
+        assert.equal(first.closed, false);
+        // The deadline covers the body: 15 s after the read began.
+        await page.clock.fastForward(11600);
+        await assertHeldClosed(first, 'deadline-expired infrared status');
+        for (let i = 0; i < 25 && held.length === 1; i++) {
+          await page.clock.fastForward(1000);
+          await settle();
+        }
+        assert.equal(held.length, 2);
+        const next = held[1];
+        assert.equal(next.closed, false);
+        await page.locator('#jackOut').evaluate((b) => b.click());
+        await assertHeldClosed(next, 'abandoned infrared status');
+        await page.clock.fastForward(60000);
+        await settle();
+        assert.equal(held.length, 2);
+      });
+    },
+  ],
+  // Q1280 on Q1278's resumable job: a speech job read whose body stalls
+  // ends at its 10 s read bound with Q1278's unknown-outcome verdict and
+  // restores Speak; Jack out closes it at once and leaves the job pending.
+  ...['deadline', 'Jack out'].map((ending) => [
+    `Q1280: a stalled speech job body ends at ${ending === 'deadline' ? 'its deadline' : 'Jack out'}`,
+    async (page) => {
+      await withHeldLine(page, async ({ held, nextHeld }) => {
+        await speakOnHeldLine(page, nextHeld);
+        const job = await nextHeld(() => page.clock.fastForward(1000));
+        assert.equal(job.path, '/A/api/say/q1280');
+        if (ending === 'deadline') {
+          await page.clock.fastForward(9500);
+          await settle();
+          assert.equal(job.closed, false);
+          await page.clock.fastForward(600);
+          await assertHeldClosed(job, 'deadline-expired speech job');
+          await page.waitForFunction(
+            () => !document.getElementById('sayGo').disabled,
+          );
+          assert.equal(
+            await page.locator('#sayStatus').textContent(),
+            'Speech outcome unknown. the bridge did not answer in time.',
+          );
+          await page.clock.fastForward(120000);
+          await settle();
+          assert.equal(held.filter((read) => read.path === job.path).length, 1);
+          assert.equal(await page.locator('#sayGo').isDisabled(), false);
+        } else {
+          await page.clock.fastForward(100);
+          await page.locator('#jackOut').evaluate((b) => b.click());
+          await assertHeldClosed(job, 'abandoned speech job');
+          await page.clock.fastForward(130000);
+          await settle();
+          assert.equal(held.filter((read) => read.path === job.path).length, 1);
+          // Q1278: Jack out does not decide the job; it is still pending.
+          assert.doesNotMatch(
+            await page.locator('#sayStatus').textContent(),
+            /outcome unknown|Done|busy/,
+          );
+        }
+      });
+    },
+  ]),
+  // Q1280: the whole job shares one 95 s deadline. A queue that never moves
+  // ends there, and a read that starts near the end is cut at the deadline,
+  // not 10 s later. Speak comes back and no job read follows.
+  ...['held body', 'endless queue'].map((ending) => [
+    `Q1280: a speech job ends at its overall deadline (${ending})`,
+    async (page) => {
+      const queued = ending === 'held body' ? 89 : Infinity;
+      await withHeldLine(
+        page,
+        async ({ held, nextHeld, jobReads }) => {
+          await speakOnHeldLine(page, nextHeld);
+          const status = page.locator('#sayStatus');
+          // One read a second; each answer schedules the next sleep.
+          for (let i = 1; i <= Math.min(queued, 94); i++) {
+            await page.clock.fastForward(1000);
+            await page.waitForFunction(
+              (i) =>
+                document.getElementById('sayStatus').textContent ===
+                `Waiting for the floor. ${i} ahead.`,
+              i,
+            );
+          }
+          if (ending === 'held body') {
+            // The 90th read starts 90 s in: 5 s are left, not 10.
+            const job = await nextHeld(() => page.clock.fastForward(1000));
+            assert.equal(job.path, '/A/api/say/q1280');
+            await page.clock.fastForward(4900);
+            await settle();
+            assert.equal(job.closed, false);
+            assert.ok(await page.locator('#sayGo').isDisabled());
+            await page.clock.fastForward(200);
+            await assertHeldClosed(job, 'overall-deadline speech job');
+            await page.waitForFunction(
+              () => !document.getElementById('sayGo').disabled,
+            );
+            assert.equal(
+              await status.textContent(),
+              'Speech outcome unknown. the bridge did not answer in time.',
+            );
+          } else {
+            // 94 reads answered by 94 s; the 95 s wake finds the deadline.
+            await page.clock.fastForward(1000);
+            await page.waitForFunction(
+              () => !document.getElementById('sayGo').disabled,
+            );
+            assert.equal(
+              await status.textContent(),
+              'Speech outcome unknown. no word back from the rig.',
+            );
+          }
+          const reads = jobReads();
+          await page.clock.fastForward(120000);
+          await settle();
+          assert.equal(jobReads(), reads);
+          assert.equal(
+            held.filter((read) => read.path === '/A/api/say/q1280').length,
+            ending === 'held body' ? 1 : 0,
+          );
+          assert.ok(await page.locator('#sayGo').isEnabled());
+        },
+        { queued },
+      );
+    },
+    // About 95 steps of the page clock, each waiting for its answer.
+    120000,
+  ]),
   [
     'Q1273: a replacement status client gets the next camera read after a disconnect',
     async () => {
