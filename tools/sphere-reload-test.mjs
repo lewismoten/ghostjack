@@ -6576,6 +6576,100 @@ export const reloadCases = [
       assert.equal((await radar(page)).hidden, true);
     },
   ]),
+  ...['first Jack-in', 'switch from A'].map((scenario) => [
+    `Q1264: a stalled ${scenario} has its own HUD and camera controls`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      const switching = scenario === 'switch from A';
+      if (switching) {
+        await connect('A');
+        await statusIs(page, /Night vision:/);
+      }
+      // Hold an accepted Clock response from A. Its follow-up Rig read
+      // must not borrow B's credentials while B is still connecting.
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.cameraCalls = [];
+        const fetch = window.fetch;
+        window.fetch = async (url, options) => {
+          const path = new URL(url).pathname;
+          if (/\/api\/(info|clock|night)$/.test(path)) {
+            probe.cameraCalls.push([path, options.headers.Authorization]);
+            if (path === '/A/api/clock')
+              await new Promise((resolve) => (probe.finishClock = resolve));
+          }
+          return fetch(url, options);
+        };
+        document.getElementById('token').value = 'test-b';
+      });
+      if (switching)
+        await page.evaluate(() => {
+          globalThis.probe.clockDone = document
+            .getElementById('clock')
+            .onclick();
+        });
+      await holdHandshake(page, 'status', 'body', 'B');
+      await connect('B');
+      await page.waitForFunction(() => globalThis.probe.releaseHandshake);
+      assert.equal(await page.locator('#hConn').textContent(), 'CONNECTING');
+      assert.equal(
+        await page.locator('#uplinkState').textContent(),
+        'Connecting',
+      );
+      assert.ok(await page.locator('#jackOut').isEnabled());
+      const controls = ['infoLoad', 'night', 'clock'];
+      for (const id of controls)
+        assert.ok(await page.locator('#' + id).isDisabled(), id);
+      await page.evaluate(async () => {
+        const probe = globalThis.probe;
+        probe.finishClock?.();
+        await probe.clockDone;
+        for (const id of ['infoLoad', 'night', 'clock'])
+          document.getElementById(id).click();
+      });
+      const calls = () => page.evaluate(() => globalThis.probe.cameraCalls);
+      const previous = switching ? [['/A/api/clock', 'Bearer ']] : [];
+      assert.deepEqual(await calls(), previous);
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'Jacking in...',
+      );
+      if (!switching) {
+        await page.locator('#jackOut').click();
+        await page.evaluate(() => globalThis.probe.releaseHandshake());
+        await page.clock.runFor(5100);
+        assert.equal(await page.locator('#hConn').textContent(), 'FLATLINE');
+        assert.ok(await page.locator('#jackOut').isDisabled());
+        assert.equal(
+          await page.locator('#status').textContent(),
+          'Jacked out. Line closed.',
+        );
+        assert.equal(
+          await page.evaluate(() => localStorage.getItem('token')),
+          'test-b',
+        );
+        assert.deepEqual(await calls(), []);
+        return;
+      }
+      await page.evaluate(() => globalThis.probe.releaseHandshake());
+      await statusIs(page, /Night vision:/);
+      assert.equal(await page.locator('#hConn').textContent(), 'JACKED IN');
+      for (const id of controls)
+        assert.ok(await page.locator('#' + id).isEnabled(), id);
+      await page.evaluate(async () => {
+        await document.getElementById('infoLoad').onclick();
+        await document.getElementById('night').onchange();
+        await document.getElementById('clock').onclick();
+      });
+      assert.deepEqual(await calls(), [
+        ...previous,
+        ...['info', 'info', 'night', 'clock', 'info'].map((resource) => [
+          '/B/api/' + resource,
+          'Bearer test-b',
+        ]),
+      ]);
+    },
+  ]),
   // Q1248: each Jack-in owns its handshake reads and its connection overlay.
   // A held status body, then Forget: the overlay goes with the request, and
   // when A's body finally arrives it cannot end B's overlay as NO CARRIER.
@@ -10673,19 +10767,20 @@ const radar = (page) =>
     hidden: document.getElementById('radar').hidden,
     label: document.querySelector('#radar .netlabel').textContent,
   }));
-// Q1248: hold bridge A's first hello (headers) or status (JSON body) read
-// until probe.releaseHandshake() is called. Q1263: `stage` 'headers' holds a
-// status read before its response arrives instead.
-const holdHandshake = (page, resource, stage) =>
+// Q1248: hold one bridge's (default A) first hello (headers) or status (JSON
+// body) read until probe.releaseHandshake() is called. Q1263: `stage`
+// 'headers' holds a status read before its response arrives instead; any
+// other stage (e.g. 'body') holds it inside the body.
+const holdHandshake = (page, resource, stage, bridge = 'A') =>
   page.evaluate(
-    ([resource, stage]) => {
+    ([resource, stage, bridge]) => {
       const probe = globalThis.probe;
       const fetch = window.fetch;
       const hold = () =>
         new Promise((resolve) => (probe.releaseHandshake = resolve));
       let held = false;
       window.fetch = async (url, options) => {
-        if (held || !url.endsWith('/A/api/' + resource))
+        if (held || !url.endsWith('/' + bridge + '/api/' + resource))
           return fetch(url, options);
         held = true;
         if (resource === 'hello' || stage === 'headers') await hold();
@@ -10701,7 +10796,7 @@ const holdHandshake = (page, resource, stage) =>
         return response;
       };
     },
-    [resource, stage],
+    [resource, stage, bridge],
   );
 const statusIs = (page, pattern) =>
   page.waitForFunction(
