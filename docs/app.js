@@ -431,31 +431,30 @@ async function connect(e) {
           acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
         else cachePose(request.pose);
       }
-      // A superseded Jack-in may still be asking about one of this pose's
-      // nudges. Let that one ask finish (it sends no further retry) so a
-      // receipt is applied once, then check whatever it left (Q1277).
-      await Promise.all(
-        [...request.pose.pendingMoves]
-          .map((id) => movesInFlight.get(id))
-          .filter((flight) => flight?.checking)
-          .map((flight) => flight.settled),
-      );
-      if (!current()) return;
-      // A nudge whose reply was lost, or that a reload interrupted (Q1227).
-      const nudges = [...request.pose.pendingMoves].filter(
-        (id) => !movesInFlight.has(id),
-      );
-      for (const nudge of nudges) {
-        // Only this Jack-in may check it, on its own bridge and token. A
-        // Forget or a newer Jack-in ends the retries and keeps the nudge
-        // unresolved for this bridge's next Jack in (Q1247).
-        const receipt = await reconcileMove(request.pose, nudge, 3, () =>
+      // A live POST owns its ID and fences the controls. It can lose its
+      // reply during any wait here, so scan again before handoff (Q1285).
+      let checkedNudge = false;
+      for (;;) {
+        const nudge = [...request.pose.pendingMoves].find((id) => {
+          const flight = movesInFlight.get(id);
+          return !flight || flight.checking;
+        });
+        if (nudge === undefined) break;
+        const flight = movesInFlight.get(nudge);
+        if (flight) {
+          // Let the old ask consume its receipt or give up its ID (Q1277).
+          await flight.settled;
+          if (!current()) return;
+          continue;
+        }
+        const receipt = await reconcileMove(nudge, 3, () =>
           current() ? request : null,
         );
         if (!current()) return;
         closeMove(request.pose, nudge);
         if (receipt)
           acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
+        checkedNudge = true;
       }
       // From here this Jack-in owns any older nudge on its pose (Q1277).
       request.movesChecked = true;
@@ -466,7 +465,7 @@ async function connect(e) {
       showNight(s.night);
       setIR(s.inNightVision);
       setStatus(
-        `${attempt ? 'Travel checked. Verify the camera aim. ' : ''}${nudges.length ? 'Nudge checked. ' : ''}${lost ? 'Back in sight. ' : ''}${first ? glass.line('jackIn') : 'Jacked in.'} Night vision: ${s.night}${s.inNightVision ? ' (infrared on now)' : ''}.`,
+        `${attempt ? 'Travel checked. Verify the camera aim. ' : ''}${checkedNudge ? 'Nudge checked. ' : ''}${lost ? 'Back in sight. ' : ''}${first ? glass.line('jackIn') : 'Jacked in.'} Night vision: ${s.night}${s.inNightVision ? ' (infrared on now)' : ''}.`,
       );
       lost = false;
       attachRecorder();
@@ -2114,7 +2113,6 @@ async function moveReceipt(request, flight, attempt, dx, dy) {
     // its pending nudges; until then it checks this one itself (Q1277).
     flight.checking = true;
     receipt = await reconcileMove(
-      state,
       attempt,
       4,
       () =>
@@ -2138,7 +2136,7 @@ async function moveReceipt(request, flight, attempt, dx, dy) {
 // a Forget or another bridge's Jack-in during a retry delay sends nothing
 // (Q1247). There is no default owner: any request sharing the pose would
 // inherit the retries and their failure (Q1277).
-async function reconcileMove(state, attempt, tries, owner, wake) {
+async function reconcileMove(attempt, tries, owner, wake) {
   let status;
   for (let i = 0; i < tries; i++) {
     if (i) {

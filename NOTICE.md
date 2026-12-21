@@ -684,3 +684,6 @@ itself, with held-status and held-ask regressions (Q1277).
 OpenAI Codex fixed duplicate speech submission across Jack-ins and added
 synthetic browser tests for reconnects, address and token changes, and a
 delayed speech receipt (Q1278).
+
+OpenAI Codex fixed the handoff of pending movement IDs during Jack-in and added
+browser regressions for a lost POST reply and an HTTP 503 (Q1285).
