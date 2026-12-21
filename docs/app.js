@@ -364,10 +364,13 @@ async function connect(e) {
   // This Jack-in's own line: its retries never borrow a later one (Q1247).
   request.address = base;
   request.credential = token;
-  request.sayJob = [...pendingSays].find(
-    (job) => job.address === base && job.credential === token,
-  );
-  $('sayStatus').textContent = request.sayJob?.line ?? quietLine;
+  // A finished job's verdict waits until this Jack-in connects (Q1291).
+  request.sayJob =
+    [...pendingSays].find(
+      (job) => job.address === base && job.credential === token,
+    ) ?? sayOutcomes.get(base);
+  $('sayStatus').textContent =
+    (!request.sayJob?.finished && request.sayJob?.line) || quietLine;
   store.set('bridge', base);
   store.set('token', token);
   setStatus('Jacking in...');
@@ -4514,6 +4517,12 @@ $('sayLevel').oninput = () => {
 // The bridge owns an accepted job across Jack-ins. Keep its pending POST
 // or job ID in memory until its owner can see the outcome.
 const pendingSays = new Set();
+// A job that ends while no Jack-in shows it leaves pendingSays at once
+// (Q1291). Only its verdict line stays, for its address, without its text or
+// credential: the newest few, each shown once to the next Jack-in there that
+// connects.
+const sayOutcomes = new Map();
+const SAY_OUTCOMES_MAX = 4;
 // A job is followed for at most 95 s of elapsed time per Jack-in that owns
 // it (about 90 status reads), and no single read, the POST included, may
 // hold Speak for more than 10 s (Q1280). A resumed job gets a fresh budget.
@@ -4525,11 +4534,23 @@ const quietLine = $('sayStatus').textContent;
 function showSay(job, line, finished = false) {
   job.line = line;
   job.finished = finished;
-  if (connected?.sayJob !== job) return;
+  if (finished) pendingSays.delete(job);
+  if (connected?.sayJob !== job) {
+    if (!finished) return;
+    delete job.text;
+    delete job.credential;
+    sayOutcomes.delete(job.address);
+    sayOutcomes.set(job.address, job);
+    for (const address of sayOutcomes.keys()) {
+      if (sayOutcomes.size <= SAY_OUTCOMES_MAX) break;
+      sayOutcomes.delete(address);
+    }
+    return;
+  }
   $('sayStatus').textContent = line;
   $('sayGo').disabled = !finished;
   if (finished) {
-    pendingSays.delete(job);
+    if (sayOutcomes.get(job.address) === job) sayOutcomes.delete(job.address);
     connected.sayJob = null;
   }
 }
@@ -5504,6 +5525,7 @@ $('forgetIce').onclick = () => {
     ? 'Speech outcome unknown. Job tracking cleared.'
     : quietLine;
   pendingSays.clear();
+  sayOutcomes.clear();
   $('token').value = '';
   // A Jack-in waiting for status already owns a request (Q1237). Its
   // connection overlay goes with it, without a verdict (Q1248), and so does

@@ -40,6 +40,11 @@ async function openApp(
         appSource +=
           '\nglobalThis.testSphere = sphereNow; globalThis.testSaveSphere = () => sphereKeep.save();\n';
       }
+    } else if (isolate === 'say-jobs') {
+      // A read-only observer on the speech job records (Q1291).
+      appSource +=
+        '\nglobalThis.testSayJobs = () => ({ pending: [...pendingSays],' +
+        ' outcomes: [...sayOutcomes.values()] });\n';
     } else if (isolate === 'find-bitmaps') {
       const marker = 'function runFrame(run, f, prov) {';
       assert.ok(appSource.includes(marker));
@@ -7385,6 +7390,96 @@ export const reloadCases = [
       assert.ok(await speak.isEnabled());
     },
   ]),
+  [
+    'Q1291: speech jobs that fail after Jack out do not accumulate',
+    async (page) => {
+      const connect = await openApp(page, false, false, 'say-jobs');
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        const fetch = window.fetch;
+        probe.sayPosts = [];
+        window.fetch = async (url, options) => {
+          const path = new URL(url).pathname;
+          if (path.endsWith('/api/say')) {
+            probe.sayPosts.push(path);
+            await new Promise((resolve) => (probe.rejectSay = resolve));
+            return Response.json({ error: 'text too long' }, { status: 400 });
+          }
+          return fetch(url, options);
+        };
+      });
+      const jobs = () =>
+        page.evaluate(() => {
+          const { pending, outcomes } = globalThis.testSayJobs();
+          const shape = (job) => ({
+            address: new URL(job.address).pathname,
+            finished: !!job.finished,
+            text: 'text' in job,
+            credential: 'credential' in job,
+          });
+          return { pending: pending.map(shape), outcomes: outcomes.map(shape) };
+        });
+      const status = page.locator('#sayStatus');
+      const busy = "Line's busy. text too long";
+      const names = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6'];
+      for (const [i, name] of names.entries()) {
+        await page.evaluate(
+          (i) => (document.getElementById('token').value = 'token-' + i),
+          i,
+        );
+        await connect(name);
+        await statusIs(page, /Night vision:/);
+        await page.evaluate(() => {
+          document.getElementById('sayText').value = 'Test line';
+          document.getElementById('sayForm').requestSubmit();
+        });
+        await page.waitForFunction(
+          (n) => globalThis.probe.sayPosts.length === n,
+          i + 1,
+        );
+        await page.locator('#jackOut').evaluate((b) => b.click());
+        await page.evaluate(() => globalThis.probe.rejectSay());
+        await page.waitForFunction(
+          () => !globalThis.testSayJobs().pending.length,
+        );
+        // Jack out left the Speak panel quiet; the failure is not shown there.
+        assert.notEqual(await status.textContent(), busy);
+      }
+      // No pending record remains, and only the newest four verdicts stay,
+      // without their text or credential.
+      assert.deepEqual(await jobs(), {
+        pending: [],
+        outcomes: names.slice(2).map((name) => ({
+          address: '/' + name,
+          finished: true,
+          text: false,
+          credential: false,
+        })),
+      });
+      // A returning Jack-in on an evicted address sees a quiet line.
+      await connect('C1');
+      await statusIs(page, /Night vision:/);
+      assert.equal(await status.textContent(), 'Quiet on the line.');
+      assert.ok(await page.locator('#sayGo').isEnabled());
+      // One on a kept address sees its verdict once it connects, which
+      // consumes it.
+      await page.evaluate(
+        () => (document.getElementById('token').value = 'token-5'),
+      );
+      await connect('C6');
+      await statusIs(page, /Night vision:/);
+      assert.equal(await status.textContent(), busy);
+      assert.ok(await page.locator('#sayGo').isEnabled());
+      assert.deepEqual(
+        (await jobs()).outcomes.map((job) => job.address),
+        ['/C3', '/C4', '/C5'],
+      );
+      // Forget clears the rest.
+      await page.locator('#forgetIce').evaluate((b) => b.click());
+      assert.deepEqual(await jobs(), { pending: [], outcomes: [] });
+      assert.equal(await status.textContent(), 'Quiet on the line.');
+    },
+  ],
   ...['Forget', 'finish Jack-in'].map((action) => [
     `Q1272: switch from A with B's status held, then ${action}`,
     async (page) => {
@@ -7775,63 +7870,73 @@ export const reloadCases = [
       await page.clock.install();
       await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
       await routeTimedCamera(page);
-      await page.evaluate(async () => {
-        const probe = (globalThis.probe = { lookups: 0, launches: 0 });
-        probe.execFile = (_cmd, args, options, done) => {
-          if (++probe.lookups === 1) {
-            probe.timeout = options.timeout;
-            // Like execFile, a missing or zero timeout leaves the child running.
-            if (options.timeout > 0)
-              setTimeout(() => done(new Error('killed')), options.timeout);
-            return;
-          }
-          done(
-            null,
-            args.includes('-w') ? 'fixture' : '"acct"<blob>="fixture"',
-          );
-        };
-        probe.chromium = {
-          async launch() {
-            probe.launches++;
-            return {
-              newPage: () => ({
-                goto() {},
-                waitForTimeout() {},
-                isEnabled() {},
-                fill() {},
-                click() {},
-                waitForFunction() {},
-                evaluate: (_fn, args) => ({ name: args[1] }),
-              }),
-            };
-          },
-        };
-        const camera = await import('/timed-camera.js');
-        probe.first = camera
-          .raw('ccm_info_get')
-          .catch((error) => error.message);
-        probe.next = camera.raw('ccm_info_get');
-      });
-      const counts = () =>
-        page.evaluate(() => [
-          globalThis.probe.lookups,
-          globalThis.probe.launches,
-        ]);
-      assert.deepEqual(await counts(), [1, 0]);
-      const timeout = await page.evaluate(() => globalThis.probe.timeout);
-      assert.ok(
-        Number.isInteger(timeout) && timeout > 0,
-        'finite Keychain timeout',
-      );
-      await page.clock.fastForward(timeout);
-      assert.equal(
-        await page.evaluate(() => globalThis.probe.first),
-        'could not read the camera Keychain item',
-      );
-      assert.deepEqual(await page.evaluate(() => globalThis.probe.next), {
-        name: 'ccm_info_get',
-      });
-      assert.deepEqual(await counts(), [3, 1]);
+      // Q1292: stall each of the two lookups in turn (the item, then the
+      // password read with -w), each on a fresh adapter module.
+      for (const [stalled, before, after] of [
+        ['item', [1, 0], [3, 1]],
+        ['password', [2, 0], [4, 1]],
+      ]) {
+        await page.evaluate(async (stalled) => {
+          const probe = (globalThis.probe = { lookups: 0, launches: 0 });
+          probe.execFile = (_cmd, args, options, done) => {
+            probe.lookups++;
+            const password = args.includes('-w');
+            if (!probe.stalled && password === (stalled === 'password')) {
+              probe.stalled = true;
+              probe.timeout = options.timeout;
+              // Like execFile, a missing or zero timeout leaves the child running.
+              if (options.timeout > 0)
+                setTimeout(() => done(new Error('killed')), options.timeout);
+              return;
+            }
+            done(null, password ? 'fixture' : '"acct"<blob>="fixture"');
+          };
+          probe.chromium = {
+            async launch() {
+              probe.launches++;
+              return {
+                newPage: () => ({
+                  goto() {},
+                  waitForTimeout() {},
+                  isEnabled() {},
+                  fill() {},
+                  click() {},
+                  waitForFunction() {},
+                  evaluate: (_fn, args) => ({ name: args[1] }),
+                }),
+              };
+            },
+          };
+          const camera = await import(`/timed-camera.js?stall=${stalled}`);
+          probe.first = camera
+            .raw('ccm_info_get')
+            .catch((error) => error.message);
+          probe.next = camera.raw('ccm_info_get');
+        }, stalled);
+        const counts = () =>
+          page.evaluate(() => [
+            globalThis.probe.lookups,
+            globalThis.probe.launches,
+          ]);
+        await page.waitForFunction(() => globalThis.probe.stalled);
+        assert.deepEqual(await counts(), before, stalled);
+        // The 10 s ceiling, checked before the clock moves.
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.timeout),
+          10_000,
+          `${stalled} lookup timeout`,
+        );
+        await page.clock.fastForward(10_000);
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.first),
+          'could not read the camera Keychain item',
+          stalled,
+        );
+        assert.deepEqual(await page.evaluate(() => globalThis.probe.next), {
+          name: 'ccm_info_get',
+        });
+        assert.deepEqual(await counts(), after, stalled);
+      }
     },
   ],
   // Q1280: an infrared status read whose body stalls holds at most one poll,
@@ -9529,10 +9634,25 @@ export const reloadCases = [
       // Both old callbacks (2.5 s and 3.0 s) fire while the retry is playing.
       await page.clock.runFor(3500);
       assert.equal(await reads(), 0);
-      // The retry's own picture still takes its two samples.
+      // The retry's own picture takes its first sample at 2.5 s...
       await page.evaluate(() => globalThis.probe.frameCallbacks[1]());
+      await page.clock.runFor(2600);
+      assert.equal(await reads(), 1);
+      // ...then stops and retries before its 3.0 s sample, so the inner
+      // callback is already scheduled. That attempt takes exactly one sample.
+      await live.evaluate((b) => b.click());
+      await live.evaluate((b) => b.click());
+      assert.equal(await live.getAttribute('aria-pressed'), 'true');
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.frameCallbacks.length),
+        3,
+      );
+      await page.clock.runFor(3500);
+      assert.equal(await reads(), 1);
+      // The newest retry's own picture still takes its two samples.
+      await page.evaluate(() => globalThis.probe.frameCallbacks[2]());
       await page.clock.runFor(3100);
-      assert.equal(await reads(), 2);
+      assert.equal(await reads(), 3);
     },
   ],
   [
@@ -12166,7 +12286,8 @@ async function routeTimedCamera(page) {
     new URL('../src/camera.mjs', import.meta.url),
     'utf8',
   );
-  await page.route('**/timed-camera.js', (route) =>
+  // A query string loads a fresh module instance (Q1292).
+  await page.route(/\/timed-camera\.js(\?|$)/, (route) =>
     route.fulfill({
       contentType: 'text/javascript',
       body: source
