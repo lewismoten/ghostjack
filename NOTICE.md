@@ -718,3 +718,27 @@ Claude Opus 5.5 (Claude Code) made each Live attempt start with its own wall
 strikes and noise estimate, so a retry can't finish the stopped attempt's
 strike or judge its picture by the stopped stream's noise, with regressions for
 both and a fresh-session control (Q1290).
+
+OpenAI Codex made the camera adapter sign out a session that is still signing
+in before it closes Chromium, with time-bounded logout and close steps, and
+made queued camera work stop after a shutdown, with real-Chromium loopback
+sign-in regressions for a shutdown during the final settle and after the SID
+timeout (Q1275).
+
+OpenAI Codex bounded each Keychain lookup to 10 seconds even when the caller
+has no deadline, so a stalled lookup on a cold info read releases the queue for
+the next read, with a regression that runs the real camera adapter on the
+page's simulated clock (Q1276).
+
+Claude Opus 5.5 (Claude Code) tied the delayed wall check to the Live attempt
+that took its before-frame, so a Stop and retry discards the comparison without
+a strike, with regressions for the old attempt's delayed noise samples and for
+a cross-attempt wall verdict with a same-attempt control (Q1279).
+
+Claude Opus 5.5 (Claude Code) removed speech jobs from the pending set when
+they end while no Jack-in shows them, keeping only the latest verdict line for
+each of the four most recent addresses, without its text or credential, for the
+next Jack-in there that connects, with a six-address regression (Q1291). It
+also made the Q1279 sampler and Q1276 Keychain regressions fail when only the
+inner sample check or only the password lookup's timeout is removed (Q1292),
+and added the missing credits above (Q1293).

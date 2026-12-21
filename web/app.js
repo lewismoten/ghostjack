@@ -4512,6 +4512,12 @@ $('sayLevel').oninput = () => {
 // A pending POST belongs to this document. Once accepted, its ID can also
 // survive a reload in this tab, under a fingerprint of the exact connection.
 const pendingSays = new Map();
+// A job that ends while no Jack-in shows it leaves pendingSays, and its tab
+// receipt, at once (Q1291). Only its verdict line stays, for its endpoint,
+// without its text or credential: the newest few, each shown once to the next
+// Jack-in there that connects.
+const sayOutcomes = new Map();
+const SAY_OUTCOMES_MAX = 4;
 const sayReceiptPrefix = 'gm-say:';
 const waitingForSay = 'Line open. Waiting for the floor.';
 async function restoreSay(request) {
@@ -4519,6 +4525,7 @@ async function restoreSay(request) {
   endpoint.hash = ''; // Fetch omits the fragment from the request.
   const identity = JSON.stringify([endpoint.href, request.credential]);
   request.sayIdentity = identity;
+  request.sayPlace = endpoint.href;
   request.sayJob = pendingSays.get(identity);
   try {
     const digest = await crypto.subtle.digest(
@@ -4530,18 +4537,28 @@ async function restoreSay(request) {
       sayReceiptPrefix + btoa(String.fromCharCode(...new Uint8Array(digest)));
     const id = sessionStorage.getItem(request.sayReceiptKey);
     if (id && !request.sayJob) {
-      request.sayJob = { id, line: waitingForSay };
+      request.sayJob = { ...sayOwner(request), id, line: waitingForSay };
       pendingSays.set(identity, request.sayJob);
     }
   } catch {
     /* Storage or Web Crypto unavailable: keep following jobs in memory. */
   }
+  if (request !== bridgeRequest) return;
+  // A finished job's verdict waits until this Jack-in connects (Q1291).
+  request.sayJob ??= sayOutcomes.get(request.sayPlace);
 }
-function storeSayReceipt(request, id) {
-  if (!request.sayReceiptKey) return;
+// Where a job is tracked, so it can leave that tracking without a Jack-in.
+const sayOwner = (request) => ({
+  address: request.address,
+  place: request.sayPlace,
+  identity: request.sayIdentity,
+  receiptKey: request.sayReceiptKey,
+});
+function storeSayReceipt(key, id) {
+  if (!key) return;
   try {
-    if (id) sessionStorage.setItem(request.sayReceiptKey, id);
-    else sessionStorage.removeItem(request.sayReceiptKey);
+    if (id) sessionStorage.setItem(key, id);
+    else sessionStorage.removeItem(key);
   } catch {
     /* private window or storage full */
   }
@@ -4557,12 +4574,33 @@ const quietLine = $('sayStatus').textContent;
 function showSay(job, line, finished = false) {
   job.line = line;
   job.finished = finished;
-  if (connected?.sayJob !== job) return;
+  const shown = connected?.sayJob === job;
+  // A finished job leaves pending tracking and its tab receipt at once, seen
+  // or not (Q1291). One Forget already dropped is not tracked here any more.
+  const tracked = finished && pendingSays.get(job.identity) === job;
+  if (tracked) {
+    pendingSays.delete(job.identity);
+    storeSayReceipt(job.receiptKey, null);
+  }
+  if (!shown) {
+    if (!tracked) return;
+    // Keep only the verdict: no text, credential or anything derived from it.
+    delete job.text;
+    delete job.identity;
+    delete job.receiptKey;
+    delete job.id;
+    sayOutcomes.delete(job.place);
+    sayOutcomes.set(job.place, job);
+    for (const place of sayOutcomes.keys()) {
+      if (sayOutcomes.size <= SAY_OUTCOMES_MAX) break;
+      sayOutcomes.delete(place);
+    }
+    return;
+  }
   $('sayStatus').textContent = line;
   $('sayGo').disabled = !finished;
   if (finished) {
-    pendingSays.delete(connected.sayIdentity);
-    storeSayReceipt(connected, null);
+    if (sayOutcomes.get(job.place) === job) sayOutcomes.delete(job.place);
     connected.sayJob = null;
   }
 }
@@ -4614,6 +4652,7 @@ $('sayForm').addEventListener('submit', async (e) => {
   const text = $('sayText').value.trim();
   if (!request || !text || request.sayJob) return;
   const job = {
+    ...sayOwner(request),
     text,
     deadline: Date.now() + SAY_DEADLINE_MS,
   };
@@ -4642,7 +4681,7 @@ $('sayForm').addEventListener('submit', async (e) => {
     // Forget can discard this POST while its receipt is still on the wire.
     if (pendingSays.get(request.sayIdentity) !== job) return;
     job.id = receipt.id;
-    storeSayReceipt(request, job.id);
+    storeSayReceipt(job.receiptKey, job.id);
     job.line = waitingForSay;
     if (connected?.sayJob === job) {
       snd.sfx.relay();
@@ -5544,6 +5583,7 @@ $('forgetIce').onclick = () => {
   } catch {
     /* private window */
   }
+  sayOutcomes.clear();
   $('token').value = '';
   // A Jack-in waiting for status already owns a request (Q1237). Its
   // connection overlay goes with it, without a verdict (Q1248), and so does
