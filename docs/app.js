@@ -2798,6 +2798,19 @@ function atShotLocation(s) {
     sameCrop(s.crop, crop)
   );
 }
+// A readback decodes fresh objects, including untouched slots. Compare the
+// saved definition exactly, keeping an empty slot distinct from a named center.
+function sameShot(a, b) {
+  return (
+    a === b ||
+    (!!a &&
+      !!b &&
+      a.name === b.name &&
+      a.pan === b.pan &&
+      a.tilt === b.tilt &&
+      JSON.stringify(a.crop ?? null) === JSON.stringify(b.crop ?? null))
+  );
+}
 async function pressSlot(n) {
   if (!connected || !bridgeRequest?.ready || !bridgeRequest?.shotsReady) return;
   if (bridgeRequest.picsRefreshing) {
