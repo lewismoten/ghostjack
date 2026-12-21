@@ -707,3 +707,6 @@ slot identity in a single round trip, with an aria-hidden negative control
 
 OpenAI Codex extended the browser regressions for a travel receipt held for 120
 seconds and for saved-shot editing after a write conflict (Q1181, Q1182).
+
+OpenAI Codex (gpt-6.2-astra) fixed and tested nudge receipt validation before
+the page updates the saved pose (Q1287).

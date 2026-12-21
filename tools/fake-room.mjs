@@ -272,12 +272,14 @@ export function startFakeRoom({
         );
       case 'POST /api/move': {
         const b = await body(req),
-          c = poseNow();
-        panU = c.p + (Number(b.dx) || 0);
-        tiltU = c.t + (Number(b.dy) || 0);
+          c = poseNow(),
+          dx = Number(b.dx) || 0,
+          dy = Number(b.dy) || 0;
+        panU = c.p + dx;
+        tiltU = c.t + dy;
         mv = null;
         clampU();
-        return json(res, 200, { ok: true });
+        return json(res, 200, { ok: true, dx, dy });
       }
       case 'POST /api/travel': {
         const b = await body(req),
