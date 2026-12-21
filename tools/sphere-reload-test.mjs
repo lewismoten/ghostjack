@@ -507,7 +507,7 @@ async function openApp(
             { error: 'movement guard' },
             { status: state.moveReconcileStatus },
           );
-        return Response.json({ receipt: null });
+        return Response.json({ receipt: state.moveReconcileReceipt ?? null });
       }
       if (resource === 'move') {
         state.moves++;
@@ -2674,6 +2674,103 @@ const aimReconciliationCases = [
       await assertAim(page, 12, 3);
     },
   ],
+  ...['network error', 'HTTP 503'].map((failure) => [
+    `Q1285: Jack-in checks a second nudge whose POST fails during handoff (${failure})`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        localStorage.setItem(
+          'gm-aim:' + location.origin + '/A',
+          JSON.stringify({ trusted: true, pan: 12, tilt: 3 }),
+        );
+        document.getElementById('token').value = 'old';
+        globalThis.probe.failMove = true;
+        globalThis.probe.holdMoveReconcile = true;
+      });
+      await connect('A');
+      await aimReady(page);
+      await nudgeRight(page);
+      await page.waitForFunction(() => globalThis.probe.resumeMoveReconcile);
+      await page.clock.runFor(1150);
+      await page.evaluate(() => (globalThis.probe.holdMove = true));
+      await nudgeRight(page);
+      await page.waitForFunction(() => globalThis.probe.resumeMove);
+      const [first, second] = await page.evaluate(
+        () => globalThis.probe.moveAttempts,
+      );
+      assert.notEqual(first, second);
+      await page.evaluate(
+        () => (document.getElementById('token').value = 'new'),
+      );
+      await connect('A');
+      await page.waitForFunction(
+        () => globalThis.probe.handshakes.length === 2,
+      );
+
+      // The old ask returns 429. Hold the new owner's lookup of the first ID.
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.holdMoveReconcile = true;
+        probe.moveReconcileStatus = 429;
+        probe.resumeMoveReconcile();
+      });
+      await page.waitForFunction(
+        () => globalThis.probe.moveReconcileAsks.length === 2,
+      );
+      await page.evaluate((failure) => {
+        const probe = globalThis.probe;
+        probe.holdMove = false;
+        probe.failMove = failure === 'network error';
+        probe.moveStatus = probe.failMove ? 0 : 503;
+        probe.resumeMove();
+      }, failure);
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.moveReconcileStatus = 0;
+        probe.holdMoveReconcile = true;
+        probe.resumeMoveReconcile(); // First ID has a definitive null receipt.
+      });
+      await page.waitForFunction(
+        () =>
+          globalThis.probe.moveReconcileAsks.length === 3 ||
+          document.getElementById('hConn').textContent === 'JACKED IN',
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.moveReconcileAsks),
+        [
+          ['A', 'Bearer old', first],
+          ['A', 'Bearer new', first],
+          ['A', 'Bearer new', second],
+        ],
+      );
+      assert.deepEqual((await cachedAim(page, 'A')).pendingMoves, [second]);
+      assert.equal(await page.locator('#hConn').textContent(), 'CONNECTING');
+      assert.equal(await page.locator('#shot').isDisabled(), true);
+      await assertArrowsDisabled(page);
+      await page.clock.runFor(1150);
+      await nudgeRight(page);
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 2);
+
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.moveReconcileReceipt = { dx: 10, dy: 0, ticket: 1 };
+        probe.aimResponses = {
+          A: { pan: 12, tilt: 3, issued: 1, openMoves: [1] },
+        };
+        probe.failMove = false;
+        probe.moveStatus = 0;
+        probe.resumeMoveReconcile();
+      });
+      await aimReady(page);
+      assert.equal(await page.locator('#hConn').textContent(), 'JACKED IN');
+      assert.equal((await cachedAim(page, 'A')).pendingMoves, undefined);
+      await assertAim(page, 22, 3);
+      await nudgeRight(page);
+      await statusIs(page, /^Nudged one small step/);
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 3);
+    },
+  ]),
   [
     'Q1227: a nudge receipt the bridge cannot write still answers, then reaches the disk',
     async (page) => {
