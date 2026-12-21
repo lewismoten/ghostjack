@@ -1180,6 +1180,23 @@ function liveMediaFixture(audioOnly) {
   return liveMedia.get(audioOnly);
 }
 
+async function assertBluePlayback(page) {
+  const pixel = await stageColor(page, '#video');
+  assert.ok(
+    pixel === 'blue' ||
+      (Array.isArray(pixel) &&
+        pixel[2] > 240 &&
+        pixel[0] < 20 &&
+        pixel[1] < 20),
+    `expected a blue video frame, got ${JSON.stringify(pixel)}`,
+  );
+  const startedAt = await page.locator('#video').evaluate((v) => v.currentTime);
+  await page.waitForFunction((startedAt) => {
+    const v = document.getElementById('video');
+    return !v.paused && v.currentTime > startedAt + 0.05;
+  }, startedAt);
+}
+
 async function assertStreamClosed(stream, message) {
   let timeout;
   try {
@@ -8078,7 +8095,9 @@ export const reloadCases = [
       }),
   ]),
   ...['headers', 'init segment', 'sourceopen'].map((phase) => [
-    `Q1241: a Live startup stalled at ${phase} closes its fetch and can retry`,
+    phase === 'headers'
+      ? 'Q1241/Q1256: cross-origin held headers time out and the retry plays'
+      : `Q1241: a Live startup stalled at ${phase} closes its fetch and can retry`,
     (page) =>
       withStartingStream(page, async ({ connect, nextStream }) => {
         await connect();
@@ -8133,6 +8152,19 @@ export const reloadCases = [
         );
 
         const retry = await start();
+        if (phase === 'headers') {
+          assert.equal(retry.auth, 'Bearer live-test-token');
+          retry.res.write(liveMediaFixture(false));
+          await statusIs(page, /Sound is/);
+          await assertBluePlayback(page);
+          await page.clock.fastForward(20001);
+          assert.equal(retry.closed, false);
+          assert.equal(await live.getAttribute('aria-pressed'), 'true');
+          assert.match(await page.locator('#status').textContent(), /Sound is/);
+          await live.press('Enter');
+          await assertStreamClosed(retry, 'Stop left retry playback open');
+          return;
+        }
         await page.clock.fastForward(10000);
         await live.press('Enter');
         await assertStreamClosed(retry, 'Stop left the retry open');
@@ -8145,6 +8177,37 @@ export const reloadCases = [
         await assertStreamClosed(replacement, 'Stop left the replacement open');
       }),
   ]),
+  [
+    'Q1241/Q1256: same-origin held headers close at the direct playback deadline',
+    (page) =>
+      withStartingStream(
+        page,
+        async ({ connect, nextStream }) => {
+          await connect();
+          await page.clock.pauseAt(
+            await page.evaluate(() => Date.now() + 1000),
+          );
+          const live = page.locator('#live');
+          const first = await nextStream(() => live.press('Enter'));
+          assert.equal(first.auth, undefined);
+          await page.clock.fastForward(19999);
+          assert.equal(first.closed, false);
+          assert.match(await page.locator('#status').textContent(), /Starting/);
+          await page.clock.fastForward(1);
+          await assertStreamClosed(
+            first,
+            'direct playback left held headers open',
+          );
+          assert.equal(await page.locator('#video').getAttribute('src'), null);
+          assert.equal(await live.getAttribute('aria-pressed'), 'false');
+          assert.match(
+            await page.locator('#liveNotice').textContent(),
+            /timed out.*Go live to retry/i,
+          );
+        },
+        { sameOrigin: true },
+      ),
+  ],
   [
     'Q1241: a playing Live view stays open past its startup deadline',
     async (page) => {
@@ -8244,24 +8307,7 @@ export const reloadCases = [
                     document.getElementById('status').textContent,
                   ),
                 );
-                const pixel = await stageColor(page, '#video');
-                assert.ok(
-                  pixel === 'blue' ||
-                    (Array.isArray(pixel) &&
-                      pixel[2] > 240 &&
-                      pixel[0] < 20 &&
-                      pixel[1] < 20),
-                  `expected a blue video frame, got ${JSON.stringify(pixel)}`,
-                );
-                const startedAt = await page
-                  .locator('#video')
-                  .evaluate((v) => v.currentTime);
-                await page.waitForFunction(
-                  (startedAt) =>
-                    document.getElementById('video').currentTime >
-                    startedAt + 0.05,
-                  startedAt,
-                );
+                await assertBluePlayback(page);
                 await page.clock.fastForward(2000);
                 assert.equal(playback.closed, false);
                 assert.equal(
