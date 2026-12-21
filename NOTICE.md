@@ -713,3 +713,8 @@ the page updates the saved pose (Q1287).
 
 Codex (gpt-6.2-astra) fixed duplicate speech submissions across equivalent
 bridge URLs and tab reloads and added browser regressions (Q1288, Q1289).
+
+Claude Opus 5.5 (Claude Code) made each Live attempt start with its own wall
+strikes and noise estimate, so a retry can't finish the stopped attempt's
+strike or judge its picture by the stopped stream's noise, with regressions for
+both and a fresh-session control (Q1290).

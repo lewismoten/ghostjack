@@ -917,6 +917,8 @@ const nudgeRight = (page) =>
   page.locator('.pad [data-dx="10"][data-dy="0"]').evaluate((b) => b.click());
 // A readable, still Live picture: white left half, black right half. Frame
 // callbacks are held so a test can choose which attempt's picture "arrives".
+// probe.liveShift (0 to 127) moves both halves that many gray levels toward
+// each other, so a test can change every pixel by a known amount (Q1290).
 const stubHalfLitLive = (page) =>
   page.evaluate(() => {
     const video = document.getElementById('video');
@@ -936,9 +938,11 @@ const stubHalfLitLive = (page) =>
       if (src !== video) return draw.call(this, src, ...args);
       globalThis.probe.liveReads++;
       const { width, height } = this.canvas;
-      this.fillStyle = 'white';
+      const shift = globalThis.probe.liveShift ?? 0;
+      const gray = (level) => `rgb(${level}, ${level}, ${level})`;
+      this.fillStyle = gray(255 - shift);
       this.fillRect(0, 0, width / 2, height);
-      this.fillStyle = 'black';
+      this.fillStyle = gray(shift);
       this.fillRect(width / 2, 0, width / 2, height);
     };
   });
@@ -9718,6 +9722,94 @@ export const reloadCases = [
       );
     },
   ],
+  [
+    "Q1290: a Live retry doesn't finish the stopped attempt's wall strike",
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await connect('A');
+      await aimReady(page);
+      await stubHalfLitLive(page);
+      const live = page.locator('#live');
+      const right = page.locator('.pad [data-dx="10"][data-dy="0"]');
+      const left = page.locator('.pad [data-dx="-10"][data-dy="0"]');
+      const moves = () => page.evaluate(() => globalThis.probe.moves);
+      await live.evaluate((b) => b.click());
+      // One unchanged Right comparison in the first attempt: one strike.
+      await nudgeRight(page);
+      await page.clock.runFor(2250);
+      assert.equal(await right.isDisabled(), false);
+      await live.evaluate((b) => b.click());
+      assert.equal(await live.getAttribute('aria-pressed'), 'false');
+      await left.evaluate((b) => b.click());
+      await page.clock.runFor(1150);
+      await live.evaluate((b) => b.click());
+      assert.equal(await live.getAttribute('aria-pressed'), 'true');
+      // The retry's first unchanged Right is its first strike, not a second.
+      await nudgeRight(page);
+      assert.equal(await moves(), 3);
+      await page.clock.runFor(2250);
+      assert.equal(await right.isDisabled(), false);
+      assert.doesNotMatch(
+        await page.locator('#status').textContent(),
+        /didn't change/,
+      );
+      // A second unchanged Right in the same retry still finds the wall.
+      await nudgeRight(page);
+      assert.equal(await moves(), 4);
+      await page.clock.runFor(2250);
+      assert.equal(await right.isDisabled(), true);
+      assert.match(
+        await page.locator('#status').textContent(),
+        /didn't change/,
+      );
+    },
+  ],
+  ...[false, true].map((calibrated) => [
+    `Q1290: a Live retry ${calibrated ? "doesn't inherit the stopped attempt's" : 'in a fresh session has no'} noise estimate`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await connect('A');
+      await aimReady(page);
+      await stubHalfLitLive(page);
+      const live = page.locator('#live');
+      const right = page.locator('.pad [data-dx="10"][data-dy="0"]');
+      const shift = (level) =>
+        page.evaluate((level) => (globalThis.probe.liveShift = level), level);
+      const reads = () => page.evaluate(() => globalThis.probe.liveReads);
+      await shift(0);
+      if (calibrated) {
+        // The first attempt measures noise from two frames 40 levels apart.
+        await live.evaluate((b) => b.click());
+        await page.evaluate(() => globalThis.probe.frameCallbacks[0]());
+        await page.clock.runFor(2500);
+        assert.equal(await reads(), 1);
+        await shift(40);
+        await page.clock.runFor(500);
+        assert.equal(await reads(), 2);
+        await live.evaluate((b) => b.click());
+        assert.equal(await live.getAttribute('aria-pressed'), 'false');
+        await page.clock.runFor(1100);
+      } else {
+        await shift(40);
+      }
+      // The same retry frames either way: Right moves the picture 25 levels,
+      // then a second Right leaves it unchanged. That is one strike only.
+      await live.evaluate((b) => b.click());
+      assert.equal(await live.getAttribute('aria-pressed'), 'true');
+      await nudgeRight(page);
+      await shift(15);
+      await page.clock.runFor(1100);
+      await nudgeRight(page);
+      await page.clock.runFor(2250);
+      assert.equal(await right.isDisabled(), false);
+      assert.doesNotMatch(
+        await page.locator('#status').textContent(),
+        /didn't change/,
+      );
+    },
+  ]),
   ...[false, true].map((stills) => [
     `Q1255: Live timeout notice survives ${stills ? 'periodic Stills' : 'the owed first snapshot'}`,
     (page) =>
