@@ -2572,6 +2572,7 @@ function renderKeys() {
       : `go to shot ${n}${s ? '' : ' (empty)'}`;
     b.setAttribute('aria-label', `${n} ${caption}: ${action}`);
   }
+  renderNaming();
 }
 const SHOT_READ_TIMEOUT_MS = 5000;
 const SHOTS_REPAIR =
@@ -3860,22 +3861,80 @@ async function answerAsk(question, choice, text) {
 setInterval(pollAsk, 2000);
 
 // Name the shot in a small form that takes the strip's place (no pop-up).
+// The form is bound to the definition it shows, not just the slot number: a
+// Save or Clear must not replace a shot another tab saved there that this
+// person has never seen (Q1314).
 var naming = 0;
+var namingSeen = null;
+var namingHeld = false;
 function askName(n) {
   naming = n;
+  namingSeen = shots[n - 1] ?? null;
+  namingHeld = false;
   $('shotLabel').textContent = `Shot ${n} name`;
-  $('shotName').value = shots[n - 1]?.name ?? `Shot ${n}`;
-  $('shotClear').hidden = !shots[n - 1];
-  $('keys').hidden = true;
+  $('shotName').value = namingSeen?.name ?? `Shot ${n}`;
   $('shotForm').hidden = false;
+  $('keys').hidden = true;
+  renderNaming();
   $('shotName').focus();
   $('shotName').select();
   setStatus(`Name shot ${n}, then Save (Enter). Esc cancels.`);
 }
 function closeName() {
   naming = 0;
+  namingSeen = null;
+  namingHeld = false;
   $('shotForm').hidden = true;
   $('keys').hidden = false;
+}
+// Another tab published an edit to slot n that this page has not yet checked
+// against the bridge's list. Until the check lands, the slot's definition is
+// unknown here.
+function peerEditUnverified(n) {
+  const request = bridgeRequest;
+  if (!request?.knownShotEdits) return false;
+  let record;
+  try {
+    record = readEdit(picsKey(), n);
+  } catch {
+    return false;
+  }
+  return (
+    !!record &&
+    Object.hasOwn(record, 'shot') &&
+    JSON.stringify(record) !== request.knownShotEdits[n - 1]
+  );
+}
+// Hold Save and Clear while the open slot has an unverified peer edit, and
+// show a verified replacement before either can act on it.
+function renderNaming() {
+  const n = naming;
+  if (!n) return;
+  const held = peerEditUnverified(n);
+  const current = shots[n - 1] ?? null;
+  if (!held && !sameShot(current, namingSeen)) {
+    const name = $('shotName');
+    if (name.value.trim() === (namingSeen?.name ?? `Shot ${n}`))
+      name.value = current?.name ?? `Shot ${n}`;
+    namingSeen = current;
+    setStatus(
+      current
+        ? `Shot ${n} was changed in another window: now ${current.name}. Save or Clear again to replace it.`
+        : `Shot ${n} was cleared in another window. Save again to use it.`,
+    );
+  } else if (held && !namingHeld)
+    setStatus(
+      `Shot ${n} was changed in another window. Checking the bridge before Save or Clear.`,
+    );
+  namingHeld = held;
+  $('shotSubmit').disabled = held;
+  $('shotClear').disabled = held;
+  $('shotClear').hidden = !namingSeen;
+}
+// True when the open form still describes the slot as the bridge has it.
+function namingCurrent(n) {
+  renderNaming();
+  return !namingHeld && sameShot(shots[n - 1] ?? null, namingSeen);
 }
 function storeShot(n, shot) {
   const request = bridgeRequest;
@@ -4096,11 +4155,13 @@ $('shotForm').onsubmit = (e) => {
   e.preventDefault();
   const n = naming,
     name = $('shotName').value.trim().slice(0, 24);
+  if (n && !namingCurrent(n)) return;
   closeName();
   if (n && name) storeShot(n, { name, pan, tilt, crop });
 };
 $('shotClear').onclick = () => {
   const n = naming;
+  if (n && !namingCurrent(n)) return;
   closeName();
   if (n) storeShot(n, null);
 };
