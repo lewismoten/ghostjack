@@ -7125,6 +7125,71 @@ export const reloadCases = [
     ]),
   ),
   [
+    'Q1276: a stalled Keychain lookup on a cold info read releases the next read',
+    async (page) => {
+      await page.clock.install();
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+      await routeTimedCamera(page);
+      await page.evaluate(async () => {
+        const probe = (globalThis.probe = { lookups: 0, launches: 0 });
+        probe.execFile = (_cmd, args, options, done) => {
+          if (++probe.lookups === 1) {
+            probe.timeout = options.timeout;
+            // Like execFile, a missing or zero timeout leaves the child running.
+            if (options.timeout > 0)
+              setTimeout(() => done(new Error('killed')), options.timeout);
+            return;
+          }
+          done(
+            null,
+            args.includes('-w') ? 'fixture' : '"acct"<blob>="fixture"',
+          );
+        };
+        probe.chromium = {
+          async launch() {
+            probe.launches++;
+            return {
+              newPage: () => ({
+                goto() {},
+                waitForTimeout() {},
+                isEnabled() {},
+                fill() {},
+                click() {},
+                waitForFunction() {},
+                evaluate: (_fn, args) => ({ name: args[1] }),
+              }),
+            };
+          },
+        };
+        const camera = await import('/timed-camera.js');
+        probe.first = camera
+          .raw('ccm_info_get')
+          .catch((error) => error.message);
+        probe.next = camera.raw('ccm_info_get');
+      });
+      const counts = () =>
+        page.evaluate(() => [
+          globalThis.probe.lookups,
+          globalThis.probe.launches,
+        ]);
+      assert.deepEqual(await counts(), [1, 0]);
+      const timeout = await page.evaluate(() => globalThis.probe.timeout);
+      assert.ok(
+        Number.isInteger(timeout) && timeout > 0,
+        'finite Keychain timeout',
+      );
+      await page.clock.fastForward(timeout);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.first),
+        'could not read the camera Keychain item',
+      );
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.next), {
+        name: 'ccm_info_get',
+      });
+      assert.deepEqual(await counts(), [3, 1]);
+    },
+  ],
+  [
     'Q1273: a replacement status client gets the next camera read after a disconnect',
     async () => {
       const fixture = new URL('./fixtures/status-camera.mjs', import.meta.url);
@@ -11185,7 +11250,7 @@ const holdHandshake = (page, resource, stage, bridge = 'A') =>
   );
 // Run the real serialized camera adapter on the same simulated clock as the UI.
 // Only the Keychain, Playwright and HTTP boundaries are synthetic.
-async function installTimedCamera(page, scenario) {
+async function routeTimedCamera(page) {
   const source = await readFile(
     new URL('../src/camera.mjs', import.meta.url),
     'utf8',
@@ -11196,7 +11261,7 @@ async function installTimedCamera(page, scenario) {
       body: source
         .replace(
           "import { execFile } from 'node:child_process';",
-          `const execFile = (_cmd, _args, _opts, done) => done(null, '"acct"<blob>="fixture"');`,
+          'const execFile = globalThis.probe.execFile;',
         )
         .replace(
           "import { chromium } from 'playwright-core';",
@@ -11205,8 +11270,14 @@ async function installTimedCamera(page, scenario) {
         .replace('process.env.CAMERA_IP', 'undefined'),
     }),
   );
+}
+
+async function installTimedCamera(page, scenario) {
+  await routeTimedCamera(page);
   await page.evaluate(async (scenario) => {
     const probe = globalThis.probe;
+    probe.execFile = (_cmd, _args, _opts, done) =>
+      done(null, '"acct"<blob>="fixture"');
     const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     let reads = 0;
     probe.closed = 0;

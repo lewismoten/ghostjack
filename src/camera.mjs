@@ -5,6 +5,7 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright-core';
 
 const IP = process.env.CAMERA_IP || '192.168.187.254';
+const KEYCHAIN_READ_TIMEOUT_MS = 10_000;
 let session = null; // owns Chromium and its tab, including during sign-in
 let page = null;
 let shutdownVersion = 0;
@@ -13,14 +14,20 @@ let signedInAt = 0;
 let chain = Promise.resolve(); // one camera operation at a time
 
 async function credentials(remaining) {
-  // Keychain may wait for user interaction. Keep the bridge's deadline timer
-  // responsive even when another sign-in is ahead of status in the queue.
+  // Keychain can wait for user interaction even on calls with no deadline.
   const read = (...flags) =>
     new Promise((resolve, reject) => {
       execFile(
         'security',
         ['find-generic-password', '-s', 'tethys-camera', ...flags],
-        { encoding: 'utf8', timeout: remaining?.(), killSignal: 'SIGKILL' },
+        {
+          encoding: 'utf8',
+          timeout: Math.min(
+            KEYCHAIN_READ_TIMEOUT_MS,
+            remaining?.() ?? Infinity,
+          ),
+          killSignal: 'SIGKILL',
+        },
         (err, stdout) => {
           if (err) reject(new Error('could not read the camera Keychain item'));
           else resolve(stdout);
