@@ -768,3 +768,8 @@ guidance on an expired token and the retry delay on a transient failure
 (Q1300). It revalidated the current shot marker after a peer edit (Q1301) and
 tested rollback and keyboard recall in both tabs after a delayed shot write
 (Q1302).
+
+OpenAI Codex (gpt-6.2-astra) fixed speech verdict ordering across submissions,
+selected the current verdict after Jack-in reconciliation, and kept bridge
+diagnostics out of replay while wrapping live status in the Speak form. It
+added browser regressions for Q1303, Q1304, and Q1305.

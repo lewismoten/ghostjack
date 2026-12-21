@@ -1189,6 +1189,60 @@ async function assertHeldClosed(read, what) {
 }
 // Let the browser deliver any request or close a timer just caused.
 const settle = () => new Promise((resolve) => setTimeout(resolve, 300));
+// Two accepted fixture credentials share A. The first speech response stays
+// on the wire until the test releases it, even if its Jack-in has ended.
+async function openSpeechRace(page) {
+  const jackIn = await openApp(page, false, false, 'say-jobs');
+  await page.evaluate(() => {
+    const probe = globalThis.probe;
+    const fetch = window.fetch;
+    probe.sayPosts = [];
+    window.fetch = async (url, options) => {
+      const path = new URL(url).pathname;
+      if (path === '/A/api/say') {
+        probe.sayPosts.push(options.headers.Authorization);
+        if (probe.sayPosts.length === 1) {
+          const error = await new Promise(
+            (resolve) => (probe.rejectSay = resolve),
+          );
+          return Response.json({ error }, { status: 400 });
+        }
+        return Response.json({ id: 'second-line' }, { status: 202 });
+      }
+      if (path === '/A/api/say/second-line')
+        return Response.json({ status: 'done' });
+      return fetch(url, options);
+    };
+  });
+  const connect = async (name = './A', token = 'replacement-token') => {
+    await page
+      .locator('#token')
+      .evaluate((input, v) => (input.value = v), token);
+    await jackIn(name);
+  };
+  const submit = (text) =>
+    page.locator('#sayText').evaluate((input, text) => {
+      input.value = text;
+      input.form.requestSubmit();
+    }, text);
+  await connect('A', 'first-token');
+  await statusIs(page, /Night vision:/);
+  await submit('Synthetic draft');
+  await page.waitForFunction(() => globalThis.probe.rejectSay);
+  return {
+    connect,
+    submit,
+    async reject(error = 'unknown voice') {
+      await page.evaluate((error) => globalThis.probe.rejectSay(error), error);
+      await page.waitForFunction(() =>
+        globalThis
+          .testSayJobs()
+          .pending.every((job) => job.text !== 'Synthetic draft'),
+      );
+    },
+  };
+}
+
 // Q1280: hold the infrared poll, then speak one line and wait for its receipt.
 async function speakOnHeldLine(page, nextHeld) {
   // Hold the infrared poll first so it cannot be miscounted.
@@ -7575,12 +7629,15 @@ export const reloadCases = [
           };
         });
       const origin = new URL(page.url()).origin;
+      // Each submission is numbered, so a slower older POST cannot replace
+      // a newer verdict (Q1303); C1 is the first, C6 the sixth.
       const kept = (name) => {
         const place = `${origin}/${name}/api/say`;
-        return [place, { place, line: busy, finished: true }];
+        const order = Number(name.slice(1));
+        return [place, { place, order, line: busy, finished: true }];
       };
       const status = page.locator('#sayStatus');
-      const busy = "Line's busy. text too long";
+      const busy = "Line's busy.";
       const names = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6'];
       const label = 'discarded-fixture-label';
       for (const [i, name] of names.entries()) {
@@ -7637,6 +7694,141 @@ export const reloadCases = [
       await page.locator('#forgetIce').evaluate((b) => b.click());
       assert.deepEqual(await jobs(), { pending: [], outcomes: [] });
       assert.equal(await status.textContent(), 'Quiet on the line.');
+    },
+  ],
+  ...['before', 'after'].map((when) => [
+    `Q1303: an older POST rejected ${when} a newer success stays consumed`,
+    async (page) => {
+      const { connect, submit, reject } = await openSpeechRace(page);
+      const status = page.locator('#sayStatus');
+      await connect();
+      await statusIs(page, /Night vision:/);
+      if (when === 'before') await reject();
+      await submit('Second line');
+      await page.clock.runFor(1100);
+      assert.equal(await status.textContent(), 'Done. Said it.');
+      if (when === 'after') await reject();
+      await connect();
+      await statusIs(page, /Night vision:/);
+      assert.equal(await status.textContent(), 'Quiet on the line.');
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.sayPosts), [
+        'Bearer first-token',
+        'Bearer replacement-token',
+      ]);
+    },
+  ]),
+  ...[false, true].map((pending) => [
+    `Q1304: Jack-in selects the ${pending ? 'pending job' : 'new verdict'} after nudge reconciliation`,
+    async (page) => {
+      const { connect, submit, reject } = await openSpeechRace(page);
+      if (pending) {
+        await connect('A');
+        await statusIs(page, /Night vision:/);
+        await submit('Second line');
+        await page.waitForFunction(() =>
+          globalThis.testSayJobs().pending.some((j) => j.id === 'second-line'),
+        );
+      }
+      await page.locator('#jackOut').evaluate((b) => b.click());
+      await page.evaluate(() => {
+        localStorage.setItem(
+          'gm-aim:' + location.origin + '/./A',
+          JSON.stringify({
+            trusted: true,
+            pan: 0,
+            tilt: 0,
+            pendingMoves: ['held-nudge'],
+          }),
+        );
+        globalThis.probe.holdMoveReconcile = true;
+      });
+      await connect();
+      await page.waitForFunction(() => globalThis.probe.resumeMoveReconcile);
+      await reject();
+      assert.equal(await page.locator('#hConn').textContent(), 'CONNECTING');
+      await page.evaluate(() => globalThis.probe.resumeMoveReconcile());
+      await statusIs(page, /Nudge checked/);
+      const status = page.locator('#sayStatus');
+      if (pending) {
+        assert.equal(
+          await status.textContent(),
+          'Line open. Waiting for the floor.',
+        );
+        assert.ok(await page.locator('#sayGo').isDisabled());
+        await page.clock.runFor(1100);
+        assert.equal(await status.textContent(), 'Done. Said it.');
+      } else {
+        assert.equal(await status.textContent(), "Line's busy.");
+        assert.ok(await page.locator('#sayGo').isEnabled());
+      }
+      await connect();
+      await statusIs(page, /Night vision:/);
+      assert.equal(await status.textContent(), 'Quiet on the line.');
+    },
+  ]),
+  [
+    'Q1305: a replayed speech verdict retains only page-owned text',
+    async (page) => {
+      const { connect, reject } = await openSpeechRace(page);
+      await page.locator('#jackOut').evaluate((b) => b.click());
+      await reject('Synthetic draft ' + 'x'.repeat(4096));
+      assert.deepEqual(await page.evaluate(() => globalThis.testSayJobs()), {
+        pending: [],
+        outcomes: [
+          [
+            new URL('/A/api/say', page.url()).href,
+            {
+              place: new URL('/A/api/say', page.url()).href,
+              order: 1,
+              line: "Line's busy.",
+              finished: true,
+            },
+          ],
+        ],
+      });
+      await connect();
+      await statusIs(page, /Night vision:/);
+      assert.equal(
+        await page.locator('#sayStatus').textContent(),
+        "Line's busy.",
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.testSayJobs().outcomes),
+        [],
+      );
+    },
+  ],
+  [
+    'Q1305: a long live speech diagnostic wraps inside the Speak form',
+    async (page) => {
+      const { reject } = await openSpeechRace(page);
+      const suffix = 'x'.repeat(4096);
+      await reject('Synthetic draft ' + suffix);
+      assert.ok(
+        (await page.locator('#sayStatus').textContent()).includes(suffix),
+      );
+      await page.addScriptTag({ content: axe.source });
+      for (const width of [320, 390, 1440]) {
+        await page.setViewportSize({ width, height: 900 });
+        for (const theme of ['dark', 'light']) {
+          const fits = await page.evaluate((theme) => {
+            if (document.documentElement.dataset.theme !== theme)
+              document.getElementById('theme').click();
+            const form = document.getElementById('sayForm');
+            const status = document.getElementById('sayStatus');
+            return (
+              status.scrollWidth <= status.clientWidth &&
+              form.scrollWidth <= form.clientWidth &&
+              document.documentElement.scrollWidth <= innerWidth
+            );
+          }, theme);
+          assert.ok(fits, `Speak overflows at ${width}px in ${theme}`);
+          const violations = await page.evaluate(async () =>
+            (await window.axe.run('#sayForm')).violations.map(({ id }) => id),
+          );
+          assert.deepEqual(violations, [], `${width}px ${theme}`);
+        }
+      }
     },
   ],
   ...['Forget', 'finish Jack-in'].map((action) => [
