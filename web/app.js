@@ -406,6 +406,16 @@ async function connect(e) {
           acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
         else cachePose(request.pose);
       }
+      // A superseded Jack-in may still be asking about one of this pose's
+      // nudges. Let that one ask finish (it sends no further retry) so a
+      // receipt is applied once, then check whatever it left (Q1277).
+      await Promise.all(
+        [...request.pose.pendingMoves]
+          .map((id) => movesInFlight.get(id))
+          .filter((flight) => flight?.checking)
+          .map((flight) => flight.settled),
+      );
+      if (!current()) return;
       // A nudge whose reply was lost, or that a reload interrupted (Q1227).
       const nudges = [...request.pose.pendingMoves].filter(
         (id) => !movesInFlight.has(id),
@@ -422,6 +432,8 @@ async function connect(e) {
         if (receipt)
           acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
       }
+      // From here this Jack-in owns any older nudge on its pose (Q1277).
+      request.movesChecked = true;
       ok = true;
       setConnectionState('connected', first);
       if (first && tabNow() === 'uplink') selectTab('rig');
@@ -1709,7 +1721,7 @@ async function move(dx, dy, quiet) {
     return true;
   } catch (e) {
     if (e instanceof UnconfirmedMove) {
-      showUnconfirmed(request, e.message);
+      showUnconfirmedMove(request, e.message);
       return false;
     }
     if (request !== bridgeRequest) return false;
@@ -1990,11 +2002,22 @@ function showUnconfirmed(request, message) {
     $('pose').textContent = 'Position unknown';
   }
 }
+// Q1277: a pending Jack-in to the same address checks an older request's
+// unresolved nudge itself once its own status succeeds, so that older request
+// must not flatline it. Only the page's owner (or the offline display) reports.
+function showUnconfirmedMove(request, message) {
+  const now = bridgeRequest;
+  if (now && now !== request && now.pose === request.pose && !now.movesChecked)
+    return;
+  showUnconfirmed(request, message);
+}
 class UnconfirmedMove extends Error {}
 const validMoveReceipt = (receipt) =>
   !!receipt && Number.isFinite(receipt.dx) && Number.isFinite(receipt.dy);
 // Nudges this page is still waiting on. Their own reply or failure settles them.
-const movesInFlight = new Set();
+// Each maps to { checking, settled }: `checking` once its reply was lost and it
+// is asking the bridge; `settled` resolves after it leaves this map (Q1277).
+const movesInFlight = new Map();
 function closeMove(state, attempt) {
   if (state.pendingMoves.delete(attempt)) cachePose(state);
   state.moveReplies?.delete(attempt);
@@ -2011,14 +2034,21 @@ async function trackedMove(request, dx, dy) {
   state.pendingMoves.add(attempt);
   cachePose(state);
   // Keep ownership through reconciliation so Jack in cannot apply it twice.
-  movesInFlight.add(attempt);
+  let settle;
+  const flight = {
+    checking: false,
+    settled: new Promise((resolve) => (settle = resolve)),
+  };
+  movesInFlight.set(attempt, flight);
   try {
-    return await moveReceipt(state, attempt, dx, dy);
+    return await moveReceipt(request, flight, attempt, dx, dy);
   } finally {
     movesInFlight.delete(attempt);
+    settle();
   }
 }
-async function moveReceipt(state, attempt, dx, dy) {
+async function moveReceipt(request, flight, attempt, dx, dy) {
+  const state = request.pose;
   let receipt, failure;
   (state.moveReplies ??= new Set()).add(attempt);
   updateAimControls();
@@ -2046,7 +2076,22 @@ async function moveReceipt(state, attempt, dx, dy) {
     // Another address took over: its next Jack in here checks this attempt.
     if (bridgeRequest?.pose !== state)
       throw new UnconfirmedMove('Nudge reply lost.');
-    receipt = await reconcileMove(state, attempt);
+    // The retries belong to the Jack-in that sent the nudge. A newer Jack-in
+    // to this address takes the ID over only after its own handshake checked
+    // its pending nudges; until then it checks this one itself (Q1277).
+    flight.checking = true;
+    receipt = await reconcileMove(
+      state,
+      attempt,
+      4,
+      () =>
+        request === bridgeRequest
+          ? request
+          : bridgeRequest?.pose === state && bridgeRequest.movesChecked
+            ? bridgeRequest
+            : null,
+      request.handshake.signal,
+    );
   }
   closeMove(state, attempt);
   if (!receipt)
@@ -2058,16 +2103,28 @@ async function moveReceipt(state, attempt, dx, dy) {
 // `owner` returns the request allowed to ask right now, or null. It is checked
 // after every wait, and each ask uses that request's own address and token, so
 // a Forget or another bridge's Jack-in during a retry delay sends nothing
-// (Q1247).
-async function reconcileMove(
-  state,
-  attempt,
-  tries = 4,
-  owner = () => (bridgeRequest?.pose === state ? bridgeRequest : null),
-) {
+// (Q1247). There is no default owner: any request sharing the pose would
+// inherit the retries and their failure (Q1277).
+async function reconcileMove(state, attempt, tries, owner, wake) {
   let status;
   for (let i = 0; i < tries; i++) {
-    if (i) await sleep(1100);
+    if (i) {
+      // A newer Jack-in wakes a superseded owner so it hands the ID over at
+      // once; any other wake keeps the full delay (Q1277).
+      const before = owner();
+      if (!before) break;
+      if (!wake?.aborted)
+        await new Promise((resolve) => {
+          const done = () => {
+            clearTimeout(timer);
+            wake?.removeEventListener('abort', done);
+            resolve();
+          };
+          const timer = setTimeout(done, 1100);
+          wake?.addEventListener('abort', done);
+        });
+      if (wake?.aborted && owner() === before) await sleep(1100);
+    }
     const via = owner();
     if (!via) break;
     try {
@@ -4936,7 +4993,7 @@ async function stripScan(st, o) {
     setStatus(message, current());
     stripView.note(message);
     stripView.update(lastRows, true, true); // keep what was scanned, ready to download
-    if (e instanceof UnconfirmedMove) showUnconfirmed(request, e.message);
+    if (e instanceof UnconfirmedMove) showUnconfirmedMove(request, e.message);
   } finally {
     window.removeEventListener('pagehide', leaving);
     retireUnmeasuredStep();

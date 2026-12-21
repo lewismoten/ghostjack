@@ -675,3 +675,8 @@ Claude Opus 5.5 (Claude Code) widened the Jack-in status deadline to cover the
 camera's own sign-in and read worst case, keeping the short hello probe and
 immediate cancellation, with slow-but-valid status regressions under both
 motion preferences (Q1263).
+
+Claude Opus 5.5 (Claude Code) kept a nudge's reconcile retries with the Jack-in
+that sent it, so a pending same-address Jack-in no longer inherits them or
+their failure; it waits for an in-flight ask, then checks the movement ID
+itself, with held-status and held-ask regressions (Q1277).

@@ -203,6 +203,12 @@ async function openApp(
         if (!allowed)
           return Response.json({ error: 'unauthorized' }, { status: 401 });
       }
+      // Q1277: hold the next status read (one Jack-in's handshake).
+      if (resource === 'status' && state.holdStatus) {
+        state.holdStatus = false;
+        state.statusHeld = true;
+        await new Promise((resolve) => (state.resumeStatus = resolve));
+      }
       if (resource === 'status' && state.nativeStatus)
         return nativeFetch(url, options);
       if (resource === 'status')
@@ -489,6 +495,11 @@ async function openApp(
           options?.headers?.Authorization,
           JSON.parse(options.body).attempt,
         ]);
+        // Q1277: hold the next ask; it answers with the status set by then.
+        if (state.holdMoveReconcile) {
+          state.holdMoveReconcile = false;
+          await new Promise((resolve) => (state.resumeMoveReconcile = resolve));
+        }
         if (state.moveReconcileStatus)
           return Response.json(
             { error: 'movement guard' },
@@ -2316,10 +2327,10 @@ const aimReconciliationCases = [
           await new Promise((resolve) => setTimeout(resolve, 1100));
           await page.unroute(reconcile);
           if (ending === 'Jack in') {
-            // The original poll still owns its ID across this reconnect.
-            await a.connect();
+            // The superseded poll hands its ID to this reconnect, which
+            // checks it once its own status succeeds (Q1277).
             const recovered = page.waitForResponse(reconcile);
-            await page.clock.runFor(1100);
+            await a.connect();
             await recovered;
           } else if (ending === 'bridge switch') {
             await a.connect('B');
@@ -2408,6 +2419,134 @@ const aimReconciliationCases = [
       );
       assert.equal((await cachedAim(page, 'A')).pendingMoves, undefined);
       await assertAim(page, 22, 3);
+    },
+  ],
+  // Q1277: a nudge's reconcile retries belong to the Jack-in that sent it. A
+  // same-address Jack-in whose status is still pending must not inherit them
+  // or their failure; it checks the movement ID once its own status succeeds.
+  [
+    'Q1277: an old nudge retry leaves a pending same-address Jack-in alone',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        localStorage.setItem(
+          'gm-aim:' + location.origin + '/A',
+          JSON.stringify({ trusted: true, pan: 12, tilt: 3 }),
+        );
+        document.getElementById('token').value = 'token-a';
+      });
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate(() => {
+        globalThis.probe.failMove = true;
+        globalThis.probe.moveReconcileStatus = 429;
+      });
+      await nudgeRight(page);
+      await page.waitForFunction(
+        () => globalThis.probe.moveReconcileAsks?.length === 1,
+      );
+      // Let the 429 settle into the retry sleep; the paused clock holds it.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await page.evaluate(() => (globalThis.probe.holdStatus = true));
+      await connect('A');
+      await page.waitForFunction(() => globalThis.probe.statusHeld);
+      const header = page.locator('#hConn');
+      for (let tick = 0; tick < 4; tick++) {
+        await page.clock.runFor(1110);
+        assert.equal(await header.textContent(), 'CONNECTING');
+      }
+      const [first] = await page.evaluate(() => globalThis.probe.moveAttempts);
+      const ask = ['A', 'Bearer token-a', first];
+      // The old request sent no retry once superseded.
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.moveReconcileAsks),
+        [ask],
+      );
+      assert.deepEqual((await cachedAim(page, 'A')).pendingMoves, [first]);
+
+      // The held, valid status lets the new handshake check the same ID.
+      await page.evaluate(() => {
+        globalThis.probe.failMove = false;
+        globalThis.probe.moveReconcileStatus = 0;
+        globalThis.probe.resumeStatus();
+      });
+      await aimReady(page);
+      assert.equal(await header.textContent(), 'JACKED IN');
+      assert.match(
+        await page.locator('#status').textContent(),
+        /^Nudge checked/,
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.moveReconcileAsks),
+        [ask, ask],
+      );
+      assert.equal((await cachedAim(page, 'A')).pendingMoves, undefined);
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 1);
+      await assertAim(page, 12, 3);
+    },
+  ],
+  [
+    'Q1277: a same-address Jack-in stays fenced while the old nudge ask is in flight',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        localStorage.setItem(
+          'gm-aim:' + location.origin + '/A',
+          JSON.stringify({ trusted: true, pan: 12, tilt: 3 }),
+        );
+        document.getElementById('token').value = 'token-a';
+      });
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate(() => {
+        globalThis.probe.failMove = true;
+        globalThis.probe.moveReconcileStatus = 429;
+      });
+      await nudgeRight(page);
+      await page.waitForFunction(
+        () => globalThis.probe.moveReconcileAsks?.length === 1,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      // The old request's second ask is on the wire when A is Jacked in again.
+      await page.evaluate(() => (globalThis.probe.holdMoveReconcile = true));
+      await page.clock.runFor(1110);
+      await page.waitForFunction(() => globalThis.probe.resumeMoveReconcile);
+      const handshakes = await page.evaluate(
+        () => globalThis.probe.handshakes.length,
+      );
+      await connect('A');
+      await page.waitForFunction(
+        (n) => globalThis.probe.handshakes.length > n,
+        handshakes,
+      );
+      // The new status succeeds, but the page stays fenced until the old ask
+      // settles: no Jacked in, no arrows, no second ask from either request.
+      await page.clock.runFor(3000);
+      const header = page.locator('#hConn');
+      assert.equal(await header.textContent(), 'CONNECTING');
+      await assertArrowsDisabled(page);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.moveReconcileAsks.length),
+        2,
+      );
+
+      // The bridge answers the held ask: the nudge never reached the camera.
+      await page.evaluate(() => {
+        globalThis.probe.failMove = false;
+        globalThis.probe.moveReconcileStatus = 0;
+        globalThis.probe.resumeMoveReconcile();
+      });
+      await aimReady(page);
+      assert.equal(await header.textContent(), 'JACKED IN');
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.moveReconcileAsks.length),
+        2,
+      );
+      assert.equal((await cachedAim(page, 'A')).pendingMoves, undefined);
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 1);
+      await assertAim(page, 12, 3);
     },
   ],
   [
