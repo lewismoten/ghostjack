@@ -85,7 +85,7 @@ let lost = false,
   bridgeRequest = null,
   poseRequest = null, // the last selected connection owns late trip acknowledgments
   token = '',
-  connected = false,
+  connected = null, // the Jack-in whose handshake succeeded
   autoSnapTimer = 0,
   crop = null,
   lastMove = 0;
@@ -113,14 +113,16 @@ function setStatus(t, bad) {
   $('status').textContent = t;
   if (bad) snd.sfx.error();
 }
-function setConnected(on) {
+function setConnectionState(state, first = false) {
   setLiveNotice();
-  const was = connected;
-  connected = on;
+  const on = state === 'connected';
+  const offline = state === 'disconnected';
+  connected = on ? bridgeRequest : null;
+  const label = on ? 'Jacked in' : offline ? 'Flatline' : 'Connecting';
   $('device').hidden = !on; // the header shows the camera only when one is jacked in
   for (const id of controls) $(id).disabled = !on;
   $('sayGo').disabled = !on;
-  $('jackOut').disabled = !on;
+  $('jackOut').disabled = offline;
   renderKeys();
   if (on && Number($('stills').value)) setTimeout(stillsTick, 1500);
   if (!on) clearTimeout(stillsTimer);
@@ -136,18 +138,18 @@ function setConnected(on) {
     'clock',
   ])
     $(id).disabled = !on;
-  $('uplinkState').textContent = on ? 'Jacked in' : 'Flatline';
+  $('uplinkState').textContent = label;
   $('uplinkState').classList.toggle('on', on);
   $('uplinkState').setAttribute(
     'aria-label',
-    `Connection: ${on ? 'jacked in' : 'flatline'}. Open the Uplink tab`,
+    `Connection: ${label.toLowerCase()}. Open the Uplink tab`,
   );
-  $('demoText').hidden = on;
+  $('demoText').hidden = !offline;
   if (on) loadVoices();
-  $('demo').hidden = on;
+  $('demo').hidden = !offline;
   $('light').classList.toggle('on', on);
-  $('hConn').textContent = on ? 'JACKED IN' : 'FLATLINE';
-  if (!on) {
+  $('hConn').textContent = label.toUpperCase();
+  if (offline) {
     detachRecorder();
     hideAsk();
     discardDrag();
@@ -185,7 +187,7 @@ function setConnected(on) {
     setEye('Nobody');
   }
   updateAimControls();
-  if (on && !was) {
+  if (first) {
     snd.sfx.powerUp();
     if (!reduced) {
       const h = document.querySelector('h1');
@@ -198,6 +200,8 @@ function setConnected(on) {
 // A fetch that fails outright (TypeError) means the browser blocked it or nothing answered: say so.
 const BLOCKED =
   'the browser could not reach the bridge (is it running? from a public page, allow "local network access" for this site)';
+const cameraFetch = (request, path, opts) =>
+  bridgeFetch(request.address, request.credential, path, opts);
 const api = (path, opts) => bridgeFetch(base, token, path, opts);
 async function bridgeFetch(address, credential, path, opts = {}) {
   try {
@@ -278,7 +282,7 @@ async function handshakeRead(request, read, timeoutMs = 5000) {
 
 async function connect(e) {
   e?.preventDefault();
-  setLiveNotice();
+  const first = !connected;
   hideAsk();
   closeGrid();
   closeName();
@@ -315,11 +319,10 @@ async function connect(e) {
     strikes: { l: 0, r: 0, u: 0, d: 0 },
   };
   bridgeRequest = poseRequest = request;
+  setConnectionState('pending');
   showPose(true);
-  updateAimControls();
   stopLive();
   clearDisplayedShot();
-  renderKeys();
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;
   const current = () => request === bridgeRequest;
@@ -345,7 +348,7 @@ async function connect(e) {
       if (!hello.ok) throw new Error('not a camera bridge');
     } catch {
       if (!current()) return;
-      setConnected(false);
+      setConnectionState('disconnected');
       $('demo').hidden = false;
       return setStatus(
         `${glass.line('jackFail')} Nothing answered at that address, or the browser blocked it (public pages need "local network access" allowed). Demo shown.`,
@@ -359,7 +362,7 @@ async function connect(e) {
       });
       if (!current()) return;
       if (r.status === 401) {
-        setConnected(false);
+        setConnectionState('disconnected');
         return setStatus('Wrong token. The ICE held.', true);
       }
       if (!r.ok) throw new Error(s.error);
@@ -407,9 +410,8 @@ async function connect(e) {
         if (receipt)
           acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
       }
-      const first = !connected;
       ok = true;
-      setConnected(true);
+      setConnectionState('connected', first);
       if (first && tabNow() === 'uplink') selectTab('rig');
       $('night').checked = s.night === 'night';
       showNight(s.night);
@@ -419,7 +421,7 @@ async function connect(e) {
       );
       lost = false;
       attachRecorder();
-      loadDevice();
+      loadDevice(request);
       loadAim(request, current).then(() => {
         if (!current()) return;
         request.ready = request.pose.trusted;
@@ -441,7 +443,7 @@ async function connect(e) {
       loadShots(request);
     } catch (err) {
       if (!current()) return;
-      setConnected(false);
+      setConnectionState('disconnected');
       lost = true;
       if (request.pose.travelUnconfirmed || request.pose.pendingMoves.size)
         $('pose').textContent = 'Position unknown';
@@ -478,11 +480,11 @@ function setEye(who) {
   void $('eye').offsetWidth;
   $('eye').classList.add('flip');
 }
-async function loadDevice() {
+async function loadDevice(request) {
   try {
-    const r = await api('/api/info');
+    const r = await cameraFetch(request, '/api/info');
     const j = await r.json();
-    if (r.ok && j.system?.model)
+    if (request === connected && r.ok && j.system?.model)
       $('device').textContent = `Rig: ${j.system.model.replace(/ \(.*/, '')}`;
   } catch {
     /* leave the line as it was */
@@ -501,10 +503,13 @@ function setIR(on) {
   $('stage').classList.toggle('ir', ir);
 }
 async function pollIR() {
-  if (!connected) return;
+  const request = connected;
+  if (!request) return;
   try {
-    const r = await api('/api/status');
-    if (r.ok) setIR((await r.json()).inNightVision);
+    const r = await cameraFetch(request, '/api/status');
+    if (!r.ok) return;
+    const status = await r.json();
+    if (request === connected) setIR(status.inNightVision);
   } catch {
     /* next time */
   }
@@ -1940,7 +1945,7 @@ async function aimTo(tp, tt, fast, run) {
 function showUnconfirmed(request, message) {
   if (request.pose === bridgeRequest?.pose) {
     atSlot = 0;
-    setConnected(false);
+    setConnectionState('disconnected');
     closeGrid();
     $('pose').textContent = 'Position unknown';
     setStatus(
@@ -2476,7 +2481,7 @@ async function loadShots(request, retryDelay = 1000) {
     const r = await api('/api/shots', { signal: controller.signal });
     if (request !== bridgeRequest) return;
     if (r.status === 401) {
-      setConnected(false);
+      setConnectionState('disconnected');
       setStatus(
         'Bridge token expired. Reauthenticate in Uplink, then Jack in again.',
         true,
@@ -4046,13 +4051,16 @@ document.addEventListener('keydown', (e) => {
 }
 
 $('night').onchange = async () => {
+  const request = connected;
+  if (!request) return;
   const mode = $('night').checked ? 'night' : 'auto';
   try {
-    const r = await api('/api/night', {
+    const r = await cameraFetch(request, '/api/night', {
       method: 'POST',
       body: JSON.stringify({ mode }),
     });
     const j = await r.json();
+    if (request !== connected) return;
     if (!r.ok) throw new Error(j.error);
     showNight(j.mode);
     foley.softClick();
@@ -4060,6 +4068,7 @@ $('night').onchange = async () => {
       `${glass.line(j.mode === 'night' ? 'nightOn' : 'nightAuto')} Night vision: ${j.mode}.`,
     );
   } catch (e) {
+    if (request !== connected) return;
     $('night').checked = !$('night').checked;
     setStatus(`Night vision change failed: ${e.message}`, true);
   }
@@ -4260,29 +4269,38 @@ function setSlider(id, v) {
   $(id).value = v;
   $(id).nextElementSibling.textContent = v;
 }
-async function loadInfo() {
+async function loadInfo(request) {
+  if (!request || request !== connected) return;
   setStatus('Looking the rig over...');
   try {
-    const r = await api('/api/info');
+    const r = await cameraFetch(request, '/api/info');
     const j = await r.json();
+    if (request !== connected) return;
     if (!r.ok) throw new Error(j.error);
     fill(j);
     setStatus('Rig read. Everything on the sheet.');
   } catch (e) {
+    if (request !== connected) return;
     setStatus(`Could not read camera info: ${e.message}`, true);
   }
 }
-$('infoLoad').onclick = loadInfo;
-async function write(path, body, done) {
+$('infoLoad').onclick = () => loadInfo(connected);
+async function write(path, body, done, request = connected) {
+  if (!request) return;
   try {
-    const r = await api(path, { method: 'POST', body: JSON.stringify(body) });
+    const r = await cameraFetch(request, path, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
     const j = await r.json();
+    if (request !== connected) return;
     if (!r.ok) throw new Error(j.error);
     setStatus(done);
     return j;
   } catch (e) {
+    if (request !== connected) return;
     setStatus(`Change failed: ${e.message}`, true);
-    loadInfo();
+    loadInfo(request);
   }
 }
 for (const [k, id] of Object.entries(sliders)) {
@@ -4302,12 +4320,14 @@ $('s-mic').onchange = () =>
     `Microphone level set to ${$('s-mic').value}.`,
   );
 $('clock').onclick = async () => {
+  const request = connected;
   const j = await write(
     '/api/clock',
     {},
     'Camera clock set from this computer (UTC).',
+    request,
   );
-  if (j) loadInfo();
+  if (j) await loadInfo(request);
 };
 
 // Tabs (WAI-ARIA tabs pattern): arrows, Home and End move between them; the last one is remembered.
@@ -5241,7 +5261,7 @@ $('limitsGo').onclick = async () => {
 showLimitsInfo();
 
 $('conn').addEventListener('submit', connect);
-setConnected(false);
+setConnectionState('disconnected');
 if (store.get('token', '')) connect();
 else {
   $('demo').hidden = false; // the demo strip already says it; no second status line
@@ -5276,9 +5296,11 @@ else setTimeout(loadScene, 1500);
 $('jackOut').onclick = () => {
   // Both abandonments end the overlay whatever it is showing: a Jack-in that
   // already failed or succeeded has let go of bridgeRequest, but its verdict
-  // may still be playing (Q1265).
+  // may still be playing (Q1265). No id: every overlay attempt belongs to a
+  // Jack-in, and abandoning the line abandons the latest one, pending or not.
+  // Jack out stays enabled while a Jack-in is still connecting (Q1264).
   net.cancel();
-  setConnected(false);
+  setConnectionState('disconnected');
   setStatus('Jacked out. Line closed.');
 };
 $('forgetIce').onclick = () => {
@@ -5298,8 +5320,9 @@ $('forgetIce').onclick = () => {
   // A Jack-in waiting for status already owns a request (Q1237). Its
   // connection overlay goes with it, without a verdict (Q1248), and so does
   // a finished one's verdict, even after a 401 released the request (Q1265).
+  // A pending one drops back from Connecting to Flatline (Q1264).
   net.cancel();
-  if (bridgeRequest) setConnected(false);
+  if (bridgeRequest) setConnectionState('disconnected');
   // Jack out keeps the last picture on screen; Forget removes it, connected
   // or not, and voids any capture that could still show one (Q1230).
   displayGeneration++;
@@ -5456,7 +5479,7 @@ function showLastFrame() {
 // Stills (bank-camera mode): one quiet snapshot every N seconds while not live.
 // Each still waits for the previous one, so slow cameras never pile up
 // requests. Going live pauses it; jacking out stops it.
-var stillsTimer = 0; // var: setConnected touches it during start-up
+var stillsTimer = 0; // var: setConnectionState touches it during start-up
 var stillsCount = 0;
 function stillsTick() {
   clearTimeout(stillsTimer);
