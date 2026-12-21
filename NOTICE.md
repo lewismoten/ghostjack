@@ -710,3 +710,6 @@ seconds and for saved-shot editing after a write conflict (Q1181, Q1182).
 
 OpenAI Codex (gpt-6.2-astra) fixed and tested nudge receipt validation before
 the page updates the saved pose (Q1287).
+
+Codex (gpt-6.2-astra) fixed duplicate speech submissions across equivalent
+bridge URLs and tab reloads and added browser regressions (Q1288, Q1289).

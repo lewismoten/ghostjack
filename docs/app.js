@@ -364,10 +364,7 @@ async function connect(e) {
   // This Jack-in's own line: its retries never borrow a later one (Q1247).
   request.address = base;
   request.credential = token;
-  request.sayJob = [...pendingSays].find(
-    (job) => job.address === base && job.credential === token,
-  );
-  $('sayStatus').textContent = request.sayJob?.line ?? quietLine;
+  $('sayStatus').textContent = quietLine;
   store.set('bridge', base);
   store.set('token', token);
   setStatus('Jacking in...');
@@ -410,6 +407,8 @@ async function connect(e) {
       if (!r.ok) throw new Error(s.error);
       if (typeof s?.night !== 'string' || typeof s.inNightVision !== 'boolean')
         throw new Error('the bridge returned an invalid camera status');
+      await restoreSay(request);
+      if (!current()) return;
       const attempt = request.pose.travelUnconfirmed;
       if (attempt) {
         // Fence a late POST and wait for the physical guard before restoring
@@ -4506,9 +4505,43 @@ $('sayChime').oninput = () => {
 $('sayLevel').oninput = () => {
   $('sayLevelOut').textContent = (+$('sayLevel').value).toFixed(3);
 };
-// The bridge owns an accepted job across Jack-ins. Keep its pending POST
-// or job ID in memory until its owner can see the outcome.
-const pendingSays = new Set();
+// A pending POST belongs to this document. Once accepted, its ID can also
+// survive a reload in this tab, under a fingerprint of the exact connection.
+const pendingSays = new Map();
+const sayReceiptPrefix = 'gm-say:';
+const waitingForSay = 'Line open. Waiting for the floor.';
+async function restoreSay(request) {
+  const endpoint = new URL(request.address + '/api/say', document.baseURI);
+  endpoint.hash = ''; // Fetch omits the fragment from the request.
+  const identity = JSON.stringify([endpoint.href, request.credential]);
+  request.sayIdentity = identity;
+  request.sayJob = pendingSays.get(identity);
+  try {
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(identity),
+    );
+    if (request !== bridgeRequest) return;
+    request.sayReceiptKey =
+      sayReceiptPrefix + btoa(String.fromCharCode(...new Uint8Array(digest)));
+    const id = sessionStorage.getItem(request.sayReceiptKey);
+    if (id && !request.sayJob) {
+      request.sayJob = { id, line: waitingForSay };
+      pendingSays.set(identity, request.sayJob);
+    }
+  } catch {
+    /* Storage or Web Crypto unavailable: keep following jobs in memory. */
+  }
+}
+function storeSayReceipt(request, id) {
+  if (!request.sayReceiptKey) return;
+  try {
+    if (id) sessionStorage.setItem(request.sayReceiptKey, id);
+    else sessionStorage.removeItem(request.sayReceiptKey);
+  } catch {
+    /* private window or storage full */
+  }
+}
 // A job is followed for at most 95 s of elapsed time per Jack-in that owns
 // it (about 90 status reads), and no single read, the POST included, may
 // hold Speak for more than 10 s (Q1280). A resumed job gets a fresh budget.
@@ -4524,7 +4557,8 @@ function showSay(job, line, finished = false) {
   $('sayStatus').textContent = line;
   $('sayGo').disabled = !finished;
   if (finished) {
-    pendingSays.delete(job);
+    pendingSays.delete(connected.sayIdentity);
+    storeSayReceipt(connected, null);
     connected.sayJob = null;
   }
 }
@@ -4576,13 +4610,11 @@ $('sayForm').addEventListener('submit', async (e) => {
   const text = $('sayText').value.trim();
   if (!request || !text || request.sayJob) return;
   const job = {
-    address: request.address,
-    credential: request.credential,
     text,
     deadline: Date.now() + SAY_DEADLINE_MS,
   };
   request.sayJob = job;
-  pendingSays.add(job);
+  pendingSays.set(request.sayIdentity, job);
   showSay(job, glass.line('say'));
   try {
     // Not owned by the line: a receipt that lands after Jack out still names
@@ -4603,8 +4635,11 @@ $('sayForm').addEventListener('submit', async (e) => {
     );
     if (typeof receipt?.id !== 'string' || !receipt.id)
       throw new Error('no speech job ID');
+    // Forget can discard this POST while its receipt is still on the wire.
+    if (pendingSays.get(request.sayIdentity) !== job) return;
     job.id = receipt.id;
-    job.line = 'Line open. Waiting for the floor.';
+    storeSayReceipt(request, job.id);
+    job.line = waitingForSay;
     if (connected?.sayJob === job) {
       snd.sfx.relay();
       resumeSay(connected);
@@ -5499,6 +5534,12 @@ $('forgetIce').onclick = () => {
     ? 'Speech outcome unknown. Job tracking cleared.'
     : quietLine;
   pendingSays.clear();
+  try {
+    for (const key of Object.keys(sessionStorage))
+      if (key.startsWith(sayReceiptPrefix)) sessionStorage.removeItem(key);
+  } catch {
+    /* private window */
+  }
   $('token').value = '';
   // A Jack-in waiting for status already owns a request (Q1237). Its
   // connection overlay goes with it, without a verdict (Q1248), and so does

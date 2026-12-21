@@ -7344,11 +7344,14 @@ export const reloadCases = [
   ],
   ...[
     'same Jack-in identity',
+    'equivalent address',
     'different address',
     'different token',
     'late receipt',
   ].map((scenario) => [
-    `Q1278: speech job survives reconnect (${scenario})`,
+    scenario === 'equivalent address'
+      ? 'Q1288: speech job survives an equivalent bridge URL'
+      : `Q1278: speech job survives reconnect (${scenario})`,
     async (page) => {
       const connect = await openApp(page, false, false);
       await connect('A');
@@ -7400,7 +7403,7 @@ export const reloadCases = [
           () => (document.getElementById('token').value = ''),
         );
       }
-      await connect('A');
+      await connect(scenario === 'equivalent address' ? './A' : 'A');
       await statusIs(page, /Night vision:/);
       assert.ok(await speak.isDisabled());
       assert.equal(await text.inputValue(), 'Test line');
@@ -7435,6 +7438,96 @@ export const reloadCases = [
       assert.ok(await speak.isEnabled());
     },
   ]),
+  [
+    'Q1289: automatic Jack-in resumes the accepted speech job after reload',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      const token = 'reload-fixture-token';
+      const line = 'Synthetic reload line';
+      const id = '123456789abc';
+      let posts = 0;
+      let polls = 0;
+      let speaking = true;
+      await page.route('**/A/api/**', (route) => {
+        const request = route.request();
+        const resource = new URL(request.url()).pathname.slice(
+          '/A/api/'.length,
+        );
+        if (resource === 'say' || resource.startsWith('say/')) {
+          assert.equal(request.headers().authorization, 'Bearer ' + token);
+          if (resource === 'say') {
+            assert.equal(request.method(), 'POST');
+            posts++;
+            return route.fulfill({ status: 202, json: { id } });
+          }
+          assert.equal(request.method(), 'GET');
+          assert.equal(resource, 'say/' + id);
+          polls++;
+          return route.fulfill({
+            json: { status: speaking ? 'speaking' : 'done' },
+          });
+        }
+        return route.fulfill({
+          json: { status: cameraStatus, shots: [], voices: [] }[resource] ?? {
+            ok: true,
+          },
+        });
+      });
+      await page.evaluate((token) => {
+        globalThis.probe.nativeSay = true;
+        document.getElementById('token').value = token;
+      }, token);
+      await connect('A');
+      await statusIs(page, /Night vision:/);
+      const submit = () =>
+        page.evaluate((line) => {
+          document.getElementById('sayText').value = line;
+          document.getElementById('sayForm').requestSubmit();
+        }, line);
+      const sayStatusIs = (line) =>
+        page.waitForFunction(
+          (line) => document.getElementById('sayStatus').textContent === line,
+          line,
+        );
+      const reload = async () => {
+        await page.reload();
+        await statusIs(page, /Night vision:/);
+      };
+      await submit();
+      await sayStatusIs('On air.');
+      const before = polls;
+      await reload();
+      const speak = page.locator('#sayGo');
+      assert.ok(
+        await speak.isDisabled(),
+        'reload must fence a second submission',
+      );
+      await submit();
+      await sayStatusIs('On air.');
+      assert.ok(polls > before);
+      assert.equal(posts, 1);
+      const stored = await page.evaluate(() => JSON.stringify(sessionStorage));
+      assert.ok(stored.includes(id));
+      assert.ok(!stored.includes(token) && !stored.includes(line));
+      speaking = false;
+      await page.clock.runFor(1100);
+      await sayStatusIs('Done. Said it.');
+      assert.ok(await speak.isEnabled());
+      await reload();
+      await sayStatusIs('Quiet on the line.');
+      assert.ok(await speak.isEnabled());
+      speaking = true;
+      await submit();
+      await sayStatusIs('On air.');
+      await page.locator('#forgetIce').evaluate((button) => button.click());
+      assert.ok(
+        !(await page.evaluate(() => JSON.stringify(sessionStorage))).includes(
+          id,
+        ),
+      );
+      assert.equal(posts, 2);
+    },
+  ],
   ...['Forget', 'finish Jack-in'].map((action) => [
     `Q1272: switch from A with B's status held, then ${action}`,
     async (page) => {
