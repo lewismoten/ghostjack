@@ -6807,9 +6807,30 @@ export const reloadCases = [
         hidden: false,
         label: 'TRACING ROUTE',
       });
-      await page.locator('#forgetIce').evaluate((button) => button.click());
+      // Q1266: Forget itself hides the overlay, in the click's own turn, and
+      // no verdict follows. Waiting first would let A's own failure hide it.
+      assert.deepEqual(
+        await page.locator('#forgetIce').evaluate((button) => {
+          const label = document.querySelector('#radar .netlabel');
+          const seen = (globalThis.probe.forgetLabels = []);
+          new MutationObserver(() => seen.push(label.textContent)).observe(
+            label,
+            { childList: true, characterData: true, subtree: true },
+          );
+          button.click();
+          return {
+            hidden: document.getElementById('radar').hidden,
+            label: label.textContent,
+          };
+        }),
+        { hidden: true, label: 'TRACING ROUTE' },
+      );
       await statusIs(page, /^ICE forgotten/);
       await page.clock.runFor(60000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.forgetLabels),
+        [],
+      );
       assert.equal(await page.locator('#hConn').textContent(), 'FLATLINE');
       assert.equal((await radar(page)).hidden, true);
       await page.evaluate(() => {
@@ -6844,6 +6865,76 @@ export const reloadCases = [
         await page.locator('#status').textContent(),
         /Lost the angle|Nothing answered|forgotten/,
       );
+      assert.equal(
+        await page.evaluate(() => localStorage.getItem('token')),
+        'token-b',
+      );
+    },
+  ]),
+  // Q1266: Jack in to B straight over A's pending Jack-in. B's start() takes
+  // the overlay before A's aborted status read runs A's finalizer, so A's
+  // net.end(false) is stale and must leave B tracing until B answers.
+  ...['reduce', 'no-preference'].map((reducedMotion) => [
+    `Q1266: a superseded Jack-in's finalizer cannot end the next one's overlay (reduced motion ${reducedMotion === 'reduce' ? 'on' : 'off'})`,
+    async (page) => {
+      await page.emulateMedia({ reducedMotion });
+      const connect = await openApp(page, false, false);
+      await holdHandshake(page, 'status');
+      await page.evaluate(() => {
+        document.getElementById('token').value = 'token-a';
+      });
+      await connect('A');
+      await page.waitForFunction(() => globalThis.probe.releaseHandshake);
+      assert.deepEqual(await radar(page), {
+        hidden: false,
+        label: 'TRACING ROUTE',
+      });
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.releaseHandshake = null;
+        const radar = document.getElementById('radar');
+        const label = radar.querySelector('.netlabel');
+        const seen = (probe.radarChanges = []);
+        new MutationObserver(() =>
+          seen.push(
+            `${radar.hidden ? 'hidden' : 'shown'} ${label.textContent}`,
+          ),
+        ).observe(radar, {
+          attributes: true,
+          attributeFilter: ['hidden'],
+          childList: true,
+          characterData: true,
+          subtree: true,
+        });
+        document.getElementById('token').value = 'token-b';
+      });
+      await holdHandshake(page, 'status', 'headers', 'B');
+      await connect('B');
+      // B's status request has started, so B's hello came back: A's abort
+      // (microtasks after the click) ran A's finalizer well before that.
+      await page.waitForFunction(() => globalThis.probe.releaseHandshake);
+      // Longer than the trace, its flash and the reduced-motion verdict.
+      await page.clock.runFor(5000);
+      assert.deepEqual(await radar(page), {
+        hidden: false,
+        label: 'TRACING ROUTE',
+      });
+      assert.equal(
+        await page.locator('#uplinkState').textContent(),
+        'Connecting',
+      );
+      await page.evaluate(() => globalThis.probe.releaseHandshake());
+      await page.waitForFunction(
+        () => document.getElementById('hConn').textContent === 'JACKED IN',
+      );
+      await page.clock.runFor(5000);
+      assert.deepEqual(await radar(page), { hidden: true, label: 'JACKED IN' });
+      const changes = await page.evaluate(() => globalThis.probe.radarChanges);
+      assert.ok(
+        !changes.some((change) => /NO CARRIER/.test(change)),
+        changes.join(', '),
+      );
+      assert.equal(changes.at(-1), 'hidden JACKED IN');
       assert.equal(
         await page.evaluate(() => localStorage.getItem('token')),
         'token-b',
