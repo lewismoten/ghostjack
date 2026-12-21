@@ -251,12 +251,9 @@ async function bridgeJson(path, options, timeoutMs = 5000, via) {
 const net = netpath($('radar'), reduced);
 // Hello is answered by the bridge itself, so a short probe is enough.
 const HELLO_TIMEOUT_MS = 5000;
-// Status waits for a serialized camera read (src/camera.mjs). Its worst case
-// without a queue ahead of it: a sign-in (page load up to 20 s, two 1.5 s
-// settles, up to 15 s for the session) and a 10 s configuration read, then
-// on failure one more sign-in and read: under 98 s with sign-outs. Give up only
-// after that; Forget, Jack out or a newer Jack-in still cancel at once (Q1263).
-const STATUS_TIMEOUT_MS = 100000;
+// src/camera.mjs bounds the entire status operation at 120 s. Allow another
+// 5 s for the bridge round trip, including reading the response body.
+const STATUS_TIMEOUT_MS = 125_000;
 // One handshake read (hello or status): headers and body share one deadline,
 // and a Forget or a newer Jack-in abandons it at once (Q1248).
 async function handshakeRead(request, read, timeoutMs) {
