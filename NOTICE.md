@@ -811,3 +811,9 @@ browser regressions for recalls within tolerance and renames during travel
 
 OpenAI Codex fixed the shot-list retry timer and tested its advertised delay
 and GET count across a snapshot (Q1317).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made a peer refresh of the
+saved shots show the bridge's repair advice (for example, compacting an
+oversized `shots.json` to 16 KiB) by sharing the startup read's error
+classification, and added two-tab browser regressions for a 409 and a 503
+repair response, a transient 503 and recovery after the file is fixed (Q1318).

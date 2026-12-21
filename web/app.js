@@ -2585,6 +2585,20 @@ const shotsRepair = (error) =>
   typeof error === 'string' && error.includes('file too large')
     ? SHOTS_TOO_LARGE
     : SHOTS_REPAIR;
+const SHOTS_UNAVAILABLE = 'Saved shots could not be loaded.';
+// Shared by the startup and peer reads so both show the bridge's repair
+// advice (Q1318). The caller's timeout bounds the error body read.
+async function shotsReadProblem(r) {
+  if (r.status !== 409 && r.status !== 503) return SHOTS_UNAVAILABLE;
+  const error = await r.json().then(
+    (body) => body?.error,
+    () => null,
+  );
+  return r.status === 409 ||
+    (typeof error === 'string' && error.startsWith('Repair shots.json'))
+    ? shotsRepair(error)
+    : SHOTS_UNAVAILABLE;
+}
 function shotsTokenExpired() {
   setConnectionState('disconnected');
   setStatus(
@@ -2606,7 +2620,7 @@ async function loadShots(request, retryDelay = 1000) {
   // headers. Expiry aborts the HTTP request and follows the usual backoff.
   const controller = (request.shotsController = new AbortController());
   let timeout;
-  let problem = 'Saved shots could not be loaded.';
+  let problem = SHOTS_UNAVAILABLE;
   try {
     // Fence saves an earlier connection or page load never settled before
     // this one can edit or trust the list (Q1194).
@@ -2620,17 +2634,7 @@ async function loadShots(request, retryDelay = 1000) {
     if (request !== bridgeRequest) return;
     if (r.status === 401) return shotsTokenExpired();
     if (!r.ok) {
-      if (r.status === 409 || r.status === 503) {
-        const error = await r.json().then(
-          (body) => body?.error,
-          () => null,
-        );
-        if (
-          r.status === 409 ||
-          (typeof error === 'string' && error.startsWith('Repair shots.json'))
-        )
-          problem = shotsRepair(error);
-      }
+      problem = await shotsReadProblem(r);
       throw new Error('saved shots unavailable');
     }
     const list = await r.json();
@@ -2764,24 +2768,35 @@ async function settleShotWrites() {
       return false;
   return address === base;
 }
-async function readShots(request) {
+// Resolves to { shots } or, when the list is unavailable, { problem }.
+async function readShotList(request) {
+  let problem = SHOTS_UNAVAILABLE;
   try {
     const list = await ownedRead(
       request.line.signal,
       async (signal) => {
         const r = await cameraFetch(request, '/api/shots', { signal });
-        if (!r.ok)
-          throw Object.assign(new Error(r.statusText), { status: r.status });
+        if (r.status === 401)
+          throw Object.assign(new Error(r.statusText), { status: 401 });
+        if (!r.ok) {
+          problem = await shotsReadProblem(r);
+          throw new Error('saved shots unavailable');
+        }
         return r.json();
       },
       SHOT_READ_TIMEOUT_MS,
     );
-    if (!validSavedShots(list)) return null;
-    return Array.from({ length: MAX_SHOTS }, (_, i) => list[i] ?? null);
+    if (!validSavedShots(list)) return { problem: SHOTS_REPAIR };
+    return {
+      shots: Array.from({ length: MAX_SHOTS }, (_, i) => list[i] ?? null),
+    };
   } catch (error) {
     if (error?.status === 401 && request === bridgeRequest) shotsTokenExpired();
-    return null;
+    return { problem };
   }
+}
+async function readShots(request) {
+  return (await readShotList(request)).shots ?? null;
 }
 function setMode(on) {
   if (on && (!bridgeRequest?.ready || !bridgeRequest?.shotsReady)) return;
@@ -3654,14 +3669,11 @@ async function reconcileShotPics() {
         edit: request.slotEdits[i],
         pending: !!request.pendingShots?.[i],
       }));
-      const shots = await readShots(request);
+      const { shots, problem } = await readShotList(request);
       if (request !== bridgeRequest) return finish(false);
       if (!shots) {
         request.waitingToReadShots = true;
-        showShotsRetry(
-          'Saved shots could not be loaded.',
-          request.picsRetryDelay ?? 1000,
-        );
+        showShotsRetry(problem, request.picsRetryDelay ?? 1000);
         return finish(false);
       }
       verified = { edits, shots, before, list };

@@ -13933,6 +13933,76 @@ export const surveyRaceCases = [
       }
     },
   ]),
+  // Q1318: a peer refresh shows the bridge's repair advice, as the initial
+  // load does, then the plain notice for a transient 503, then recovers.
+  ...[409, 503].map((status) => [
+    `Q1318: peer refresh HTTP ${status} oversized shots.json shows the repair advice, then a transient 503, then recovers`,
+    async (page) => {
+      const peer = await shotPeers(page, 10, 30);
+      await initialPeerFrame(page);
+      await page.evaluate((status) => {
+        const fetch = window.fetch;
+        const probe = globalThis.probe;
+        // Real bridge answers: 409 once a valid list was known, 503 before.
+        probe.peerReplies = [
+          [
+            status,
+            {
+              error:
+                'Repair shots.json on the bridge: file too large; compact it to 16 KiB or less.',
+            },
+          ],
+          [503, null],
+        ];
+        probe.peerReads = 0;
+        window.fetch = (url, options) => {
+          if (url.endsWith('/A/api/shots') && !options.method) {
+            probe.peerReads++;
+            const reply = probe.peerReplies.shift();
+            if (reply)
+              return Promise.resolve(
+                new Response(reply[1] && JSON.stringify(reply[1]), {
+                  status: reply[0],
+                  headers: { 'Content-Type': 'application/json' },
+                }),
+              );
+          }
+          return fetch(url, options);
+        };
+      }, status);
+      await setSlot(peer, 2, 'changed');
+      await statusIs(peer, /^Shot 2 saved/);
+      const notice = page.locator('#shotsLoadStatus');
+      const reads = () => page.evaluate(() => globalThis.probe.peerReads);
+      await notice.waitFor({ state: 'visible' });
+      // The same advice the initial load gives for this file (Q1208).
+      assert.equal(
+        await notice.textContent(),
+        'Repair shots.json on the bridge: the file is too large; compact it to 16 KiB or less. Retrying in 1 second.',
+      );
+      assert.ok(await page.locator('#keyAll').isDisabled());
+      await page.clock.fastForward(999);
+      assert.equal(await reads(), 1);
+      await page.clock.fastForward(1);
+      assert.equal(await reads(), 2);
+      await page.waitForFunction(
+        () =>
+          document.getElementById('shotsLoadStatus').textContent ===
+          'Saved shots could not be loaded. Retrying in 2 seconds.',
+      );
+      assert.ok(await page.locator('#keyAll').isDisabled());
+      // The file is fixed: the next read returns the shared list.
+      await page.clock.fastForward(1999);
+      assert.equal(await reads(), 2);
+      await page.clock.fastForward(1);
+      assert.equal(await reads(), 3);
+      await page.waitForFunction(() => {
+        const key = document.querySelector('#keys [data-slot="2"]');
+        return !key.disabled && key.title === '2: changed';
+      });
+      assert.ok(await notice.isHidden());
+    },
+  ]),
   // Q1314: an open naming form is bound to the shot it showed. A peer's
   // unverified edit to that slot holds Save and Clear; once verified, the
   // replacement is shown before either can act. Other slots stay usable.
