@@ -707,3 +707,6 @@ slot identity in a single round trip, with an aria-hidden negative control
 
 OpenAI Codex extended the browser regressions for a travel receipt held for 120
 seconds and for saved-shot editing after a write conflict (Q1181, Q1182).
+
+Codex (gpt-6.2-astra) fixed duplicate speech submissions across equivalent
+bridge URLs and tab reloads and added browser regressions (Q1288, Q1289).
