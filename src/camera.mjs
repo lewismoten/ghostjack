@@ -5,8 +5,9 @@ import { execFile } from 'node:child_process';
 import { chromium } from 'playwright-core';
 
 const IP = process.env.CAMERA_IP || '192.168.187.254';
-let browser = null;
+let session = null; // owns Chromium and its tab, including during sign-in
 let page = null;
+let shutdownVersion = 0;
 let deviceId = '';
 let signedInAt = 0;
 let chain = Promise.resolve(); // one camera operation at a time
@@ -36,68 +37,82 @@ async function credentials(remaining) {
   return { id, pass };
 }
 
-async function close() {
+async function bestEffort(work, timeout) {
+  let timer;
+  try {
+    await Promise.race([
+      new Promise((resolve) => (timer = setTimeout(resolve, timeout))),
+      work(),
+    ]);
+  } catch {
+    /* the page or browser may already be gone */
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function dispose(owner) {
   // Sign out the way the camera's own page does (its logout sends
   // cacs_logout_req) before closing, instead of dropping the session. Owner
   // report 2026-11-09: a sound from the camera after the bridge stops, until
   // it starts again; an abandoned session is the suspect (unconfirmed).
-  const closing = browser;
-  try {
-    await page?.evaluate(
+  if (owner.tab) {
+    await bestEffort(
       () =>
-        new Promise((done) => {
-          try {
-            acs.ctrl({ type: 'logout', data: {} });
-          } catch {
-            /* not signed in */
-          }
-          setTimeout(done, 800);
+        owner.tab.evaluate(() => {
+          acs.ctrl({ type: 'logout', data: {} });
+          return new Promise((done) => setTimeout(done, 800));
         }),
+      2000,
     );
-  } catch {
-    /* page already gone */
   }
-  try {
-    await closing?.close();
-  } catch {
-    /* already gone */
-  }
-  if (browser === closing) browser = page = null;
+  await bestEffort(() => owner.browser.close(), 5000);
+}
+
+function close(owner = session) {
+  if (!owner) return;
+  if (session === owner) page = null;
+  owner.closing ??= dispose(owner).finally(() => {
+    if (session === owner) session = null;
+  });
+  return owner.closing;
 }
 
 async function signIn(remaining) {
   await close();
+  remaining();
   const { id, pass } = await credentials(remaining);
-  const launched = await chromium.launch({ timeout: remaining?.() });
-  // A launch can return after its status has expired and left the queue.
+  const browser = await chromium.launch({ timeout: remaining() });
+  const owner = { browser, tab: null, closing: null };
   try {
-    remaining?.();
+    remaining(); // A late launch still owns its browser, even after shutdown.
+    session = owner;
+    const tab = (owner.tab = await browser.newPage());
+    remaining();
+    await tab.goto(`http://${IP}/`, {
+      waitUntil: 'networkidle',
+      timeout: 20000,
+    });
+    await tab.waitForTimeout(1500);
+    if (await tab.isEnabled('#signin_name')) await tab.fill('#signin_name', id);
+    await tab.click('#signin_show_pw');
+    await tab.fill('#signin_pw', pass);
+    remaining();
+    await tab.click('#sign_in');
+    await tab.waitForFunction(
+      () => window.acs && acs.ctrl && acs.ctrl({ type: 'get_info' }).sid,
+      null,
+      { timeout: 15000 },
+    );
+    await tab.waitForTimeout(1500);
+    remaining();
+    page = tab;
+    deviceId = id;
+    signedInAt = Date.now();
   } catch (error) {
-    await launched.close();
+    await close(owner);
     throw error;
   }
-  browser = launched;
-  const tab = await launched.newPage();
-  remaining?.();
-  await tab.goto(`http://${IP}/`, {
-    waitUntil: 'networkidle',
-    timeout: 20000,
-  });
-  await tab.waitForTimeout(1500);
-  if (await tab.isEnabled('#signin_name')) await tab.fill('#signin_name', id);
-  await tab.click('#signin_show_pw');
-  await tab.fill('#signin_pw', pass);
-  await tab.click('#sign_in');
-  await tab.waitForFunction(
-    () => window.acs && acs.ctrl && acs.ctrl({ type: 'get_info' }).sid,
-    null,
-    { timeout: 15000 },
-  );
-  await tab.waitForTimeout(1500);
-  remaining?.();
-  page = tab;
-  deviceId = id;
-  signedInAt = Date.now();
 }
 
 // Send one ccm message from inside the page; resolves to the reply message.
@@ -126,8 +141,16 @@ function send(name, extra, timeout = 10000) {
 
 const failed = (msg) => !msg || (msg.ret && msg.ret.code);
 
-function enqueue(work) {
-  const next = chain.then(work);
+function enqueue(work, remaining) {
+  const version = shutdownVersion;
+  const check = () => {
+    if (version !== shutdownVersion) throw new Error('camera session closed');
+    return remaining?.();
+  };
+  const next = chain.then(() => {
+    check();
+    return work(check);
+  });
   chain = next.catch(() => {});
   return next;
 }
@@ -157,7 +180,10 @@ async function withSession(fn, { signal, deadline, remaining } = {}) {
 }
 
 function run(fn, options) {
-  return enqueue(() => withSession(fn, options));
+  return enqueue(
+    (remaining) => withSession(fn, { ...options, remaining }),
+    options?.remaining,
+  );
 }
 
 async function call(name, extra, timeout) {
@@ -261,8 +287,7 @@ export async function status({ signal } = {}) {
     }, STATUS_BUDGET_MS);
   });
   try {
-    const work = enqueue(async () => {
-      remaining(); // If we expired while queued, leave the current session alone.
+    const work = enqueue(async (remaining) => {
       try {
         const result = await Promise.race([
           withSession(readStatus, { signal, remaining }),
@@ -274,11 +299,10 @@ export async function status({ signal } = {}) {
         if (timedOut || performance.now() >= end) {
           // Interrupt pending page actions and release the queue. Late launch
           // or sign-in completions check their deadline before installing a session.
-          browser?.close().catch(() => {});
-          browser = page = null;
+          await close();
         }
       }
-    });
+    }, remaining);
     return await Promise.race([work, expired]);
   } finally {
     clearTimeout(timer);
@@ -300,7 +324,10 @@ export function streamUrl(profile = 'p0') {
   });
 }
 
-export const shutdown = close;
+export async function shutdown() {
+  shutdownVersion++;
+  return close();
+}
 
 // Raw read of one message (used by info readers; the caller decides what to expose).
 export function raw(name, extra = {}) {
