@@ -6670,6 +6670,89 @@ export const reloadCases = [
       ]);
     },
   ]),
+  ...['Forget', 'finish Jack-in'].map((action) => [
+    `Q1272: switch from A with B's status held, then ${action}`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await statusIs(page, /Night vision:/);
+      const night = page.locator('#night');
+      assert.ok(await night.isEnabled());
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.bCalls = [];
+        const fetch = window.fetch;
+        window.fetch = (url, options) => {
+          const path = new URL(url).pathname;
+          if (path.startsWith('/B/api/')) probe.bCalls.push(path);
+          if (path === '/B/api/night') {
+            probe.nightPost = [
+              options.method,
+              options.headers.Authorization,
+              JSON.parse(options.body),
+            ];
+            return Promise.resolve(Response.json(probe.nightPost[2]));
+          }
+          return fetch(url, options);
+        };
+        // A speech job on A is waiting for its next status poll.
+        document.getElementById('sayText').value = 'Test line';
+        document.getElementById('sayForm').requestSubmit();
+        document.getElementById('token').value = 'token-b';
+      });
+      await holdHandshake(page, 'status', 'body', 'B');
+      await connect('B');
+      await page.waitForFunction(() => globalThis.probe.releaseHandshake);
+      await page.clock.fastForward(21000);
+      assert.equal(
+        await page.locator('#uplinkState').textContent(),
+        'Connecting',
+      );
+      assert.ok(await night.isDisabled());
+      assert.ok(await page.locator('#jackOut').isEnabled());
+      assert.ok(await page.locator('#forgetIce').isEnabled());
+      await night.evaluate((input) => input.click());
+      const calls = () => page.evaluate(() => globalThis.probe.bCalls);
+      assert.deepEqual(await calls(), ['/B/api/hello', '/B/api/status']);
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'Jacking in...',
+      );
+      assert.deepEqual(await radar(page), {
+        hidden: false,
+        label: 'TRACING ROUTE',
+      });
+
+      if (action === 'Forget') {
+        await page.locator('#forgetIce').evaluate((button) => button.click());
+        await page.evaluate(() => globalThis.probe.releaseHandshake());
+        await page.clock.fastForward(21000);
+        await statusIs(page, /^ICE forgotten/);
+        assert.ok(await night.isDisabled());
+        assert.ok((await radar(page)).hidden);
+        assert.deepEqual(await calls(), ['/B/api/hello', '/B/api/status']);
+        return;
+      }
+      await page.evaluate(() => globalThis.probe.releaseHandshake());
+      await statusIs(page, /Night vision:/);
+      assert.equal(
+        await page.locator('#uplinkState').textContent(),
+        'Jacked in',
+      );
+      assert.ok(await night.isEnabled());
+      await night.evaluate((input) => input.click());
+      await statusIs(page, /Night vision: night/);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.nightPost), [
+        'POST',
+        'Bearer token-b',
+        { mode: 'night' },
+      ]);
+      await page.clock.fastForward(21000);
+      assert.ok(
+        (await calls()).filter((path) => path === '/B/api/status').length > 1,
+      );
+    },
+  ]),
   // Q1248: each Jack-in owns its handshake reads and its connection overlay.
   // A held status body, then Forget: the overlay goes with the request, and
   // when A's body finally arrives it cannot end B's overlay as NO CARRIER.

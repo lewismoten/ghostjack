@@ -505,7 +505,7 @@ async function loadDevice(request) {
 const showNight = (m) => {
   $('hNight').textContent = m === 'night' ? 'NV IR ON' : 'NV AUTO';
   if (m === 'night') setIR(true);
-  else setTimeout(pollIR, 3000); // automatic: ask the camera what it chose
+  else setTimeout(pollIR, 3000, connected); // ask this camera what it chose
 };
 // Is the picture infrared right now? The camera says so in its status;
 // automatic mode switches on its own, so it is asked again every 20 s.
@@ -514,9 +514,8 @@ function setIR(on) {
   ir = !!on;
   $('stage').classList.toggle('ir', ir);
 }
-async function pollIR() {
-  const request = connected;
-  if (!request) return;
+async function pollIR(request = connected) {
+  if (!request || request !== connected) return;
   try {
     const r = await cameraFetch(request, '/api/status');
     if (!r.ok) return;
@@ -4414,16 +4413,16 @@ $('sayLevel').oninput = () => {
 const sayLine = (t) => {
   $('sayStatus').textContent = t;
 };
-let saying = false;
 $('sayForm').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const request = connected;
   const text = $('sayText').value.trim();
-  if (!text || saying) return;
-  saying = true;
+  if (!request || !text || request.saying) return;
+  request.saying = true;
   $('sayGo').disabled = true;
   sayLine(glass.line('say'));
   try {
-    const r = await api('/api/say', {
+    const r = await cameraFetch(request, '/api/say', {
       method: 'POST',
       body: JSON.stringify({
         text,
@@ -4433,12 +4432,15 @@ $('sayForm').addEventListener('submit', async (e) => {
       }),
     });
     const j = await r.json();
+    if (request !== connected) return;
     if (!r.ok) throw new Error(j.error);
     snd.sfx.relay();
     sayLine('Line open. Waiting for the floor.');
     for (let i = 0; i < 90; i++) {
       await new Promise((ok) => setTimeout(ok, 1000));
-      const s = await (await api(`/api/say/${j.id}`)).json();
+      if (request !== connected) return;
+      const s = await (await cameraFetch(request, `/api/say/${j.id}`)).json();
+      if (request !== connected) return;
       if (s.status === 'speaking') sayLine('On air.');
       else if (s.status === 'queued')
         sayLine(`Waiting for the floor. ${s.ahead} ahead.`);
@@ -4455,11 +4457,12 @@ $('sayForm').addEventListener('submit', async (e) => {
     }
     sayLine("Line's busy. Static, no word back; check the rig.");
   } catch (err) {
+    if (request !== connected) return;
     sayLine(`Line's busy. ${err.message}`);
     snd.sfx.error();
   } finally {
-    saying = false;
-    $('sayGo').disabled = !connected;
+    request.saying = false;
+    if (request === connected) $('sayGo').disabled = false;
   }
 });
 
