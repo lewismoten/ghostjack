@@ -782,6 +782,10 @@ guidance on an expired token and the retry delay on a transient failure
 tested rollback and keyboard recall in both tabs after a delayed shot write
 (Q1302).
 
+The Q1300–Q1302 worker log identifies OpenAI Codex (`gpt-6.2-astra`) as the
+author of the implementation and tests in `2aaa0f8`. That commit’s co-author
+trailer incorrectly credits Claude Opus for this work (Q1320).
+
 OpenAI Codex (gpt-6.2-astra) fixed speech verdict ordering across submissions,
 selected the current verdict after Jack-in reconciliation, and kept bridge
 diagnostics out of replay while wrapping live status in the Speak form. It
@@ -817,3 +821,6 @@ saved shots show the bridge's repair advice (for example, compacting an
 oversized `shots.json` to 16 KiB) by sharing the startup read's error
 classification, and added two-tab browser regressions for a 409 and a 503
 repair response, a transient 503 and recovery after the file is fixed (Q1318).
+
+OpenAI Codex added two-tab checks for vertical travel and snapshot framing when
+keyboard recall follows a rejected shot edit (Q1319).

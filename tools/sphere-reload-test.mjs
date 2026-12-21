@@ -14186,10 +14186,15 @@ export const surveyRaceCases = [
     },
   ]),
   ...['save/save', 'clear/save', 'save/clear'].map((order) => [
-    `Q912: a delayed ${order} acknowledgment preserves both tabs' destination and rollback (Q1302)`,
+    `Q912: a delayed ${order} acknowledgment preserves both tabs' destination and rollback (Q1302, Q1319)`,
     async (page) => {
-      // Either winning destination requires a travel request from the delayed tab.
       const second = await shotPeers(page, -30, 30);
+      await second
+        .locator('.pad [data-dy="10"]')
+        .evaluate((button) => button.click());
+      await statusIs(second, /^Nudged one small step/);
+      await second.locator('#zoom').press('End');
+      await second.clock.fastForward(1200);
       await page.evaluate(() => (globalThis.probe.holdShotAck = true));
       if (order.startsWith('clear')) await clearShotSlot(page, 1);
       else await setSlot(page, 1, 'older');
@@ -14203,7 +14208,12 @@ export const surveyRaceCases = [
       );
       const expected = cleared
         ? null
-        : { name: 'latest', pan: 30, tilt: 0, crop: null };
+        : {
+            name: 'latest',
+            pan: 30,
+            tilt: 10,
+            crop: [0.375, 0.375, 0.25, 0.25],
+          };
       assert.deepEqual(
         await second.evaluate(async () => (await globalThis.peerShots())[0]),
         expected,
@@ -14216,13 +14226,28 @@ export const surveyRaceCases = [
         label,
       );
       await settleShotPics(second);
-      for (const [tab, pan] of [
-        [page, -30],
-        [second, 30],
+      await page.clock.resume();
+      // Move the writer off its saved pose so it must recall both axes too.
+      if (!cleared) {
+        await second.locator('#recenter').press('Enter');
+        await statusIs(second, /^There\./);
+      }
+      for (const [tab, displacement] of [
+        [page, cleared ? [30, 0] : [60, 10]],
+        [second, cleared ? [-30, -10] : [30, 10]],
       ]) {
         const slot = tab.locator('#keys [data-slot="1"]');
         assert.equal(await slot.getAttribute('title'), label);
-        await tab.evaluate(() => (globalThis.probe.rejectShotPost = true));
+        // The rejected edit and the live view use a third framing (1.25x).
+        const zoom = tab.locator('#zoom');
+        await zoom.press('Home');
+        await zoom.press('ArrowRight');
+        await statusIs(tab, /^Hold that frame\. Zoomed snapshot taken/);
+        await tab.evaluate(() => {
+          globalThis.probe.rejectShotPost = true;
+          globalThis.probe.travelMs = 0;
+          globalThis.probe.travelRequests = [];
+        });
         await setSlot(tab, 1, 'rejected');
         await statusIs(tab, /^Shot not saved: rejected/);
         assert.equal(
@@ -14230,24 +14255,27 @@ export const surveyRaceCases = [
           label,
           'rollback uses the bridge slot',
         );
-        const snaps = await tab.evaluate(() => globalThis.probe.snapshots);
+        const frames = await tab.evaluate(
+          () => globalThis.probe.fullSignals.length,
+        );
         await slot.focus();
         await tab.keyboard.press('1');
-        const dx = (expected?.pan ?? 0) - pan;
-        if (dx)
-          await tab.waitForFunction(
-            () => globalThis.probe.travelRequests.length,
-          );
-        else
-          await tab.waitForFunction(
-            (before) => globalThis.probe.snapshots > before,
-            snaps,
-          );
+        await tab.waitForFunction(
+          (before) => globalThis.probe.fullSignals.length > before,
+          frames,
+        );
         assert.deepEqual(
           await tab.evaluate(() =>
             globalThis.probe.travelRequests.map(({ dx, dy }) => [dx, dy]),
           ),
-          dx ? [[dx, 0]] : [],
+          [displacement],
+        );
+        assert.equal(await zoom.inputValue(), cleared ? '1' : '4');
+        assert.deepEqual(
+          await tab.evaluate(
+            () => globalThis.probe.snapshotCrop?.split(',').map(Number) ?? null,
+          ),
+          expected?.crop ?? null,
         );
       }
     },
