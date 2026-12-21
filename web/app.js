@@ -3466,7 +3466,7 @@ function readPicCache(key) {
 }
 // Edit records notify peers that a slot changed. Only the bridge can say
 // which POST won, since HTTP acknowledgments can arrive in any order.
-function peerShotEdits(records) {
+function checkPeerShotEdits(records) {
   const edits = new Map();
   const request = bridgeRequest;
   if (!request?.shotsReady) return edits;
@@ -3477,33 +3477,48 @@ function peerShotEdits(records) {
     const marker = JSON.stringify(record);
     if (marker !== request.knownShotEdits[i]) edits.set(i, marker);
   }
+  // ALL planned its route from the old destinations. Stop it before a GET
+  // or picture-lock wait lets the route advance to a retired stop (Q1298).
+  if (edits.size && !$('grid').hidden) {
+    aimRun++;
+    stopSurvey();
+    closeGrid();
+  }
   return edits;
 }
 function mergeShotPics(key, persist, verified) {
   const { readable, stored, records, legacy } = readPicCache(key);
   const before = { ...stored };
   const request = bridgeRequest;
-  const edits = peerShotEdits(records);
-  if (edits.size) {
-    // A peer notified us during the GET, or this is the initial cache read.
-    // Leave the keys gated until a read covers every outstanding change.
+  const edits = checkPeerShotEdits(records);
+  if ([...edits].some(([i, marker]) => verified?.edits?.get(i) !== marker)) {
+    request.picsRefreshing = true;
+    renderKeys();
+    return null; // Fetch these destinations outside the picture lock.
+  }
+  if (verified && request.shotsReady) {
+    // A local write or its rollback can settle during the GET or lock wait.
+    // Read again before replacing a slot that became eligible in the interim.
     if (
-      !verified ||
-      [...edits].some(([i, marker]) => verified.edits.get(i) !== marker)
+      verified.list !== request.shotList ||
+      verified.before.some(
+        ({ shot, edit, pending }, i) =>
+          !request.pendingShots?.[i] &&
+          (pending ||
+            shot !== request.savedShots[i] ||
+            edit !== request.slotEdits[i]),
+      )
     ) {
-      request.picsRefreshing = true;
-      renderKeys();
-      return null; // Fetch these destinations outside the picture lock.
+      request.rereadShots = true;
+      return null;
     }
-    if (!$('grid').hidden) {
-      aimRun++;
-      stopSurvey();
-      closeGrid();
-    }
-    for (const [i, marker] of edits) {
+    // Other devices leave no browser marker. The GET covers their slots too.
+    for (let i = 0; i < MAX_SHOTS; i++) {
+      if (request.pendingShots?.[i]) continue;
       shots[i] = request.savedShots[i] = verified.shots[i];
-      request.knownShotEdits[i] = marker;
     }
+    for (const [i, marker] of edits) request.knownShotEdits[i] = marker;
+    request.rereadShots = false;
   }
   const pending = pendingPics.get(key);
   for (let n = 1; n <= 9; n++) {
@@ -3552,10 +3567,16 @@ function mergeShotPics(key, persist, verified) {
 // pages without Web Locks and clear records published under quota pressure.
 async function reconcileShotPics() {
   const request = bridgeRequest;
-  if (!request || request.picsFlushing) return;
+  if (!request) return;
+  const key = picsKey();
+  // A storage event can arrive while another flush is waiting on its lock.
+  const edits =
+    request.picsRefreshing && (!request.picsFlushing || !$('grid').hidden)
+      ? checkPeerShotEdits(readPicCache(key).records)
+      : null;
+  if (request.picsFlushing) return;
   request.picsFlushing = true;
   clearTimeout(request.picsRetryTimer);
-  const key = picsKey();
   let deadline, verified;
   function finish(saved) {
     clearTimeout(deadline);
@@ -3580,13 +3601,16 @@ async function reconcileShotPics() {
   const merge = () =>
     finish(request === bridgeRequest && mergeShotPics(key, true, verified));
   try {
-    if (request.picsRefreshing) {
-      const edits = peerShotEdits(readPicCache(key).records);
-      if (edits.size) {
-        const shots = await readShots();
-        if (!shots || request !== bridgeRequest) return finish(false);
-        verified = { edits, shots };
-      }
+    if (request.shotsReady && (request.rereadShots || edits?.size)) {
+      const list = request.shotList;
+      const before = request.savedShots.map((shot, i) => ({
+        shot,
+        edit: request.slotEdits[i],
+        pending: !!request.pendingShots?.[i],
+      }));
+      const shots = await readShots();
+      if (!shots || request !== bridgeRequest) return finish(false);
+      verified = { edits, shots, before, list };
     }
     if (navigator.locks) {
       const controller = new AbortController();

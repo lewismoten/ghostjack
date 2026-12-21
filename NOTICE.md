@@ -742,3 +742,8 @@ next Jack-in there that connects, with a six-address regression (Q1291). It
 also made the Q1279 sampler and Q1276 Keychain regressions fail when only the
 inner sample check or only the password lookup's timeout is removed (Q1292),
 and added the missing credits above (Q1293).
+
+OpenAI Codex (gpt-6.2-astra) stopped surveys when a peer edits a saved
+destination (Q1298) and refreshed saved shots and their rollback values from
+the bridge while preserving pending local edits (Q1299). It added two-tab
+Chromium regressions for both fixes.
