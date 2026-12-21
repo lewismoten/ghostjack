@@ -776,6 +776,12 @@ barrier that commits after every earlier sphere transaction (Q1296). It also
 confirmed the Q909–Q911 model credit and recorded the commit trailer correction
 (Q1297).
 
+OpenAI Codex (gpt-6.2-astra) made peer shot refreshes show the existing Uplink
+guidance on an expired token and the retry delay on a transient failure
+(Q1300). It revalidated the current shot marker after a peer edit (Q1301) and
+tested rollback and keyboard recall in both tabs after a delayed shot write
+(Q1302).
+
 OpenAI Codex (gpt-6.2-astra) fixed speech verdict ordering across submissions,
 selected the current verdict after Jack-in reconciliation, and kept bridge
 diagnostics out of replay while wrapping live status in the Speak form. It

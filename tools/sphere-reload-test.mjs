@@ -13569,10 +13569,100 @@ export const surveyRaceCases = [
       }
     },
   ]),
-  ...['save/save', 'clear/save', 'save/clear'].map((order) => [
-    `Q912: a delayed ${order} acknowledgment preserves the newer destination and rollback`,
+  ...[401, 503].map((status) => [
+    `Q1300: peer refresh HTTP ${status} ${status === 401 ? 'requires reauthentication and stops retries' : 'shows the retry delay and recovers'}`,
     async (page) => {
-      const second = await shotPeers(page, 10, 30);
+      const peer = await shotPeers(page, 10, 30);
+      await initialPeerFrame(page);
+      await page.evaluate((status) => {
+        const fetch = window.fetch;
+        const probe = globalThis.probe;
+        probe.peerReadStatus = status;
+        probe.peerReads = 0;
+        window.fetch = (url, options) => {
+          if (url.endsWith('/A/api/shots') && !options.method) {
+            probe.peerReads++;
+            if (probe.peerReadStatus)
+              return Promise.resolve(
+                new Response(null, { status: probe.peerReadStatus }),
+              );
+          }
+          return fetch(url, options);
+        };
+      }, status);
+      await setSlot(peer, 1, 'changed');
+      await statusIs(peer, /^Shot 1 saved/);
+      if (status === 401) {
+        await statusIs(
+          page,
+          /^Bridge token expired\. Reauthenticate in Uplink, then Jack in again\.$/,
+        );
+        assert.equal(
+          await page.locator('#uplinkState').textContent(),
+          'Flatline',
+        );
+        await page.clock.fastForward(31000);
+        assert.equal(await page.evaluate(() => globalThis.probe.peerReads), 1);
+        assert.equal(
+          await page.locator('#keys [data-slot]:disabled').count(),
+          9,
+        );
+        assert.ok(await page.locator('#keyAll').isDisabled());
+      } else {
+        const notice = page.locator('#shotsLoadStatus');
+        await notice.waitFor({ state: 'visible' });
+        assert.match(await notice.textContent(), /Retrying in \d+ seconds?\./);
+        assert.ok(await page.locator('#keyAll').isDisabled());
+        await page.evaluate(() => (globalThis.probe.peerReadStatus = 0));
+        await page.clock.fastForward(31000);
+        await page.waitForFunction(() => {
+          const key = document.querySelector('#keys [data-slot="1"]');
+          return !key.disabled && key.title === '1: changed';
+        });
+        assert.ok(await notice.isHidden());
+      }
+    },
+  ]),
+  ...['rename', 'pan', 'crop'].map((change) => [
+    `Q1301: peer ${change} revalidates the recalled shot's current marker`,
+    async (page) => {
+      const peer = await shotPeers(page, 10, change === 'pan' ? 30 : 10);
+      await initialPeerFrame(page);
+      const slot = page.locator('#keys [data-slot="1"]');
+      await slot.focus();
+      await page.keyboard.press('1');
+      assert.equal(await slot.getAttribute('aria-current'), 'location');
+      assert.ok(await slot.evaluate((b) => b.classList.contains('at')));
+      if (change === 'crop')
+        await peer.locator('#zoom').evaluate((slider) => {
+          slider.value = '2';
+          slider.dispatchEvent(new Event('input'));
+        });
+      await setSlot(peer, 1, 'edited');
+      await statusIs(peer, /^Shot 1 saved/);
+      await page.waitForFunction(() => {
+        const key = document.querySelector('#keys [data-slot="1"]');
+        return !key.disabled && key.title === '1: edited';
+      });
+      assert.equal(
+        await slot.getAttribute('aria-current'),
+        change === 'rename' ? 'location' : null,
+      );
+      assert.equal(
+        await slot.evaluate((b) => b.classList.contains('at')),
+        change === 'rename',
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travelRequests),
+        [],
+      );
+    },
+  ]),
+  ...['save/save', 'clear/save', 'save/clear'].map((order) => [
+    `Q912: a delayed ${order} acknowledgment preserves both tabs' destination and rollback (Q1302)`,
+    async (page) => {
+      // Either winning destination requires a travel request from the delayed tab.
+      const second = await shotPeers(page, -30, 30);
       await page.evaluate(() => (globalThis.probe.holdShotAck = true));
       if (order.startsWith('clear')) await clearShotSlot(page, 1);
       else await setSlot(page, 1, 'older');
@@ -13599,34 +13689,40 @@ export const surveyRaceCases = [
         label,
       );
       await settleShotPics(second);
-      const slot = second.locator('#keys [data-slot="1"]');
-      assert.equal(await slot.getAttribute('title'), label);
-      await second.evaluate(() => (globalThis.probe.rejectShotPost = true));
-      await setSlot(second, 1, 'rejected');
-      await statusIs(second, /^Shot not saved: rejected/);
-      assert.equal(
-        await slot.getAttribute('title'),
-        label,
-        'rollback uses the bridge slot',
-      );
-      const snaps = await second.evaluate(() => globalThis.probe.snapshots);
-      await slot.focus();
-      await second.keyboard.press('1');
-      if (cleared)
-        await second.waitForFunction(
-          () => globalThis.probe.travelRequests.length,
+      for (const [tab, pan] of [
+        [page, -30],
+        [second, 30],
+      ]) {
+        const slot = tab.locator('#keys [data-slot="1"]');
+        assert.equal(await slot.getAttribute('title'), label);
+        await tab.evaluate(() => (globalThis.probe.rejectShotPost = true));
+        await setSlot(tab, 1, 'rejected');
+        await statusIs(tab, /^Shot not saved: rejected/);
+        assert.equal(
+          await slot.getAttribute('title'),
+          label,
+          'rollback uses the bridge slot',
         );
-      else
-        await second.waitForFunction(
-          (before) => globalThis.probe.snapshots > before,
-          snaps,
+        const snaps = await tab.evaluate(() => globalThis.probe.snapshots);
+        await slot.focus();
+        await tab.keyboard.press('1');
+        const dx = (expected?.pan ?? 0) - pan;
+        if (dx)
+          await tab.waitForFunction(
+            () => globalThis.probe.travelRequests.length,
+          );
+        else
+          await tab.waitForFunction(
+            (before) => globalThis.probe.snapshots > before,
+            snaps,
+          );
+        assert.deepEqual(
+          await tab.evaluate(() =>
+            globalThis.probe.travelRequests.map(({ dx, dy }) => [dx, dy]),
+          ),
+          dx ? [[dx, 0]] : [],
         );
-      assert.deepEqual(
-        await second.evaluate(() =>
-          globalThis.probe.travelRequests.map((move) => move.dx),
-        ),
-        cleared ? [-30] : [],
-      );
+      }
     },
   ]),
   [

@@ -2581,6 +2581,18 @@ const shotsRepair = (error) =>
   typeof error === 'string' && error.includes('file too large')
     ? SHOTS_TOO_LARGE
     : SHOTS_REPAIR;
+function shotsTokenExpired() {
+  setConnectionState('disconnected');
+  setStatus(
+    'Bridge token expired. Reauthenticate in Uplink, then Jack in again.',
+    true,
+  );
+}
+function showShotsRetry(problem, delay) {
+  $('shotsLoadStatus').textContent =
+    `${problem} Retrying in ${delay / 1000} second${delay === 1000 ? '' : 's'}.`;
+  $('shotsLoadStatus').hidden = false;
+}
 async function loadShots(request, retryDelay = 1000) {
   if (request !== bridgeRequest || !connected) return;
   request.knownShotEdits ??= Array.from({ length: MAX_SHOTS }, (_, i) =>
@@ -2602,14 +2614,7 @@ async function loadShots(request, retryDelay = 1000) {
     timeout = setTimeout(() => controller.abort(), SHOT_READ_TIMEOUT_MS);
     const r = await api('/api/shots', { signal: controller.signal });
     if (request !== bridgeRequest) return;
-    if (r.status === 401) {
-      setConnectionState('disconnected');
-      setStatus(
-        'Bridge token expired. Reauthenticate in Uplink, then Jack in again.',
-        true,
-      );
-      return;
-    }
+    if (r.status === 401) return shotsTokenExpired();
     if (!r.ok) {
       if (r.status === 409 || r.status === 503) {
         const error = await r.json().then(
@@ -2640,9 +2645,7 @@ async function loadShots(request, retryDelay = 1000) {
     // Keep edits gated until the shared list is known: saving an empty
     // fallback would overwrite other slots. Retry transient failures without
     // requiring a reconnect; explain failures beside the disabled keys.
-    $('shotsLoadStatus').textContent =
-      `${problem} Retrying in ${retryDelay / 1000} second${retryDelay === 1000 ? '' : 's'}.`;
-    $('shotsLoadStatus').hidden = false;
+    showShotsRetry(problem, retryDelay);
     request.shotsRetryTimer = setTimeout(
       () => loadShots(request, Math.min(retryDelay * 2, 30000)),
       retryDelay,
@@ -2757,12 +2760,22 @@ async function settleShotWrites() {
       return false;
   return address === base;
 }
-async function readShots() {
+async function readShots(request) {
   try {
-    const list = await bridgeJson('/api/shots');
+    const list = await ownedRead(
+      request.line.signal,
+      async (signal) => {
+        const r = await cameraFetch(request, '/api/shots', { signal });
+        if (!r.ok)
+          throw Object.assign(new Error(r.statusText), { status: r.status });
+        return r.json();
+      },
+      SHOT_READ_TIMEOUT_MS,
+    );
     if (!validSavedShots(list)) return null;
     return Array.from({ length: MAX_SHOTS }, (_, i) => list[i] ?? null);
-  } catch {
+  } catch (error) {
+    if (error?.status === 401 && request === bridgeRequest) shotsTokenExpired();
     return null;
   }
 }
@@ -3527,6 +3540,11 @@ function mergeShotPics(key, persist, verified) {
     for (let i = 0; i < MAX_SHOTS; i++) {
       if (request.pendingShots?.[i]) continue;
       shots[i] = request.savedShots[i] = verified.shots[i];
+      if (
+        atSlot === i + 1 &&
+        !samePose(settledPose(), poseKey(shots[i] ?? CENTER))
+      )
+        atSlot = 0;
     }
     for (const [i, marker] of edits) request.knownShotEdits[i] = marker;
     request.rereadShots = false;
@@ -3549,7 +3567,10 @@ function mergeShotPics(key, persist, verified) {
   }
   shotPics = stored;
   // Quota can delay storing a picture, but the reconciled keys are usable.
-  if (readable && request) request.picsRefreshing = false;
+  if (readable && request) {
+    request.picsRefreshing = false;
+    if (request.shotsReady) $('shotsLoadStatus').hidden = true;
+  }
   renderKeys();
   if (!readable) return false;
   let saved = true;
@@ -3619,8 +3640,15 @@ async function reconcileShotPics() {
         edit: request.slotEdits[i],
         pending: !!request.pendingShots?.[i],
       }));
-      const shots = await readShots();
-      if (!shots || request !== bridgeRequest) return finish(false);
+      const shots = await readShots(request);
+      if (request !== bridgeRequest) return finish(false);
+      if (!shots) {
+        showShotsRetry(
+          'Saved shots could not be loaded.',
+          request.picsRetryDelay ?? 1000,
+        );
+        return finish(false);
+      }
       verified = { edits, shots, before, list };
     }
     if (navigator.locks) {
@@ -3923,7 +3951,7 @@ function storeShot(n, shot) {
       // Preserve its thumbnail and clear record if the bridge moved on.
       const peerRecord = JSON.stringify(readEdit(picsKey(), n));
       if (previousRecord !== peerRecord) {
-        const fresh = await readShots();
+        const fresh = await readShots(request);
         if (request !== bridgeRequest) return;
         if (
           !fresh ||
@@ -3960,7 +3988,7 @@ function storeShot(n, shot) {
     while (request === bridgeRequest) {
       applied ??= await abandonShotSave(id);
       if (request !== bridgeRequest) return false;
-      fresh = await readShots();
+      fresh = await readShots(request);
       if (request !== bridgeRequest) return false;
       if (applied !== undefined && fresh) break;
       setStatus(
