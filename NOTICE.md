@@ -796,3 +796,11 @@ that interval and for −1, missing, string and fractional positions, and a Q130
 case in which a same-token Jack-in's POST is rejected during nudge
 reconciliation, which fails if the pending job is selected before
 reconciliation ends (Q1311).
+
+Claude Opus 5.5 (Claude Code) resolved the merge conflict in `0b6a65a` by
+combining the speech verdict ordering fence (Q1303) with the scrubbing of
+unseen jobs (Q1307). It updated the Q1291 and Q1305 regressions to check the
+merged record shape.
+
+OpenAI Codex removed two unused fields from cached speech verdicts and updated
+their exact-shape assertions (Q1312), and corrected the merge credit (Q1313).
