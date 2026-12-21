@@ -707,3 +707,8 @@ slot identity in a single round trip, with an aria-hidden negative control
 
 OpenAI Codex extended the browser regressions for a travel receipt held for 120
 seconds and for saved-shot editing after a write conflict (Q1181, Q1182).
+
+Claude Opus 5.5 (Claude Code) made each Live attempt start with its own wall
+strikes and noise estimate, so a retry can't finish the stopped attempt's
+strike or judge its picture by the stopped stream's noise, with regressions for
+both and a fresh-session control (Q1290).

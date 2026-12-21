@@ -852,6 +852,10 @@ async function startLive() {
   const v = $('video'),
     me = ++liveToken;
   liveOn = true;
+  // Wall strikes and the noise estimate belong to the attempt that measured
+  // them: a retry starts uncalibrated with no partial strikes (Q1290).
+  liveNoise = 1;
+  if (bridgeRequest) bridgeRequest.strikes = { l: 0, r: 0, u: 0, d: 0 };
   scene?.setLive(true);
   v.muted = $('sound').getAttribute('aria-pressed') !== 'true';
   clearDisplayedShot();
