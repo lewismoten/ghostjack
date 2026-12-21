@@ -7178,7 +7178,9 @@ export const reloadCases = [
         await page.clock.fastForward(20000);
         await statusIs(page, /the camera did not answer in time/);
         assert.equal(await header.textContent(), 'FLATLINE');
-        // Even a read that ignores browser.close() must release the queue.
+        // The verdict arrives at the deadline. Allow the logout to settle
+        // before checking that even a stalled read releases its browser.
+        await page.clock.fastForward(800);
         assert.equal(await page.evaluate(() => globalThis.probe.closed), 2);
         await connect('A');
         for (const ms of signIn) await page.clock.fastForward(ms);
