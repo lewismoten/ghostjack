@@ -687,3 +687,6 @@ delayed speech receipt (Q1278).
 
 OpenAI Codex fixed the handoff of pending movement IDs during Jack-in and added
 browser regressions for a lost POST reply and an HTTP 503 (Q1285).
+
+OpenAI Codex extended the browser regressions for a travel receipt held for 120
+seconds and for saved-shot editing after a write conflict (Q1181, Q1182).
