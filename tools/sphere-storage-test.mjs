@@ -1483,6 +1483,131 @@ const reservationReloadCases = [
       assert.deepEqual((await liveSamples(page))[1], ['blue', 33]);
     },
   ]),
+  ...[false, true].map((fenced) => [
+    `Q1294: a save that commits late in the reload budget ${fenced ? 'cannot overwrite newer paint' : 'still shows its paint'}`,
+    async (page) => {
+      await clockPainter(page);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.paint('red', 0, 11);
+        await painter.storage.save();
+        painter.paint('blue', 0, 22);
+        painter.holdSave();
+        painter.sphere.clear();
+        // Let the first (pre-commit) read decode; hold the refresh's decode.
+        const native = globalThis.createImageBitmap;
+        const test = (globalThis.lateRefresh = {});
+        const firstDecoded = new Promise((resolve) => (test.decoded = resolve));
+        test.held = new Promise((resolve) => (test.hit = resolve));
+        test.gate = new Promise((resolve) => (test.open = resolve));
+        test.closed = new Promise((resolve) => (test.close = resolve));
+        let calls = 0;
+        globalThis.createImageBitmap = async (...args) => {
+          const call = ++calls;
+          if (call === 2) {
+            globalThis.createImageBitmap = native;
+            test.hit();
+            await test.gate;
+          }
+          const bitmap = await native(...args);
+          if (call === 1) test.decoded();
+          if (call === 2) {
+            const close = bitmap.close.bind(bitmap);
+            bitmap.close = () => {
+              close();
+              test.close();
+            };
+          }
+          return bitmap;
+        };
+        test.loading = painter.storage.use('A').then(() => (test.ready = true));
+        await firstDecoded;
+      });
+      await page.clock.runFor(2000);
+      await page.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.release();
+        await painter.saving;
+        await globalThis.lateRefresh.held;
+      });
+      // The refresh decode misses the shared deadline; use() shows the old read.
+      await page.clock.runFor(1001);
+      await page.evaluate(() => globalThis.lateRefresh.loading);
+      assert.deepEqual((await liveSamples(page))[1], ['red', 11]);
+      if (fenced)
+        await page.evaluate(() => globalThis.painter.paint('red', 0, 33));
+      await page.evaluate(async () => {
+        const { painter, lateRefresh } = globalThis;
+        lateRefresh.open();
+        await lateRefresh.closed;
+        // An IndexedDB task runs after the late show's microtasks drain.
+        await painter.read('A');
+      });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        { sequence: 2, samples: [['blue', 22]] },
+      );
+      assert.deepEqual(
+        (await liveSamples(page))[1],
+        fenced ? ['red', 33] : ['blue', 22],
+      );
+      if (fenced) return;
+      // The room now carries the committed revision, so the next save is current.
+      await page.evaluate(() => {
+        globalThis.painter.paint('red', 90, 44);
+        return globalThis.painter.storage.save();
+      });
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024, 1536])),
+        {
+          sequence: 3,
+          samples: [
+            ['blue', 22],
+            ['red', 44],
+          ],
+        },
+      );
+    },
+  ]),
+  [
+    'Q1295: a restored fallback whose reservation rejects later still saves',
+    async (page) => {
+      await clockPainter(page);
+      await holdSphereStore(page);
+      await page.evaluate(() => {
+        const { painter, rebaseTest } = globalThis;
+        painter.paint('red', 0, 22);
+        rebaseTest.saving = painter.storage.save();
+        painter.sphere.clear();
+        rebaseTest.loading = painter.storage.use('A');
+      });
+      await page.clock.runFor(3001);
+      await page.evaluate(() => globalThis.rebaseTest.loading);
+      assert.deepEqual((await liveSamples(page))[1], ['red', 22]);
+      const results = await page.evaluate(async () => {
+        const { painter, rebaseTest } = globalThis;
+        // Abort the queued counter transaction once the held store drains.
+        const put = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function (value, key) {
+          if (Array.isArray(key)) throw new Error('counter write refused');
+          return put.call(this, value, key);
+        };
+        rebaseTest.unblock();
+        await rebaseTest.drained;
+        const first = await rebaseTest.saving;
+        IDBObjectStore.prototype.put = put;
+        const later = [];
+        for (let i = 0; i < 3; i++) later.push(await painter.storage.save());
+        return [first, ...later];
+      });
+      assert.deepEqual(results, [false, true, true, true]);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.painter.stored([1024])),
+        { sequence: 3, samples: [['red', 22]] },
+      );
+      assert.deepEqual((await liveSamples(page))[1], ['red', 22]);
+    },
+  ],
 ];
 
 async function deferCenter(page, color = 'red', age = 11) {

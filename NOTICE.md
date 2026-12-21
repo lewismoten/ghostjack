@@ -747,3 +747,10 @@ OpenAI Codex (gpt-6.2-astra) stopped surveys when a peer edits a saved
 destination (Q1298) and refreshed saved shots and their rollback values from
 the bridge while preserving pending local edits (Q1299). It added two-tab
 Chromium regressions for both fixes.
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made a sphere reload show a
+refresh that arrives after the shared three-second budget when a waited-for
+save committed late, unless newer paint, a save or a room switch fenced it,
+with a regression and a fenced control (Q1294). It also made a restored room
+reserve afresh instead of reusing a translated reservation that rejected after
+the restore, so later saves of that edit reach disk, with a regression (Q1295).
