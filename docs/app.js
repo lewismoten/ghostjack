@@ -4674,12 +4674,7 @@ function finishSay(job, verdict, liveLine = verdict) {
     // Keep only the verdict, in a fresh record under the canonical endpoint:
     // no text, credential, typed address or anything derived from them
     // (Q1307), and only page-owned text, never a bridge diagnostic (Q1305).
-    sayOutcomes.set(job.place, {
-      place: job.place,
-      order: job.order,
-      line: verdict,
-      finished: true,
-    });
+    sayOutcomes.set(job.place, { order: job.order, line: verdict });
     if (sayOutcomes.size > SAY_OUTCOMES_MAX)
       sayOutcomes.delete(sayOutcomes.keys().next().value);
   }

@@ -786,3 +786,11 @@ OpenAI Codex (gpt-6.2-astra) fixed speech verdict ordering across submissions,
 selected the current verdict after Jack-in reconciliation, and kept bridge
 diagnostics out of replay while wrapping live status in the Speak form. It
 added browser regressions for Q1303, Q1304, and Q1305.
+
+Claude Opus 5.5 (Claude Code) resolved the merge conflict in `0b6a65a` by
+combining the speech verdict ordering fence (Q1303) with the scrubbing of
+unseen jobs (Q1307). It updated the Q1291 and Q1305 regressions to check the
+merged record shape.
+
+OpenAI Codex removed two unused fields from cached speech verdicts and updated
+their exact-shape assertions (Q1312), and corrected the merge credit (Q1313).

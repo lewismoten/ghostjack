@@ -7616,7 +7616,6 @@ export const reloadCases = [
           const { pending, outcomes } = globalThis.testSayJobs();
           const shape = (job) => ({
             place: new URL(job.place).pathname,
-            finished: !!job.finished,
             text: 'text' in job,
             // The identity and its receipt key derive from the token.
             credential: ['credential', 'identity', 'receiptKey'].some(
@@ -7634,7 +7633,7 @@ export const reloadCases = [
       const kept = (name) => {
         const place = `${origin}/${name}/api/say`;
         const order = Number(name.slice(1));
-        return [place, { place, order, line: busy, finished: true }];
+        return [place, { order, line: busy }];
       };
       const status = page.locator('#sayStatus');
       const busy = "Line's busy.";
@@ -7777,12 +7776,7 @@ export const reloadCases = [
         outcomes: [
           [
             new URL('/A/api/say', page.url()).href,
-            {
-              place: new URL('/A/api/say', page.url()).href,
-              order: 1,
-              line: "Line's busy.",
-              finished: true,
-            },
+            { order: 1, line: "Line's busy." },
           ],
         ],
       });
