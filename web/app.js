@@ -245,9 +245,17 @@ async function bridgeJson(path, options, timeoutMs = 5000, via) {
   }
 }
 const net = netpath($('radar'), reduced);
+// Hello is answered by the bridge itself, so a short probe is enough.
+const HELLO_TIMEOUT_MS = 5000;
+// Status waits for a serialized camera read (src/camera.mjs). Its worst case
+// without a queue ahead of it: a sign-in (page load up to 20 s, two 1.5 s
+// settles, up to 15 s for the session) and a 10 s configuration read, then
+// on failure one more sign-in and read: under 98 s with sign-outs. Give up only
+// after that; Forget, Jack out or a newer Jack-in still cancel at once (Q1263).
+const STATUS_TIMEOUT_MS = 100000;
 // One handshake read (hello or status): headers and body share one deadline,
 // and a Forget or a newer Jack-in abandons it at once (Q1248).
-async function handshakeRead(request, read, timeoutMs = 5000) {
+async function handshakeRead(request, read, timeoutMs) {
   const controller = new AbortController();
   const owner = request.handshake.signal;
   const stop = () => controller.abort();
@@ -338,8 +346,11 @@ async function connect(e) {
   let ok = false;
   try {
     try {
-      const hello = await handshakeRead(request, (signal) =>
-        fetch(base + '/api/hello', { signal }).then((r) => r.json()),
+      const hello = await handshakeRead(
+        request,
+        (signal) =>
+          fetch(base + '/api/hello', { signal }).then((r) => r.json()),
+        HELLO_TIMEOUT_MS,
       );
       if (!current()) return;
       if (!hello.ok) throw new Error('not a camera bridge');
@@ -353,16 +364,22 @@ async function connect(e) {
       );
     }
     try {
-      const { r, s } = await handshakeRead(request, async (signal) => {
-        const r = await api('/api/status', { signal });
-        return { r, s: r.status === 401 ? null : await r.json() };
-      });
+      const { r, s } = await handshakeRead(
+        request,
+        async (signal) => {
+          const r = await api('/api/status', { signal });
+          return { r, s: r.status === 401 ? null : await r.json() };
+        },
+        STATUS_TIMEOUT_MS,
+      );
       if (!current()) return;
       if (r.status === 401) {
         setConnected(false);
         return setStatus('Wrong token. The ICE held.', true);
       }
       if (!r.ok) throw new Error(s.error);
+      if (typeof s?.night !== 'string' || typeof s.inNightVision !== 'boolean')
+        throw new Error('the bridge returned an invalid camera status');
       const attempt = request.pose.travelUnconfirmed;
       if (attempt) {
         // Fence a late POST and wait for the physical guard before restoring
@@ -5286,6 +5303,10 @@ else setTimeout(loadScene, 1500);
 // Jack out: drop the line without forgetting anything; Forget the ICE: remove
 // the saved token from this browser (for shared computers or a wrong paste).
 $('jackOut').onclick = () => {
+  // Both abandonments end the overlay whatever it is showing: a Jack-in that
+  // already failed or succeeded has let go of bridgeRequest, but its verdict
+  // may still be playing (Q1265).
+  net.cancel();
   setConnected(false);
   setStatus('Jacked out. Line closed.');
 };
@@ -5304,11 +5325,10 @@ $('forgetIce').onclick = () => {
   token = '';
   $('token').value = '';
   // A Jack-in waiting for status already owns a request (Q1237). Its
-  // connection overlay goes with it, without a verdict (Q1248).
-  if (bridgeRequest) {
-    net.cancel(bridgeRequest.net);
-    setConnected(false);
-  }
+  // connection overlay goes with it, without a verdict (Q1248), and so does
+  // a finished one's verdict, even after a 401 released the request (Q1265).
+  net.cancel();
+  if (bridgeRequest) setConnected(false);
   // Jack out keeps the last picture on screen; Forget removes it, connected
   // or not, and voids any capture that could still show one (Q1230).
   displayGeneration++;

@@ -176,6 +176,8 @@ async function openClient(
     const path = new URL(route.request().url()).pathname;
     if (/^\/api\/(shots(?:\/.*)?|aim|hello)$/.test(path))
       return route.fallback();
+    if (path === '/api/status')
+      return route.fulfill({ json: { night: 'auto', inNightVision: false } });
     if (path === '/api/snapshot.jpg')
       return route.fulfill({ status: 503, json: { error: 'no test camera' } });
     return route.fulfill({
