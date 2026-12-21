@@ -122,7 +122,7 @@ function setConnectionState(state, first = false) {
   $('device').hidden = !on; // the header shows the camera only when one is jacked in
   for (const id of controls) $(id).disabled = !on;
   $('sayGo').disabled = !on || !!connected.sayJob;
-  if (on && connected.sayJob) resumeSay(connected);
+  if (on && connected.sayJob) resumeSay(connected, true);
   $('jackOut').disabled = offline;
   renderKeys();
   if (on && Number($('stills').value)) setTimeout(stillsTick, 1500);
@@ -158,6 +158,7 @@ function setConnectionState(state, first = false) {
     closeGrid();
     clearTimeout(bridgeRequest?.aimSaveTimer);
     bridgeRequest?.handshake.abort();
+    bridgeRequest?.line.abort();
     if (bridgeRequest && !bridgeRequest.ready)
       $('pose').textContent = 'Aim unavailable';
     bridgeRequest?.snapshotController.abort();
@@ -257,9 +258,12 @@ const HELLO_TIMEOUT_MS = 5000;
 const STATUS_TIMEOUT_MS = 125_000;
 // One handshake read (hello or status): headers and body share one deadline,
 // and a Forget or a newer Jack-in abandons it at once (Q1248).
-async function handshakeRead(request, read, timeoutMs) {
+const handshakeRead = (request, read, timeoutMs) =>
+  ownedRead(request.handshake.signal, read, timeoutMs);
+// A read owned by one signal: headers and body share one deadline, and the
+// owner's abort (or the deadline) closes the response, even mid-body.
+async function ownedRead(owner, read, timeoutMs) {
   const controller = new AbortController();
-  const owner = request.handshake.signal;
   const stop = () => controller.abort();
   if (owner.aborted) throw new Error('this Jack-in was superseded');
   owner.addEventListener('abort', stop, { once: true });
@@ -270,7 +274,7 @@ async function handshakeRead(request, read, timeoutMs) {
       new Promise((_, reject) => {
         timer = setTimeout(
           () => reject(new BridgeTimeout('the bridge did not answer in time')),
-          timeoutMs,
+          Math.max(0, timeoutMs),
         );
         controller.signal.addEventListener(
           'abort',
@@ -285,6 +289,20 @@ async function handshakeRead(request, read, timeoutMs) {
     controller.abort();
   }
 }
+// A JSON read on a jacked-in line (the infrared poll, speech job status):
+// Jack out or a newer Jack-in closes it, and so does its deadline (Q1280).
+const lineJson = (request, path, timeoutMs, opts) =>
+  ownedRead(
+    request.line.signal,
+    async (signal) => {
+      const r = await cameraFetch(request, path, { ...opts, signal });
+      const body = await r.json();
+      if (!r.ok)
+        throw Object.assign(new Error(body.error), { status: r.status });
+      return body;
+    },
+    timeoutMs,
+  );
 
 async function connect(e) {
   e?.preventDefault();
@@ -307,6 +325,7 @@ async function connect(e) {
   detachRecorder();
   // Reconnecting to the same address also supersedes its previous reload.
   bridgeRequest?.handshake.abort();
+  bridgeRequest?.line.abort();
   bridgeRequest?.snapshotController.abort();
   bridgeRequest?.aimController?.abort();
   bridgeRequest?.shotsController?.abort();
@@ -320,6 +339,7 @@ async function connect(e) {
     initialSnapshotPending: true,
     snapshotController: new AbortController(),
     handshake: new AbortController(), // hello and status reads (Q1248)
+    line: new AbortController(), // reads after the handshake (Q1280)
     slotEdits: [],
     blocked: {},
     strikes: { l: 0, r: 0, u: 0, d: 0 },
@@ -531,15 +551,18 @@ function setIR(on) {
   ir = !!on;
   $('stage').classList.toggle('ir', ir);
 }
+// One poll at a time per connection, each bounded through its body (Q1280).
+const IR_POLL_TIMEOUT_MS = 15_000;
 async function pollIR(request = connected) {
-  if (!request || request !== connected) return;
+  if (!request || request !== connected || request.irPolling) return;
+  request.irPolling = true;
   try {
-    const r = await cameraFetch(request, '/api/status');
-    if (!r.ok) return;
-    const status = await r.json();
+    const status = await lineJson(request, '/api/status', IR_POLL_TIMEOUT_MS);
     if (request === connected) setIR(status.inNightVision);
   } catch {
     /* next time */
+  } finally {
+    request.irPolling = false;
   }
 }
 setInterval(pollIR, 20000);
@@ -4485,6 +4508,13 @@ $('sayLevel').oninput = () => {
 // The bridge owns an accepted job across Jack-ins. Keep its pending POST
 // or job ID in memory until its owner can see the outcome.
 const pendingSays = new Set();
+// A job is followed for at most 95 s of elapsed time per Jack-in that owns
+// it (about 90 status reads), and no single read, the POST included, may
+// hold Speak for more than 10 s (Q1280). A resumed job gets a fresh budget.
+const SAY_DEADLINE_MS = 95_000;
+const SAY_READ_TIMEOUT_MS = 10_000;
+const sayWithin = (job) =>
+  Math.min(SAY_READ_TIMEOUT_MS, job.deadline - Date.now());
 const quietLine = $('sayStatus').textContent;
 function showSay(job, line, finished = false) {
   job.line = line;
@@ -4497,19 +4527,21 @@ function showSay(job, line, finished = false) {
     connected.sayJob = null;
   }
 }
-async function resumeSay(request) {
+async function resumeSay(request, restart = false) {
   const job = request.sayJob;
+  if (restart) job.deadline = Date.now() + SAY_DEADLINE_MS;
   showSay(job, job.line, job.finished);
   if (job.finished || !job.id) return;
   try {
-    for (let i = 0; i < 90; i++) {
+    for (;;) {
       await sleep(1000);
       if (request !== connected) return;
-      const s = await bridgeJson(
-        `/api/say/${encodeURIComponent(job.id)}`,
-        {},
-        5000,
+      if (Date.now() >= job.deadline) break;
+      // Jack out or a newer Jack-in closes this read; the job stays pending.
+      const s = await lineJson(
         request,
+        `/api/say/${encodeURIComponent(job.id)}`,
+        sayWithin(job),
       );
       if (request !== connected) return;
       if (s.status === 'speaking') showSay(job, 'On air.');
@@ -4532,7 +4564,7 @@ async function resumeSay(request) {
     }
     throw new Error('no word back from the rig');
   } catch (err) {
-    if (request !== connected) return;
+    if (request !== connected || request.line.signal.aborted) return;
     showSay(job, `Speech outcome unknown. ${err.message}.`, true);
     snd.sfx.error();
   }
@@ -4546,11 +4578,14 @@ $('sayForm').addEventListener('submit', async (e) => {
     address: request.address,
     credential: request.credential,
     text,
+    deadline: Date.now() + SAY_DEADLINE_MS,
   };
   request.sayJob = job;
   pendingSays.add(job);
   showSay(job, glass.line('say'));
   try {
+    // Not owned by the line: a receipt that lands after Jack out still names
+    // the job a later Jack-in can resume (Q1278).
     const receipt = await bridgeJson(
       '/api/say',
       {
@@ -4562,7 +4597,7 @@ $('sayForm').addEventListener('submit', async (e) => {
           chimeLevel: +$('sayChime').value,
         }),
       },
-      5000,
+      sayWithin(job),
       request,
     );
     if (typeof receipt?.id !== 'string' || !receipt.id)
