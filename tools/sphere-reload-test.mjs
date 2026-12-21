@@ -203,6 +203,8 @@ async function openApp(
         if (!allowed)
           return Response.json({ error: 'unauthorized' }, { status: 401 });
       }
+      if (resource === 'status' && state.nativeStatus)
+        return nativeFetch(url, options);
       if (resource === 'status')
         return state.statusBody === undefined
           ? Response.json(cameraStatus)
@@ -6706,6 +6708,42 @@ export const reloadCases = [
       ]);
     },
   ]),
+  [
+    'Q1274: keyboard Jack out aborts the first status request and keeps the saved token',
+    async (page) => {
+      await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => (globalThis.probe.nativeStatus = true));
+      await page.route('**/A/api/status', () => {
+        // Leave the browser fetch pending until Jack out aborts it.
+      });
+      const jackOut = page.locator('#jackOut');
+      assert.ok(await jackOut.isDisabled());
+      await page.locator('#addr').fill(new URL('/A', page.url()).href);
+      await page.keyboard.press('Tab');
+      await page.keyboard.type('q1274-test-token');
+      await page.keyboard.press('Tab');
+      assert.ok(await page.locator('#conn button[type=submit]:focus').count());
+      const pending = page.waitForRequest('**/A/api/status');
+      await page.keyboard.press('Enter');
+      const request = await pending;
+      await page.clock.fastForward(6000);
+      assert.ok(await jackOut.isEnabled());
+      await page.keyboard.press('Tab');
+      assert.ok(await page.locator('#jackOut:focus').count());
+      const aborted = page.waitForEvent('requestfailed', {
+        predicate: (r) => r === request,
+      });
+      await page.keyboard.press('Enter');
+      await aborted;
+      assert.match(request.failure().errorText, /ERR_ABORTED/);
+      assert.equal(await page.locator('#hConn').textContent(), 'FLATLINE');
+      assert.equal(
+        await page.evaluate(() => localStorage.getItem('token')),
+        'q1274-test-token',
+      );
+    },
+  ],
   ...['Forget', 'finish Jack-in'].map((action) => [
     `Q1272: switch from A with B's status held, then ${action}`,
     async (page) => {
