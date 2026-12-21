@@ -2788,17 +2788,13 @@ function setMode(on) {
   renderKeys();
   if (on) setStatus('SET: press a number to save this view there.');
 }
-// A readback decodes fresh objects, including untouched slots. Compare the
-// saved definition exactly, keeping an empty slot distinct from a named center.
-function sameShot(a, b) {
+const sameCrop = (a, b) =>
+  (!a && !b) || (a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.002));
+function atShotLocation(s) {
   return (
-    a === b ||
-    (!!a &&
-      !!b &&
-      a.name === b.name &&
-      a.pan === b.pan &&
-      a.tilt === b.tilt &&
-      JSON.stringify(a.crop ?? null) === JSON.stringify(b.crop ?? null))
+    Math.abs(s.pan - pan) < 2 &&
+    Math.abs(s.tilt - tilt) < 2 &&
+    sameCrop(s.crop, crop)
   );
 }
 async function pressSlot(n) {
@@ -2832,11 +2828,7 @@ async function pressSlot(n) {
     if (me !== aimRun || request !== bridgeRequest || request.picsRefreshing)
       return;
   }
-  const recalled = shots[n - 1];
-  const s = recalled ?? CENTER;
-  const here = () => Math.abs(s.pan - pan) < 2 && Math.abs(s.tilt - tilt) < 2;
-  atSlot = here() ? n : 0;
-  renderKeys();
+  const s = shots[n - 1] ?? CENTER;
   // zoom first, so the snapshot after the move is already framed
   renewSnapshotController(bridgeRequest);
   if (s.crop) {
@@ -2846,8 +2838,10 @@ async function pressSlot(n) {
   } else {
     setZoom(1);
   }
+  atSlot = atShotLocation(s) ? n : 0;
+  renderKeys();
   setStatus(`Shot ${n}: ${s.name}.`);
-  if (here()) {
+  if (atSlot) {
     if (!liveOn) snapshot(true);
     return;
   }
@@ -2856,8 +2850,7 @@ async function pressSlot(n) {
     me === aimRun &&
     request === bridgeRequest &&
     trip?.reached !== false &&
-    sameShot(shots[n - 1], recalled) &&
-    here()
+    atShotLocation(shots[n - 1] ?? CENTER)
   ) {
     atSlot = n;
     renderKeys();
@@ -3272,10 +3265,11 @@ const poseKey = (s) =>
   `${s.pan},${s.tilt},${s.crop ? s.crop.map((v) => v.toFixed(4)).join(',') : ''}`;
 // After a Find stopped mid-walk the estimate is stale: Snapshot and Download
 // still work, but nothing may file the picture under a pose (Q1216).
+function poseIsSettled() {
+  return aimReady() && !aim && !poseLost(bridgeRequest);
+}
 function settledPose() {
-  return aimReady() && !aim && !poseLost(bridgeRequest)
-    ? poseKey({ pan, tilt, crop })
-    : null;
+  return poseIsSettled() ? poseKey({ pan, tilt, crop }) : null;
 }
 const editKey = (key, n) => `gm-shotedit:${key}:${n}`;
 // Only captures of the same view compete on freshness. Break equal capture
@@ -3545,7 +3539,7 @@ function mergeShotPics(key, persist, verified) {
       shots[i] = request.savedShots[i] = verified.shots[i];
       if (
         atSlot === i + 1 &&
-        !samePose(settledPose(), poseKey(shots[i] ?? CENTER))
+        (!poseIsSettled() || !atShotLocation(shots[i] ?? CENTER))
       )
         atSlot = 0;
     }
@@ -3722,19 +3716,12 @@ async function rememberShotPic(
     /* not a picture the browser can read */
   }
 }
-const sameCrop = (a, b) =>
-  (!a && !b) || (a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.002));
 // After a snapshot: if the camera is at one or more shots, refresh them.
 function rememberPose(blob, request, capture, current) {
   const slots = [];
   for (let n = 1; n <= 9; n++) {
     const s = shots[n - 1] ?? CENTER;
-    if (
-      Math.abs(s.pan - pan) < 2 &&
-      Math.abs(s.tilt - tilt) < 2 &&
-      sameCrop(s.crop, crop)
-    )
-      slots.push(shotPicTarget(n));
+    if (atShotLocation(s)) slots.push(shotPicTarget(n));
   }
   if (slots.length) rememberShotPic(slots, blob, request, capture, current);
 }

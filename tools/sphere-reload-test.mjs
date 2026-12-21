@@ -13906,10 +13906,15 @@ export const surveyRaceCases = [
       }
     },
   ]),
-  ...['rename', 'pan', 'crop'].map((change) => [
-    `Q1301: peer ${change} revalidates the recalled shot's current marker`,
+  ...[
+    ['Q1301', 'rename', 10, 10, 1, true],
+    ['Q1301', 'pan', 10, 30, 1, false],
+    ['Q1301', 'crop', 10, 10, 1, false],
+    ['Q1315', 'unrelated rename within recall tolerance', 11, 20, 2, true],
+  ].map(([id, change, firstPan, secondPan, edited, current]) => [
+    `${id}: peer ${change} revalidates the recalled shot's current marker`,
     async (page) => {
-      const peer = await shotPeers(page, 10, change === 'pan' ? 30 : 10);
+      const peer = await shotPeers(page, firstPan, secondPan);
       await initialPeerFrame(page);
       const slot = page.locator('#keys [data-slot="1"]');
       await slot.focus();
@@ -13921,12 +13926,64 @@ export const surveyRaceCases = [
           slider.value = '2';
           slider.dispatchEvent(new Event('input'));
         });
+      await setSlot(peer, edited, 'edited');
+      await statusIs(peer, new RegExp(`^Shot ${edited} saved`));
+      await page.waitForFunction((n) => {
+        const key = document.querySelector(`#keys [data-slot="${n}"]`);
+        return !key.disabled && key.title === `${n}: edited`;
+      }, edited);
+      assert.equal(
+        await slot.getAttribute('aria-current'),
+        current ? 'location' : null,
+      );
+      assert.equal(
+        await slot.evaluate((b) => b.classList.contains('at')),
+        current,
+      );
+      assert.equal(
+        (await cellState(page)).pose,
+        `Pan +${firstPan} · Tilt 0 (estimated)`,
+      );
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travelRequests),
+        [],
+      );
+    },
+  ]),
+  ...['rename', 'pan', 'crop'].map((change) => [
+    `Q1316: a peer ${change} during travel revalidates the arrival marker`,
+    async (page) => {
+      const peer = await shotPeers(page, -30, change === 'pan' ? 30 : 10);
+      const slot = page.locator('#keys [data-slot="1"]');
+      await page.evaluate(() => (globalThis.probe.holdTravel = true));
+      await slot.focus();
+      await page.keyboard.press('1');
+      await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      if (change === 'crop')
+        await peer.locator('#zoom').evaluate((slider) => {
+          slider.value = '2';
+          slider.dispatchEvent(new Event('input'));
+        });
       await setSlot(peer, 1, 'edited');
       await statusIs(peer, /^Shot 1 saved/);
       await page.waitForFunction(() => {
         const key = document.querySelector('#keys [data-slot="1"]');
         return !key.disabled && key.title === '1: edited';
       });
+      await page.evaluate(() => globalThis.probe.resumeTravel());
+      await page.clock.runFor(2200);
+      await statusIs(page, /^There\./);
+      assert.match(
+        (await cellState(page)).pose,
+        /^Pan \+10 · Tilt 0 \(estimated\)/,
+      );
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.travelRequests.map(({ dx, dy }) => [dx, dy]),
+        ),
+        [[40, 0]],
+      );
       assert.equal(
         await slot.getAttribute('aria-current'),
         change === 'rename' ? 'location' : null,
@@ -13934,10 +13991,6 @@ export const surveyRaceCases = [
       assert.equal(
         await slot.evaluate((b) => b.classList.contains('at')),
         change === 'rename',
-      );
-      assert.deepEqual(
-        await page.evaluate(() => globalThis.probe.travelRequests),
-        [],
       );
     },
   ]),

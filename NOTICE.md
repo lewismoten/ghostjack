@@ -804,3 +804,7 @@ merged record shape.
 
 OpenAI Codex removed two unused fields from cached speech verdicts and updated
 their exact-shape assertions (Q1312), and corrected the merge credit (Q1313).
+
+OpenAI Codex fixed saved-shot markers after peer edits and added two-tab
+browser regressions for recalls within tolerance and renames during travel
+(Q1315, Q1316).
