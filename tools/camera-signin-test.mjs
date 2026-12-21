@@ -4,13 +4,35 @@ import childProcess from 'node:child_process';
 import { createServer } from 'node:http';
 import { syncBuiltinESMExports } from 'node:module';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 
-for (const hasSid of [true, false]) {
-  const timing = hasSid ? 'during the final settle' : 'after the SID timeout';
-  test('Q1275 shutdown ' + timing, async (t) => {
+const cases = [
+  {
+    id: 'settle',
+    hasSid: true,
+    name: 'Q1275 shutdown during the final settle',
+  },
+  {
+    id: 'timeout',
+    hasSid: false,
+    name: 'Q1275 shutdown after the SID timeout',
+  },
+  {
+    id: 'late-login',
+    hasSid: true,
+    holdSignIn: true,
+    name: 'Q1286 shutdown while the sign-in response is still pending',
+  },
+];
+
+for (const { id, hasSid, holdSignIn, name } of cases) {
+  test(name, async (t) => {
     const events = [];
     const checked = Promise.withResolvers();
+    const posted = Promise.withResolvers();
+    const loggedOut = Promise.withResolvers();
+    let sessionActive = false; // the loopback camera's view of the session
     const server = createServer((req, res) => {
       if (req.url === '/') {
         res.setHeader('Content-Type', 'text/html');
@@ -19,6 +41,7 @@ for (const hasSid of [true, false]) {
           <input id="signin_pw"><button id="sign_in"></button>
           <script>
             let signedIn = false, checked = false;
+            const sid = () => (signedIn ? ${hasSid ? "'fixture'" : 'null'} : null);
             sign_in.onclick = async () => {
               await fetch('/sign-in', { method: 'POST' });
               signedIn = true;
@@ -28,15 +51,30 @@ for (const hasSid of [true, false]) {
                 if (!signedIn) return {};
                 if (!checked) navigator.sendBeacon('/sid-check');
                 checked = true;
-                return { sid: ${hasSid ? "'fixture'" : 'null'} };
+                return { sid: sid() };
               }
-              if (type === 'logout') navigator.sendBeacon('/logout');
+              if (type === 'logout') navigator.sendBeacon('/logout', sid() ?? '');
             } };
           </script>`);
       } else if (req.method === 'POST') {
-        events.push(req.url);
-        res.end();
-        if (req.url === '/sid-check') checked.resolve();
+        let body = '';
+        req.setEncoding('utf8');
+        req.on('data', (chunk) => (body += chunk));
+        req.on('end', async () => {
+          if (req.url === '/logout') {
+            events.push(body ? '/logout ' + body : '/logout');
+            if (body && body === 'fixture') sessionActive = false;
+            loggedOut.resolve();
+          } else events.push(req.url);
+          if (req.url === '/sign-in') {
+            posted.resolve();
+            // Hold the reply until 50ms after the page's first logout.
+            if (holdSignIn) await loggedOut.promise.then(() => delay(50));
+            sessionActive = hasSid;
+          }
+          res.end();
+          if (req.url === '/sid-check') checked.resolve();
+        });
       } else res.writeHead(404).end();
     });
     await new Promise((resolve, reject) => {
@@ -65,13 +103,30 @@ for (const hasSid of [true, false]) {
       if (previousIP === undefined) delete process.env.CAMERA_IP;
       else process.env.CAMERA_IP = previousIP;
     });
-    const camera = await import('../src/camera.mjs?sid=' + hasSid);
+    const camera = await import('../src/camera.mjs?case=' + id);
     t.after(() => camera.shutdown());
 
     const status = camera.status();
+    if (holdSignIn) {
+      await Promise.race([posted.promise, status]);
+      const rejected = assert.rejects(status);
+      await camera.shutdown();
+      await rejected;
+      assert.deepEqual(
+        events.filter((e) => e !== '/sid-check'),
+        ['/sign-in', '/logout', '/logout fixture', 'disconnected'],
+      );
+      assert.equal(sessionActive, false, 'the late session is logged out');
+      return;
+    }
     await Promise.race([checked.promise, status]);
     const rejected = assert.rejects(status, hasSid ? undefined : /15000ms/);
-    const expected = ['/sign-in', '/sid-check', '/logout', 'disconnected'];
+    const expected = [
+      '/sign-in',
+      '/sid-check',
+      hasSid ? '/logout fixture' : '/logout',
+      'disconnected',
+    ];
     if (!hasSid) {
       await rejected;
       assert.deepEqual(events, expected, 'failed sign-in cleans up itself');
@@ -79,5 +134,6 @@ for (const hasSid of [true, false]) {
     await camera.shutdown();
     await rejected;
     assert.deepEqual(events, expected);
+    assert.equal(sessionActive, false, 'no camera session left active');
   });
 }
