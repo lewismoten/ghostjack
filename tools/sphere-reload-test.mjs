@@ -1655,6 +1655,56 @@ const aimReconciliationCases = [
       },
     ]),
   ),
+  ...['no-preference', 'reduce'].flatMap((reducedMotion) =>
+    ['same arrow', 'next arrow'].map((target) => [
+      `Q1269: Space held on a pending ${target} across the reply sends nothing (motion: ${reducedMotion})`,
+      async (page) => {
+        await page.emulateMedia({ reducedMotion });
+        const connect = await openApp(page, false, false);
+        await connect('A');
+        await aimReady(page);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+        await page.evaluate(() => (globalThis.probe.holdMove = true));
+        const right = page.locator('.pad [data-dx="10"][data-dy="0"]');
+        const arrow =
+          target === 'same arrow'
+            ? right
+            : page.locator('.pad [data-dx="0"][data-dy="-10"]');
+        const focused = () =>
+          arrow.evaluate((b) => b === document.activeElement);
+        const moves = () =>
+          page.evaluate(() =>
+            globalThis.probe.moveRequests.map(([, b]) => [b.dx, b.dy]),
+          );
+        await right.focus();
+        await page.keyboard.press('Enter');
+        await page.waitForFunction(() => globalThis.probe.resumeMove);
+        await page.clock.runFor(1500);
+        if (target === 'next arrow') await page.keyboard.press('Tab');
+        assert.equal(await focused(), true);
+        assert.equal(await arrow.getAttribute('aria-disabled'), 'true');
+
+        await page.keyboard.down('Space');
+        await page.evaluate(() => {
+          globalThis.probe.holdMove = false;
+          globalThis.probe.resumeMove();
+        });
+        await statusIs(page, /^Nudged one small step\.$/);
+        assert.equal(await arrow.getAttribute('aria-disabled'), null);
+        assert.deepEqual(await moves(), [[10, 0]]);
+        await page.keyboard.up('Space');
+        await page.clock.runFor(1500);
+        assert.deepEqual(await moves(), [[10, 0]]);
+        assert.equal(await focused(), true);
+
+        // A fresh press on the now-available arrow still nudges once.
+        const step = target === 'same arrow' ? [10, 0] : [0, -10];
+        await page.keyboard.press('Space');
+        assert.deepEqual(await moves(), [[10, 0], step]);
+        assert.equal(await focused(), true);
+      },
+    ]),
+  ),
   ...['headers', 'JSON body'].map((stage) => [
     `Q1258: a stalled nudge ${stage} is bounded across same-bridge Jack-in`,
     async (page) => {
@@ -6545,6 +6595,183 @@ export const reloadCases = [
       assert.equal((await radar(page)).hidden, true);
     },
   ]),
+  ...['first Jack-in', 'switch from A'].map((scenario) => [
+    `Q1264: a stalled ${scenario} has its own HUD and camera controls`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      const switching = scenario === 'switch from A';
+      if (switching) {
+        await connect('A');
+        await statusIs(page, /Night vision:/);
+      }
+      // Hold an accepted Clock response from A. Its follow-up Rig read
+      // must not borrow B's credentials while B is still connecting.
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.cameraCalls = [];
+        const fetch = window.fetch;
+        window.fetch = async (url, options) => {
+          const path = new URL(url).pathname;
+          if (/\/api\/(info|clock|night)$/.test(path)) {
+            probe.cameraCalls.push([path, options.headers.Authorization]);
+            if (path === '/A/api/clock')
+              await new Promise((resolve) => (probe.finishClock = resolve));
+          }
+          return fetch(url, options);
+        };
+        document.getElementById('token').value = 'test-b';
+      });
+      if (switching)
+        await page.evaluate(() => {
+          globalThis.probe.clockDone = document
+            .getElementById('clock')
+            .onclick();
+        });
+      await holdHandshake(page, 'status', 'body', 'B');
+      await connect('B');
+      await page.waitForFunction(() => globalThis.probe.releaseHandshake);
+      assert.equal(await page.locator('#hConn').textContent(), 'CONNECTING');
+      assert.equal(
+        await page.locator('#uplinkState').textContent(),
+        'Connecting',
+      );
+      assert.ok(await page.locator('#jackOut').isEnabled());
+      const controls = ['infoLoad', 'night', 'clock'];
+      for (const id of controls)
+        assert.ok(await page.locator('#' + id).isDisabled(), id);
+      await page.evaluate(async () => {
+        const probe = globalThis.probe;
+        probe.finishClock?.();
+        await probe.clockDone;
+        for (const id of ['infoLoad', 'night', 'clock'])
+          document.getElementById(id).click();
+      });
+      const calls = () => page.evaluate(() => globalThis.probe.cameraCalls);
+      const previous = switching ? [['/A/api/clock', 'Bearer ']] : [];
+      assert.deepEqual(await calls(), previous);
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'Jacking in...',
+      );
+      if (!switching) {
+        await page.locator('#jackOut').click();
+        await page.evaluate(() => globalThis.probe.releaseHandshake());
+        await page.clock.runFor(5100);
+        assert.equal(await page.locator('#hConn').textContent(), 'FLATLINE');
+        assert.ok(await page.locator('#jackOut').isDisabled());
+        assert.equal(
+          await page.locator('#status').textContent(),
+          'Jacked out. Line closed.',
+        );
+        assert.equal(
+          await page.evaluate(() => localStorage.getItem('token')),
+          'test-b',
+        );
+        assert.deepEqual(await calls(), []);
+        return;
+      }
+      await page.evaluate(() => globalThis.probe.releaseHandshake());
+      await statusIs(page, /Night vision:/);
+      assert.equal(await page.locator('#hConn').textContent(), 'JACKED IN');
+      for (const id of controls)
+        assert.ok(await page.locator('#' + id).isEnabled(), id);
+      await page.evaluate(async () => {
+        await document.getElementById('infoLoad').onclick();
+        await document.getElementById('night').onchange();
+        await document.getElementById('clock').onclick();
+      });
+      assert.deepEqual(await calls(), [
+        ...previous,
+        ...['info', 'info', 'night', 'clock', 'info'].map((resource) => [
+          '/B/api/' + resource,
+          'Bearer test-b',
+        ]),
+      ]);
+    },
+  ]),
+  ...['Forget', 'finish Jack-in'].map((action) => [
+    `Q1272: switch from A with B's status held, then ${action}`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await statusIs(page, /Night vision:/);
+      const night = page.locator('#night');
+      assert.ok(await night.isEnabled());
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.bCalls = [];
+        const fetch = window.fetch;
+        window.fetch = (url, options) => {
+          const path = new URL(url).pathname;
+          if (path.startsWith('/B/api/')) probe.bCalls.push(path);
+          if (path === '/B/api/night') {
+            probe.nightPost = [
+              options.method,
+              options.headers.Authorization,
+              JSON.parse(options.body),
+            ];
+            return Promise.resolve(Response.json(probe.nightPost[2]));
+          }
+          return fetch(url, options);
+        };
+        // A speech job on A is waiting for its next status poll.
+        document.getElementById('sayText').value = 'Test line';
+        document.getElementById('sayForm').requestSubmit();
+        document.getElementById('token').value = 'token-b';
+      });
+      await holdHandshake(page, 'status', 'body', 'B');
+      await connect('B');
+      await page.waitForFunction(() => globalThis.probe.releaseHandshake);
+      await page.clock.fastForward(21000);
+      assert.equal(
+        await page.locator('#uplinkState').textContent(),
+        'Connecting',
+      );
+      assert.ok(await night.isDisabled());
+      assert.ok(await page.locator('#jackOut').isEnabled());
+      assert.ok(await page.locator('#forgetIce').isEnabled());
+      await night.evaluate((input) => input.click());
+      const calls = () => page.evaluate(() => globalThis.probe.bCalls);
+      assert.deepEqual(await calls(), ['/B/api/hello', '/B/api/status']);
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'Jacking in...',
+      );
+      assert.deepEqual(await radar(page), {
+        hidden: false,
+        label: 'TRACING ROUTE',
+      });
+
+      if (action === 'Forget') {
+        await page.locator('#forgetIce').evaluate((button) => button.click());
+        await page.evaluate(() => globalThis.probe.releaseHandshake());
+        await page.clock.fastForward(21000);
+        await statusIs(page, /^ICE forgotten/);
+        assert.ok(await night.isDisabled());
+        assert.ok((await radar(page)).hidden);
+        assert.deepEqual(await calls(), ['/B/api/hello', '/B/api/status']);
+        return;
+      }
+      await page.evaluate(() => globalThis.probe.releaseHandshake());
+      await statusIs(page, /Night vision:/);
+      assert.equal(
+        await page.locator('#uplinkState').textContent(),
+        'Jacked in',
+      );
+      assert.ok(await night.isEnabled());
+      await night.evaluate((input) => input.click());
+      await statusIs(page, /Night vision: night/);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.nightPost), [
+        'POST',
+        'Bearer token-b',
+        { mode: 'night' },
+      ]);
+      await page.clock.fastForward(21000);
+      assert.ok(
+        (await calls()).filter((path) => path === '/B/api/status').length > 1,
+      );
+    },
+  ]),
   // Q1248: each Jack-in owns its handshake reads and its connection overlay.
   // A held status body, then Forget: the overlay goes with the request, and
   // when A's body finally arrives it cannot end B's overlay as NO CARRIER.
@@ -6631,7 +6858,8 @@ export const reloadCases = [
             hidden: false,
             label: 'TRACING ROUTE',
           });
-          await page.clock.runFor(1100);
+          await page.clock.fastForward(26000);
+          await page.clock.runFor(100);
         } else await page.clock.runFor(5100);
         await statusIs(
           page,
@@ -6750,6 +6978,41 @@ export const reloadCases = [
       },
     ]),
   ),
+  ...['slow retry', 'permanent stall'].map((scenario) => [
+    `Q1271: camera status ${scenario} gets a bounded Jack-in verdict`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 5000));
+      await installTimedCamera(page, scenario);
+      await connect('A');
+      const header = page.locator('#hConn');
+      // Both cold sign-ins use the camera's two settles and session wait.
+      const signIn = [4000, 19700, 1500, 14700, 1500];
+      for (const ms of [...signIn, 10000, 800, ...signIn, 6400])
+        await page.clock.fastForward(ms);
+      // At the former 100 s deadline the retry still has 3.5 s to go.
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'Jacking in...',
+      );
+      assert.equal((await radar(page)).label, 'TRACING ROUTE');
+      if (scenario === 'slow retry') {
+        await page.clock.fastForward(3500);
+        assert.equal(await header.textContent(), 'JACKED IN');
+      } else {
+        // The camera never answers. The bridge's own error must reach the UI
+        // before the browser falls back to its transport timeout.
+        await page.clock.fastForward(20000);
+        await statusIs(page, /the camera did not answer in time/);
+        assert.equal(await header.textContent(), 'FLATLINE');
+        // Even a read that ignores browser.close() must release the queue.
+        assert.equal(await page.evaluate(() => globalThis.probe.closed), 2);
+        await connect('A');
+        for (const ms of signIn) await page.clock.fastForward(ms);
+        assert.equal(await header.textContent(), 'JACKED IN');
+      }
+    },
+  ]),
   // Q1247: a Jack-in reconciling a saved nudge waits 1.1 s after a 429.
   // Forget, or Forget and a Jack-in to another bridge, during that wait must
   // end its retries: no POST with an empty token, none to the replacement
@@ -10642,19 +10905,20 @@ const radar = (page) =>
     hidden: document.getElementById('radar').hidden,
     label: document.querySelector('#radar .netlabel').textContent,
   }));
-// Q1248: hold bridge A's first hello (headers) or status (JSON body) read
-// until probe.releaseHandshake() is called. Q1263: `stage` 'headers' holds a
-// status read before its response arrives instead.
-const holdHandshake = (page, resource, stage) =>
+// Q1248: hold one bridge's (default A) first hello (headers) or status (JSON
+// body) read until probe.releaseHandshake() is called. Q1263: `stage`
+// 'headers' holds a status read before its response arrives instead; any
+// other stage (e.g. 'body') holds it inside the body.
+const holdHandshake = (page, resource, stage, bridge = 'A') =>
   page.evaluate(
-    ([resource, stage]) => {
+    ([resource, stage, bridge]) => {
       const probe = globalThis.probe;
       const fetch = window.fetch;
       const hold = () =>
         new Promise((resolve) => (probe.releaseHandshake = resolve));
       let held = false;
       window.fetch = async (url, options) => {
-        if (held || !url.endsWith('/A/api/' + resource))
+        if (held || !url.endsWith('/' + bridge + '/api/' + resource))
           return fetch(url, options);
         held = true;
         if (resource === 'hello' || stage === 'headers') await hold();
@@ -10670,8 +10934,84 @@ const holdHandshake = (page, resource, stage) =>
         return response;
       };
     },
-    [resource, stage],
+    [resource, stage, bridge],
   );
+// Run the real serialized camera adapter on the same simulated clock as the UI.
+// Only the Keychain, Playwright and HTTP boundaries are synthetic.
+async function installTimedCamera(page, scenario) {
+  const source = await readFile(
+    new URL('../src/camera.mjs', import.meta.url),
+    'utf8',
+  );
+  await page.route('**/timed-camera.js', (route) =>
+    route.fulfill({
+      contentType: 'text/javascript',
+      body: source
+        .replace(
+          "import { execFile } from 'node:child_process';",
+          `const execFile = (_cmd, _args, _opts, done) => done(null, '"acct"<blob>="fixture"');`,
+        )
+        .replace(
+          "import { chromium } from 'playwright-core';",
+          'const chromium = globalThis.probe.chromium;',
+        )
+        .replace('process.env.CAMERA_IP', 'undefined'),
+    }),
+  );
+  await page.evaluate(async (scenario) => {
+    const probe = globalThis.probe;
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    let reads = 0;
+    probe.closed = 0;
+    probe.chromium = {
+      async launch() {
+        await wait(4000);
+        return {
+          async close() {
+            probe.closed++;
+          },
+          async newPage() {
+            return {
+              goto: () => wait(19700),
+              waitForTimeout: wait,
+              isEnabled: () => true,
+              fill() {},
+              click() {},
+              waitForFunction: () => wait(14700),
+              async evaluate(_fn, args) {
+                if (!args) return wait(800); // logout
+                if (args[1] !== 'ccm_video_srcs_get')
+                  throw new Error('unexpected camera read');
+                if (++reads === 1) {
+                  await wait(args[3]);
+                  return { ret: { code: 'timeout' } };
+                }
+                if (reads === 2) {
+                  if (scenario === 'permanent stall')
+                    return new Promise(() => {});
+                  await wait(9900);
+                }
+                return {
+                  vss: [{ extension: { conf: { mode: '', day_or_night: 1 } } }],
+                };
+              },
+            };
+          },
+        };
+      },
+    };
+    const camera = await import('/timed-camera.js');
+    const fetch = window.fetch;
+    window.fetch = async (url, options) => {
+      if (!url.endsWith('/A/api/status')) return fetch(url, options);
+      try {
+        return Response.json(await camera.status());
+      } catch (error) {
+        return Response.json({ error: error.message }, { status: 502 });
+      }
+    };
+  }, scenario);
+}
 const statusIs = (page, pattern) =>
   page.waitForFunction(
     ([source]) =>
