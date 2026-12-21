@@ -685,5 +685,15 @@ OpenAI Codex fixed duplicate speech submission across Jack-ins and added
 synthetic browser tests for reconnects, address and token changes, and a
 delayed speech receipt (Q1278).
 
+OpenAI Codex (gpt-6.2-astra) bounded camera status retries before the Jack-in
+deadline (Q1271), gated camera commands and polling on the new bridge's
+handshake (Q1272), gated the Live fade and frame samples on the current attempt
+(Q1257), and added sphere-reload regressions for Q1241's timeout and retry
+guards (Q1256) and Q1251's same-bridge reconcile dedupe (Q1260).
+
+Claude Opus 5.5 (Claude Code) kept a retried Jack-in from counting as a first
+connection while a switch from a working one is still pending, so Uplink and
+keyboard focus stay put, with a two-Enter regression (Q1283).
+
 OpenAI Codex fixed the handoff of pending movement IDs during Jack-in and added
 browser regressions for a lost POST reply and an HTTP 503 (Q1285).

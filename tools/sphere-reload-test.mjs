@@ -2674,6 +2674,44 @@ const aimReconciliationCases = [
       await assertAim(page, 12, 3);
     },
   ],
+  // Q1283: pressing Enter again while a switch from a working connection is
+  // still pending is not a first connection: Uplink and focus stay put.
+  [
+    'Q1283: a second Enter during a pending switch keeps Uplink and focus',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await aimReady(page);
+      const selected = () =>
+        page.evaluate(
+          () =>
+            document.querySelector('[role=tab][aria-selected=true]').dataset
+              .tab,
+        );
+      assert.equal(await selected(), 'rig');
+      await page.locator('[role=tab][data-tab=uplink]').click();
+      await page.evaluate(() => {
+        document.getElementById('addr').value = location.origin + '/B';
+        globalThis.probe.holdStatus = true;
+      });
+      const submit = page.locator('#conn button[type=submit]');
+      await submit.focus();
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => globalThis.probe.statusHeld);
+      assert.equal(await page.locator('#hConn').textContent(), 'CONNECTING');
+      // The second submission's status is not held and answers valid.
+      await page.keyboard.press('Enter');
+      await aimReady(page);
+      assert.equal(await page.locator('#hConn').textContent(), 'JACKED IN');
+      assert.equal(await selected(), 'uplink');
+      assert.ok(
+        await submit.evaluate((b) => b === document.activeElement),
+        'Jack in keeps focus',
+      );
+      await page.evaluate(() => globalThis.probe.resumeStatus());
+      assert.equal(await selected(), 'uplink');
+    },
+  ],
   ...['network error', 'HTTP 503'].map((failure) => [
     `Q1285: Jack-in checks a second nudge whose POST fails during handoff (${failure})`,
     async (page) => {
