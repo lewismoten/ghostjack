@@ -1690,7 +1690,10 @@ async function move(dx, dy, quiet) {
     cancelSweep();
   }
   lastMove = Date.now();
+  // The before-frame belongs to this Live attempt; a retry must not finish
+  // its comparison with a frame from another stream (Q1279).
   const before = liveFrame();
+  const beforeLive = liveToken;
   if (!quiet) setStatus('Nudging...');
   const poseGeneration = request.poseGeneration;
   const refusedPoseGenerations = request.refusedPoseGenerations;
@@ -1717,7 +1720,7 @@ async function move(dx, dy, quiet) {
       renderKeys();
     }
     showPose();
-    wallCheck(request, dx, dy, before);
+    wallCheck(request, dx, dy, before, beforeLive);
     // The camera is still traveling for this step's budget (Q1232), timed on
     // the monotonic clock (Q1234).
     request.settlesAt = performance.now() + TRAVEL_MS;
@@ -1778,12 +1781,14 @@ function plain(frame) {
   const mean = sum / frame.length;
   return Math.sqrt(sq / frame.length - mean * mean) < 12;
 }
-function wallCheck(request, dx, dy, before) {
+function wallCheck(request, dx, dy, before, beforeLive) {
   const k = dirOf(dx, dy);
   if (!k || !before || Math.max(Math.abs(dx), Math.abs(dy)) < 4) return;
   if (plain(before)) return;
   setTimeout(() => {
     if (request !== bridgeRequest) return;
+    // Stop and retry both advance the token: discard, don't count a strike.
+    if (!liveOn || liveToken !== beforeLive) return;
     const after = liveFrame();
     if (!after) return;
     const { blocked, strikes } = request;

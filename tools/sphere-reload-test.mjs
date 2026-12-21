@@ -904,6 +904,33 @@ const emptySnapshotFailed = () =>
   'Lost the angle. Snapshot failed: empty snapshot response';
 const nudgeRight = (page) =>
   page.locator('.pad [data-dx="10"][data-dy="0"]').evaluate((b) => b.click());
+// A readable, still Live picture: white left half, black right half. Frame
+// callbacks are held so a test can choose which attempt's picture "arrives".
+const stubHalfLitLive = (page) =>
+  page.evaluate(() => {
+    const video = document.getElementById('video');
+    Object.defineProperties(video, {
+      readyState: { value: 2 },
+      src: { set() {} },
+    });
+    video.play = () => new Promise(() => {});
+    video.load = () => {};
+    globalThis.probe.frameCallbacks = [];
+    video.requestVideoFrameCallback = (callback) =>
+      globalThis.probe.frameCallbacks.push(callback);
+    video.cancelVideoFrameCallback = () => {};
+    const draw = CanvasRenderingContext2D.prototype.drawImage;
+    globalThis.probe.liveReads = 0;
+    CanvasRenderingContext2D.prototype.drawImage = function (src, ...args) {
+      if (src !== video) return draw.call(this, src, ...args);
+      globalThis.probe.liveReads++;
+      const { width, height } = this.canvas;
+      this.fillStyle = 'white';
+      this.fillRect(0, 0, width / 2, height);
+      this.fillStyle = 'black';
+      this.fillRect(width / 2, 0, width / 2, height);
+    };
+  });
 const cachedAim = (page, bridge) =>
   page.evaluate(
     (b) =>
@@ -8947,6 +8974,76 @@ export const reloadCases = [
         await live.press('Enter');
         await assertStreamClosed(retry, 'Stop left the retry open');
       }),
+  ],
+  [
+    "Q1279: the old Live attempt's two delayed noise samples never read the retry",
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await connect('A');
+      await aimReady(page);
+      await stubHalfLitLive(page);
+      const reads = () => page.evaluate(() => globalThis.probe.liveReads);
+      const live = page.locator('#live');
+      await live.evaluate((b) => b.click());
+      // The first attempt's picture arrives: its sampler waits 2.5 s.
+      await page.evaluate(() => globalThis.probe.frameCallbacks[0]());
+      await page.clock.runFor(100);
+      await live.evaluate((b) => b.click());
+      await live.evaluate((b) => b.click());
+      assert.equal(await live.getAttribute('aria-pressed'), 'true');
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.frameCallbacks.length),
+        2,
+      );
+      // Both old callbacks (2.5 s and 3.0 s) fire while the retry is playing.
+      await page.clock.runFor(3500);
+      assert.equal(await reads(), 0);
+      // The retry's own picture still takes its two samples.
+      await page.evaluate(() => globalThis.probe.frameCallbacks[1]());
+      await page.clock.runFor(3100);
+      assert.equal(await reads(), 2);
+    },
+  ],
+  [
+    'Q1279: a Live retry never confirms a wall from the stopped attempt',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await connect('A');
+      await aimReady(page);
+      await stubHalfLitLive(page);
+      const live = page.locator('#live');
+      const right = page.locator('.pad [data-dx="10"][data-dy="0"]');
+      const twoNudges = async () => {
+        await nudgeRight(page);
+        await page.clock.runFor(1150);
+        await nudgeRight(page);
+      };
+      await live.evaluate((b) => b.click());
+      await twoNudges();
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 2);
+      // Stop and retry before either 2.2 s wall check fires.
+      await live.evaluate((b) => b.click());
+      await live.evaluate((b) => b.click());
+      assert.equal(await live.getAttribute('aria-pressed'), 'true');
+      await page.clock.runFor(2250);
+      assert.equal(await right.isDisabled(), false);
+      assert.doesNotMatch(
+        await page.locator('#status').textContent(),
+        /didn't change/,
+      );
+      // Two unchanged moves within the retry itself still find the wall.
+      await page.clock.runFor(1100);
+      await twoNudges();
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 4);
+      await page.clock.runFor(2250);
+      assert.equal(await right.isDisabled(), true);
+      assert.match(
+        await page.locator('#status').textContent(),
+        /didn't change/,
+      );
+    },
   ],
   ...[false, true].map((stills) => [
     `Q1255: Live timeout notice survives ${stills ? 'periodic Stills' : 'the owed first snapshot'}`,
