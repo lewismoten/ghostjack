@@ -8427,6 +8427,49 @@ export const reloadCases = [
         );
       }),
   ],
+  [
+    'Q1257: fast Stop/retry fades each Live audio loop only for its own attempt',
+    (page) =>
+      withStartingStream(page, async ({ connect, nextStream }) => {
+        await connect();
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+        await page.evaluate(async () => {
+          const { foley } = await import('/foley.js');
+          const loops = (globalThis.probe.liveLoops = {});
+          for (const name of ['projector', 'crt']) {
+            foley[name] = () => {
+              const stops = (loops[name] = []);
+              return { stop: (seconds) => stops.push(seconds) };
+            };
+          }
+        });
+        const loops = () => page.evaluate(() => globalThis.probe.liveLoops);
+        const live = page.locator('#live');
+        const start = () => nextStream(() => live.press('Enter'));
+        const showPicture = async (stream) => {
+          stream.res.write(liveMediaFixture(false));
+          await statusIs(page, /Sound is/);
+        };
+
+        const first = await start();
+        await page.clock.fastForward(700);
+        await showPicture(first);
+        await page.clock.fastForward(100);
+        await live.press('Enter');
+        await assertStreamClosed(first, 'Stop left the first attempt open');
+        const retry = await start();
+        await page.clock.fastForward(700);
+        assert.deepEqual(await loops(), { projector: [0.3], crt: [] });
+        // Reach the first picture's fade while the retry still awaits headers.
+        await page.clock.fastForward(400);
+        assert.deepEqual(await loops(), { projector: [0.3], crt: [] });
+        await showPicture(retry);
+        await page.clock.fastForward(1200);
+        assert.deepEqual(await loops(), { projector: [0.3], crt: [1.5] });
+        await live.press('Enter');
+        await assertStreamClosed(retry, 'Stop left the retry open');
+      }),
+  ],
   ...[false, true].map((stills) => [
     `Q1255: Live timeout notice survives ${stills ? 'periodic Stills' : 'the owed first snapshot'}`,
     (page) =>

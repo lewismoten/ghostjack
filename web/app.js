@@ -788,19 +788,24 @@ function scanReleasesCamera(request, owner) {
 }
 // The picture is really playing: settle the loop sound, then Glassmouth says so.
 function liveStarted(me) {
-  if (!liveOn || me !== liveToken) return;
+  const isCurrent = () => liveOn && me === liveToken;
+  if (!isCurrent()) return;
   clearTimeout(liveStartTimer);
   liveFirstFrameCancel?.();
   liveFirstFrameCancel = null;
   setTimeout(() => {
+    if (!isCurrent()) return;
     // the picture's noise with nothing aimed: two frames apart, for wall detection
     const a = liveFrame();
     setTimeout(() => {
+      if (!isCurrent()) return;
       const b = liveFrame();
       if (a && b) liveNoise = lim.diff(a, b);
     }, 500);
   }, 2500);
-  setTimeout(() => liveLoop?.stop(1.5), 1200);
+  setTimeout(() => {
+    if (isCurrent()) liveLoop?.stop(1.5);
+  }, 1200);
   setStatus(
     `${glass.line('liveOpen')} Sound is ${$('video').muted ? 'off' : 'on'}.`,
   );
