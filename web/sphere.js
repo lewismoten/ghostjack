@@ -518,12 +518,16 @@ async function reserveSequence(selected, reservation) {
 // This scope must contain only ordering metadata. A blocked reservation can
 // outlive many save attempts; its callbacks must never retain their snapshots.
 function reserveEdit(selected, edit) {
+  // A restored room can hold translated copies of a reservation that rejected
+  // after the restore. Never reuse those; reserve the edit afresh (Q1295).
+  selected.reservations = selected.reservations.filter((r) => !r.failed);
   const previous = selected.reservations.at(-1);
   if (previous?.edit === edit) return previous;
   const reservation = { edit };
   reservation.ready = reserveSequence(selected, reservation).then(
     (sequence) => (reservation.sequence = sequence),
     (error) => {
+      reservation.failed = true;
       selected.reservations = selected.reservations.filter(
         (r) => r !== reservation,
       );
@@ -597,6 +601,9 @@ function translateReservation(original, offset) {
     checkpointed: original.checkpointed,
     get sequence() {
       return original.sequence;
+    },
+    get failed() {
+      return original.failed;
     },
   };
 }
@@ -1328,17 +1335,40 @@ export function keep(sphere) {
         }
         return p?.calib ?? null;
       }
-      const load = async () => {
+      // Settles once use() has shown its result, so a late refresh can't race it.
+      let settle;
+      const settled = new Promise((resolve) => (settle = resolve));
+      const load = async (refresh = false) => {
         // Once a readable base is on screen, the same replay may finish after
         // use() returns. Room switches, edits and saves fence that late result.
         let replayRevision;
+        // The refresh after waited-for saves may also land after the budget: a
+        // save that commits late must not leave its pre-save read final (Q1294).
+        const late = () =>
+          refresh &&
+          !restoring &&
+          unchanged() &&
+          !saves.get(k)?.size &&
+          !fallbacks.has(k);
         const replayCurrent = () => {
           if (performance.now() >= expires) expire();
-          return replayRevision === undefined
-            ? active()
-            : unchanged() &&
-                selectedRoom.recovered &&
-                selectedRoom.revision === replayRevision;
+          if (replayRevision !== undefined)
+            return (
+              unchanged() &&
+              selectedRoom.recovered &&
+              selectedRoom.revision === replayRevision
+            );
+          return active() || late();
+        };
+        // Show a late refresh only after use() has shown its own result, and
+        // only if it is newer than what is on screen.
+        const showLate = async (base) => {
+          await settled;
+          if (!late() || revisionOf(base.stored) <= selectedRoom.revision)
+            return false;
+          const calibration = await show(base);
+          if (unchanged() && calibration) onCalibration(calibration);
+          return true;
         };
         do {
           const records = await readRoom(k, true);
@@ -1351,9 +1381,17 @@ export function keep(sphere) {
             records,
             replayCurrent,
             async (base) => {
-              selectedRoom.recovered = true;
-              if (base.stored) available = base;
+              // A late base must not change what use() itself shows.
+              if (active()) {
+                selectedRoom.recovered = true;
+                if (base.stored) available = base;
+              }
               if (!saves.get(k)?.size && !fallbacks.has(k)) {
+                if (!active()) {
+                  if (base.stored && (await showLate(base)))
+                    replayRevision = revisionOf(base.stored);
+                  return;
+                }
                 replayRevision = revisionOf(base.stored);
                 if (base.stored) {
                   shownBase = base;
@@ -1363,7 +1401,8 @@ export function keep(sphere) {
             },
           );
           if (!result) continue; // A peer may have compacted a listed key.
-          if (replayCurrent()) {
+          if (replayRevision === undefined && late()) await showLate(result);
+          else if (replayCurrent()) {
             available = result;
             if (released) {
               const calibration = await show(result);
@@ -1380,7 +1419,7 @@ export function keep(sphere) {
         await waiting.done;
         if (!active()) return;
         await reading;
-        if (waiting.pending && active()) await load();
+        if (waiting.pending && active()) await load(true);
       })();
       try {
         timeout = setTimeout(expire, Math.max(0, expires - performance.now()));
@@ -1392,10 +1431,14 @@ export function keep(sphere) {
         released = true;
         clearTimeout(timeout);
       }
-      if (!current() || sphere.edit !== restoreEdit) return;
-      const snapshot = fallbacks.get(k);
-      if (available === shownBase && !snapshot) return sphere.calib;
-      return show(available, snapshot);
+      const shown = (() => {
+        if (!current() || sphere.edit !== restoreEdit) return;
+        const snapshot = fallbacks.get(k);
+        if (available === shownBase && !snapshot) return sphere.calib;
+        return show(available, snapshot);
+      })();
+      settle(Promise.resolve(shown).catch(() => {}));
+      return shown;
     },
     save,
     // Save unsaved paint now, before the sphere is cleared for another room.

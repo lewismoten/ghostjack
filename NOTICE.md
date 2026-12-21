@@ -742,3 +742,10 @@ next Jack-in there that connects, with a six-address regression (Q1291). It
 also made the Q1279 sampler and Q1276 Keychain regressions fail when only the
 inner sample check or only the password lookup's timeout is removed (Q1292),
 and added the missing credits above (Q1293).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made a sphere reload show a
+refresh that arrives after the shared three-second budget when a waited-for
+save committed late, unless newer paint, a save or a room switch fenced it,
+with a regression and a fenced control (Q1294). It also made a restored room
+reserve afresh instead of reusing a translated reservation that rejected after
+the restore, so later saves of that edit reach disk, with a regression (Q1295).
