@@ -1,7 +1,7 @@
 // One long-lived signed-in session with the camera's own web page (headless Chromium).
 // Credentials come from the macOS Keychain item "tethys-camera" (this camera's credential; the name stays); nothing secret is logged.
 /* global acs, g_ref, window -- these run inside the camera's own web page (page.evaluate), where the page defines them */
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { chromium } from 'playwright-core';
 
 const IP = process.env.CAMERA_IP || '192.168.187.254';
@@ -11,18 +11,24 @@ let deviceId = '';
 let signedInAt = 0;
 let chain = Promise.resolve(); // one camera operation at a time
 
-function credentials() {
-  const item = execFileSync(
-    'security',
-    ['find-generic-password', '-s', 'tethys-camera'],
-    { encoding: 'utf8' },
-  );
+async function credentials(remaining) {
+  // Keychain may wait for user interaction. Keep the bridge's deadline timer
+  // responsive even when another sign-in is ahead of status in the queue.
+  const read = (...flags) =>
+    new Promise((resolve, reject) => {
+      execFile(
+        'security',
+        ['find-generic-password', '-s', 'tethys-camera', ...flags],
+        { encoding: 'utf8', timeout: remaining?.(), killSignal: 'SIGKILL' },
+        (err, stdout) => {
+          if (err) reject(new Error('could not read the camera Keychain item'));
+          else resolve(stdout);
+        },
+      );
+    });
+  const item = await read();
   const id = (item.match(/"acct"<blob>="([^"]*)"/) || [])[1];
-  const pass = execFileSync(
-    'security',
-    ['find-generic-password', '-s', 'tethys-camera', '-w'],
-    { encoding: 'utf8' },
-  ).trim();
+  const pass = (await read('-w')).trim();
   if (!id || !pass)
     throw new Error(
       'Keychain item tethys-camera needs an account (device id) and a password',
@@ -35,6 +41,7 @@ async function close() {
   // cacs_logout_req) before closing, instead of dropping the session. Owner
   // report 2026-11-09: a sound from the camera after the bridge stops, until
   // it starts again; an abandoned session is the suspect (unconfirmed).
+  const closing = browser;
   try {
     await page?.evaluate(
       () =>
@@ -51,34 +58,45 @@ async function close() {
     /* page already gone */
   }
   try {
-    await browser?.close();
+    await closing?.close();
   } catch {
     /* already gone */
   }
-  browser = page = null;
+  if (browser === closing) browser = page = null;
 }
 
-async function signIn() {
+async function signIn(remaining) {
   await close();
-  const { id, pass } = credentials();
-  deviceId = id;
-  browser = await chromium.launch();
-  page = await browser.newPage();
-  await page.goto(`http://${IP}/`, {
+  const { id, pass } = await credentials(remaining);
+  const launched = await chromium.launch({ timeout: remaining?.() });
+  // A launch can return after its status has expired and left the queue.
+  try {
+    remaining?.();
+  } catch (error) {
+    await launched.close();
+    throw error;
+  }
+  browser = launched;
+  const tab = await launched.newPage();
+  remaining?.();
+  await tab.goto(`http://${IP}/`, {
     waitUntil: 'networkidle',
     timeout: 20000,
   });
-  await page.waitForTimeout(1500);
-  if (await page.isEnabled('#signin_name')) await page.fill('#signin_name', id);
-  await page.click('#signin_show_pw');
-  await page.fill('#signin_pw', pass);
-  await page.click('#sign_in');
-  await page.waitForFunction(
+  await tab.waitForTimeout(1500);
+  if (await tab.isEnabled('#signin_name')) await tab.fill('#signin_name', id);
+  await tab.click('#signin_show_pw');
+  await tab.fill('#signin_pw', pass);
+  await tab.click('#sign_in');
+  await tab.waitForFunction(
     () => window.acs && acs.ctrl && acs.ctrl({ type: 'get_info' }).sid,
     null,
     { timeout: 15000 },
   );
-  await page.waitForTimeout(1500);
+  await tab.waitForTimeout(1500);
+  remaining?.();
+  page = tab;
+  deviceId = id;
   signedInAt = Date.now();
 }
 
@@ -108,30 +126,38 @@ function send(name, extra, timeout = 10000) {
 
 const failed = (msg) => !msg || (msg.ret && msg.ret.code);
 
-// Run fn(); on a failure, sign in again once and retry.
-function run(fn, { signal, deadline } = {}) {
-  const next = chain.then(async () => {
-    // A settling probe can expire behind another operation or during sign-in.
-    signal?.throwIfAborted();
-    // A settling probe uses the session that just moved. Leave any slow
-    // reconnect to the main snapshot so the probe cannot hold the queue.
-    if (deadline !== undefined) {
-      if (!page) throw new Error('no active camera session');
-      return fn();
-    }
-    if (!page) await signIn();
-    signal?.throwIfAborted();
-    try {
-      return await fn();
-    } catch {
-      signal?.throwIfAborted();
-      await signIn();
-      signal?.throwIfAborted();
-      return fn();
-    }
-  });
+function enqueue(work) {
+  const next = chain.then(work);
   chain = next.catch(() => {});
   return next;
+}
+
+// Run fn(); on a failure, sign in again once and retry.
+async function withSession(fn, { signal, deadline, remaining } = {}) {
+  signal?.throwIfAborted();
+  // A settling probe uses the session that just moved. Leave any slow
+  // reconnect to the main snapshot so the probe cannot hold the queue.
+  if (deadline !== undefined) {
+    if (!page) throw new Error('no active camera session');
+    return fn();
+  }
+  if (!page) await signIn(remaining);
+  signal?.throwIfAborted();
+  remaining?.();
+  try {
+    return await fn();
+  } catch {
+    signal?.throwIfAborted();
+    remaining?.();
+    await signIn(remaining);
+    signal?.throwIfAborted();
+    remaining?.();
+    return fn();
+  }
+}
+
+function run(fn, options) {
+  return enqueue(() => withSession(fn, options));
 }
 
 async function call(name, extra, timeout) {
@@ -203,17 +229,60 @@ export function setNight(mode) {
   });
 }
 
-export function status() {
-  return run(async () => {
-    const conf = await readConf();
-    return {
-      connected: true,
-      night:
-        conf.mode === 'night' ? 'night' : conf.mode === '' ? 'auto' : conf.mode,
-      inNightVision: conf.day_or_night === 2,
-      signedInSeconds: Math.round((Date.now() - signedInAt) / 1000),
-    };
+async function readStatus() {
+  const conf = await readConf();
+  return {
+    connected: true,
+    night:
+      conf.mode === 'night' ? 'night' : conf.mode === '' ? 'auto' : conf.mode,
+    inNightVision: conf.day_or_night === 2,
+    signedInSeconds: Math.round((Date.now() - signedInAt) / 1000),
+  };
+}
+
+// Two cold sign-ins and reads can take 103.5 s even before page creation and
+// form waits. One budget covers those steps, the retry and any queue wait.
+const STATUS_BUDGET_MS = 120_000;
+
+export async function status() {
+  const end = performance.now() + STATUS_BUDGET_MS;
+  const error = new Error('the camera did not answer in time');
+  let timedOut = false;
+  const remaining = () => {
+    const ms = Math.ceil(end - performance.now());
+    if (timedOut || ms <= 0) throw error;
+    return ms;
+  };
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(error);
+    }, STATUS_BUDGET_MS);
   });
+  try {
+    const work = enqueue(async () => {
+      remaining(); // If we expired while queued, leave the current session alone.
+      try {
+        const result = await Promise.race([
+          withSession(readStatus, { remaining }),
+          expired,
+        ]);
+        remaining();
+        return result;
+      } finally {
+        if (timedOut || performance.now() >= end) {
+          // Interrupt pending page actions and release the queue. Late launch
+          // or sign-in completions check their deadline before installing a session.
+          browser?.close().catch(() => {});
+          browser = page = null;
+        }
+      }
+    });
+    return await Promise.race([work, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // A fresh rtsp address; each works for one connection only.
