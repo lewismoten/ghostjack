@@ -714,6 +714,51 @@ async function holdRebase(page, phase = 'encode') {
     await test.ready;
   }, phase);
 }
+// rebaseTest.decoded resolves once the page's next createImageBitmap call has
+// drawn and closed its bitmap, i.e. a stored JPEG has been decoded and restored.
+async function watchNextDecode(page) {
+  await page.evaluate(() => {
+    const native = globalThis.createImageBitmap;
+    globalThis.rebaseTest.decoded = new Promise((resolve) => {
+      globalThis.createImageBitmap = async (...args) => {
+        globalThis.createImageBitmap = native;
+        const bitmap = await native(...args);
+        const close = bitmap.close.bind(bitmap);
+        bitmap.close = () => {
+          close();
+          resolve();
+        };
+        return bitmap;
+      };
+    });
+  });
+}
+// Without a real-time sleep, prove a late write did not land: a real (unfaked)
+// task boundary drains pending continuations, then an empty readwrite
+// transaction completes only after every sphere transaction queued before it.
+async function settleSphereWrites(page) {
+  await page.evaluate(async () => {
+    await new Promise((resolve) => {
+      const { port1, port2 } = new MessageChannel();
+      port1.onmessage = () => {
+        port1.close();
+        resolve();
+      };
+      port2.postMessage(null);
+    });
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('ghostjack-sphere', 1);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('spheres', 'readwrite');
+      tx.oncomplete = resolve;
+      tx.onabort = () => reject(tx.error);
+    });
+    db.close();
+  });
+}
 const rebasePending = (page) =>
   page.evaluate(
     () => globalThis.rebaseTest.testPendingSaves.get('A')?.size ?? 0,
@@ -1324,16 +1369,22 @@ const reservationReloadCases = [
         });
       await saveCenter();
       await other.evaluate(async () => {
-        const { painter, rebaseTest } = globalThis;
+        const { painter } = globalThis;
         painter.sphere.clear();
         await painter.storage.use('B');
         painter.sphere.clear();
-        rebaseTest.loading = painter.storage.use('A');
       });
       // Native IndexedDB and bitmap work runs on real time, independently of
-      // Playwright's paused clock. Let the available stored image decode before
-      // advancing the pending-save deadline in one jump.
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      // Playwright's paused clock. Signal when the stored image has decoded.
+      await watchNextDecode(other);
+      await other.evaluate(() => {
+        const { painter, rebaseTest } = globalThis;
+        rebaseTest.loading = painter.storage.use('A');
+      });
+      // Let the available stored image decode before advancing the
+      // pending-save deadline in one jump. The next command arrives as a new
+      // task, after the reload's queued microtasks have kept that image.
+      await other.evaluate(() => globalThis.rebaseTest.decoded);
       await other.clock.runFor(3001);
       await other.evaluate(() => globalThis.rebaseTest.loading);
       const samples = [
@@ -2484,7 +2535,7 @@ const crossTabCases = [
         test.restore();
         test.release();
       });
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await settleSphereWrites(other);
       assert.deepEqual(
         await page.evaluate(() => globalThis.painter.stored([512, 1024, 1536])),
         {
@@ -2554,7 +2605,7 @@ const crossTabCases = [
         test.unblock();
         await test.drained;
       });
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await settleSphereWrites(other);
       assert.deepEqual(
         await page.evaluate(() => globalThis.painter.stored([512, 1536])),
         {
@@ -3934,8 +3985,24 @@ async function runStorageTests() {
         sphere.clear();
         await storage.use('B');
         sphere.clear();
+        // Release the save only after the reload has decoded the older record.
+        const native = globalThis.createImageBitmap;
+        let decoded;
+        const decoding = new Promise((resolve) => (decoded = resolve));
+        globalThis.createImageBitmap = async (...args) => {
+          globalThis.createImageBitmap = native;
+          const bitmap = await native(...args);
+          const close = bitmap.close.bind(bitmap);
+          bitmap.close = () => {
+            close();
+            decoded();
+          };
+          return bitmap;
+        };
         const loading = storage.use('A');
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await decoding;
+        // A task boundary runs the reload's queued microtasks that keep it.
+        await new Promise((resolve) => setTimeout(resolve, 0));
         sphere.pack = pack;
         release();
         await Promise.all([saving, loading]);

@@ -272,6 +272,11 @@ OpenAI Codex (`gpt-6.1-sol`) fixed Q909–Q911 sphere reload reconciliation,
 expired reservation canvas retention, and the shared room restoration deadline,
 and added browser regression tests.
 
+Correction (Q1297): the co-author trailer on commit 3414c4e names
+`gpt-6.2-astra`, but the Q909–Q911 run log and session record show the work was
+done by `gpt-6.1-sol`, as credited above. The trailer is wrong; history is left
+unchanged.
+
 OpenAI Codex (`gpt-6.2-astra`) fixed Q912–Q914 saved-shot reconciliation,
 keyboard recall and survey gating, and added the Q912–Q915 browser regressions.
 
@@ -762,3 +767,11 @@ verdict cache (Q1307), and strengthened the Q1291 regression to check the
 cache's exact keys and records, reject token, alias and text material, and
 replay a kept verdict through an equivalent URL with a replacement token, so
 keying the cache by the credential-bearing identity now fails it (Q1306).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) replaced the real-time 100 ms
+sleeps in four sphere storage regressions (Q909, the Q849 late-write checks and
+the in-flight save reload case) with deterministic signals: a wrapped bitmap
+decode that resolves once the stored image is restored, and an IndexedDB
+barrier that commits after every earlier sphere transaction (Q1296). It also
+confirmed the Q909–Q911 model credit and recorded the commit trailer correction
+(Q1297).
