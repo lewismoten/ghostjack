@@ -13853,7 +13853,7 @@ export const surveyRaceCases = [
     },
   ]),
   ...[401, 503].map((status) => [
-    `Q1300: peer refresh HTTP ${status} ${status === 401 ? 'requires reauthentication and stops retries' : 'shows the retry delay and recovers'}`,
+    `Q1300: peer refresh HTTP ${status} ${status === 401 ? 'requires reauthentication and stops retries' : 'keeps the advertised retry deadline across a snapshot (Q1317)'}`,
     async (page) => {
       const peer = await shotPeers(page, 10, 30);
       await initialPeerFrame(page);
@@ -13873,8 +13873,8 @@ export const surveyRaceCases = [
           return fetch(url, options);
         };
       }, status);
-      await setSlot(peer, 1, 'changed');
-      await statusIs(peer, /^Shot 1 saved/);
+      await setSlot(peer, 2, 'changed');
+      await statusIs(peer, /^Shot 2 saved/);
       if (status === 401) {
         await statusIs(
           page,
@@ -13893,14 +13893,41 @@ export const surveyRaceCases = [
         assert.ok(await page.locator('#keyAll').isDisabled());
       } else {
         const notice = page.locator('#shotsLoadStatus');
+        const reads = () => page.evaluate(() => globalThis.probe.peerReads);
+        const firstRetry =
+          'Saved shots could not be loaded. Retrying in 1 second.';
+        const secondRetry =
+          'Saved shots could not be loaded. Retrying in 2 seconds.';
         await notice.waitFor({ state: 'visible' });
-        assert.match(await notice.textContent(), /Retrying in \d+ seconds?\./);
+        assert.equal(await notice.textContent(), firstRetry);
         assert.ok(await page.locator('#keyAll').isDisabled());
+        await page.clock.fastForward(999);
+        assert.equal(await reads(), 1);
+        await page.clock.fastForward(1);
+        assert.equal(await reads(), 2);
+        assert.equal(await notice.textContent(), secondRetry);
+
+        await page.clock.fastForward(400);
+        const slot = page.locator('#keys [data-slot="1"]');
+        const before = await slot.evaluate((b) => b.style.backgroundImage);
+        await colorSnapshots(page, 'red');
+        await page.evaluate(() => document.getElementById('shot').click());
+        // The new thumbnail reaches renderKeys and its flush in the same turn.
+        await page.waitForFunction((before) => {
+          const image = document.querySelector('#keys [data-slot="1"]').style
+            .backgroundImage;
+          return image && image !== before;
+        }, before);
+        assert.equal(await reads(), 2);
+        assert.equal(await notice.textContent(), secondRetry);
         await page.evaluate(() => (globalThis.probe.peerReadStatus = 0));
-        await page.clock.fastForward(31000);
+        await page.clock.fastForward(1599);
+        assert.equal(await reads(), 2);
+        await page.clock.fastForward(1);
+        assert.equal(await reads(), 3);
         await page.waitForFunction(() => {
-          const key = document.querySelector('#keys [data-slot="1"]');
-          return !key.disabled && key.title === '1: changed';
+          const key = document.querySelector('#keys [data-slot="2"]');
+          return !key.disabled && key.title === '2: changed';
         });
         assert.ok(await notice.isHidden());
       }

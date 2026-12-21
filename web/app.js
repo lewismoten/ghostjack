@@ -3609,7 +3609,9 @@ async function reconcileShotPics() {
     request.picsRefreshing && (!request.picsFlushing || !$('grid').hidden)
       ? checkPeerShotEdits(readPicCache(key).records)
       : null;
-  if (request.picsFlushing) return;
+  // After a failed verification GET, leave the advertised timer in charge.
+  // Snapshots can still stage thumbnails for the flush at that deadline.
+  if (request.picsFlushing || request.waitingToReadShots) return;
   request.picsFlushing = true;
   clearTimeout(request.picsRetryTimer);
   let deadline, verified;
@@ -3627,6 +3629,7 @@ async function reconcileShotPics() {
     }
     const delay = request.picsRetryDelay ?? 1000;
     request.picsRetryTimer = setTimeout(() => {
+      request.waitingToReadShots = false;
       if (request === bridgeRequest) reconcileShotPics();
     }, delay);
     request.picsRetryDelay = Math.min(delay * 2, 30000);
@@ -3646,6 +3649,7 @@ async function reconcileShotPics() {
       const shots = await readShots(request);
       if (request !== bridgeRequest) return finish(false);
       if (!shots) {
+        request.waitingToReadShots = true;
         showShotsRetry(
           'Saved shots could not be loaded.',
           request.picsRetryDelay ?? 1000,
