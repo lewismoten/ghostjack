@@ -762,3 +762,9 @@ verdict cache (Q1307), and strengthened the Q1291 regression to check the
 cache's exact keys and records, reject token, alias and text material, and
 replay a kept verdict through an equivalent URL with a replacement token, so
 keying the cache by the credential-bearing identity now fails it (Q1306).
+
+OpenAI Codex (gpt-6.2-astra) made peer shot refreshes show the existing Uplink
+guidance on an expired token and the retry delay on a transient failure
+(Q1300). It revalidated the current shot marker after a peer edit (Q1301) and
+tested rollback and keyboard recall in both tabs after a delayed shot write
+(Q1302).
