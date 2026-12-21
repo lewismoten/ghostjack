@@ -675,3 +675,7 @@ Claude Opus 5.5 (Claude Code) widened the Jack-in status deadline to cover the
 camera's own sign-in and read worst case, keeping the short hello probe and
 immediate cancellation, with slow-but-valid status regressions under both
 motion preferences (Q1263).
+
+OpenAI Codex fixed duplicate speech submission across Jack-ins and added
+synthetic browser tests for reconnects, address and token changes, and a
+delayed speech receipt (Q1278).
