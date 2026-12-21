@@ -742,3 +742,11 @@ next Jack-in there that connects, with a six-address regression (Q1291). It
 also made the Q1279 sampler and Q1276 Keychain regressions fail when only the
 inner sample check or only the password lookup's timeout is removed (Q1292),
 and added the missing credits above (Q1293).
+
+Claude Opus 5.5 (Claude Code) made a speech job that ends unseen leave a fresh
+verdict record under its canonical endpoint only, so neither the address as
+typed (with any discarded path label) nor the original job object stays in the
+verdict cache (Q1307), and strengthened the Q1291 regression to check the
+cache's exact keys and records, reject token, alias and text material, and
+replay a kept verdict through an equivalent URL with a replacement token, so
+keying the cache by the credential-bearing identity now fails it (Q1306).

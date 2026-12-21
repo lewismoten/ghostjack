@@ -44,7 +44,7 @@ async function openApp(
       // A read-only observer on the speech job records (Q1291).
       appSource +=
         '\nglobalThis.testSayJobs = () => ({ pending: [...pendingSays.values()],' +
-        ' outcomes: [...sayOutcomes.values()] });\n';
+        ' outcomes: [...sayOutcomes] });\n';
     } else if (isolate === 'find-bitmaps') {
       const marker = 'function runFrame(run, f, prov) {';
       assert.ok(appSource.includes(marker));
@@ -7555,11 +7555,13 @@ export const reloadCases = [
           return fetch(url, options);
         };
       });
+      // Pending jobs by their endpoint; kept verdicts exactly as stored, key
+      // and record, so a token or typed alias in either one shows (Q1306).
       const jobs = () =>
         page.evaluate(() => {
           const { pending, outcomes } = globalThis.testSayJobs();
           const shape = (job) => ({
-            address: new URL(job.address).pathname,
+            place: new URL(job.place).pathname,
             finished: !!job.finished,
             text: 'text' in job,
             // The identity and its receipt key derive from the token.
@@ -7567,17 +7569,27 @@ export const reloadCases = [
               (key) => key in job,
             ),
           });
-          return { pending: pending.map(shape), outcomes: outcomes.map(shape) };
+          return {
+            pending: pending.map(shape),
+            outcomes: JSON.parse(JSON.stringify(outcomes)),
+          };
         });
+      const origin = new URL(page.url()).origin;
+      const kept = (name) => {
+        const place = `${origin}/${name}/api/say`;
+        return [place, { place, line: busy, finished: true }];
+      };
       const status = page.locator('#sayStatus');
       const busy = "Line's busy. text too long";
       const names = ['C1', 'C2', 'C3', 'C4', 'C5', 'C6'];
+      const label = 'discarded-fixture-label';
       for (const [i, name] of names.entries()) {
         await page.evaluate(
           (i) => (document.getElementById('token').value = 'token-' + i),
           i,
         );
-        await connect(name);
+        // Each Jack-in types an alias whose label the endpoint drops (Q1307).
+        await connect(`${label}/../${name}`);
         await statusIs(page, /Night vision:/);
         await page.evaluate(() => {
           document.getElementById('sayText').value = 'Test line';
@@ -7595,35 +7607,32 @@ export const reloadCases = [
         // Jack out left the Speak panel quiet; the failure is not shown there.
         assert.notEqual(await status.textContent(), busy);
       }
-      // No pending record remains, and only the newest four verdicts stay,
-      // without their text or credential.
-      assert.deepEqual(await jobs(), {
+      // No pending record remains, and only the newest four verdicts stay:
+      // each a fresh record under its canonical endpoint, without its text,
+      // credential or typed alias.
+      const stored = await jobs();
+      assert.deepEqual(stored, {
         pending: [],
-        outcomes: names.slice(2).map((name) => ({
-          address: '/' + name,
-          finished: true,
-          text: false,
-          credential: false,
-        })),
+        outcomes: names.slice(2).map(kept),
       });
+      for (const secret of ['token-', label, 'Test line', '..'])
+        assert.ok(!JSON.stringify(stored).includes(secret), secret);
       // A returning Jack-in on an evicted address sees a quiet line.
       await connect('C1');
       await statusIs(page, /Night vision:/);
       assert.equal(await status.textContent(), 'Quiet on the line.');
       assert.ok(await page.locator('#sayGo').isEnabled());
       // One on a kept address sees its verdict once it connects, which
-      // consumes it.
+      // consumes it, through another equivalent URL and a replacement
+      // accepted token: the verdict is kept by endpoint alone (Q1306).
       await page.evaluate(
-        () => (document.getElementById('token').value = 'token-5'),
+        () => (document.getElementById('token').value = 'replacement-token'),
       );
-      await connect('C6');
+      await connect('./C6');
       await statusIs(page, /Night vision:/);
       assert.equal(await status.textContent(), busy);
       assert.ok(await page.locator('#sayGo').isEnabled());
-      assert.deepEqual(
-        (await jobs()).outcomes.map((job) => job.address),
-        ['/C3', '/C4', '/C5'],
-      );
+      assert.deepEqual((await jobs()).outcomes, ['C3', 'C4', 'C5'].map(kept));
       // Forget clears the rest.
       await page.locator('#forgetIce').evaluate((b) => b.click());
       assert.deepEqual(await jobs(), { pending: [], outcomes: [] });
