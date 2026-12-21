@@ -3030,6 +3030,104 @@ async function checkNoticeAccessibility(page) {
 }
 
 export const reloadCases = [
+  [
+    'Q1281: switching during Stills startup leaves one periodic snapshot pending on B',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+      await page.evaluate(
+        () => (document.getElementById('stills').value = '60'),
+      );
+      await connect('A');
+      await aimReady(page);
+      await page.clock.runFor(1000);
+      await connect('B');
+      await aimReady(page);
+      await page.clock.runFor(350);
+      await page.waitForFunction(
+        () => !document.getElementById('shotSave').disabled,
+      );
+      const captures = () =>
+        page.evaluate(() => globalThis.probe.snapshotBridges);
+      assert.deepEqual(await captures(), ['A', 'B']);
+      await page.evaluate(() => (globalThis.probe.holdSnapshot = true));
+      // A's startup deadline passes 500 ms into B's connection.
+      await page.clock.runFor(200);
+      assert.deepEqual(await captures(), ['A', 'B']);
+      await page.clock.runFor(1000);
+      assert.deepEqual(await captures(), ['A', 'B', 'B']);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshotResponses),
+        2,
+      );
+      await page.evaluate(() => globalThis.probe.resumeSnapshot());
+    },
+  ],
+  [
+    'Q1282: the Rig sheet, mic level and voice choices follow the current bridge',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        const fetch = window.fetch;
+        probe.voiceReads = [];
+        window.fetch = async (url, options) => {
+          const [, bridge, , resource] = new URL(url).pathname.split('/');
+          if (resource === 'info') {
+            if (bridge === 'B')
+              await new Promise((resolve) => (probe.releaseInfo = resolve));
+            return Response.json({
+              system: { model: 'Model ' + bridge },
+              mic: { level: bridge === 'A' ? 77 : 11 },
+            });
+          }
+          if (resource === 'voices') {
+            probe.voiceReads.push(bridge);
+            if (bridge === 'A')
+              await new Promise((resolve) => (probe.releaseVoices = resolve));
+            return Response.json({ voices: ['Voice ' + bridge] });
+          }
+          return fetch(url, options);
+        };
+      });
+      await connect('A');
+      await aimReady(page);
+      await page.evaluate(() => document.getElementById('infoLoad').onclick());
+      const sheet = page.locator('#infoList');
+      const mic = page.locator('#s-mic');
+      assert.match(await sheet.textContent(), /Model A/);
+      assert.equal(await mic.inputValue(), '77');
+      await connect('B');
+      await page.waitForFunction(() => globalThis.probe.releaseInfo);
+      assert.doesNotMatch(
+        await page.locator('#device').textContent(),
+        /Model A/,
+      );
+      assert.doesNotMatch(await sheet.textContent(), /Model A|level 77/);
+      assert.notEqual(await mic.inputValue(), '77');
+      assert.equal(await page.locator('#s-mic + output').textContent(), '--');
+      await page.evaluate(() => globalThis.probe.releaseInfo());
+      await page.waitForFunction(() =>
+        document.getElementById('device').textContent.includes('Model B'),
+      );
+      assert.match(await sheet.textContent(), /Model B/);
+      assert.equal(await mic.inputValue(), '11');
+      assert.equal(await page.locator('#s-mic + output').textContent(), '11');
+      await page.evaluate(() => globalThis.probe.releaseVoices());
+      const voices = page.locator('#sayVoice option');
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.voiceReads), [
+        'A',
+        'B',
+      ]);
+      assert.deepEqual(await voices.allTextContents(), [
+        'Default voice',
+        'Voice B',
+      ]);
+      await page.locator('#sayVoice').selectOption('Voice B', { force: true });
+      await jackOut(page);
+      assert.deepEqual(await voices.allTextContents(), ['Default voice']);
+    },
+  ],
   ...[false, true].map((locks) => [
     `Q1072: denied order database ${locks ? 'with' : 'without'} Web Locks`,
     async (page) => {

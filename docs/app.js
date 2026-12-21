@@ -87,6 +87,7 @@ let lost = false,
   token = '',
   connected = null, // the Jack-in whose handshake succeeded
   autoSnapTimer = 0,
+  stillsTimer = 0,
   crop = null,
   lastMove = 0;
 // A reply belongs to its bridge's pose across Jack-ins. An unread response
@@ -119,14 +120,15 @@ function setConnectionState(state, first = false) {
   const offline = state === 'disconnected';
   connected = on ? bridgeRequest : null;
   const label = on ? 'Jacked in' : offline ? 'Flatline' : 'Connecting';
-  $('device').hidden = !on; // the header shows the camera only when one is jacked in
+  if (!on) clearRig();
   for (const id of controls) $(id).disabled = !on;
   $('sayGo').disabled = !on || !!connected.sayJob;
   if (on && connected.sayJob) resumeSay(connected, true);
   $('jackOut').disabled = offline;
   renderKeys();
-  if (on && Number($('stills').value)) setTimeout(stillsTick, 1500);
-  if (!on) clearTimeout(stillsTimer);
+  clearTimeout(stillsTimer);
+  if (on && Number($('stills').value))
+    stillsTimer = setTimeout(stillsTick, 1500, connected);
   // Flatlined: whatever was last on screen stays, drained to grayscale.
   $('stage').classList.toggle('flat', !on);
   if (on) $('lastBar').hidden = true;
@@ -146,7 +148,7 @@ function setConnectionState(state, first = false) {
     `Connection: ${label.toLowerCase()}. Open the Uplink tab`,
   );
   $('demoText').hidden = !offline;
-  if (on) loadVoices();
+  if (on) loadVoices(connected);
   $('demo').hidden = !offline;
   $('light').classList.toggle('on', on);
   $('hConn').textContent = label.toUpperCase();
@@ -469,7 +471,7 @@ async function connect(e) {
       );
       lost = false;
       attachRecorder();
-      loadDevice(request);
+      loadInfo(request, false);
       loadAim(request, current).then(() => {
         if (!current()) return;
         request.ready = request.pose.trusted;
@@ -527,16 +529,6 @@ function setEye(who) {
   $('eye').classList.remove('flip');
   void $('eye').offsetWidth;
   $('eye').classList.add('flip');
-}
-async function loadDevice(request) {
-  try {
-    const r = await cameraFetch(request, '/api/info');
-    const j = await r.json();
-    if (request === connected && r.ok && j.system?.model)
-      $('device').textContent = `Rig: ${j.system.model.replace(/ \(.*/, '')}`;
-  } catch {
-    /* leave the line as it was */
-  }
 }
 const showNight = (m) => {
   $('hNight').textContent = m === 'night' ? 'NV IR ON' : 'NV AUTO';
@@ -4312,6 +4304,9 @@ const sliders = {
   sharpness: 's-sharpness',
 };
 function fill(info) {
+  const model = info.system?.model;
+  $('device').textContent = model ? `Rig: ${model.replace(/ \(.*/, '')}` : '';
+  $('device').hidden = !model;
   const rows = [];
   const add = (k, v) =>
     v !== undefined && v !== null && rows.push([k, String(v)]);
@@ -4359,7 +4354,14 @@ function fill(info) {
   if (i) for (const [k, id] of Object.entries(sliders)) setSlider(id, i[k]);
   if (info.mic) setSlider('s-mic', info.mic.level);
 }
-const blank = () =>
+function clearRig() {
+  $('device').hidden = true;
+  $('device').textContent = '';
+  for (const id of [...Object.values(sliders), 's-mic']) {
+    $(id).value = $(id).defaultValue;
+    $(id).nextElementSibling.textContent = '--';
+  }
+  $('sayVoice').options.length = 1; // Keep the bridge's default voice.
   $('infoList').replaceChildren(
     ...[
       'Type',
@@ -4381,24 +4383,26 @@ const blank = () =>
       return [dt, dd];
     }),
   );
-blank();
+}
 function setSlider(id, v) {
   if (v === undefined) return;
   $(id).value = v;
   $(id).nextElementSibling.textContent = v;
 }
-async function loadInfo(request) {
+async function loadInfo(request, announce = true) {
   if (!request || request !== connected) return;
-  setStatus('Looking the rig over...');
+  if (announce) setStatus('Looking the rig over...');
   try {
-    const r = await cameraFetch(request, '/api/info');
+    const r = await cameraFetch(request, '/api/info', {
+      signal: request.line.signal,
+    });
     const j = await r.json();
     if (request !== connected) return;
     if (!r.ok) throw new Error(j.error);
     fill(j);
-    setStatus('Rig read. Everything on the sheet.');
+    if (announce) setStatus('Rig read. Everything on the sheet.');
   } catch (e) {
-    if (request !== connected) return;
+    if (request !== connected || !announce) return;
     setStatus(`Could not read camera info: ${e.message}`, true);
   }
 }
@@ -4482,19 +4486,20 @@ $('uplinkState').onclick = () => selectTab('uplink', true);
 $('demoHelp').onclick = () => selectTab('uplink', true);
 
 // Glassmouth says: speak through the camera's speaker (one line at a time; the bridge queues them).
-let voicesLoaded = false;
-async function loadVoices() {
-  if (voicesLoaded) return;
-  voicesLoaded = true;
+async function loadVoices(request) {
   try {
-    const j = await (await api('/api/voices')).json();
+    const r = await cameraFetch(request, '/api/voices', {
+      signal: request.line.signal,
+    });
+    const j = await r.json();
+    if (request !== connected || !r.ok) return;
     for (const v of j.voices || []) {
       const o = document.createElement('option');
       o.value = o.textContent = v;
       $('sayVoice').append(o);
     }
   } catch {
-    voicesLoaded = false;
+    // The default voice is available even if the list could not be read.
   }
 }
 $('sayChime').oninput = () => {
@@ -5659,20 +5664,19 @@ function showLastFrame() {
 // Stills (bank-camera mode): one quiet snapshot every N seconds while not live.
 // Each still waits for the previous one, so slow cameras never pile up
 // requests. Going live pauses it; jacking out stops it.
-var stillsTimer = 0; // var: setConnectionState touches it during start-up
-var stillsCount = 0;
-function stillsTick() {
+let stillsCount = 0;
+function stillsTick(request) {
+  if (!request || request !== connected) return;
   clearTimeout(stillsTimer);
   const every = Number($('stills').value) * 1000;
-  if (!every || !connected) return;
+  if (!every) return;
   if (liveOn) {
-    stillsTimer = setTimeout(stillsTick, 1000);
+    stillsTimer = setTimeout(stillsTick, 1000, request);
     return;
   }
   const started = Date.now();
-  const request = bridgeRequest;
   snapshot(true).then((result) => {
-    if (request !== bridgeRequest) return;
+    if (request !== connected) return;
     if (result?.current && result.captured) {
       stillsCount++;
       setStatus(
@@ -5682,6 +5686,7 @@ function stillsTick() {
     stillsTimer = setTimeout(
       stillsTick,
       Math.max(250, every - (Date.now() - started)),
+      request,
     );
   });
 }
@@ -5691,6 +5696,6 @@ $('stills').onchange = () => {
   if ($('stills').value === '0') {
     clearTimeout(stillsTimer);
     setStatus('Stills off.');
-  } else stillsTick();
+  } else stillsTick(connected);
 };
 $('stills').value = store.get('stills', '0');
