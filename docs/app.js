@@ -2572,6 +2572,7 @@ function renderKeys() {
       : `go to shot ${n}${s ? '' : ' (empty)'}`;
     b.setAttribute('aria-label', `${n} ${caption}: ${action}`);
   }
+  renderNaming();
 }
 const SHOT_READ_TIMEOUT_MS = 5000;
 const SHOTS_REPAIR =
@@ -2788,6 +2789,15 @@ function setMode(on) {
   renderKeys();
   if (on) setStatus('SET: press a number to save this view there.');
 }
+const sameCrop = (a, b) =>
+  (!a && !b) || (a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.002));
+function atShotLocation(s) {
+  return (
+    Math.abs(s.pan - pan) < 2 &&
+    Math.abs(s.tilt - tilt) < 2 &&
+    sameCrop(s.crop, crop)
+  );
+}
 // A readback decodes fresh objects, including untouched slots. Compare the
 // saved definition exactly, keeping an empty slot distinct from a named center.
 function sameShot(a, b) {
@@ -2832,11 +2842,7 @@ async function pressSlot(n) {
     if (me !== aimRun || request !== bridgeRequest || request.picsRefreshing)
       return;
   }
-  const recalled = shots[n - 1];
-  const s = recalled ?? CENTER;
-  const here = () => Math.abs(s.pan - pan) < 2 && Math.abs(s.tilt - tilt) < 2;
-  atSlot = here() ? n : 0;
-  renderKeys();
+  const s = shots[n - 1] ?? CENTER;
   // zoom first, so the snapshot after the move is already framed
   renewSnapshotController(bridgeRequest);
   if (s.crop) {
@@ -2846,8 +2852,10 @@ async function pressSlot(n) {
   } else {
     setZoom(1);
   }
+  atSlot = atShotLocation(s) ? n : 0;
+  renderKeys();
   setStatus(`Shot ${n}: ${s.name}.`);
-  if (here()) {
+  if (atSlot) {
     if (!liveOn) snapshot(true);
     return;
   }
@@ -2856,8 +2864,7 @@ async function pressSlot(n) {
     me === aimRun &&
     request === bridgeRequest &&
     trip?.reached !== false &&
-    sameShot(shots[n - 1], recalled) &&
-    here()
+    atShotLocation(shots[n - 1] ?? CENTER)
   ) {
     atSlot = n;
     renderKeys();
@@ -3272,10 +3279,11 @@ const poseKey = (s) =>
   `${s.pan},${s.tilt},${s.crop ? s.crop.map((v) => v.toFixed(4)).join(',') : ''}`;
 // After a Find stopped mid-walk the estimate is stale: Snapshot and Download
 // still work, but nothing may file the picture under a pose (Q1216).
+function poseIsSettled() {
+  return aimReady() && !aim && !poseLost(bridgeRequest);
+}
 function settledPose() {
-  return aimReady() && !aim && !poseLost(bridgeRequest)
-    ? poseKey({ pan, tilt, crop })
-    : null;
+  return poseIsSettled() ? poseKey({ pan, tilt, crop }) : null;
 }
 const editKey = (key, n) => `gm-shotedit:${key}:${n}`;
 // Only captures of the same view compete on freshness. Break equal capture
@@ -3545,7 +3553,7 @@ function mergeShotPics(key, persist, verified) {
       shots[i] = request.savedShots[i] = verified.shots[i];
       if (
         atSlot === i + 1 &&
-        !samePose(settledPose(), poseKey(shots[i] ?? CENTER))
+        (!poseIsSettled() || !atShotLocation(shots[i] ?? CENTER))
       )
         atSlot = 0;
     }
@@ -3726,19 +3734,12 @@ async function rememberShotPic(
     /* not a picture the browser can read */
   }
 }
-const sameCrop = (a, b) =>
-  (!a && !b) || (a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.002));
 // After a snapshot: if the camera is at one or more shots, refresh them.
 function rememberPose(blob, request, capture, current) {
   const slots = [];
   for (let n = 1; n <= 9; n++) {
     const s = shots[n - 1] ?? CENTER;
-    if (
-      Math.abs(s.pan - pan) < 2 &&
-      Math.abs(s.tilt - tilt) < 2 &&
-      sameCrop(s.crop, crop)
-    )
-      slots.push(shotPicTarget(n));
+    if (atShotLocation(s)) slots.push(shotPicTarget(n));
   }
   if (slots.length) rememberShotPic(slots, blob, request, capture, current);
 }
@@ -3877,22 +3878,80 @@ async function answerAsk(question, choice, text) {
 setInterval(pollAsk, 2000);
 
 // Name the shot in a small form that takes the strip's place (no pop-up).
+// The form is bound to the definition it shows, not just the slot number: a
+// Save or Clear must not replace a shot another tab saved there that this
+// person has never seen (Q1314).
 var naming = 0;
+var namingSeen = null;
+var namingHeld = false;
 function askName(n) {
   naming = n;
+  namingSeen = shots[n - 1] ?? null;
+  namingHeld = false;
   $('shotLabel').textContent = `Shot ${n} name`;
-  $('shotName').value = shots[n - 1]?.name ?? `Shot ${n}`;
-  $('shotClear').hidden = !shots[n - 1];
-  $('keys').hidden = true;
+  $('shotName').value = namingSeen?.name ?? `Shot ${n}`;
   $('shotForm').hidden = false;
+  $('keys').hidden = true;
+  renderNaming();
   $('shotName').focus();
   $('shotName').select();
   setStatus(`Name shot ${n}, then Save (Enter). Esc cancels.`);
 }
 function closeName() {
   naming = 0;
+  namingSeen = null;
+  namingHeld = false;
   $('shotForm').hidden = true;
   $('keys').hidden = false;
+}
+// Another tab published an edit to slot n that this page has not yet checked
+// against the bridge's list. Until the check lands, the slot's definition is
+// unknown here.
+function peerEditUnverified(n) {
+  const request = bridgeRequest;
+  if (!request?.knownShotEdits) return false;
+  let record;
+  try {
+    record = readEdit(picsKey(), n);
+  } catch {
+    return false;
+  }
+  return (
+    !!record &&
+    Object.hasOwn(record, 'shot') &&
+    JSON.stringify(record) !== request.knownShotEdits[n - 1]
+  );
+}
+// Hold Save and Clear while the open slot has an unverified peer edit, and
+// show a verified replacement before either can act on it.
+function renderNaming() {
+  const n = naming;
+  if (!n) return;
+  const held = peerEditUnverified(n);
+  const current = shots[n - 1] ?? null;
+  if (!held && !sameShot(current, namingSeen)) {
+    const name = $('shotName');
+    if (name.value.trim() === (namingSeen?.name ?? `Shot ${n}`))
+      name.value = current?.name ?? `Shot ${n}`;
+    namingSeen = current;
+    setStatus(
+      current
+        ? `Shot ${n} was changed in another window: now ${current.name}. Save or Clear again to replace it.`
+        : `Shot ${n} was cleared in another window. Save again to use it.`,
+    );
+  } else if (held && !namingHeld)
+    setStatus(
+      `Shot ${n} was changed in another window. Checking the bridge before Save or Clear.`,
+    );
+  namingHeld = held;
+  $('shotSubmit').disabled = held;
+  $('shotClear').disabled = held;
+  $('shotClear').hidden = !namingSeen;
+}
+// True when the open form still describes the slot as the bridge has it.
+function namingCurrent(n) {
+  renderNaming();
+  return !namingHeld && sameShot(shots[n - 1] ?? null, namingSeen);
 }
 function storeShot(n, shot) {
   const request = bridgeRequest;
@@ -4113,11 +4172,13 @@ $('shotForm').onsubmit = (e) => {
   e.preventDefault();
   const n = naming,
     name = $('shotName').value.trim().slice(0, 24);
+  if (n && !namingCurrent(n)) return;
   closeName();
   if (n && name) storeShot(n, { name, pan, tilt, crop });
 };
 $('shotClear').onclick = () => {
   const n = naming;
+  if (n && !namingCurrent(n)) return;
   closeName();
   if (n) storeShot(n, null);
 };

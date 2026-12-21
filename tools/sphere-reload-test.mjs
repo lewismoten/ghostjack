@@ -13933,10 +13933,109 @@ export const surveyRaceCases = [
       }
     },
   ]),
-  ...['rename', 'pan', 'crop'].map((change) => [
-    `Q1301: peer ${change} revalidates the recalled shot's current marker`,
+  // Q1314: an open naming form is bound to the shot it showed. A peer's
+  // unverified edit to that slot holds Save and Clear; once verified, the
+  // replacement is shown before either can act. Other slots stay usable.
+  ...['same', 'none', 'other'].map((peerSlot) => [
+    `Q1314: an open Clear form ${
+      {
+        same: 'holds through a peer replacement and 503 until it shows it',
+        none: 'clears and saves its slot with no peer edit',
+        other: 'stays usable when a peer edits another slot',
+      }[peerSlot]
+    }`,
     async (page) => {
-      const peer = await shotPeers(page, 10, change === 'pan' ? 30 : 10);
+      const peer = await shotPeers(page, 10, 30);
+      await initialPeerFrame(page);
+      const shared = () => peer.evaluate(() => globalThis.peerShots());
+      await page.evaluate(() => {
+        const fetch = window.fetch;
+        const probe = globalThis.probe;
+        probe.peerReadStatus = 503;
+        window.fetch = (url, options) => {
+          if (
+            url.endsWith('/A/api/shots') &&
+            !options.method &&
+            probe.peerReadStatus
+          )
+            return Promise.resolve(
+              new Response(null, { status: probe.peerReadStatus }),
+            );
+          return fetch(url, options);
+        };
+        document.getElementById('keySet').click();
+        document.querySelector('#keys [data-slot="1"]').click();
+      });
+      const form = page.locator('#shotForm');
+      const clear = page.locator('#shotClear');
+      const save = page.locator('#shotSubmit');
+      assert.equal(await page.locator('#shotName').inputValue(), 's1');
+      if (peerSlot === 'none') {
+        assert.ok(await clear.isEnabled());
+        await clear.click();
+        await statusIs(page, /^Shot 1 cleared\.$/);
+        assert.equal((await shared())[0], null);
+        await setSlot(page, 1, 'again');
+        await statusIs(page, /^Shot 1 saved: again\.$/);
+        assert.equal((await shared())[0].name, 'again');
+        return;
+      }
+      const slot = peerSlot === 'same' ? 1 : 2;
+      await setSlot(peer, slot, 'replacement');
+      await statusIs(peer, new RegExp(`^Shot ${slot} saved`));
+      const notice = page.locator('#shotsLoadStatus');
+      await notice.waitFor({ state: 'visible' });
+      assert.match(await notice.textContent(), /Retrying in \d+ seconds?\./);
+      assert.ok(await page.locator('#keyAll').isDisabled());
+      assert.equal((await shared())[slot - 1].name, 'replacement');
+      if (peerSlot === 'other') {
+        assert.ok(await clear.isEnabled());
+        assert.ok(await save.isEnabled());
+        await clear.click();
+        await statusIs(page, /^Shot 1 cleared\.$/);
+        const list = await shared();
+        assert.equal(list[0], null);
+        assert.equal(list[1].name, 'replacement');
+        return;
+      }
+      assert.ok(await clear.isDisabled(), 'Clear waits for verification');
+      assert.ok(await save.isDisabled(), 'Save waits for verification');
+      await statusIs(page, /^Shot 1 was changed in another window\. Checking/);
+      // Even a programmatic tap or submit is refused while unverified.
+      await page.evaluate(() => {
+        document.getElementById('shotClear').onclick();
+        document.getElementById('shotForm').requestSubmit();
+      });
+      await page.clock.runFor(500);
+      assert.equal((await shared())[0].name, 'replacement');
+      assert.ok(await form.isVisible());
+      // Verification lands: the form shows the replacement before acting.
+      await page.evaluate(() => (globalThis.probe.peerReadStatus = 0));
+      await page.clock.fastForward(31000);
+      await page.waitForFunction(
+        () => !document.getElementById('shotClear').disabled,
+      );
+      assert.equal(await page.locator('#shotName').inputValue(), 'replacement');
+      await statusIs(
+        page,
+        /^Shot 1 was changed in another window: now replacement\./,
+      );
+      assert.equal((await shared())[0].name, 'replacement');
+      // Having seen it, a deliberate Clear now applies.
+      await clear.click();
+      await statusIs(page, /^Shot 1 cleared\.$/);
+      assert.equal((await shared())[0], null);
+    },
+  ]),
+  ...[
+    ['Q1301', 'rename', 10, 10, 1, true],
+    ['Q1301', 'pan', 10, 30, 1, false],
+    ['Q1301', 'crop', 10, 10, 1, false],
+    ['Q1315', 'unrelated rename within recall tolerance', 11, 20, 2, true],
+  ].map(([id, change, firstPan, secondPan, edited, current]) => [
+    `${id}: peer ${change} revalidates the recalled shot's current marker`,
+    async (page) => {
+      const peer = await shotPeers(page, firstPan, secondPan);
       await initialPeerFrame(page);
       const slot = page.locator('#keys [data-slot="1"]');
       await slot.focus();
@@ -13948,12 +14047,64 @@ export const surveyRaceCases = [
           slider.value = '2';
           slider.dispatchEvent(new Event('input'));
         });
+      await setSlot(peer, edited, 'edited');
+      await statusIs(peer, new RegExp(`^Shot ${edited} saved`));
+      await page.waitForFunction((n) => {
+        const key = document.querySelector(`#keys [data-slot="${n}"]`);
+        return !key.disabled && key.title === `${n}: edited`;
+      }, edited);
+      assert.equal(
+        await slot.getAttribute('aria-current'),
+        current ? 'location' : null,
+      );
+      assert.equal(
+        await slot.evaluate((b) => b.classList.contains('at')),
+        current,
+      );
+      assert.equal(
+        (await cellState(page)).pose,
+        `Pan +${firstPan} · Tilt 0 (estimated)`,
+      );
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travelRequests),
+        [],
+      );
+    },
+  ]),
+  ...['rename', 'pan', 'crop'].map((change) => [
+    `Q1316: a peer ${change} during travel revalidates the arrival marker`,
+    async (page) => {
+      const peer = await shotPeers(page, -30, change === 'pan' ? 30 : 10);
+      const slot = page.locator('#keys [data-slot="1"]');
+      await page.evaluate(() => (globalThis.probe.holdTravel = true));
+      await slot.focus();
+      await page.keyboard.press('1');
+      await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      if (change === 'crop')
+        await peer.locator('#zoom').evaluate((slider) => {
+          slider.value = '2';
+          slider.dispatchEvent(new Event('input'));
+        });
       await setSlot(peer, 1, 'edited');
       await statusIs(peer, /^Shot 1 saved/);
       await page.waitForFunction(() => {
         const key = document.querySelector('#keys [data-slot="1"]');
         return !key.disabled && key.title === '1: edited';
       });
+      await page.evaluate(() => globalThis.probe.resumeTravel());
+      await page.clock.runFor(2200);
+      await statusIs(page, /^There\./);
+      assert.match(
+        (await cellState(page)).pose,
+        /^Pan \+10 · Tilt 0 \(estimated\)/,
+      );
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.travelRequests.map(({ dx, dy }) => [dx, dy]),
+        ),
+        [[40, 0]],
+      );
       assert.equal(
         await slot.getAttribute('aria-current'),
         change === 'rename' ? 'location' : null,
@@ -13961,10 +14112,6 @@ export const surveyRaceCases = [
       assert.equal(
         await slot.evaluate((b) => b.classList.contains('at')),
         change === 'rename',
-      );
-      assert.deepEqual(
-        await page.evaluate(() => globalThis.probe.travelRequests),
-        [],
       );
     },
   ]),
