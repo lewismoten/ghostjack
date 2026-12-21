@@ -742,3 +742,8 @@ next Jack-in there that connects, with a six-address regression (Q1291). It
 also made the Q1279 sampler and Q1276 Keychain regressions fail when only the
 inner sample check or only the password lookup's timeout is removed (Q1292),
 and added the missing credits above (Q1293).
+
+OpenAI Codex (gpt-6.2-astra) fixed speech verdict ordering across submissions,
+selected the current verdict after Jack-in reconciliation, and kept bridge
+diagnostics out of replay while wrapping live status in the Speak form. It
+added browser regressions for Q1303, Q1304, and Q1305.
