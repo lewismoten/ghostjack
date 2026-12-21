@@ -63,13 +63,36 @@ async function dispose(owner) {
   // cacs_logout_req) before closing, instead of dropping the session. Owner
   // report 2026-11-09: a sound from the camera after the bridge stops, until
   // it starts again; an abandoned session is the suspect (unconfirmed).
+  // Q1286: a sign-in already submitted may still be answered after that
+  // logout, so watch for its SID within the same budget and log it out too.
   if (owner.tab) {
     await bestEffort(
       () =>
-        owner.tab.evaluate(() => {
-          acs.ctrl({ type: 'logout', data: {} });
-          return new Promise((done) => setTimeout(done, 800));
-        }),
+        owner.tab.evaluate(async (submitted) => {
+          const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+          const ctrl = (msg) => {
+            try {
+              return acs.ctrl(msg);
+            } catch {
+              return undefined; // keep watching even if one call fails
+            }
+          };
+          const sid = () => ctrl({ type: 'get_info' })?.sid;
+          const logout = () => ctrl({ type: 'logout', data: {} });
+          const start = Date.now();
+          const hadSid = Boolean(sid());
+          logout();
+          if (submitted && !hadSid) {
+            while (Date.now() - start < 1000) {
+              await wait(25);
+              if (sid()) {
+                logout();
+                return wait(800);
+              }
+            }
+          }
+          return wait(Math.max(0, 800 - (Date.now() - start)));
+        }, owner.submitted),
       2000,
     );
   }
@@ -90,7 +113,7 @@ async function signIn(remaining) {
   remaining();
   const { id, pass } = await credentials(remaining);
   const browser = await chromium.launch({ timeout: remaining() });
-  const owner = { browser, tab: null, closing: null };
+  const owner = { browser, tab: null, closing: null, submitted: false };
   try {
     remaining(); // A late launch still owns its browser, even after shutdown.
     session = owner;
@@ -105,6 +128,7 @@ async function signIn(remaining) {
     await tab.click('#signin_show_pw');
     await tab.fill('#signin_pw', pass);
     remaining();
+    owner.submitted = true; // teardown must watch for a late SID from here on
     await tab.click('#sign_in');
     await tab.waitForFunction(
       () => window.acs && acs.ctrl && acs.ctrl({ type: 'get_info' }).sid,
