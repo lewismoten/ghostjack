@@ -775,3 +775,8 @@ decode that resolves once the stored image is restored, and an IndexedDB
 barrier that commits after every earlier sphere transaction (Q1296). It also
 confirmed the Q909–Q911 model credit and recorded the commit trailer correction
 (Q1297).
+
+OpenAI Codex (gpt-6.2-astra) fixed speech verdict ordering across submissions,
+selected the current verdict after Jack-in reconciliation, and kept bridge
+diagnostics out of replay while wrapping live status in the Speak form. It
+added browser regressions for Q1303, Q1304, and Q1305.

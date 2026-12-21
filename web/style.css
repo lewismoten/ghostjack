@@ -872,6 +872,7 @@ code {
   color: var(--amber);
 }
 #sayStatus {
+  overflow-wrap: anywhere;
   flex: 1 1 160px;
   min-width: 0;
   font-family: var(--mono);
