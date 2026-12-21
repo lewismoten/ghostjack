@@ -530,6 +530,9 @@ async function openApp(
             { error: state.moveError ?? 'rate limited' },
             { status: state.moveStatus },
           );
+        return Response.json(
+          state.moveReply ?? { ok: true, dx: body.dx, dy: body.dy },
+        );
       }
       return Response.json(resource === 'voices' ? [] : { ok: true });
     };
@@ -1775,6 +1778,53 @@ async function assertAim(page, pan, tilt, moving = false) {
 }
 
 const aimReconciliationCases = [
+  ...[
+    ['empty', {}, null],
+    ['malformed', { dx: 10, dy: '0' }, { dx: 4, dy: 0 }],
+  ].map(([kind, reply, receipt]) => [
+    `Q1287: ${kind} nudge receipt keeps its movement ID until reconciliation`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(
+        ([reply, receipt]) => {
+          localStorage.setItem(
+            'gm-aim:' + location.origin + '/A',
+            JSON.stringify({ trusted: true, pan: 12, tilt: 3 }),
+          );
+          const probe = globalThis.probe;
+          probe.moveReply = reply;
+          probe.holdMoveReconcile = true;
+          probe.moveReconcileReceipt = receipt;
+        },
+        [reply, receipt],
+      );
+      await connect('A');
+      await aimReady(page);
+      await nudgeRight(page);
+      const pending = await cachedAim(page, 'A');
+      assert.deepEqual([pending.pan, pending.tilt], [12, 3]);
+      const [id] = await page.evaluate(() => globalThis.probe.moveAttempts);
+      assert.deepEqual(pending.pendingMoves, [id]);
+      assert.equal(await page.locator('#status').textContent(), 'Nudging...');
+      await page.evaluate(() => globalThis.probe.resumeMoveReconcile());
+      await statusIs(
+        page,
+        receipt
+          ? /^Nudged one small step\.$/
+          : /Move failed: the nudge never reached the camera$/,
+      );
+      await assertAim(page, receipt ? 16 : 12, 3);
+      assert.equal((await cachedAim(page, 'A')).pendingMoves, undefined);
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          sent: globalThis.probe.moveAttempts,
+          checked: globalThis.probe.moveReconcileAsks.map((ask) => ask[2]),
+        })),
+        { sent: [id], checked: [id] },
+      );
+    },
+  ]),
   ...['no-preference', 'reduce'].flatMap((reducedMotion) =>
     ['wait', 'Space', 'Tab'].map((duringReply) => [
       `Q1262: keyboard nudge with ${duringReply} during the reply (motion: ${reducedMotion})`,

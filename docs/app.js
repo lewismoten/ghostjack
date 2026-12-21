@@ -1722,12 +1722,7 @@ async function move(dx, dy, quiet) {
   const pendingGeneration = request.poseGeneration;
   try {
     const accepted = await trackedMove(request, dx, dy);
-    acceptMovement(
-      request,
-      accepted.dx ?? dx,
-      accepted.dy ?? dy,
-      accepted.ticket,
-    );
+    acceptMovement(request, accepted.dx, accepted.dy, accepted.ticket);
     if (request !== bridgeRequest) return false;
     foley.servo(TRAVEL_MS / 1000);
     if (dx) request.blocked[dx > 0 ? 'l' : 'r'] = false;
@@ -2099,7 +2094,7 @@ async function moveReceipt(request, flight, attempt, dx, dy) {
       if (bridgeRequest?.pose === state) updateAimControls();
     }
   }
-  if (!receipt || typeof receipt !== 'object') {
+  if (!validMoveReceipt(receipt)) {
     // Another address took over: its next Jack in here checks this attempt.
     if (bridgeRequest?.pose !== state)
       throw new UnconfirmedMove('Nudge reply lost.');
