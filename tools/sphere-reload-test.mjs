@@ -11876,7 +11876,7 @@ async function installTimedCamera(page, scenario) {
               click() {},
               waitForFunction: () => wait(14700),
               async evaluate(_fn, args) {
-                if (!args) return wait(800); // logout
+                if (!Array.isArray(args)) return wait(800); // logout
                 if (args[1] !== 'ccm_video_srcs_get')
                   throw new Error('unexpected camera read');
                 if (++reads === 1) {
