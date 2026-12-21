@@ -118,6 +118,9 @@ function setConnectionState(state, first = false) {
   setLiveNotice();
   const on = state === 'connected';
   const offline = state === 'disconnected';
+  // A job this connection was following keeps going without it: its last
+  // reading is history now, not news (Q1310).
+  if (!on && connected?.sayJob) $('sayStatus').textContent = pausedSay;
   connected = on ? bridgeRequest : null;
   const label = on ? 'Jacked in' : offline ? 'Flatline' : 'Connecting';
   if (!on) clearRig();
@@ -4584,6 +4587,16 @@ const sayOutcomes = new Map();
 const SAY_OUTCOMES_MAX = 4;
 const sayReceiptPrefix = 'gm-say:';
 const waitingForSay = 'Line open. Waiting for the floor.';
+// Shown for a pending job while no fresh status read backs a verdict: after
+// Jack out, and on a later Jack-in until its first read lands (Q1310).
+const pausedSay = 'Line dropped. The job may still be running.';
+const checkingSay = 'Back on the line. Checking on the job.';
+// The bridge reports a job's queue index, which reads -1 once the job has
+// left the queue for synthesis (src/say.mjs). Show only a real position.
+const sayAhead = (ahead) =>
+  Number.isSafeInteger(ahead) && ahead >= 0
+    ? `Waiting for the floor. ${ahead} ahead.`
+    : 'Waiting for the floor.';
 async function restoreSay(request) {
   const endpoint = new URL(request.address + '/api/say', document.baseURI);
   endpoint.hash = ''; // Fetch omits the fragment from the request.
@@ -4687,7 +4700,9 @@ function finishSay(job, verdict, liveLine = verdict) {
 async function resumeSay(request, restart = false) {
   const job = request.sayJob;
   if (restart) job.deadline = Date.now() + SAY_DEADLINE_MS;
-  showSay(job, job.line);
+  // A reading from an earlier Jack-in (On air., a queue position) is stale
+  // until this one's first read confirms it (Q1310).
+  showSay(job, restart && job.id ? checkingSay : job.line);
   if (!job.id) return;
   try {
     for (;;) {
@@ -4702,8 +4717,7 @@ async function resumeSay(request, restart = false) {
       );
       if (request !== connected) return;
       if (s.status === 'speaking') showSay(job, 'On air.');
-      else if (s.status === 'queued')
-        showSay(job, `Waiting for the floor. ${s.ahead} ahead.`);
+      else if (s.status === 'queued') showSay(job, sayAhead(s.ahead));
       else if (s.status === 'done') {
         finishSay(job, 'Done. Said it.');
         snd.sfx.relay();

@@ -7750,9 +7750,10 @@ export const reloadCases = [
       await statusIs(page, /Nudge checked/);
       const status = page.locator('#sayStatus');
       if (pending) {
+        // No status read has answered this Jack-in yet (Q1310).
         assert.equal(
           await status.textContent(),
-          'Line open. Waiting for the floor.',
+          'Back on the line. Checking on the job.',
         );
         assert.ok(await page.locator('#sayGo').isDisabled());
         await page.clock.runFor(1100);
@@ -7766,6 +7767,163 @@ export const reloadCases = [
       assert.equal(await status.textContent(), 'Quiet on the line.');
     },
   ]),
+  // Q1311: with the same token the reconnect owns the very job whose POST is
+  // rejected during reconciliation, so a pending job chosen before
+  // reconciliation ends would hide the verdict and keep Speak fenced.
+  [
+    'Q1304: a same-token Jack-in shows the verdict that lands during nudge reconciliation (Q1311)',
+    async (page) => {
+      const { connect, reject } = await openSpeechRace(page);
+      await page.locator('#jackOut').evaluate((b) => b.click());
+      await page.evaluate(() => {
+        localStorage.setItem(
+          'gm-aim:' + location.origin + '/./A',
+          JSON.stringify({
+            trusted: true,
+            pan: 0,
+            tilt: 0,
+            pendingMoves: ['held-nudge'],
+          }),
+        );
+        globalThis.probe.holdMoveReconcile = true;
+      });
+      // The equivalent address and the original token: the same identity.
+      await connect('./A', 'first-token');
+      await page.waitForFunction(() => globalThis.probe.resumeMoveReconcile);
+      assert.equal(
+        (await page.evaluate(() => globalThis.testSayJobs().pending)).length,
+        1,
+      );
+      await reject();
+      assert.equal(await page.locator('#hConn').textContent(), 'CONNECTING');
+      await page.evaluate(() => globalThis.probe.resumeMoveReconcile());
+      await statusIs(page, /Nudge checked/);
+      assert.equal(await page.locator('#hConn').textContent(), 'JACKED IN');
+      assert.equal(
+        await page.locator('#sayStatus').textContent(),
+        "Line's busy.",
+      );
+      assert.ok(await page.locator('#sayGo').isEnabled());
+      assert.deepEqual(await page.evaluate(() => globalThis.testSayJobs()), {
+        pending: [],
+        outcomes: [],
+      });
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.sayPosts), [
+        'Bearer first-token',
+      ]);
+    },
+  ],
+  // Q1310: after Jack out a pending job's last reading is not shown as news,
+  // and a resumed Jack-in shows a checking line until its own first read.
+  // Queue positions the bridge cannot vouch for never reach the page.
+  [
+    'Q1310: a resumed speech job hides stale and invalid status until a fresh read',
+    async (page) => {
+      const connect = await openApp(page, false, false, 'say-jobs');
+      await connect('A');
+      await statusIs(page, /Night vision:/);
+      const marker = 'q1310-marker-' + 'm'.repeat(1037);
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        const fetch = window.fetch;
+        probe.sayReplies = [{ status: 'speaking' }];
+        probe.sayPolls = 0;
+        window.fetch = async (url, options) => {
+          const path = new URL(url).pathname;
+          if (path === '/A/api/say')
+            return Response.json({ id: 'q1310-job' }, { status: 202 });
+          if (path === '/A/api/say/q1310-job') {
+            probe.sayPolls++;
+            if (probe.holdSayPoll) {
+              probe.holdSayPoll = false;
+              await new Promise((resolve) => (probe.releaseSayPoll = resolve));
+            }
+            return Response.json(probe.sayReplies.shift());
+          }
+          return fetch(url, options);
+        };
+        document.getElementById('sayText').value = 'Test line';
+        document.getElementById('sayForm').requestSubmit();
+      });
+      const status = page.locator('#sayStatus');
+      const speak = page.locator('#sayGo');
+      await page.clock.runFor(1000);
+      await page.waitForFunction(
+        () => document.getElementById('sayStatus').textContent === 'On air.',
+      );
+      // Every text the status shows from here on, transient ones included.
+      await page.evaluate(() => {
+        const shown = (globalThis.probe.sayShown = []);
+        new MutationObserver((records) => {
+          for (const record of records)
+            for (const node of record.addedNodes) shown.push(node.textContent);
+        }).observe(document.getElementById('sayStatus'), { childList: true });
+      });
+      const shown = () => page.evaluate(() => globalThis.probe.sayShown);
+      const paused = 'Line dropped. The job may still be running.';
+      const checking = 'Back on the line. Checking on the job.';
+      await page.locator('#jackOut').evaluate((b) => b.click());
+      assert.equal(await page.locator('#hConn').textContent(), 'FLATLINE');
+      assert.equal(await status.textContent(), paused);
+      // Five minutes later the bridge has moved on; the page has not read it.
+      await page.clock.runFor(300_000);
+      assert.equal(await status.textContent(), paused);
+      assert.equal(
+        (await page.evaluate(() => globalThis.testSayJobs().pending)).length,
+        1,
+      );
+      // Reconnect and hold the first status read of the new Jack-in.
+      await page.evaluate((marker) => {
+        const probe = globalThis.probe;
+        probe.holdSayPoll = true;
+        probe.sayReplies = [
+          { status: 'queued', ahead: -1 },
+          { status: 'queued' },
+          { status: 'queued', ahead: marker },
+          { status: 'queued', ahead: 1.5 },
+          { status: 'queued', ahead: 2 },
+          { status: 'done' },
+        ];
+      }, marker);
+      const polls = await page.evaluate(() => globalThis.probe.sayPolls);
+      await connect('A');
+      await statusIs(page, /Night vision:/);
+      assert.equal(await status.textContent(), checking);
+      assert.ok(await speak.isDisabled());
+      await page.clock.runFor(1000);
+      await page.waitForFunction(() => globalThis.probe.releaseSayPoll);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.sayPolls),
+        polls + 1,
+      );
+      assert.equal(await status.textContent(), checking);
+      assert.ok(await speak.isDisabled());
+      let count = (await shown()).length;
+      await page.evaluate(() => globalThis.probe.releaseSayPoll());
+      for (let i = 0; i < 6; i++) {
+        await page.waitForFunction((n) => {
+          return globalThis.probe.sayShown.length > n;
+        }, count);
+        count = (await shown()).length;
+        if (i < 5) await page.clock.runFor(1000);
+      }
+      const texts = await shown();
+      assert.deepEqual(texts, [
+        paused,
+        'Quiet on the line.',
+        checking,
+        'Waiting for the floor.',
+        'Waiting for the floor.',
+        'Waiting for the floor.',
+        'Waiting for the floor.',
+        'Waiting for the floor. 2 ahead.',
+        'Done. Said it.',
+      ]);
+      for (const bad of ['On air.', '-1', 'undefined', 'q1310-marker', '1.5'])
+        assert.ok(!texts.some((text) => text.includes(bad)), bad);
+      assert.ok(await speak.isEnabled());
+    },
+  ],
   [
     'Q1305: a replayed speech verdict retains only page-owned text',
     async (page) => {

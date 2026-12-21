@@ -786,3 +786,13 @@ OpenAI Codex (gpt-6.2-astra) fixed speech verdict ordering across submissions,
 selected the current verdict after Jack-in reconciliation, and kept bridge
 diagnostics out of replay while wrapping live status in the Speak form. It
 added browser regressions for Q1303, Q1304, and Q1305.
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) stopped a pending speech job
+from showing an earlier Jack-in's “On air.” or queue position: Jack out now
+says the job may still be running, a resumed Jack-in says it is checking until
+its first status read lands, and a queue position is shown only when the bridge
+reports a nonnegative safe integer (Q1310). It added a browser regression for
+that interval and for −1, missing, string and fractional positions, and a Q1304
+case in which a same-token Jack-in's POST is rejected during nudge
+reconciliation, which fails if the pending job is selected before
+reconciliation ends (Q1311).
