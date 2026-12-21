@@ -4572,8 +4572,9 @@ async function restoreSay(request) {
   request.sayJob ??= sayOutcomes.get(request.sayPlace);
 }
 // Where a job is tracked, so it can leave that tracking without a Jack-in.
+// Only the canonical endpoint (sayPlace), never the address as typed: an alias
+// such as /label/../A names the same place without its discarded label (Q1307).
 const sayOwner = (request) => ({
-  address: request.address,
   place: request.sayPlace,
   identity: request.sayIdentity,
   receiptKey: request.sayReceiptKey,
@@ -4608,13 +4609,16 @@ function showSay(job, line, finished = false) {
   }
   if (!shown) {
     if (!tracked) return;
-    // Keep only the verdict: no text, credential or anything derived from it.
+    // Keep only the verdict, in a fresh record under the canonical endpoint:
+    // no text, credential, typed address or anything derived from them
+    // (Q1307). The original job is scrubbed too, in case something still
+    // holds it.
     delete job.text;
     delete job.identity;
     delete job.receiptKey;
     delete job.id;
     sayOutcomes.delete(job.place);
-    sayOutcomes.set(job.place, job);
+    sayOutcomes.set(job.place, { place: job.place, line, finished });
     for (const place of sayOutcomes.keys()) {
       if (sayOutcomes.size <= SAY_OUTCOMES_MAX) break;
       sayOutcomes.delete(place);

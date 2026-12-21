@@ -754,3 +754,11 @@ save committed late, unless newer paint, a save or a room switch fenced it,
 with a regression and a fenced control (Q1294). It also made a restored room
 reserve afresh instead of reusing a translated reservation that rejected after
 the restore, so later saves of that edit reach disk, with a regression (Q1295).
+
+Claude Opus 5.5 (Claude Code) made a speech job that ends unseen leave a fresh
+verdict record under its canonical endpoint only, so neither the address as
+typed (with any discarded path label) nor the original job object stays in the
+verdict cache (Q1307), and strengthened the Q1291 regression to check the
+cache's exact keys and records, reject token, alias and text material, and
+replay a kept verdict through an equivalent URL with a replacement token, so
+keying the cache by the credential-bearing identity now fails it (Q1306).
