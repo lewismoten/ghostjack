@@ -401,7 +401,10 @@ async function openApp(
         // Q1182: the bridge's own list became unreadable (a same-address
         // restart onto a ten-slot shots.json). Writes and reads both refuse.
         if (state.shotRepair)
-          return Response.json({ error: state.shotRepair }, { status: 503 });
+          return Response.json(
+            { error: state.shotRepair },
+            { status: state.shotRepairStatus },
+          );
         const lists = (state.shotLists ??= {});
         const list = (lists[bridge] ??= Array.from(
           { length: 9 },
@@ -439,7 +442,10 @@ async function openApp(
         if (state.holdShots === bridge)
           await new Promise((resolve) => (state.resumeShots = resolve));
         if (state.shotRepair)
-          return Response.json({ error: state.shotRepair }, { status: 503 });
+          return Response.json(
+            { error: state.shotRepair },
+            { status: state.shotRepairStatus },
+          );
         if (state.shotFailure === 'network')
           throw new TypeError('Failed to fetch');
         if (state.shotFailure === 'http')
@@ -16908,39 +16914,77 @@ export const surveyRaceCases = [
       assert.equal(restored, 'red');
     },
   ],
-  [
-    'Q1181: a stalled re-center reply ends in an unknown position, not a held move',
+  ...['headers', 'body'].map((stage) => [
+    `Q1181: re-center reconciles a receipt held at ${stage} for 120 seconds`,
     async (page) => {
-      await surveyApp(page, {
+      const connect = await surveyApp(page, {
         shots: nineShots(30),
         aimPan: 50,
         paused: true,
       });
       await settleFirstSnapshot(page);
-      await page.evaluate(() => {
-        globalThis.probe.holdTravel = true;
+      await page.evaluate((stage) => {
+        const probe = globalThis.probe;
+        probe.travelMs = 40750;
+        const fetch = window.fetch;
+        let receipt;
+        const hold = () =>
+          new Promise((resolve) => (probe.resumeTravel = resolve));
+        window.fetch = async (url, options) => {
+          if (url.endsWith('/api/travel/reconcile')) {
+            (probe.checkedAttempts ??= []).push(
+              JSON.parse(options.body).attempt,
+            );
+            return Response.json({ outcome: 'accepted', receipt });
+          }
+          const response = await fetch(url, options);
+          if (url.endsWith('/api/travel')) {
+            probe.sentAttempt = JSON.parse(options.body).attempt;
+            receipt = await response.clone().json();
+            // The bridge has accepted the move. Deliver its reply even if
+            // the page has already abandoned the read.
+            if (stage === 'headers') await hold();
+            else {
+              const json = response.json.bind(response);
+              response.json = async () => {
+                await hold();
+                return json();
+              };
+            }
+          }
+          return response;
+        };
         document.getElementById('recenter').click();
-      });
+      }, stage);
       await page.waitForFunction(() => globalThis.probe.resumeTravel);
       assert.match((await cellState(page)).pose, /moving/);
-      // The bridge's own estimate for a long trip is about 40 seconds. The
-      // page bounds headers and body well inside that and stops guessing.
       await page.clock.fastForward(8001);
       await statusIs(page, /Travel reply timed out.*Position unknown.*Jack in/);
+      await page.clock.fastForward(120000 - 8001);
       assert.equal((await cellState(page)).pose, 'Position unknown');
       assert.equal(await page.locator('.pad button:enabled').count(), 0);
       const cached = await cachedAim(page, 'A');
       assert.equal(cached.pan, 50);
-      assert.ok(cached.travelUnconfirmed);
+      assert.equal(
+        cached.travelUnconfirmed,
+        await page.evaluate(() => globalThis.probe.sentAttempt),
+      );
       await page.evaluate(() => globalThis.probe.resumeTravel());
-      await page.clock.fastForward(120000);
       assert.equal((await cellState(page)).pose, 'Position unknown');
+      await connect('A');
+      await aimReady(page);
+      await assertAim(page, 0, 0);
+      assert.equal(await page.locator('.pad button:enabled').count(), 4);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.checkedAttempts),
+        [cached.travelUnconfirmed],
+      );
       assert.equal(
         await page.evaluate(() => globalThis.probe.travelRequests.length),
         1,
       );
     },
-  ],
+  ]),
   [
     "Q1203: Jack out in an idle tab keeps another tab's unconfirmed travel record",
     async (page) => {
@@ -17007,8 +17051,8 @@ export const surveyRaceCases = [
       assert.equal(await page.locator('#keys .at').count(), 0);
     },
   ]),
-  [
-    'Q1182: a connected tab reloads its shots after a write meets a list needing repair',
+  ...[409, 503].map((status) => [
+    `Q1182: a connected tab reloads its shots after a write returns ${status} for a list needing repair`,
     async (page) => {
       await surveyApp(page, { shots: nineShots(30), paused: true });
       await settleFirstSnapshot(page);
@@ -17025,11 +17069,12 @@ export const surveyRaceCases = [
           document.getElementById('shotClear').click();
         }, n);
       await page.waitForFunction(() => globalThis.probe.finishShotPost);
-      await page.evaluate(() => {
+      await page.evaluate((status) => {
+        globalThis.probe.shotRepairStatus = status;
         globalThis.probe.shotRepair =
           'Repair shots.json on the bridge: expected up to nine valid saved shots.';
         globalThis.probe.finishShotPost(200);
-      });
+      }, status);
       await statusIs(page, /^Shot not saved: Repair shots\.json/);
       assert.equal(await page.locator('#keySet').isDisabled(), true);
       assert.equal(await page.locator('#shotsLoadStatus').isVisible(), true);
@@ -17050,7 +17095,10 @@ export const surveyRaceCases = [
         /^Repair shots\.json.*Retrying/,
       );
       // Once repaired, the next retry restores the bridge's own list.
-      await page.evaluate(() => (globalThis.probe.shotRepair = null));
+      await page.evaluate(() => {
+        globalThis.probe.shots[0].name = 'Repaired view';
+        globalThis.probe.shotRepair = null;
+      });
       await page.clock.fastForward(31000);
       await page.waitForFunction(
         () => !document.getElementById('keySet').disabled,
@@ -17063,6 +17111,10 @@ export const surveyRaceCases = [
             .getAttribute('aria-label'),
           new RegExp(`go to shot ${n}$`),
         );
+      assert.match(
+        await page.locator('#keys [data-slot="1"]').getAttribute('aria-label'),
+        /Repaired view/,
+      );
       // Editing works again on the repaired list.
       await page.evaluate(() => {
         document.getElementById('keySet').click();
@@ -17075,7 +17127,7 @@ export const surveyRaceCases = [
         2,
       );
     },
-  ],
+  ]),
   [
     'Q1210: a reload after the bridge accepts an ALL trip never repeats that trip',
     async (page) => {

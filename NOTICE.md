@@ -704,3 +704,6 @@ still paused, with a dead-button negative control (Q1239), and batched the
 keypad accessible-name test's role reads so each one proves match count and
 slot identity in a single round trip, with an aria-hidden negative control
 (Q1242).
+
+OpenAI Codex extended the browser regressions for a travel receipt held for 120
+seconds and for saved-shot editing after a write conflict (Q1181, Q1182).
