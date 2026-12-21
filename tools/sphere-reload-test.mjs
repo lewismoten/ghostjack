@@ -1202,10 +1202,10 @@ async function openSpeechRace(page) {
       if (path === '/A/api/say') {
         probe.sayPosts.push(options.headers.Authorization);
         if (probe.sayPosts.length === 1) {
-          const error = await new Promise(
+          const [error, status] = await new Promise(
             (resolve) => (probe.rejectSay = resolve),
           );
-          return Response.json({ error }, { status: 400 });
+          return Response.json({ error }, { status });
         }
         return Response.json({ id: 'second-line' }, { status: 202 });
       }
@@ -1232,8 +1232,11 @@ async function openSpeechRace(page) {
   return {
     connect,
     submit,
-    async reject(error = 'unknown voice') {
-      await page.evaluate((error) => globalThis.probe.rejectSay(error), error);
+    async reject(error = 'unknown voice', status = 400) {
+      await page.evaluate(
+        (reply) => globalThis.probe.rejectSay(reply),
+        [error, status],
+      );
       await page.waitForFunction(() =>
         globalThis
           .testSayJobs()
@@ -7804,9 +7807,10 @@ export const reloadCases = [
       const { reject } = await openSpeechRace(page);
       const suffix = 'x'.repeat(4096);
       await reject('Synthetic draft ' + suffix);
-      assert.ok(
-        (await page.locator('#sayStatus').textContent()).includes(suffix),
-      );
+      // Only a short excerpt of the diagnostic is shown live (Q1308).
+      const shown = await page.locator('#sayStatus').textContent();
+      assert.ok(shown.startsWith("Line's busy. Synthetic draft xxx"), shown);
+      assert.ok(shown.endsWith('…') && shown.length < 200, shown);
       await page.addScriptTag({ content: axe.source });
       for (const width of [320, 390, 1440]) {
         await page.setViewportSize({ width, height: 900 });
@@ -7829,6 +7833,133 @@ export const reloadCases = [
           assert.deepEqual(violations, [], `${width}px ${theme}`);
         }
       }
+    },
+  ],
+  [
+    'Q1308: a long live speech error leaves the camera preview usable',
+    async (page) => {
+      const sizes = (theme) =>
+        page.evaluate((theme) => {
+          if (document.documentElement.dataset.theme !== theme)
+            document.getElementById('theme').click();
+          const box = (el) => el.getBoundingClientRect();
+          const stage = box(document.getElementById('stage'));
+          return {
+            width: stage.width,
+            height: stage.height,
+            status: box(document.getElementById('sayStatus')).height,
+            voiceTop: box(document.querySelector('.sayopts summary')).top,
+            scroll: document.documentElement.scrollWidth,
+          };
+        }, theme);
+      const { reject } = await openSpeechRace(page);
+      const before = {};
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        before[width] = await sizes('dark');
+      }
+      // 4,096 unbroken characters, no spaces, from the bridge.
+      await reject('x'.repeat(4096));
+      assert.match(
+        await page.locator('#sayStatus').textContent(),
+        /^Line's busy\. x+…$/,
+      );
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 900 });
+        for (const theme of ['dark', 'light']) {
+          const after = await sizes(theme);
+          const at = `${width}px ${theme}`;
+          assert.ok(after.scroll <= width, `${at}: scrolls sideways`);
+          // The preview keeps a usable 16:9 size: at most a few status
+          // lines shorter than before the error, never collapsed.
+          assert.ok(
+            after.width >= before[width].width - 160 &&
+              after.height >= before[width].height - 90,
+            `${at}: preview ${after.width}x${after.height}, was ` +
+              `${before[width].width}x${before[width].height}`,
+          );
+          assert.ok(
+            after.width >= (width === 1440 ? 600 : 300) &&
+              after.height >= (width === 1440 ? 330 : 165),
+            `${at}: preview ${after.width}x${after.height}`,
+          );
+          assert.ok(after.status <= 160, `${at}: status ${after.status}px`);
+          if (width === 1440)
+            assert.ok(after.voiceTop < 900, `${at}: Voice and chime hidden`);
+        }
+      }
+    },
+  ],
+  ...[
+    [400, 'unknown voice', "Line's busy."],
+    [504, 'gateway timeout', 'Speech outcome unknown. It may still go out.'],
+    [502, 'bad gateway', 'Speech outcome unknown. It may still go out.'],
+  ].map(([code, error, verdict]) => [
+    `Q1309: a speech POST answered ${code} reads "${verdict}" live`,
+    async (page) => {
+      const { reject } = await openSpeechRace(page);
+      const status = page.locator('#sayStatus');
+      // Live: the verdict plus the bridge's own words.
+      await reject(error, code);
+      assert.equal(await status.textContent(), `${verdict} ${error}`);
+      assert.ok(await page.locator('#sayGo').isEnabled());
+      // Nothing is left pending or kept: the verdict was shown live.
+      assert.deepEqual(await page.evaluate(() => globalThis.testSayJobs()), {
+        pending: [],
+        outcomes: [],
+      });
+    },
+  ]),
+  ...[
+    [400, 'unknown voice', "Line's busy."],
+    [504, 'gateway timeout', 'Speech outcome unknown. It may still go out.'],
+  ].map(([code, error, verdict]) => [
+    `Q1309: a speech POST answered ${code} after Jack out replays "${verdict}"`,
+    async (page) => {
+      const { connect, reject } = await openSpeechRace(page);
+      await page.locator('#jackOut').evaluate((b) => b.click());
+      await reject(error, code);
+      const stored = await page.evaluate(() => globalThis.testSayJobs());
+      assert.deepEqual(
+        stored.outcomes.map(([, record]) => record.line),
+        [verdict],
+      );
+      assert.ok(!JSON.stringify(stored).includes(error));
+      await connect();
+      await statusIs(page, /Night vision:/);
+      assert.equal(await page.locator('#sayStatus').textContent(), verdict);
+    },
+  ]),
+  [
+    'Q1309: an accepted job whose status read gets a 504 is not "Line\'s busy."',
+    async (page) => {
+      const { connect, submit, reject } = await openSpeechRace(page);
+      await reject();
+      await page.evaluate(() => {
+        const fetch = window.fetch;
+        window.fetch = (url, options) =>
+          new URL(url).pathname === '/A/api/say/second-line'
+            ? Promise.resolve(
+                Response.json({ error: 'gateway timeout' }, { status: 504 }),
+              )
+            : fetch(url, options);
+      });
+      await connect();
+      await statusIs(page, /Night vision:/);
+      await submit('Second line');
+      await page.waitForFunction(() =>
+        globalThis.testSayJobs().pending.some((j) => j.id === 'second-line'),
+      );
+      await page.clock.runFor(1100);
+      const status = page.locator('#sayStatus');
+      await page.waitForFunction(
+        () => !globalThis.testSayJobs().pending.length,
+      );
+      assert.equal(
+        await status.textContent(),
+        'Speech outcome unknown. gateway timeout.',
+      );
+      assert.ok(!(await status.textContent()).startsWith("Line's busy"));
     },
   ],
   ...['Forget', 'finish Jack-in'].map((action) => [

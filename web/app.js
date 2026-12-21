@@ -4636,6 +4636,20 @@ const SAY_DEADLINE_MS = 95_000;
 const SAY_READ_TIMEOUT_MS = 10_000;
 const sayWithin = (job) =>
   Math.min(SAY_READ_TIMEOUT_MS, job.deadline - Date.now());
+// A bridge or gateway diagnostic shown live is cut to a short excerpt, so an
+// unbroken error string cannot push the camera preview off the page (Q1308).
+const SAY_DETAIL_MAX = 160;
+const sayDetail = (message) => {
+  const text = String(message ?? '');
+  return text.length > SAY_DETAIL_MAX
+    ? text.slice(0, SAY_DETAIL_MAX - 1) + '…'
+    : text;
+};
+// Only a client error the bridge answers before it queues anything proves
+// the line did not go out. A gateway or server error (502, 504 and the like),
+// a request timeout or no answer at all can follow an accepted job (Q1309).
+const sayRejected = (status) => status >= 400 && status < 500 && status !== 408;
+const SAY_UNSURE = 'Speech outcome unknown. It may still go out.';
 const quietLine = $('sayStatus').textContent;
 function showSay(job, line) {
   job.line = line;
@@ -4713,7 +4727,7 @@ async function resumeSay(request, restart = false) {
         finishSay(
           job,
           "Line's busy. It did not go out.",
-          `Line's busy. It did not go out (${s.error || s.status}).`,
+          `Line's busy. It did not go out (${sayDetail(s.error || s.status)}).`,
         );
         snd.sfx.error();
         return;
@@ -4725,7 +4739,7 @@ async function resumeSay(request, restart = false) {
     finishSay(
       job,
       'Speech outcome unknown.',
-      `Speech outcome unknown. ${err.message}.`,
+      `Speech outcome unknown. ${sayDetail(err.message)}.`,
     );
     snd.sfx.error();
   }
@@ -4773,9 +4787,9 @@ $('sayForm').addEventListener('submit', async (e) => {
       resumeSay(connected);
     }
   } catch (err) {
-    const reason = err.status ? "Line's busy." : 'Speech outcome unknown.';
+    const reason = sayRejected(err.status) ? "Line's busy." : SAY_UNSURE;
     if (connected?.sayJob === job) snd.sfx.error();
-    finishSay(job, reason, `${reason} ${err.message}`);
+    finishSay(job, reason, `${reason} ${sayDetail(err.message)}`.trim());
   }
 });
 
