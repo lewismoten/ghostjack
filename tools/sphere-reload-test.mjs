@@ -13257,6 +13257,117 @@ export const surveyRaceCases = [
       assert.equal(move.dy, 0);
     },
   ],
+  [
+    'Q1298: a peer destination edit stops the survey before its verification GET returns',
+    async (page) => {
+      const peer = await shotPeers(page, 10, 30);
+      await initialPeerFrame(page);
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.holdProfiled = probe.holdPeerRead = true;
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      await setSlot(peer, 2, 'moved');
+      await statusIs(peer, /^Shot 2 saved/);
+      await page.waitForFunction(() => globalThis.probe.releasePeerRead);
+      assert.equal(await page.locator('#keyAll').isDisabled(), true);
+      await page.evaluate(() => globalThis.probe.resumeProfiled());
+      await page.clock.runFor(1000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travelRequests),
+        [],
+        'the retired +20 stop must receive no move',
+      );
+      assert.equal(await page.locator('#grid').isHidden(), true);
+      await page.evaluate(() => globalThis.probe.releasePeerRead());
+      await page.waitForFunction(
+        () => !document.getElementById('keyAll').disabled,
+      );
+    },
+  ],
+  [
+    'Q1299: a peer GET refreshes an unmarked external destination for rollback and recall',
+    async (page) => {
+      const peer = await shotPeers(page, 10, 30);
+      await peer.evaluate(() =>
+        globalThis.peerShots(7, {
+          name: 'external',
+          pan: -60,
+          tilt: 0,
+          crop: null,
+        }),
+      );
+      await setSlot(peer, 1, 'changed');
+      await statusIs(peer, /^Shot 1 saved/);
+      await page.waitForFunction(() => {
+        const key = document.querySelector('#keys [data-slot="1"]');
+        return !key.disabled && key.title === '1: changed';
+      });
+      const slot = page.locator('#keys [data-slot="7"]');
+      assert.equal(await slot.getAttribute('title'), '7: external');
+      await page.evaluate(() => (globalThis.probe.rejectShotPost = true));
+      await setSlot(page, 7, 'rejected');
+      await statusIs(page, /^Shot not saved: rejected/);
+      await slot.click();
+      await page.waitForFunction(() => globalThis.probe.travelRequests.length);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.travelRequests.map(({ dx, dy }) => [dx, dy]),
+        ),
+        [[-70, 0]],
+      );
+    },
+  ],
+  ...[true, false].map((pending) => [
+    `Q1299: an older peer GET ${pending ? 'preserves a pending local edit' : 'rechecks a slot edited during the read'}`,
+    async (page) => {
+      const peer = await shotPeers(page, 10, 30);
+      // The form is already open when the peer's edit gates the keypad.
+      await page.evaluate(() => {
+        globalThis.probe.holdPeerRead = true;
+        document.getElementById('keySet').click();
+        document.querySelector('#keys [data-slot="7"]').click();
+        document.getElementById('shotName').value = 'local';
+      });
+      await setSlot(peer, 1, 'changed');
+      await page.waitForFunction(() => globalThis.probe.releasePeerRead);
+      await page.evaluate(() => {
+        globalThis.probe.holdShotAck = true;
+        document.getElementById('shotForm').requestSubmit();
+      });
+      await page.waitForFunction(() => globalThis.probe.releaseShotAck);
+      if (!pending) {
+        await page.evaluate(() => globalThis.probe.releaseShotAck());
+        await statusIs(page, /^Shot 7 saved/);
+        await peer.evaluate(() =>
+          globalThis.peerShots(7, {
+            name: 'newest',
+            pan: -30,
+            tilt: 0,
+            crop: null,
+          }),
+        );
+      }
+      await page.evaluate(() => {
+        globalThis.probe.holdPeerRead = false;
+        globalThis.probe.releasePeerRead();
+      });
+      await page.waitForFunction(() => {
+        const key = document.querySelector('#keys [data-slot="1"]');
+        return !key.disabled && key.title === '1: changed';
+      });
+      const slot = page.locator('#keys [data-slot="7"]');
+      assert.equal(
+        await slot.getAttribute('title'),
+        pending ? '7: local' : '7: newest',
+      );
+      if (pending) {
+        await page.evaluate(() => globalThis.probe.releaseShotAck());
+        await statusIs(page, /^Shot 7 saved/);
+      }
+    },
+  ]),
   ...['save/save', 'clear/save', 'save/clear'].map((order) => [
     `Q912: a delayed ${order} acknowledgment preserves the newer destination and rollback`,
     async (page) => {
