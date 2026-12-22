@@ -914,3 +914,12 @@ waited for a visible replacement frame in the peer-write regression, and
 captured Sphere's initiating focus before its lazy import (Q1358–Q1360). It
 added pointer, delayed-decode and slow-load keyboard regressions and repaired
 the Q1343, Q1346–Q1349 and Q1350 contribution credits above (Q1361).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) kept an open Sphere or All
+shots view at a usable size on short desktop windows, letting the picture panel
+scroll whether or not the frame caption shows (Q1352). It took the covered
+camera image and pan/tilt buttons out of keyboard, pointer and accessibility
+navigation while the nine-shot grid is open, moved focus into the grid on open
+and back to the opener on close (Q1353). It stopped a held camera pad or arrow
+key when Sphere opens and kept modified arrow keys on the panorama from moving
+the camera (Q1354). Browser regressions cover each case.

@@ -979,6 +979,14 @@ code {
   .stagewrap:has(.lastbar:not([hidden], .covered)) {
     min-height: 12.5rem;
   }
+  /* An open Sphere or All shots view covers the caption but needs the room
+     even more, whether or not a warning is showing (Q1352). */
+  .eyepanel:has(.sphereview:not([hidden]), .shotgrid:not([hidden])) {
+    overflow-y: auto;
+  }
+  .stagewrap:has(.sphereview:not([hidden]), .shotgrid:not([hidden])) {
+    min-height: 12.5rem;
+  }
   /* The page does not scroll here, so a tall status would take its height
      from the camera preview. Show at most four lines (Q1308). */
   #sayStatus {
@@ -1332,6 +1340,10 @@ code {
 }
 .shotgrid[hidden] {
   display: none;
+}
+.shotgrid:focus-visible {
+  outline: 2px solid var(--cyan, #19e3ff);
+  outline-offset: -3px;
 }
 .shotgrid > button[data-cell] {
   position: relative;
