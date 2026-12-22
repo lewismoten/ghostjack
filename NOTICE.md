@@ -839,3 +839,8 @@ late frame read from replacing a newer snapshot's error, and made a long recall
 select its slot and say it is refreshing the frame as soon as travel is done,
 marking the previous picture until the new one arrives. It added browser
 regressions for both (Q1327, Q1328).
+
+OpenAI Codex (gpt-6.2-astra) fixed the stale-frame warning's contrast and
+tested its label and caption over black and white frames in both themes
+(Q1329). It connected HTTP snapshot cancellation to the camera queue and tested
+queued and interrupted downloads through the real bridge (Q1330).

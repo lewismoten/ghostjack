@@ -14424,6 +14424,73 @@ export const surveyRaceCases = [
       },
     ]),
   ),
+  ...['black', 'white'].map((frame) => [
+    `Q1329: stale label and caption contrast over a ${frame} frame`,
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
+      await colorSnapshots(page, frame);
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.evaluate(() => (globalThis.probe.snapshotFrame = new Blob()));
+      await page.locator('#keys [data-slot="1"]').press('1');
+      const bar = page.locator('#lastBar');
+      await statusIs(page, /Frame refresh failed/i);
+      await bar.waitFor({ state: 'visible' });
+      assert.equal(await bar.locator('strong').innerText(), 'STALE');
+      await page.clock.fastForward(3000); // Finish the connection overlay.
+      await page.locator('#radar').waitFor({ state: 'hidden' });
+      await page.clock.resume();
+      await page.addScriptTag({ content: axe.source });
+      for (const width of [320, 390, 1440]) {
+        await page.setViewportSize({ width, height: 900 });
+        for (const theme of ['dark', 'light']) {
+          await page.evaluate((theme) => {
+            if (document.documentElement.dataset.theme !== theme)
+              document.getElementById('theme').click();
+          }, theme);
+          const result = await bar.evaluate(async (bar) => {
+            // axe can leave image-backed contrast incomplete. Composite the
+            // computed bar color over a pixel from the displayed solid frame.
+            const ctx = document.createElement('canvas').getContext('2d');
+            ctx.drawImage(document.getElementById('snap'), 0, 0, 1, 1);
+            const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+            const { Color, flattenColors, getContrast } =
+              window.axe.commons.color;
+            const color = (css) => new Color().parseString(css);
+            const background = flattenColors(
+              color(getComputedStyle(bar).backgroundColor),
+              new Color(r, g, b),
+            );
+            const ratio = (element) =>
+              getContrast(background, color(getComputedStyle(element).color));
+            return {
+              theme: document.documentElement.dataset.theme,
+              frame: [r, g, b],
+              label: ratio(bar.querySelector('strong')),
+              caption: ratio(bar),
+              age: ratio(bar.querySelector('#lastAge')),
+              fits: document.documentElement.scrollWidth <= window.innerWidth,
+              violations: (await window.axe.run(bar)).violations.map(
+                (v) => v.id,
+              ),
+            };
+          });
+          const at = `${width}px ${theme} over ${frame}`;
+          assert.equal(result.theme, theme, at);
+          assert.deepEqual(
+            result.frame,
+            Array(3).fill(frame === 'white' ? 255 : 0),
+            at,
+          );
+          for (const part of ['label', 'caption', 'age'])
+            assert.ok(result[part] >= 4.5, `${at}: ${part} ${result[part]}:1`);
+          assert.ok(result.fits, at);
+          assert.deepEqual(result.violations, [], at);
+        }
+      }
+    },
+    30_000, // Six layout and axe checks per frame.
+  ]),
   [
     'Q1326: same-slot recall waits for the acknowledged nudge to settle',
     async (page) => {

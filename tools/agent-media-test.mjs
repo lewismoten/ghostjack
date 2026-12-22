@@ -18,6 +18,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:net';
+import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -30,8 +31,9 @@ const root = new URL('../', import.meta.url);
 const ffmpeg = process.env.FFMPEG || 'ffmpeg';
 const read = (name) => readFileSync(new URL(name, root), 'utf8');
 
-async function until(check) {
-  for (let i = 0; i < 200; i++) {
+async function until(check, timeout = 4000) {
+  const end = performance.now() + timeout;
+  while (performance.now() < end) {
     if (await check()) return;
     await sleep(20);
   }
@@ -617,6 +619,79 @@ for (const stage of ['snapshot', 'thumbnail']) {
     }
   });
 }
+
+test('Q1330 disconnected HTTP snapshots release queued and active camera reads', async (t) => {
+  const f = fixture(t);
+  let closed = false;
+  const profiles = [];
+  const jpg = Buffer.alloc(1200, 1);
+  const camera = createHttpServer((req, res) => {
+    if (req.url === '/') {
+      res.setHeader('Content-Type', 'text/html');
+      return res.end(`<!doctype html>
+        <input id="signin_name"><button id="signin_show_pw"></button>
+        <input id="signin_pw"><button id="sign_in"></button>
+        <script>
+          window.g_ref = { server_device: location.host };
+          window.acs = {
+            ctrl: () => ({ sid: 'fixture' }), create_nid: () => 'fixture',
+            send_msg: (_, { token }, reply) => reply(null, { token }),
+          };
+        </script>`);
+    }
+    if (!req.url.startsWith('/ccm/')) return res.writeHead(404).end();
+    profiles.push(
+      new URL(req.url, 'http://fixture').searchParams.get('dtoken'),
+    );
+    res.writeHead(200, {
+      'Content-Type': 'image/jpeg',
+      'Content-Length': jpg.length,
+    });
+    if (profiles.length === 1) {
+      res.once('close', () => {
+        closed = true;
+      });
+      res.write(jpg.subarray(0, 16)); // Hold the real Playwright body read.
+    } else res.end(jpg);
+  });
+  camera.listen(0, '127.0.0.1');
+  await once(camera, 'listening');
+  t.after(() => {
+    camera.closeAllConnections();
+    return new Promise((resolve) => camera.close(resolve));
+  });
+  const { api } = await f.bridge(undefined, {
+    GJ_FAKE_CAMERA: new URL('./fixtures/snapshot-camera.mjs', import.meta.url)
+      .href,
+    GJ_TEST_CHROMIUM: chromium.executablePath(),
+    CAMERA_IP: '127.0.0.1:' + camera.address().port,
+  });
+  const active = new AbortController();
+  const read = api('snapshot.jpg', null, active.signal);
+  // Cold sign-in includes two 1.5 s waits before the first download.
+  await Promise.race([
+    until(() => profiles.length === 1, 15_000),
+    read.then((res) => assert.fail('early snapshot response: ' + res.status)),
+  ]);
+  const queued = new AbortController();
+  const waiter = api('snapshot.jpg?profile=p1', null, queued.signal);
+  const info = async () => (await api('info')).json();
+  await until(async () => (await info()).entered === 2);
+  queued.abort();
+  await assert.rejects(waiter, { name: 'AbortError' });
+  await until(async () => (await info()).canceled === 1);
+  assert.equal(closed, false, 'canceling a waiter left the active read alone');
+
+  const replacement = api('snapshot.jpg', null, AbortSignal.timeout(12_000));
+  await until(async () => (await info()).entered === 3);
+  active.abort();
+  await assert.rejects(read, { name: 'AbortError' });
+  await until(() => closed);
+  const response = await replacement;
+  assert.equal(response.status, 200);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), jpg);
+  assert.deepEqual(profiles, ['p0', 'p0']);
+});
 
 test('Q940 expired camera reads skip sign-in in the shared queue', async (t) => {
   const security = t.mock.method(childProcess, 'execFile', () => {

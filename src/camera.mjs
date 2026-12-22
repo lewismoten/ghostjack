@@ -13,7 +13,7 @@ let deviceId = '';
 let signedInAt = 0;
 let chain = Promise.resolve(); // one camera operation at a time
 
-async function credentials(remaining) {
+async function credentials(remaining, signal) {
   // Keychain can wait for user interaction even on calls with no deadline.
   const read = (...flags) =>
     new Promise((resolve, reject) => {
@@ -22,6 +22,7 @@ async function credentials(remaining) {
         ['find-generic-password', '-s', 'tethys-camera', ...flags],
         {
           encoding: 'utf8',
+          signal,
           timeout: Math.min(
             KEYCHAIN_READ_TIMEOUT_MS,
             remaining?.() ?? Infinity,
@@ -108,10 +109,10 @@ function close(owner = session) {
   return owner.closing;
 }
 
-async function signIn(remaining) {
+async function signIn(remaining, signal) {
   await close();
   remaining();
-  const { id, pass } = await credentials(remaining);
+  const { id, pass } = await credentials(remaining, signal);
   const browser = await chromium.launch({ timeout: remaining() });
   const owner = { browser, tab: null, closing: null, submitted: false };
   try {
@@ -172,18 +173,38 @@ function send(name, extra, timeout = 10000) {
 
 const failed = (msg) => !msg || (msg.ret && msg.ret.code);
 
-function enqueue(work, remaining) {
+async function enqueue(work, remaining, signal) {
   const version = shutdownVersion;
   const check = () => {
+    signal?.throwIfAborted();
     if (version !== shutdownVersion) throw new Error('camera session closed');
     return remaining?.();
   };
-  const next = chain.then(() => {
-    check();
-    return work(check);
+  check();
+  let abort;
+  const aborted =
+    signal &&
+    new Promise((_, reject) => {
+      abort = () => reject(signal.reason);
+      signal.addEventListener('abort', abort, { once: true });
+    });
+  const next = chain.then(async () => {
+    check(); // A canceled waiter never touches the current owner's session.
+    if (!aborted) return work(check);
+    try {
+      return await Promise.race([work(check), aborted]);
+    } finally {
+      // Playwright cannot cancel an individual evaluation or request.get.
+      // Retire this session before handing the queue to the next operation.
+      if (signal.aborted) await close();
+    }
   });
   chain = next.catch(() => {});
-  return next;
+  try {
+    return await (aborted ? Promise.race([next, aborted]) : next);
+  } finally {
+    if (abort) signal.removeEventListener('abort', abort);
+  }
 }
 
 // Run fn(); on a failure, sign in again once and retry.
@@ -195,7 +216,7 @@ async function withSession(fn, { signal, deadline, remaining } = {}) {
     if (!page) throw new Error('no active camera session');
     return fn();
   }
-  if (!page) await signIn(remaining);
+  if (!page) await signIn(remaining, signal);
   signal?.throwIfAborted();
   remaining?.();
   try {
@@ -203,7 +224,7 @@ async function withSession(fn, { signal, deadline, remaining } = {}) {
   } catch {
     signal?.throwIfAborted();
     remaining?.();
-    await signIn(remaining);
+    await signIn(remaining, signal);
     signal?.throwIfAborted();
     remaining?.();
     return fn();
@@ -214,6 +235,8 @@ function run(fn, options) {
   return enqueue(
     (remaining) => withSession(fn, { ...options, remaining }),
     options?.remaining,
+    // Settling probes already bound each camera stage to their deadline.
+    options?.deadline === undefined ? options?.signal : undefined,
   );
 }
 
@@ -235,23 +258,26 @@ export function snapshot(profile = 'p0', { signal, deadline } = {}) {
   };
   return run(
     async () => {
+      const tab = page;
       const msg = await call(
         'ccm_snapshot',
         { token: profile },
         Math.min(10000, remaining() ?? 10000),
       );
-      const url = await page.evaluate(
+      remaining();
+      const url = await tab.evaluate(
         ([sn, token]) =>
           `http://${g_ref.server_device}/ccm/ccm_pic_get.jpg?hfrom_handle=887330&dsess=1&dsess_nid=${acs.create_nid(acs.ctrl({ type: 'get_info' }))}&dsess_sn=${sn}&dtoken=${token}`,
         [deviceId, msg.token],
       );
-      const res = await page.request.get(url, { timeout: remaining() });
+      const res = await tab.request.get(url, { timeout: remaining() });
+      remaining();
       const body = await res.body();
       if (res.status() !== 200 || body.length < 1000)
         throw new Error('picture download failed');
       return body;
     },
-    { signal, deadline },
+    { signal, deadline, remaining },
   );
 }
 
