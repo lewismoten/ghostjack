@@ -824,3 +824,7 @@ repair response, a transient 503 and recovery after the file is fixed (Q1318).
 
 OpenAI Codex added two-tab checks for vertical travel and snapshot framing when
 keyboard recall follows a rejected shot edit (Q1319).
+
+OpenAI Codex (gpt-6.2-astra) fixed saved-shot recall reporting for empty and
+timed-out frame reads. It added two-tab browser checks for retained frames,
+capture after arrival, and off-center crop offsets (Q1321–Q1324).
