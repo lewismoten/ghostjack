@@ -462,6 +462,11 @@ export async function createView(host, ctl) {
       compose();
       if (!raf) raf = requestAnimationFrame(frame);
       root.focus({ preventScroll: !keyboard });
+      if (!keyboard) {
+        const { top, bottom } = root.getBoundingClientRect();
+        if (bottom <= 0 || top >= window.innerHeight)
+          root.scrollIntoView({ block: 'nearest' });
+      }
     },
     hide() {
       open = false;

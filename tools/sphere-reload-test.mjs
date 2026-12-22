@@ -102,7 +102,7 @@ async function openApp(
     // The optional 3D scene is omitted unless the case needs its rendering.
     if (url.pathname === '/scene.js' && !withScene) return route.abort();
     if (url.pathname === '/scene.js') {
-      // A read-only observer on the real scene's trip, ring and tether (Q864).
+      // Read-only observers on the real scene, including the rendered head.
       const marker = '  mS.add(tether);\n';
       const source = await readFile(
         new URL('../web/scene.js', import.meta.url),
@@ -116,6 +116,7 @@ async function openApp(
           marker +
             '  globalThis.gjSceneProbe = () => ({ trip: trip !== null,' +
             ' ring: reticle.visible, tether: tether.visible });\n' +
+            '  globalThis.gjModelPose = () => [head.rotation.y, -head.rotation.x].map(r => r / DEG);\n' +
             '  globalThis.gjSceneMoving = () => ball.material.color.getHex() === amber;\n',
         ),
       });
@@ -13060,9 +13061,9 @@ const nineShots = (pan, name = 's') =>
 // A bridge whose nine shots are loaded and whose first snapshot has settled.
 async function surveyApp(
   page,
-  { shots, calibrated, aimPan, panLimit, paused } = {},
+  { shots, calibrated, aimPan, panLimit, paused, withScene } = {},
 ) {
-  const connect = await openApp(page, false, false);
+  const connect = await openApp(page, false, false, '', withScene);
   // Paused: no timer fires until the test advances the clock.
   if (paused)
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
@@ -16511,6 +16512,57 @@ export const surveyRaceCases = [
     ],
   ),
   [
+    'Q1374/Q1394: only the owning touch turns the rendered model and sends its nudge',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, { aimPan: 0, withScene: true });
+      await settleFirstSnapshot(page);
+      await page.waitForFunction(() => !!globalThis.gjModelPose);
+      const model = page.locator('#model');
+      await model.scrollIntoViewIfNeeded();
+      const box = await model.boundingBox();
+      const owner = {
+        x: box.x + box.width / 2 - 20,
+        y: box.y + box.height / 2,
+        id: 1,
+      };
+      const other = { ...owner, x: owner.x + 40, id: 2 };
+      const session = await page.context().newCDPSession(page);
+      const touch = (type, touchPoints) =>
+        session.send('Input.dispatchTouchEvent', { type, touchPoints });
+      const pose = async () => {
+        await page.clock.runFor(100); // Give the renderer a frame after input.
+        return page.evaluate(() => globalThis.gjModelPose());
+      };
+      const nudges = () =>
+        page.evaluate(() =>
+          (globalThis.probe.moveRequests ?? []).map(([, { dx, dy }]) => [
+            dx,
+            dy,
+          ]),
+        );
+      await touch('touchStart', [owner]);
+      await touch('touchStart', [owner, other]);
+      owner.x += 30; // One right nudge, or 17.5 degrees across this pan range.
+      await touch('touchMove', [owner, other]);
+      const [pan, tilt] = await pose();
+      assert.ok(Math.abs(pan - 17.5) < 0.001);
+      assert.ok(Math.abs(tilt) < 0.001);
+      other.y -= 30; // An upward nudge if the second finger owned the drag.
+      await touch('touchMove', [owner, other]);
+      assert.deepEqual(await pose(), [pan, tilt]);
+      assert.deepEqual(await nudges(), []);
+      await touch('touchEnd', [other]);
+      assert.deepEqual(await pose(), [pan, tilt]);
+      assert.deepEqual(await nudges(), []);
+      await touch('touchEnd', []);
+      await page.waitForFunction(() => globalThis.probe.moves === 1);
+      await page.clock.fastForward(5000);
+      assert.deepEqual(await nudges(), [[10, 0]]);
+    },
+    30_000,
+  ],
+  [
     'Q1375: Down outside the open grid keeps native behavior until Escape',
     async (page) => {
       await page.setViewportSize({ width: 390, height: 844 });
@@ -16575,6 +16627,74 @@ export const surveyRaceCases = [
             el === document.activeElement &&
             box.top >= 0 &&
             box.bottom <= innerHeight
+          );
+        }),
+      );
+    },
+  ]),
+  [
+    'Q1392: holding O keeps Sphere open until a fresh press closes it',
+    async (page) => {
+      await surveyApp(page);
+      await page.locator('#sound').focus();
+      const button = page.locator('#keySphere');
+      await page.keyboard.down('o');
+      await page.getByRole('application', { name: /photo sphere/i }).waitFor();
+      for (let i = 0; i < 3; i++) {
+        await page.keyboard.down('o');
+        assert.equal(await button.getAttribute('aria-pressed'), 'true');
+      }
+      await page.keyboard.up('o');
+      assert.equal(await button.getAttribute('aria-pressed'), 'true');
+      await page.keyboard.press('o');
+      assert.equal(await button.getAttribute('aria-pressed'), 'false');
+    },
+  ],
+  ...['Find limits with Enter', 'direct SPH tap'].map((how) => [
+    `Q1390: ${how} reveals the focused panorama on a 320px phone`,
+    async (page) => {
+      await page.setViewportSize({ width: 320, height: 568 });
+      await surveyApp(page);
+      if (how === 'Find limits with Enter') {
+        await page.locator('#tab-dials').click();
+        await page.locator('#limitsGo').focus();
+      } else {
+        await page
+          .locator('#keySphere')
+          .evaluate((el) => el.scrollIntoView({ block: 'start' }));
+      }
+      assert.ok(
+        await page
+          .locator('#stage')
+          .evaluate((el) => el.getBoundingClientRect().bottom <= 0),
+      );
+      if (how === 'Find limits with Enter') {
+        await page.keyboard.press('Enter');
+      } else {
+        const session = await page.context().newCDPSession(page);
+        const box = await page.locator('#keySphere').boundingBox();
+        await session.send('Input.dispatchTouchEvent', {
+          type: 'touchStart',
+          touchPoints: [
+            { x: box.x + box.width / 2, y: box.y + box.height / 2 },
+          ],
+        });
+        await session.send('Input.dispatchTouchEvent', {
+          type: 'touchEnd',
+          touchPoints: [],
+        });
+      }
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      assert.ok(
+        await panorama.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          return (
+            el === document.activeElement &&
+            box.bottom > 0 &&
+            box.top < innerHeight &&
+            box.right > 0 &&
+            box.left < innerWidth
           );
         }),
       );
@@ -20076,8 +20196,10 @@ export const surveyRaceCases = [
       assert.deepEqual(await page.evaluate(() => globalThis.probe.done), ['A']);
     },
   ]),
-  ...['ArrowRight after Escape', 'arrow button'].map((how) => [
-    `Q757: a manual nudge (${how}) leaves a pending survey capture stale`,
+  ...[false, true].map((programmatic) => [
+    programmatic
+      ? 'Q757/Q1393: a programmatic pad click cancels the pending survey capture'
+      : 'Q757/Q1393: Escape aborts the survey before ArrowRight nudges again',
     async (page) => {
       await surveyApp(page);
       await settleFirstSnapshot(page);
@@ -20090,26 +20212,36 @@ export const surveyRaceCases = [
         document.getElementById('keyAll').click();
       });
       await page.waitForFunction(() => globalThis.probe.resumeProfiled);
-      await page.evaluate(() => (globalThis.probe.holdProfiled = false));
-      if (how === 'arrow button') {
+      const capture = await page.evaluateHandle(() => {
+        globalThis.probe.holdProfiled = false;
+        return globalThis.probe.profiledSignals.at(-1);
+      });
+      assert.equal(await capture.evaluate((signal) => signal.aborted), false);
+      if (programmatic) {
+        // DOM dispatch reaches the pad handler even though the grid makes
+        // its ancestor inert to user input.
         await page
           .locator('.pad button[data-dx="10"]')
           .evaluate((b) => b.click());
+        assert.equal(await capture.evaluate((signal) => signal.aborted), true);
       } else {
         await page.locator('#pose').click();
         await page.keyboard.press('ArrowRight');
         assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
-        assert.equal(
-          await page.evaluate(
-            () => globalThis.probe.profiledSignals.at(-1).aborted,
-          ),
-          false,
-        );
+        assert.equal(await capture.evaluate((signal) => signal.aborted), false);
         await page.keyboard.press('Escape');
+        assert.equal(await capture.evaluate((signal) => signal.aborted), true);
         assert.ok(await page.locator('#grid').isHidden());
+        assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
         await page.keyboard.press('ArrowRight');
       }
-      await page.waitForFunction(() => globalThis.probe.moves >= 1);
+      await page.waitForFunction(() => globalThis.probe.moves === 1);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.moveRequests.map(([, { dx, dy }]) => [dx, dy]),
+        ),
+        [[10, 0]],
+      );
       await page.clock.runFor(50);
       const responses = await page.evaluate(
         () => globalThis.probe.snapshotResponses,
