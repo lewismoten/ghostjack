@@ -852,3 +852,9 @@ one millisecond before its 30-second deadline and aborted just after it
 (Q1331). It also made a stale or signal-lost caption keep counting its frame's
 age on the HUD clock tick, with a regression that crosses one and ten minutes
 with Stills off (Q1332).
+
+OpenAI Codex strengthened the recall timing regressions with stepped probes,
+completed bitmap decodes and arrival assertions while the clock stays paused
+(Q1333). It kept the cached frame's wall-clock capture time separate from its
+write-order stamp and added a backward-clock and offline-reload age regression
+(Q1334).

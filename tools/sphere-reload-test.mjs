@@ -14494,6 +14494,66 @@ export const surveyRaceCases = [
     30_000, // Six layout and axe checks per frame.
   ]),
   [
+    'Q1334: a backward clock correction preserves frame age after offline reload',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
+      await colorSnapshots(page, 'blue');
+      await trackFrameDecodes(page);
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await settleFrameDecodes(page);
+      const firstAt = await page.evaluate(
+        () => JSON.parse(localStorage.getItem('lastFrame')).at,
+      );
+      assert.equal(await stageColor(page), 'blue');
+      assert.equal(await page.locator('#stills').inputValue(), '0');
+
+      const correctedAt = await page.evaluate(() => Date.now() - 3_600_000);
+      await page.clock.setSystemTime(correctedAt);
+      await colorSnapshots(page, 'red');
+      await trackFrameDecodes(page);
+      await page.locator('#shot').evaluate((button) => button.click());
+      await statusIs(page, /Snapshot taken/);
+      await settleFrameDecodes(page);
+      const stored = await page.evaluate(() =>
+        JSON.parse(localStorage.getItem('lastFrame')),
+      );
+      assert.equal(
+        stored.at,
+        correctedAt,
+        'cache stores the capture wall time',
+      );
+      assert.ok(
+        stored.at < firstAt,
+        'the later capture has an earlier wall time',
+      );
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(await lastFrameColor(page), 'red', 'the later capture wins');
+
+      await page.clock.fastForward(600_000);
+      await page.evaluate(() => (globalThis.probe.snapshotFrame = new Blob()));
+      await page.locator('#keys [data-slot="1"]').press('1');
+      await statusIs(page, /^Arrived\. Frame refresh failed: empty snapshot/);
+      const age = page.locator('#lastAge');
+      const liveAge = await age.textContent();
+      assert.equal(liveAge, '(10 min ago)');
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(await page.evaluate(() => globalThis.probe.snapshots), 3);
+
+      assert.deepEqual(await disconnectedFrame(page), {
+        cached: 'red',
+        shown: 'red',
+      });
+      assert.ok(await page.locator('#lastBar').isVisible());
+      assert.match(await page.locator('#lastBar').innerText(), /signal lost/i);
+      assert.equal(await age.textContent(), liveAge);
+      assert.match(
+        await page.locator('#snap').getAttribute('alt'),
+        /last known camera frame.*not connected/i,
+      );
+    },
+  ],
+  [
     'Q1332: a stale frame caption keeps counting its age with Stills off',
     async (page) => {
       await surveyApp(page, { shots: nineShots(10), aimPan: 0, paused: true });
@@ -14578,7 +14638,7 @@ export const surveyRaceCases = [
       'partial',
     ],
   ].map(([name, order, failure]) => [
-    name,
+    `${name} (Q1333)`,
     async (page) => {
       const second = await shotPeers(page, -30, 30);
       await second
@@ -14659,6 +14719,10 @@ export const surveyRaceCases = [
         }
         await tab.clock.pauseAt(await tab.evaluate(() => Date.now() + 1500));
         await tab.evaluate(() => (globalThis.probe.recallEvents = []));
+        await trackFrameDecodes(tab);
+        const probesBefore = await tab.evaluate(
+          () => globalThis.probe.profiledSignals?.length ?? 0,
+        );
         await slot.focus();
         await tab.keyboard.press('1');
         const destination = cleared ? 'Pan 0 · Tilt 0' : 'Pan +30 · Tilt +10';
@@ -14666,10 +14730,25 @@ export const surveyRaceCases = [
           (pose) => document.getElementById('pose').textContent === pose,
           destination + ' (estimated, moving)',
         );
-        // Q1331: the bridge's receipt says 2,000 ms. Through its last
+        // Q1331/Q1333: the bridge's receipt says 2,000 ms. Through its last
         // millisecond the camera is still turning (the fixture keeps red),
         // so no arrival, no full capture and no picture change may happen.
-        await tab.clock.fastForward(1999);
+        // Step through the 500 ms first probe and 150 ms comparison cadence.
+        // Native bitmap decodes must finish before advancing again, or a
+        // blank-frame guard mutation can pass without comparing two frames.
+        for (const step of [...Array(19).fill(100), 99]) {
+          await tab.clock.runFor(step);
+          await tab.evaluate(() => Promise.all(globalThis.probe.decodes));
+        }
+        await settleFrameDecodes(tab);
+        assert.ok(
+          (await tab.evaluate(
+            () => globalThis.probe.profiledSignals?.length ?? 0,
+          )) -
+            probesBefore >=
+            2,
+          'at least two travel probes ran before the receipt time',
+        );
         const events = () => tab.evaluate(() => globalThis.probe.recallEvents);
         assert.deepEqual(
           await events(),
@@ -14677,6 +14756,7 @@ export const surveyRaceCases = [
           'no arrival or full capture before the receipt time',
         );
         assert.equal(await image.getAttribute('src'), previous);
+        assert.equal(await stageColor(tab), 'red');
         assert.equal(await slot.getAttribute('aria-current'), null);
         // Only a request made after this point can return the blue arrival frame.
         if (failure === 'empty')
@@ -14684,11 +14764,11 @@ export const surveyRaceCases = [
             () => (globalThis.probe.snapshotFrame = new Blob()),
           );
         else await colorSnapshots(tab, 'blue');
-        await tab.clock.fastForward(1);
+        await tab.clock.runFor(1);
         await tab.waitForFunction(() =>
           globalThis.probe.recallEvents.includes('travel/done'),
         );
-        await tab.clock.resume();
+        assert.equal(await slot.getAttribute('aria-current'), 'location');
         await tab.waitForFunction(() =>
           globalThis.probe.recallEvents.includes('full snapshot'),
         );
@@ -14710,6 +14790,7 @@ export const surveyRaceCases = [
           ),
           expected?.crop ?? null,
         );
+        await tab.clock.resume();
         if (failure === 'partial') {
           await tab.waitForFunction(
             () => globalThis.probe.fullRead?.bodyStarted,
