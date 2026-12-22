@@ -1733,17 +1733,24 @@ function showPoseLabel() {
     `Pan ${sgn(pan)} · Tilt ${sgn(tilt)} (estimated${target ? ', moving' : ''}${rejected})`;
 }
 function showPose(instant, persist = true) {
+  if (!renderPose(instant)) return;
+  store.set('gm-pan', pan);
+  store.set('gm-tilt', tilt);
+  if (base && persist) saveAim();
+}
+// Draw the pose without storing it anywhere: a dropped drag preview changed
+// nothing about the camera, so it must not overwrite a newer saved aim from
+// another tab or post one to the bridge (Q1378).
+function renderPose(instant) {
   if (bridgeRequest && !bridgeRequest.ready) {
     $('pose').textContent = bridgeRequest.snapshotReady
       ? 'Aim unavailable. Open Uplink and select Jack in to retry.'
       : 'Loading camera aim…';
     $('range').hidden = true;
-    return;
+    return false;
   }
   const target = bridgeRequest?.trip ?? aim;
   showPoseLabel();
-  store.set('gm-pan', pan);
-  store.set('gm-tilt', tilt);
   const mp = target ? target.p : pan,
     mt = target ? target.t : tilt,
     k = degPer(),
@@ -1755,7 +1762,7 @@ function showPose(instant, persist = true) {
   );
   showRange();
   updateArrows();
-  if (base && persist) saveAim();
+  return true;
 }
 // Re-center: with a known range, move to the middle of it; otherwise just zero the estimate.
 $('recenter').onclick = () => {
@@ -2068,6 +2075,7 @@ addEventListener('blur', () => {
 });
 
 // Set by the camera model below: drops a drag still held on the model (Q1364).
+// With lineEnded, it only lets go of the pointer: the caller ends the steps.
 let dropModelDrag = () => {};
 // Dragging the camera model turns it in real time (the model follows the pointer). On release the
 // camera is sent toward that orientation as small queued steps, one a second; the model is amber from
@@ -2075,6 +2083,7 @@ let dropModelDrag = () => {};
 let aimRun = 0; // a new drag cancels the steps still waiting to be sent
 // A held key, pointer or Sweep may still have work queued when the line changes.
 function leaveAimSession() {
+  dropModelDrag(true); // a drag held across Jack out ends with its line (Q1378)
   scanGeneration++;
   aimRun++;
   bridgeRequest?.trip?.controller.abort();
@@ -3080,6 +3089,7 @@ function gridCell(n) {
 // keyboard, pointer and accessibility navigation; the grid stays usable (Q1353).
 let gridOpener = null;
 function coverCameraWithGrid(on) {
+  if (on) dropModelDrag(); // an inert model keeps its pointer capture (Q1380)
   for (const el of $('cameraStage').children)
     if (el.id !== 'grid') el.inert = on;
 }
@@ -3204,6 +3214,9 @@ async function survey(keyboard) {
   // makes inert: give the stage back first, so the survey never runs unseen
   // behind it (Q1355). Before claiming the camera: closing ends a sweep.
   handStageToGrid();
+  // A model drag held into the survey would release through the grid that
+  // covers it and move the camera off the shots (Q1380).
+  dropModelDrag();
   const me = ++aimRun;
   stopSurvey();
   const mySurvey = surveyGeneration,
@@ -4436,23 +4449,49 @@ document.addEventListener('keydown', (e) => {
     m.setPointerCapture(e.pointerId);
     captured.add(e.pointerId);
   };
+  // The preview ends without a release (canceled, capture lost, or dropped):
+  // the pointerdown already stopped any drag steps (aimRun), so no motion
+  // owner is left to clear the moving color, unless the bridge has accepted a
+  // trip, which a canceled preview cannot cancel (Q1206). The preview never
+  // moved the camera, so the pose is only drawn, never saved or posted
+  // (Q1378).
+  const endPreview = (held = from) => {
+    const current = held?.request === bridgeRequest;
+    from = null;
+    if (current && !bridgeRequest.trip) {
+      aim = null;
+      scene?.setMoving(false);
+    }
+    renderPose(true);
+  };
   m.addEventListener('lostpointercapture', (e) => {
     captured.delete(e.pointerId);
-    if (from?.pointerId === e.pointerId) {
-      const current = from.request === bridgeRequest;
-      from = null;
-      if (current) showPose(true);
-    }
+    if (from?.pointerId === e.pointerId) endPreview();
   });
-  // Something now covers the camera: forget the held drag and let go of the
-  // pointer, so its release sends nothing behind the cover (Q1364).
-  dropModelDrag = () => {
+  let modelRun = null; // the aimRun of the last released drag's steps
+  // Something now covers the camera, or its connection ended: forget the held
+  // drag and let go of the pointer, so its release sends nothing behind the
+  // cover (Q1364, Q1380). Steps of a released drag not sent yet stop too; a
+  // step already sent settles on its own reply, and a trip the bridge already
+  // accepted keeps its guard, since a drag never owns one (Q1379). Only the
+  // drawing changes: the preview never moved the camera, so nothing is saved
+  // or posted (Q1378).
+  dropModelDrag = (lineEnded) => {
     const held = from;
     from = null;
     for (const id of captured)
       if (m.hasPointerCapture(id)) m.releasePointerCapture(id);
     captured.clear();
-    if (held) showPose(true);
+    const stepping = !lineEnded && modelRun !== null && modelRun === aimRun;
+    modelRun = null;
+    if (lineEnded) return; // leaving the line ends its steps and redraws
+    if (stepping) {
+      aimRun++;
+      aim = null;
+      scene?.setMoving(false);
+    }
+    if (held) endPreview(held);
+    else if (stepping) renderPose(true);
   };
   m.addEventListener('pointerdown', (e) => {
     e.stopPropagation();
@@ -4505,19 +4544,13 @@ document.addEventListener('keydown', (e) => {
     if (!ownsPreview(e)) return;
     const t = target(e);
     from = null;
+    const before = aimRun;
     aimTo(t.p, t.t);
+    // aimTo claims its run synchronously, or returns without moving.
+    modelRun = aimRun === before + 1 ? aimRun : null;
   });
   m.addEventListener('pointercancel', (e) => {
-    if (!ownsPreview(e)) return;
-    from = null;
-    // A canceled preview cannot cancel the bridge's accepted trip. Without
-    // one, the pointerdown already stopped any drag steps (aimRun), so no
-    // motion owner is left to clear the moving color (Q1206).
-    if (!bridgeRequest.trip) {
-      aim = null;
-      scene?.setMoving(false);
-    }
-    showPose(true);
+    if (ownsPreview(e)) endPreview();
   });
 }
 
@@ -5240,6 +5273,9 @@ let sphereOpener, restoreCameraInput, sphereOpenRequest;
 async function openSphere(keyboard = false) {
   const request = (sphereOpenRequest = { opener: document.activeElement });
   sphereWanted = true;
+  // The request alone ends a model drag: Sphere's module may arrive after the
+  // pointer is released, and that release must not move the camera (Q1379).
+  dropModelDrag();
   try {
     sphereLoading ??= loadSphereView();
     sphereView = await sphereLoading;

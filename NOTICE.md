@@ -964,3 +964,16 @@ OpenAI Codex fixed capture-age tracking for malformed IDs and legacy frames
 restored after Forget (Q1383–Q1384). It added browser regressions for both and
 checked that two snapshots with identical pixels and capture times receive
 distinct stored IDs and independent ages (Q1385).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made dropping a camera-model
+drag only redraw the pose, so opening Sphere offline no longer overwrites a
+newer aim another tab saved for the same bridge and a connected page posts no
+aim for a preview that never moved the camera; a canceled preview or one whose
+pointer capture is lost takes the same render-only path. It also let go of a
+drag held across Jack out (Q1378). It made a Sphere request itself drop a held
+model drag and stop the unsent steps of a drag already released, so a slow
+Sphere import can no longer let steps run behind the panorama, while a step
+already sent settles on its own reply (Q1379). It drops a held model drag
+before All shots covers the camera, so releasing it leaves the grid and its
+pictures on screen and the camera still (Q1380). Browser regressions cover each
+case.
