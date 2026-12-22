@@ -3056,6 +3056,7 @@ function gridCell(n) {
 function closeGrid() {
   if ($('grid').hidden) return;
   $('grid').hidden = true;
+  updateCaptionCoverage();
   for (const b of document.querySelectorAll('#grid [data-cell]')) {
     const img = b.querySelector('img');
     if (img.src.startsWith('blob:')) URL.revokeObjectURL(img.src);
@@ -3208,6 +3209,7 @@ async function survey() {
     }
   }
   $('grid').hidden = false;
+  updateCaptionCoverage();
   if (request.trip) {
     setStatus('All shots: waiting for the previous move.');
     await request.trip.finished;
@@ -3398,10 +3400,10 @@ function stageShotPic(n, change) {
   if (!pendingPics.has(key)) pendingPics.set(key, {});
   pendingPics.get(key)[n] = change;
 }
-async function thumbOf(blob) {
+async function thumbOf(blob, maxSize) {
   const bmp = await createImageBitmap(blob);
   try {
-    const scale = Math.min(320 / bmp.width, 320 / bmp.height);
+    const scale = maxSize / Math.max(bmp.width, bmp.height);
     const w = Math.max(1, Math.round(bmp.width * scale)),
       h = Math.max(1, Math.round(bmp.height * scale));
     const c = document.createElement('canvas');
@@ -3861,7 +3863,7 @@ async function rememberShotPic(
   try {
     if (request.trip) return;
     const { cap, takenAt } = capture;
-    const [u, order] = await Promise.all([thumbOf(blob), capture.order]);
+    const [u, order] = await Promise.all([thumbOf(blob, 320), capture.order]);
     if (request !== bridgeRequest || request.trip || !current()) return;
     const pic = { u, at: captureStamp(), cap, takenAt, order, ir };
     for (const { n, pose, edit } of targets) {
@@ -5149,6 +5151,12 @@ async function loadSphereView() {
     close: closeSphere,
   });
 }
+function updateCaptionCoverage() {
+  const covered = sphereView?.isOpen || !$('grid').hidden;
+  $('lastBar').classList.toggle('covered', covered);
+  if (!covered && !$('lastBar').hidden) showLastAge();
+}
+let sphereOpener, restoreCameraInput;
 async function openSphere() {
   sphereWanted = true;
   try {
@@ -5164,10 +5172,11 @@ async function openSphere() {
   }
   if (!sphereWanted || sphereView.isOpen) return;
   sphereView.setPreview(findRun?.sphere);
+  sphereOpener = document.activeElement;
+  restoreCameraInput = !$('cameraStage').inert;
+  $('cameraStage').inert = true;
   sphereView.show();
-  // Sphere owns the stage now: on phones the caption sits below it, where the
-  // camera frame's age would otherwise label the panorama (Q1340).
-  $('lastBar').classList.add('covered');
+  updateCaptionCoverage();
   $('keySphere').setAttribute('aria-pressed', 'true');
 }
 function closeSphere() {
@@ -5178,11 +5187,14 @@ function closeSphere() {
     cancelSweep();
   }
   sphereView?.hide();
-  // The frame is back in view: show its caption with the age as of now.
-  $('lastBar').classList.remove('covered');
-  if (!$('lastBar').hidden) showLastAge();
+  if (restoreCameraInput) $('cameraStage').inert = false;
+  restoreCameraInput = false;
+  updateCaptionCoverage();
   $('keySphere').setAttribute('aria-pressed', 'false');
-  $('keySphere').focus();
+  sphereOpener?.focus();
+  if (!sphereOpener || document.activeElement === document.body)
+    $('keySphere').focus();
+  sphereOpener = null;
 }
 function gotoSphere(yaw, pitch) {
   if (!connected) return setStatus('Jack in first to send the camera there.');
@@ -6003,16 +6015,7 @@ async function rememberFrame(
   if (reserved === null) return;
   const { order: frameOrder, forget } = reserved;
   try {
-    const bmp = await createImageBitmap(blob);
-    // At least one pixel tall: a very wide picture would otherwise round to
-    // an empty canvas, whose data URL ('data:,') never decodes (Q1341).
-    const w = 640;
-    const h = Math.max(1, Math.round((bmp.height / bmp.width) * w));
-    const c = document.createElement('canvas');
-    c.width = w;
-    c.height = h;
-    c.getContext('2d').drawImage(bmp, 0, 0, w, h);
-    const data = c.toDataURL('image/jpeg', 0.7);
+    const data = await thumbOf(blob, 640);
     if (
       generation !== lastFrameGeneration ||
       scanAt !== scanGeneration ||
@@ -6037,7 +6040,7 @@ async function rememberFrame(
       lastFrameWritten = order;
     });
   } catch {
-    /* storage full or private window: just don't remember */
+    /* Keep the previous frame if encoding or storage fails. */
   }
 }
 // A frame stored under an older Forget generation stays hidden, even if a

@@ -105,16 +105,18 @@ async function testRoom() {
     );
   if (calibrationOnly)
     await page.evaluate(() => document.getElementById('keySphere').click());
-  const calibrationExport = page.waitForEvent('download');
-  await page
-    .getByRole('button', { name: /^Save the painted part/ })
-    .evaluate((b) => b.click());
+  const [calibrationExport] = await Promise.all([
+    page.waitForEvent('download'),
+    page
+      .getByRole('button', { name: /^Save sphere:/ })
+      .evaluate((b) => b.click()),
+  ]);
   // Decode the downloaded crop and look for the fake room's colored texture.
   const rgb = execFileSync(process.env.FFMPEG || '/opt/homebrew/bin/ffmpeg', [
     '-loglevel',
     'error',
     '-i',
-    await (await calibrationExport).path(),
+    await calibrationExport.path(),
     '-vf',
     'scale=32:16',
     '-frames:v',

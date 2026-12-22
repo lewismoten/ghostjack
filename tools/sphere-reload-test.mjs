@@ -197,6 +197,8 @@ async function openApp(
       // Each Jack in starts with this request; the infrared poll also reads
       // status, so only hello marks a new connection (Q1207).
       if (resource === 'hello') (state.handshakes ??= []).push(bridge);
+      if (url.endsWith('/api/ask/pending'))
+        return Response.json(state.pendingAsk ?? { id: null });
       if (state.auth && resource !== 'hello') {
         const bearer = options?.headers?.Authorization;
         const initial =
@@ -13087,6 +13089,19 @@ async function surveyApp(
     );
   return connect;
 }
+async function showStaleFrame(page) {
+  await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
+  await settleFirstSnapshot(page);
+  await statusIs(page, /^Fresh frame/);
+  // Age the picture so the caption carries a real age, then fail a recall.
+  await page.clock.fastForward(300_000);
+  await page.evaluate(() => (globalThis.probe.snapshotFrame = new Blob()));
+  await page.locator('#keys [data-slot="1"]').press('1');
+  await statusIs(page, /Frame refresh failed/i);
+  await page.locator('#lastBar').waitFor({ state: 'visible' });
+  await page.clock.fastForward(3000); // Finish the connection overlay.
+  await page.locator('#radar').waitFor({ state: 'hidden' });
+}
 async function settleFirstSnapshot(page) {
   await page.clock.fastForward(305);
   await page.waitForFunction(() => globalThis.probe.snapshotResponses >= 1);
@@ -14891,42 +14906,88 @@ export const surveyRaceCases = [
       );
     },
   ]),
-  [
-    'Q1341: a 1600x1 snapshot survives the cache round trip as a decodable frame',
+  ...[
+    [1600, 1, 640, 1],
+    [1, 103, 6, 640],
+    [1, 1600, 1, 640],
+  ].map(([width, height, targetWidth, targetHeight]) => [
+    `Q1341/Q1346: a ${width}x${height} snapshot survives the offline JPEG round trip`,
     async (page) => {
-      const connect = await openApp(page, false, false);
-      await page.evaluate(async () => {
-        const c = document.createElement('canvas');
-        c.width = 1600;
-        c.height = 1;
-        const brush = c.getContext('2d');
-        brush.fillStyle = 'red';
-        brush.fillRect(0, 0, 1600, 1);
-        globalThis.probe.snapshotFrame = await new Promise((r) =>
-          c.toBlob(r, 'image/png'),
-        );
-      });
-      await connect('A');
-      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      await openRedSnapshot(page);
+      const prior = await page.evaluate(() =>
+        localStorage.getItem('lastFrame'),
+      );
+      await page.evaluate(
+        async ([width, height]) => {
+          const c = document.createElement('canvas');
+          c.width = width;
+          c.height = height;
+          const brush = c.getContext('2d');
+          brush.fillStyle = 'blue';
+          brush.fillRect(0, 0, width, height);
+          globalThis.probe.snapshotFrame = await new Promise((r) =>
+            c.toBlob(r, 'image/png'),
+          );
+        },
+        [width, height],
+      );
+      await page.locator('#shot').press('Enter');
+      await page.waitForFunction(
+        (prior) => localStorage.getItem('lastFrame') !== prior,
+        prior,
+      );
       const size = await page.evaluate(async () => {
         const { data } = JSON.parse(localStorage.getItem('lastFrame'));
         const img = new Image();
         img.src = data;
         await img.decode();
         return [
-          data.startsWith('data:image/jpeg'),
+          data.startsWith('data:image/jpeg;base64,'),
           img.naturalWidth,
           img.naturalHeight,
         ];
       });
-      assert.deepEqual(size, [true, 640, 1]);
-      assert.deepEqual(await disconnectedFrame(page), {
-        cached: 'red',
-        shown: 'red',
-      });
+      assert.deepEqual(size, [true, targetWidth, targetHeight]);
+      await page.reload();
+      assert.equal(await stageColor(page), 'blue');
       assert.ok(await page.locator('#lastBar').isVisible());
       assert.equal(await page.locator('#placeholder').isHidden(), true);
     },
+    20_000, // Two native snapshot encodes and an offline reload.
+  ]),
+  [
+    'Q1346: an empty JPEG encode preserves the entire prior offline frame record',
+    async (page) => {
+      await openRedSnapshot(page);
+      const prior = await page.evaluate(() =>
+        localStorage.getItem('lastFrame'),
+      );
+      await colorSnapshots(page, 'blue');
+      await page.evaluate(() => {
+        const encode = HTMLCanvasElement.prototype.toDataURL;
+        HTMLCanvasElement.prototype.toDataURL = function (...args) {
+          if (args[0] === 'image/jpeg' && this.width === 640) {
+            globalThis.probe.failedLastEncode = true;
+            return 'data:,';
+          }
+          return encode.apply(this, args);
+        };
+      });
+      await page.locator('#shot').press('Enter');
+      await page.waitForFunction(() => globalThis.probe.failedLastEncode);
+      await page.evaluate(() =>
+        navigator.locks.request('ghostjack-last-frame', () => {}),
+      );
+      assert.equal(await stageColor(page), 'blue');
+      assert.equal(
+        await page.evaluate(() => localStorage.getItem('lastFrame')),
+        prior,
+      );
+      await page.reload();
+      assert.equal(await stageColor(page), 'red');
+      assert.ok(await page.locator('#lastBar').isVisible());
+    },
+    20_000, // Two native snapshot encodes and an offline reload.
   ],
   ...['Forget', 'a fresh snapshot'].map((newer) => [
     `Q1341: a restored frame decoding after ${newer} does not take the stage`,
@@ -15162,7 +15223,91 @@ export const surveyRaceCases = [
       assert.equal(await page.locator('#lastAge').textContent(), '(1 min ago)');
     },
   ]),
+  [
+    'Q1348: Sphere removes covered camera controls and the image from keyboard and accessibility navigation',
+    async (page) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await showStaleFrame(page);
+      const cdp = await page.context().newCDPSession(page);
+      async function stageAccess() {
+        const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+        const exposed = (role, name) =>
+          nodes.some(
+            (node) =>
+              !node.ignored &&
+              node.role?.value === role &&
+              name.test(node.name?.value),
+          );
+        return {
+          camera: exposed('image', /previous camera frame/i),
+          tilt: exposed('button', /^Tilt down$/),
+          sphere: exposed('application', /photo sphere/i),
+        };
+      }
+      const tilt = page.getByRole('button', { name: 'Tilt down' });
+      const before = { camera: true, tilt: true, sphere: false };
+      assert.deepEqual(await stageAccess(), before);
+      assert.ok(await tilt.isEnabled());
+      await page.locator('#keySphere').press('Enter');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      assert.ok(await panorama.evaluate((el) => el === document.activeElement));
+      assert.deepEqual(await stageAccess(), {
+        camera: false,
+        tilt: false,
+        sphere: true,
+      });
+      const moves = await page.evaluate(() => globalThis.probe.moves);
+      await page.keyboard.press('Shift+Tab');
+      assert.equal(
+        await page.evaluate(() => !!document.activeElement.closest('#stage')),
+        false,
+      );
+      await page.keyboard.press('Enter');
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), moves);
+      await page.keyboard.press('Escape');
+      assert.equal(await panorama.count(), 0);
+      assert.deepEqual(await stageAccess(), before);
+      assert.ok(await tilt.isEnabled());
+      assert.equal(
+        await page.evaluate(() => document.activeElement.id),
+        'keySphere',
+      );
+      await tilt.focus();
+      assert.ok(await tilt.evaluate((el) => el === document.activeElement));
+    },
+  ],
+  [
+    'Q1349: opening and closing the nine-shot grid by keyboard hides and re-ages the stale caption',
+    async (page) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await showStaleFrame(page);
+      const bar = page.getByRole('note').filter({ hasText: /last known/i });
+      assert.match(await bar.innerText(), /5 min ago/i);
+      await page.locator('#keyAll').press('Enter');
+      await page.locator('#grid').waitFor();
+      assert.equal(await page.locator('#grid [data-cell]:visible').count(), 9);
+      assert.equal(await bar.count(), 0);
+      await page.clock.setSystemTime(
+        await page.evaluate(() => Date.now() + 120_000),
+      );
+      await page.keyboard.press('Escape');
+      assert.ok(await page.locator('#grid').isHidden());
+      assert.match(await bar.innerText(), /7 min ago/i);
+    },
+  ],
   ...[
+    [
+      'Q1347: a four-choice question stays inside the desktop picture and leaves every warning glyph visible',
+      [
+        [390, 844],
+        [900, 600],
+        [1024, 600],
+        [1440, 600],
+        [1440, 900],
+      ],
+      true,
+    ],
     ['Q1338: the stale caption clears controls at 900x600', [[900, 600]]],
     ['Q1338: the stale caption clears controls at 1024x600', [[1024, 600]]],
     [
@@ -15175,21 +15320,29 @@ export const surveyRaceCases = [
         [1440, 600],
       ],
     ],
-  ].map(([name, sizes]) => [
+  ].map(([name, sizes, question]) => [
     name,
     async (page) => {
-      await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
-      await settleFirstSnapshot(page);
-      await statusIs(page, /^Fresh frame/);
-      // Age the picture so the caption carries a real age, then fail a recall.
-      await page.clock.fastForward(300_000);
-      await page.evaluate(() => (globalThis.probe.snapshotFrame = new Blob()));
-      await page.locator('#keys [data-slot="1"]').press('1');
+      await showStaleFrame(page);
+      if (question) {
+        await page.evaluate(() => {
+          globalThis.probe.pendingAsk = {
+            id: 'test-question',
+            question: 'Which of these saved views would you like to see next?',
+            choices: [
+              'The front window',
+              'The bookshelf',
+              'The kitchen counter',
+              'The garden door',
+            ],
+            other: true,
+          };
+        });
+        await page.clock.fastForward(2000);
+        await page.getByRole('textbox', { name: 'Another answer' }).waitFor();
+        assert.equal(await page.locator('#askChoices button').count(), 5);
+      }
       const bar = page.locator('#lastBar');
-      await statusIs(page, /Frame refresh failed/i);
-      await bar.waitFor({ state: 'visible' });
-      await page.clock.fastForward(3000); // Finish the connection overlay.
-      await page.locator('#radar').waitFor({ state: 'hidden' });
       const overlaps = () =>
         bar.evaluate((bar) => {
           // Include the saved-shot keys directly below the stage.
@@ -15246,7 +15399,7 @@ export const surveyRaceCases = [
       const states = [
         ['Stale', '5 min', '(5 min ago)'],
         ['Stale', '12 days', '(12 days ago)'],
-        ['SIGNAL LOST', '12 days', '(12 days ago)'],
+        ...(question ? [] : [['SIGNAL LOST', '12 days', '(12 days ago)']]),
       ];
       for (const [state, when, ageText] of states) {
         if (state === 'SIGNAL LOST') {
@@ -15269,6 +15422,30 @@ export const surveyRaceCases = [
               if (document.documentElement.dataset.theme !== theme)
                 document.getElementById('theme').click();
             }, theme);
+            if (question) {
+              const picture = await page.locator('#stage').boundingBox();
+              const form = await page.locator('#askBar').boundingBox();
+              const warning = await bar.boundingBox();
+              const inset = width >= 900 ? 8 : 0;
+              assert.ok(
+                warning.y >= picture.y + picture.height,
+                'reserved caption row',
+              );
+              assert.ok(
+                Math.abs(form.x - picture.x - inset) < 1,
+                `left inset at ${width}`,
+              );
+              assert.ok(
+                Math.abs(form.width - picture.width + 2 * inset) < 1,
+                `form width at ${width}`,
+              );
+              if (width >= 900)
+                assert.ok(
+                  form.y >= picture.y &&
+                    form.y + form.height <= picture.y + picture.height,
+                );
+              else assert.ok(form.y >= warning.y + warning.height);
+            }
             const result = await overlaps();
             const at = `${width}x${height} ${theme}, ${state} ${when} old`;
             assert.ok(result.text.includes(state.toUpperCase()), at);
@@ -15284,6 +15461,10 @@ export const surveyRaceCases = [
             );
           }
         }
+      }
+      if (question) {
+        await page.clock.resume();
+        await checkNoticeAccessibility(page);
       }
     },
     30_000,
