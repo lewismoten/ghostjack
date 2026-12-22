@@ -1134,7 +1134,7 @@ code {
   transition: filter 0.4s ease;
 }
 
-/* SIGNAL LOST bar over the last known frame while flatlined. */
+/* Keep the last-frame warning readable over any picture. */
 .lastbar {
   position: absolute;
   left: 0;
@@ -1142,7 +1142,7 @@ code {
   top: 50%;
   transform: translateY(-50%);
   padding: 0.5rem 1rem;
-  background: rgba(0, 0, 0, 0.82);
+  background: var(--bg);
   color: var(--amber, #ffb000);
   font-family: var(--mono, monospace);
   letter-spacing: 0.12em;

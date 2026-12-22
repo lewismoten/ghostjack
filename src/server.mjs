@@ -668,6 +668,20 @@ async function stream(req, res, profile) {
   });
 }
 
+// Only an unfinished response owns camera work. A normal keep-alive request
+// can finish reading its request body long before the picture is ready.
+async function snapshotForResponse(res, profile) {
+  const client = new AbortController();
+  const abort = () => client.abort();
+  res.once('close', abort);
+  try {
+    if (res.destroyed) abort();
+    return await camera.snapshot(profile, { signal: client.signal });
+  } finally {
+    res.off('close', abort);
+  }
+}
+
 // Go to an absolute pan/tilt (or a saved shot) in one travel move, wait for the picture to settle and
 // answer with a snapshot. Headers: X-GJ-Pan, X-GJ-Tilt, X-GJ-Settled.
 async function goto(req, res) {
@@ -708,7 +722,7 @@ async function goto(req, res) {
     settled = await media.waitSettled(ms);
     if (settled) finishMovement(owner);
   } else checkMovement();
-  const jpg = await media.reshapeJpeg(await camera.snapshot('p0'), {
+  const jpg = await media.reshapeJpeg(await snapshotForResponse(res, 'p0'), {
     crop,
     width,
   });
@@ -869,7 +883,7 @@ const server = createServer(async (req, res) => {
     }
     if (route === 'GET /api/snapshot.jpg') {
       const q = url.searchParams;
-      const jpg = await camera.snapshot(q.get('profile') || 'p0');
+      const jpg = await snapshotForResponse(res, q.get('profile') || 'p0');
       if (res.destroyed || res.writableEnded) return;
       const crop = media.parseCrop(
         (q.get('crop') || '').split(',').map(Number),
