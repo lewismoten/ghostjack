@@ -833,3 +833,9 @@ OpenAI Codex (gpt-6.2-astra) carried the recall frame deadline and stale label
 through final nudges and recovered trips, and made recall wait for an
 acknowledged nudge to settle. It added browser regressions for empty and
 stalled destination frames and the 700 ms settlement boundary (Q1325, Q1326).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) stopped a superseded recall's
+late frame read from replacing a newer snapshot's error, and made a long recall
+select its slot and say it is refreshing the frame as soon as travel is done,
+marking the previous picture until the new one arrives. It added browser
+regressions for both (Q1327, Q1328).

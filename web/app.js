@@ -584,6 +584,8 @@ setInterval(() => {
 const RECALL_FRAME_TIMEOUT_MS = 30_000;
 const snapshotAlt = 'Latest camera snapshot';
 const offlineFrameAlt = 'Last known camera frame, shown while not connected';
+const pendingFrameAlt =
+  'Previous camera frame, shown while the arrival frame loads';
 let displayedShot = null;
 let displayedCrop = null;
 let displayedCameraAt = null;
@@ -713,6 +715,15 @@ async function snapshot(
     setStatus(glass.line('snapshot'));
     setTimeout(foley.shutter, 450);
   }
+  // Until the arrival frame lands, the picture on stage shows the previous
+  // view. Say so; the owned read replaces it on success (Q1328).
+  if (
+    afterArrival &&
+    isCurrent() &&
+    displayedCameraAt != null &&
+    !$('snap').hidden
+  )
+    labelLastFrame('Refreshing', pendingFrameAlt);
   const sourceCrop = crop;
   const q = sourceCrop
     ? `?crop=${sourceCrop.map((n) => n.toFixed(4)).join(',')}`
@@ -761,7 +772,13 @@ async function snapshot(
   } catch (e) {
     if (signal.aborted || !isCurrent() || scanAt !== scanGeneration)
       return false;
-    if (afterArrival && displayedCameraAt != null && !$('snap').hidden)
+    // A newer snapshot that fails also inherits an older recall's pending
+    // picture, which no read will replace now (Q1327).
+    if (
+      (afterArrival || $('snap').alt === pendingFrameAlt) &&
+      displayedCameraAt != null &&
+      !$('snap').hidden
+    )
       labelLastFrame(
         'Stale',
         'Previous camera frame, shown after a failed refresh',
@@ -2007,7 +2024,7 @@ function leaveAimSession() {
     sphereView?.note('Sweep stopped.');
   }
 }
-async function aimTo(tp, tt, fast, recallRun) {
+async function aimTo(tp, tt, fast, recallRun, arrived) {
   if (!aimReady()) return;
   const me = recallRun ?? ++aimRun;
   const request = bridgeRequest;
@@ -2021,7 +2038,17 @@ async function aimTo(tp, tt, fast, recallRun) {
     ry = tt - tilt;
   const st = stepSize();
   if (fast && Math.max(Math.abs(rx), Math.abs(ry)) > st)
-    return travel(Math.round(rx), Math.round(ry), me, false, current);
+    return travel(
+      Math.round(rx),
+      Math.round(ry),
+      me,
+      false,
+      current,
+      undefined,
+      Infinity,
+      undefined,
+      arrived,
+    );
   const cl = (n) => Math.max(-st, Math.min(st, n));
   if (Math.abs(rx) < st / 2 && Math.abs(ry) < st / 2) {
     aim = null;
@@ -2318,6 +2345,7 @@ function resumeTrip(request, active) {
 // camera can't stop it once sent, so nothing else moves until it should have
 // arrived (the bridge's estimate of the trip).
 // Report arrival separately from refusal or cancellation so a scan can count its stops.
+// arrived: called once motion has settled at the target, before the frame read.
 async function travel(
   dx,
   dy,
@@ -2327,6 +2355,7 @@ async function travel(
   signal,
   expires = Infinity,
   extendSurvey,
+  arrived,
 ) {
   const request = bridgeRequest;
   const belongs = current;
@@ -2453,11 +2482,23 @@ async function travel(
       return { reached: false, error };
     }
     if (quiet) return { reached: true };
-    const refresh = liveOn
-      ? null
-      : await snapshot(true, true, { afterArrival: true });
+    // Motion is over: publish the settled destination now, not when the
+    // frame read finishes or times out (Q1328).
+    arrived?.();
+    if (liveOn) {
+      // The live picture is already current.
+      setStatus(glass.line('moveDone'));
+      return { reached: true };
+    }
+    setStatus('Arrived. Refreshing the frame.');
+    const refresh = await snapshot(true, true, { afterArrival: true });
     if (!current()) return { reached: false };
-    if (refresh?.captured !== false) setStatus(glass.line('moveDone'));
+    // Only the current display owner reports a refresh outcome. A read that
+    // a newer snapshot, Tape, Live or scan superseded returns false and must
+    // not overwrite that owner's status, even when it settles later (Q1327).
+    // A failed read has already said why. No read started: report arrival.
+    if (refresh === undefined || refresh?.captured === true)
+      setStatus(glass.line('moveDone'));
     return { reached: true };
   } catch (e) {
     if (e instanceof UnconfirmedTravel) {
@@ -2910,16 +2951,19 @@ async function pressSlot(n) {
     if (!liveOn) snapshot(true, true, { afterArrival: true });
     return;
   }
-  const trip = await aimTo(s.pan, s.tilt, true, me);
-  if (
-    me === aimRun &&
-    request === bridgeRequest &&
-    trip?.reached !== false &&
-    atShotLocation(shots[n - 1] ?? CENTER)
-  ) {
-    atSlot = n;
-    renderKeys();
-  }
+  const arrived = () => {
+    if (
+      me === aimRun &&
+      request === bridgeRequest &&
+      atShotLocation(shots[n - 1] ?? CENTER)
+    ) {
+      atSlot = n;
+      renderKeys();
+    }
+  };
+  // A long trip selects the slot once motion settles, before its frame (Q1328).
+  const trip = await aimTo(s.pan, s.tilt, true, me, arrived);
+  if (trip?.reached !== false) arrived();
 }
 // All nine shots at once: visit every distinct shot (empty slots share the
 // center) on the shortest route from here, take a small picture at each, and
