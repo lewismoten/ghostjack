@@ -5156,23 +5156,25 @@ function updateCaptionCoverage() {
   $('lastBar').classList.toggle('covered', covered);
   if (!covered && !$('lastBar').hidden) showLastAge();
 }
-let sphereOpener, restoreCameraInput;
+let sphereOpener, restoreCameraInput, sphereOpenRequest;
 async function openSphere() {
+  const request = (sphereOpenRequest = { opener: document.activeElement });
   sphereWanted = true;
   try {
     sphereLoading ??= loadSphereView();
     sphereView = await sphereLoading;
   } catch (error) {
     sphereLoading = null;
-    if (sphereWanted) {
+    if (sphereWanted && sphereOpenRequest === request) {
       closeSphere();
       throw error;
     }
     return;
   }
-  if (!sphereWanted || sphereView.isOpen) return;
+  if (!sphereWanted || sphereOpenRequest !== request || sphereView.isOpen)
+    return;
   sphereView.setPreview(findRun?.sphere);
-  sphereOpener = document.activeElement;
+  sphereOpener = request.opener;
   restoreCameraInput = !$('cameraStage').inert;
   $('cameraStage').inert = true;
   sphereView.show();
@@ -5182,6 +5184,7 @@ async function openSphere() {
 function closeSphere() {
   if (stripView?.isOpen) closeStrips();
   sphereWanted = false;
+  sphereOpenRequest = null;
   if (sweeping) {
     aimRun++;
     cancelSweep();

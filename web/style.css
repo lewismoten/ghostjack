@@ -1437,6 +1437,29 @@ code {
     margin-top: 6px;
   }
 }
+@media (min-width: 900px) {
+  /* Viewer toolbars need the picture's top edge. Give a pending question
+     its own row and let short panels scroll to keep both sets of controls. */
+  .eyepanel:has(.sphereview:not([hidden]), .stripview:not([hidden])):has(
+      .askbar:not([hidden])
+    ) {
+    overflow-y: auto;
+  }
+  .stagewrap:has(.sphereview:not([hidden]), .stripview:not([hidden])):has(
+      .askbar:not([hidden])
+    ) {
+    container-type: inline-size;
+    flex-shrink: 0;
+    grid-template-rows: minmax(12.5rem, 1fr) auto auto;
+  }
+  .stagewrap:has(.sphereview:not([hidden]), .stripview:not([hidden])) .askbar {
+    position: static;
+    grid-area: 3 / 1 / 4 / -1;
+    width: 100%;
+    max-height: none;
+    margin-top: 6px;
+  }
+}
 .askchoices button {
   max-width: 100%;
   white-space: normal;
