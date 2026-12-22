@@ -14494,15 +14494,148 @@ export const surveyRaceCases = [
     30_000, // Six layout and axe checks per frame.
   ]),
   [
-    'Q1332: a stale frame caption keeps counting its age with Stills off',
+    'Q1335: no stage control covers the stale caption on any screen width',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      // Age the picture so the caption carries a real age, then fail a recall.
+      await page.clock.fastForward(300_000);
+      await page.evaluate(() => (globalThis.probe.snapshotFrame = new Blob()));
+      await page.locator('#keys [data-slot="1"]').press('1');
+      const bar = page.locator('#lastBar');
+      await statusIs(page, /Frame refresh failed/i);
+      await bar.waitFor({ state: 'visible' });
+      await page.clock.fastForward(3000); // Finish the connection overlay.
+      await page.locator('#radar').waitFor({ state: 'hidden' });
+      const overlaps = () =>
+        bar.evaluate((bar) => {
+          // Everything drawn over the stage that is not the caption itself.
+          const others = [
+            ...document.querySelectorAll(
+              '#stage button, #stage .hud span, #model',
+            ),
+          ]
+            .filter((el) => el.getClientRects().length)
+            .map((el) => [el, el.getBoundingClientRect()]);
+          const glyphs = [];
+          const walker = document.createTreeWalker(bar, NodeFilter.SHOW_TEXT);
+          for (let node; (node = walker.nextNode());)
+            for (let i = 0; i < node.data.length; i++) {
+              if (!node.data[i].trim()) continue;
+              const range = document.createRange();
+              range.setStart(node, i);
+              range.setEnd(node, i + 1);
+              for (const rect of range.getClientRects())
+                glyphs.push([node.data[i], rect]);
+            }
+          // The caption ignores the pointer; let it answer hit tests while we
+          // ask what is on top of each glyph's center.
+          bar.style.pointerEvents = 'auto';
+          const problems = [];
+          for (const [char, r] of glyphs) {
+            const x = r.left + r.width / 2;
+            const y = r.top + r.height / 2;
+            const top = document.elementFromPoint(x, y);
+            if (!bar.contains(top))
+              problems.push(`${char} under ${top?.ariaLabel || top?.id}`);
+            for (const [el, o] of others)
+              if (
+                r.left < o.right &&
+                o.left < r.right &&
+                r.top < o.bottom &&
+                o.top < r.bottom
+              )
+                problems.push(`${char} touches ${el.ariaLabel || el.id}`);
+            if (r.left < 0 || r.right > window.innerWidth)
+              problems.push(`${char} off the screen`);
+          }
+          bar.style.pointerEvents = '';
+          return {
+            text: bar.innerText,
+            glyphs: glyphs.length,
+            controls: others.length,
+            fits: document.documentElement.scrollWidth <= window.innerWidth,
+            problems,
+          };
+        });
+      const states = [
+        ['Stale', '5 min', '(5 min ago)'],
+        ['Stale', '12 days', '(12 days ago)'],
+        ['SIGNAL LOST', '12 days', '(12 days ago)'],
+      ];
+      for (const [state, when, ageText] of states) {
+        if (state === 'SIGNAL LOST') {
+          await jackOut(page);
+          await statusIs(page, /^Jacked out/);
+        } else if (when === '12 days') {
+          // The longest age wording; jump the wall clock without replaying
+          // every HUD tick, then let one tick rewrite the age.
+          await page.clock.setSystemTime(
+            await page.evaluate(() => Date.now() + 12 * 86_400_000),
+          );
+          await page.clock.fastForward(1000);
+        }
+        assert.equal(await page.locator('#frameState').textContent(), state);
+        assert.equal(await page.locator('#lastAge').textContent(), ageText);
+        for (const [width, height] of [
+          [320, 900],
+          [390, 900],
+          [900, 900],
+          [1440, 900],
+          [1440, 600],
+        ]) {
+          await page.setViewportSize({ width, height });
+          for (const theme of ['dark', 'light']) {
+            await page.evaluate((theme) => {
+              if (document.documentElement.dataset.theme !== theme)
+                document.getElementById('theme').click();
+            }, theme);
+            const result = await overlaps();
+            const at = `${width}x${height} ${theme}, ${state} ${when} old`;
+            assert.ok(result.text.includes(state.toUpperCase()), at);
+            assert.ok(result.text.includes(ageText.toUpperCase()), at);
+            assert.ok(result.glyphs >= 29, `${at}: ${result.glyphs} glyphs`);
+            assert.ok(result.controls >= 5, `${at}: ${result.controls}`);
+            assert.ok(result.fits, at);
+            assert.deepEqual(
+              result.problems,
+              [],
+              `${at}: ${result.problems.join('; ')}`,
+            );
+          }
+        }
+      }
+    },
+    30_000, // Thirty layout probes.
+  ],
+  [
+    'Q1332/Q1336: a stale frame caption counts from its capture, with Stills off and after Jack out',
     async (page) => {
       await surveyApp(page, { shots: nineShots(10), aimPan: 0, paused: true });
       await settleFirstSnapshot(page);
       await statusIs(page, /^Fresh frame/);
       await assertAim(page, 0, 0);
       assert.equal(await page.locator('#stills').inputValue(), '0');
+      // The picture was taken during the paused settle, within a second of now.
+      const capturedAt = await page.evaluate(() => Date.now());
       const image = page.locator('#snap');
       const previous = await image.getAttribute('src');
+      const bar = page.locator('#lastBar');
+      const age = page.locator('#lastAge');
+      const state = page.locator('#frameState');
+      const snapshots = () => page.evaluate(() => globalThis.probe.snapshots);
+      let taken = await snapshots();
+      const unchanged = async (when) => {
+        assert.equal(await snapshots(), taken, `no picture was taken ${when}`);
+        assert.equal(await image.getAttribute('src'), previous, when);
+        assert.ok(await image.isVisible(), when);
+      };
+      // Five quiet minutes pass before anything fails, so the picture's age
+      // and the time since the warning appeared differ (Q1336).
+      await page.clock.fastForward(300_000);
+      await unchanged('while the picture aged');
+      assert.ok(await bar.isHidden());
       await page.evaluate(() => (globalThis.probe.snapshotFrame = new Blob()));
       await page.locator('#keys [data-slot="1"]').press('1');
       await page.waitForFunction(
@@ -14513,22 +14646,34 @@ export const surveyRaceCases = [
       await page.clock.fastForward(700);
       await page.clock.fastForward(300);
       await statusIs(page, /^Arrived\. Frame refresh failed: empty snapshot/);
-      const bar = page.locator('#lastBar');
-      const age = page.locator('#lastAge');
       assert.ok(await bar.isVisible());
-      assert.match(await bar.innerText(), /stale/i);
-      assert.equal(await age.textContent(), '(just now)');
-      const snapshots = () => page.evaluate(() => globalThis.probe.snapshots);
-      const taken = await snapshots();
-      // Cross the first minute boundary, then ten minutes, with no new picture.
-      await page.clock.fastForward(60_000);
-      assert.equal(await age.textContent(), '(1 min ago)');
-      await page.clock.fastForward(540_001);
-      assert.equal(await age.textContent(), '(10 min ago)');
-      assert.equal(await snapshots(), taken, 'no picture was taken');
+      assert.equal(await state.textContent(), 'Stale');
+      assert.equal(await age.textContent(), '(5 min ago)');
       assert.equal(await image.getAttribute('src'), previous);
-      assert.match(await bar.innerText(), /stale/i);
+      taken = await snapshots(); // The failed recall's own request.
+      await jackOut(page);
+      await statusIs(page, /^Jacked out/);
       assert.ok(await bar.isVisible());
+      assert.equal(await state.textContent(), 'SIGNAL LOST');
+      assert.equal(await age.textContent(), '(5 min ago)');
+      await unchanged('at Jack out');
+      // Cross the next minute boundary (ages round to the nearest minute),
+      // then ten minutes, offline and with no new picture.
+      const until = async (sinceCapture) =>
+        page.clock.fastForward(
+          capturedAt + sinceCapture - (await page.evaluate(() => Date.now())),
+        );
+      await until(329_000);
+      assert.equal(await age.textContent(), '(5 min ago)');
+      await until(331_000);
+      assert.equal(await age.textContent(), '(6 min ago)');
+      await unchanged('in the sixth minute');
+      await until(601_000);
+      assert.equal(await age.textContent(), '(10 min ago)');
+      assert.equal(await state.textContent(), 'SIGNAL LOST');
+      assert.ok(await bar.isVisible());
+      assert.equal(await page.locator('#stills').inputValue(), '0');
+      await unchanged('ten minutes on');
     },
   ],
   [
