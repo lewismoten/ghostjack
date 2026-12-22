@@ -844,3 +844,11 @@ OpenAI Codex (gpt-6.2-astra) fixed the stale-frame warning's contrast and
 tested its label and caption over black and white frames in both themes
 (Q1329). It connected HTTP snapshot cancellation to the camera queue and tested
 queued and interrupted downloads through the real bridge (Q1330).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) tightened the two-tab recall
+regressions so they bound the real timing: no arrival or full capture through
+the last millisecond of a 2,000 ms travel receipt, and a frame body still open
+one millisecond before its 30-second deadline and aborted just after it
+(Q1331). It also made a stale or signal-lost caption keep counting its frame's
+age on the HUD clock tick, with a regression that crosses one and ten minutes
+with Stills off (Q1332).

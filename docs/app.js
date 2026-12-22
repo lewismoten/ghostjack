@@ -574,11 +574,13 @@ async function pollIR(request = connected) {
 }
 setInterval(pollIR, 20000);
 
-// HUD clock (local time of this computer).
+// HUD clock (local time of this computer). The same tick keeps a visible
+// last-known-frame caption's age current while no new picture arrives (Q1332).
 setInterval(() => {
   $('hClock').textContent = new Date().toLocaleTimeString([], {
     hour12: false,
   });
+  if (!$('lastBar').hidden) showLastAge();
 }, 1000);
 
 const RECALL_FRAME_TIMEOUT_MS = 30_000;
@@ -592,8 +594,13 @@ let displayedCameraAt = null;
 function labelLastFrame(state, description) {
   $('snap').alt = description;
   $('frameState').textContent = state;
-  $('lastAge').textContent = `(${ago(Date.now() - displayedCameraAt)})`;
+  showLastAge();
   $('lastBar').hidden = false;
+}
+function showLastAge() {
+  if (displayedCameraAt == null) return;
+  const age = `(${ago(Date.now() - displayedCameraAt)})`;
+  if ($('lastAge').textContent !== age) $('lastAge').textContent = age;
 }
 function clearDisplayedShot() {
   discardDrag();

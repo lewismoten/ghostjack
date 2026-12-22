@@ -274,6 +274,8 @@ async function openApp(
         else {
           (state.fullSignals ??= []).push(options.signal);
           state.fullCrop = state.snapshotCrop;
+          // Q1331: when the page asked, to time its frame deadline exactly.
+          state.fullAt = Date.now();
           state.recallEvents?.push('full snapshot');
         }
         state.snapshots++;
@@ -14492,6 +14494,44 @@ export const surveyRaceCases = [
     30_000, // Six layout and axe checks per frame.
   ]),
   [
+    'Q1332: a stale frame caption keeps counting its age with Stills off',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(10), aimPan: 0, paused: true });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await assertAim(page, 0, 0);
+      assert.equal(await page.locator('#stills').inputValue(), '0');
+      const image = page.locator('#snap');
+      const previous = await image.getAttribute('src');
+      await page.evaluate(() => (globalThis.probe.snapshotFrame = new Blob()));
+      await page.locator('#keys [data-slot="1"]').press('1');
+      await page.waitForFunction(
+        () =>
+          document.getElementById('pose').textContent ===
+          'Pan +10 · Tilt 0 (estimated, moving)',
+      );
+      await page.clock.fastForward(700);
+      await page.clock.fastForward(300);
+      await statusIs(page, /^Arrived\. Frame refresh failed: empty snapshot/);
+      const bar = page.locator('#lastBar');
+      const age = page.locator('#lastAge');
+      assert.ok(await bar.isVisible());
+      assert.match(await bar.innerText(), /stale/i);
+      assert.equal(await age.textContent(), '(just now)');
+      const snapshots = () => page.evaluate(() => globalThis.probe.snapshots);
+      const taken = await snapshots();
+      // Cross the first minute boundary, then ten minutes, with no new picture.
+      await page.clock.fastForward(60_000);
+      assert.equal(await age.textContent(), '(1 min ago)');
+      await page.clock.fastForward(540_001);
+      assert.equal(await age.textContent(), '(10 min ago)');
+      assert.equal(await snapshots(), taken, 'no picture was taken');
+      assert.equal(await image.getAttribute('src'), previous);
+      assert.match(await bar.innerText(), /stale/i);
+      assert.ok(await bar.isVisible());
+    },
+  ],
+  [
     'Q1326: same-slot recall waits for the acknowledged nudge to settle',
     async (page) => {
       await surveyApp(page, { shots: nineShots(10), aimPan: 0, paused: true });
@@ -14626,21 +14666,28 @@ export const surveyRaceCases = [
           (pose) => document.getElementById('pose').textContent === pose,
           destination + ' (estimated, moving)',
         );
-        await tab.clock.fastForward(550);
+        // Q1331: the bridge's receipt says 2,000 ms. Through its last
+        // millisecond the camera is still turning (the fixture keeps red),
+        // so no arrival, no full capture and no picture change may happen.
+        await tab.clock.fastForward(1999);
         const events = () => tab.evaluate(() => globalThis.probe.recallEvents);
         assert.deepEqual(
           await events(),
           ['travel'],
-          'no full capture during travel',
+          'no arrival or full capture before the receipt time',
         );
         assert.equal(await image.getAttribute('src'), previous);
+        assert.equal(await slot.getAttribute('aria-current'), null);
         // Only a request made after this point can return the blue arrival frame.
         if (failure === 'empty')
           await tab.evaluate(
             () => (globalThis.probe.snapshotFrame = new Blob()),
           );
         else await colorSnapshots(tab, 'blue');
-        await tab.clock.fastForward(2000);
+        await tab.clock.fastForward(1);
+        await tab.waitForFunction(() =>
+          globalThis.probe.recallEvents.includes('travel/done'),
+        );
         await tab.clock.resume();
         await tab.waitForFunction(() =>
           globalThis.probe.recallEvents.includes('full snapshot'),
@@ -14667,17 +14714,27 @@ export const surveyRaceCases = [
           await tab.waitForFunction(
             () => globalThis.probe.fullRead?.bodyStarted,
           );
-          assert.equal(
-            await tab.evaluate(() => globalThis.probe.fullRead.bodySettled),
-            false,
+          // Q1331: the read's 30-second deadline starts when it is asked
+          // for. One millisecond before it, the body is still open.
+          await tab.clock.pauseAt(
+            await tab.evaluate(() => globalThis.probe.fullAt + 29_999),
           );
-          await tab.clock.fastForward(30_001);
+          assert.deepEqual(
+            await tab.evaluate(() => [
+              globalThis.probe.fullRead.bodySettled,
+              globalThis.probe.fullSignals.at(-1).aborted,
+            ]),
+            [false, false],
+          );
+          // The deadline is armed within a millisecond of the request.
+          await tab.clock.fastForward(2);
           assert.equal(
             await tab.evaluate(
               () => globalThis.probe.fullSignals.at(-1).aborted,
             ),
             true,
           );
+          await tab.clock.resume();
           await tab.waitForFunction(
             () => globalThis.probe.fullRead.bodySettled,
           );
