@@ -1450,21 +1450,31 @@ code {
   }
 }
 @media (min-width: 900px) {
-  /* Viewer toolbars need the picture's top edge. Give a pending question
-     its own row and let short panels scroll to keep both sets of controls. */
-  .eyepanel:has(.sphereview:not([hidden]), .stripview:not([hidden])):has(
-      .askbar:not([hidden])
-    ) {
+  /* Viewer toolbars and the shot grid need the whole picture. Give a
+     pending question its own row and let short panels scroll to keep both
+     sets of controls. The grid counts too: Sphere hands off to it (Q1366). */
+  .eyepanel:has(
+      .sphereview:not([hidden]),
+      .stripview:not([hidden]),
+      .shotgrid:not([hidden])
+    ):has(.askbar:not([hidden])) {
     overflow-y: auto;
   }
-  .stagewrap:has(.sphereview:not([hidden]), .stripview:not([hidden])):has(
-      .askbar:not([hidden])
-    ) {
+  .stagewrap:has(
+      .sphereview:not([hidden]),
+      .stripview:not([hidden]),
+      .shotgrid:not([hidden])
+    ):has(.askbar:not([hidden])) {
     container-type: inline-size;
     flex-shrink: 0;
     grid-template-rows: minmax(12.5rem, 1fr) auto auto;
   }
-  .stagewrap:has(.sphereview:not([hidden]), .stripview:not([hidden])) .askbar {
+  .stagewrap:has(
+      .sphereview:not([hidden]),
+      .stripview:not([hidden]),
+      .shotgrid:not([hidden])
+    )
+    .askbar {
     position: static;
     grid-area: 3 / 1 / 4 / -1;
     width: 100%;

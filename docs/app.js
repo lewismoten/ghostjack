@@ -597,13 +597,14 @@ let displayedShot = null;
 let displayedCrop = null;
 // A camera picture has an identity even when its cached timestamp is missing
 // or unusable. Tape and an empty stage have no camera capture (Q1337).
+// Its `forget` is the Forget generation it belongs to: the stored record's for
+// a restore (Q1357), or the one current when a live capture was asked for,
+// since Jack out keeps that same capture on stage without decoding the record
+// again (Q1365). While offline, a newer Forget in any tab clears the picture.
 let displayedCamera = null;
 // Keep a rollback observation across a failed Jack-in and restore of the same
 // capture. A different capture can have the same wall time (Q1356, Q1370).
 let lostAgeCapture = null;
-// The Forget generation of the restored record on stage, or undefined when
-// the stage shows anything else. A Forget in another tab clears it (Q1357).
-let displayedRestoreForget;
 // Earliest believable capture time (2020-01-01 UTC) and how far ahead of this
 // computer's clock a capture may sit (at most one HUD tick).
 const FRAME_TIME_FLOOR = Date.UTC(2020, 0, 1);
@@ -630,7 +631,6 @@ function noteFrameClock(now = Date.now()) {
 }
 function setDisplayedCamera(capture) {
   displayedCamera = capture;
-  displayedRestoreForget = undefined;
   if (
     capture &&
     lostAgeCapture &&
@@ -781,6 +781,8 @@ async function snapshot(
     ? `?crop=${sourceCrop.map((n) => n.toFixed(4)).join(',')}`
     : '';
   const frameOrderPromise = reserveFrameOrder();
+  // The Forget generation this capture belongs to, for Jack out (Q1365).
+  const captureForget = forgetGeneration();
   try {
     const readFrame = async (readSignal) => {
       const r = await api('/api/snapshot.jpg' + q, { signal: readSignal });
@@ -804,6 +806,7 @@ async function snapshot(
     const frame = {
       at: capture.takenAt,
       id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
+      forget: captureForget,
     };
     rememberFrame(blob, scanAt, request, frameOrderPromise, cap, frame);
     if (poseCurrent()) {
@@ -5260,6 +5263,7 @@ async function openSphere() {
   $('keySphere').setAttribute('aria-pressed', 'true');
 }
 function closeSphere() {
+  stripOpenRequest = null;
   if (stripView?.isOpen) closeStrips();
   sphereWanted = false;
   sphereOpenRequest = null;
@@ -5409,19 +5413,33 @@ var stripView = null,
   stripping = false,
   stripController = null;
 globalThis.gjStrip = () => stripView?.panorama ?? null;
+// Strip scan opens from Sphere. Closing Sphere (or Strip scan) while the
+// modules still load voids the request, so a late import cannot cover or
+// take focus from whatever replaced Sphere, such as All shots (Q1367).
+let stripOpenRequest = null;
 async function openStrips() {
+  const request = (stripOpenRequest = {});
   if (!stripView) {
-    const [m, st] = await Promise.all([
-      import('./stripView.js'),
-      import('./strips.js'),
-    ]);
-    stripView = m.createStripView($('stage'), {
+    let m, st;
+    try {
+      [m, st] = await Promise.all([
+        import('./stripView.js'),
+        import('./strips.js'),
+      ]);
+    } catch (error) {
+      if (stripOpenRequest !== request) return;
+      stripOpenRequest = null;
+      throw error;
+    }
+    stripView ??= m.createStripView($('stage'), {
       start: (o) => stripScan(st, o),
       stop: stopStrips,
       download: downloadStrips,
       close: closeStrips,
     });
   }
+  if (stripOpenRequest !== request) return;
+  stripOpenRequest = null;
   stripView.show();
 }
 function stopStrips() {
@@ -5431,6 +5449,7 @@ function stopStrips() {
   }
 }
 function closeStrips() {
+  stripOpenRequest = null;
   stopStrips();
   stripView?.hide();
 }
@@ -6043,16 +6062,21 @@ function forgetGeneration() {
     return null;
   }
 }
-// Another tab's Forget removes the record a restore here put on stage. The
-// generation is read from storage, not the event, so a late event cannot
-// clear a picture restored under the newer generation (Q1357).
+// True when the camera picture on stage belongs to an older Forget generation
+// than the one in storage. Read from storage, not an event, so a late event
+// cannot clear a picture taken or restored under the newer one (Q1357).
+function displayedCameraForgotten() {
+  return (
+    displayedCamera?.forget !== undefined &&
+    forgetGeneration() !== displayedCamera.forget
+  );
+}
+// Another tab's Forget removes the offline picture on stage, whether a
+// restore here decoded it (Q1357) or Jack out kept a capture there (Q1365).
+// A connected tab keeps showing its camera's own output.
 addEventListener('storage', (e) => {
   if (e.key !== 'ghostjack-forget-generation' && e.key !== null) return;
-  if (
-    displayedRestoreForget === undefined ||
-    forgetGeneration() === displayedRestoreForget
-  )
-    return;
+  if (connected || !displayedCameraForgotten()) return;
   lastFrameRestore++;
   lostAgeCapture = null;
   clearDisplayedShot();
@@ -6163,6 +6187,12 @@ function ago(ms) {
 function showLastFrame() {
   if (connected) return;
   const snap = $('snap');
+  // Another tab forgot while this one was connected: the kept capture goes
+  // with the record it was written to, and any newer record may show (Q1365).
+  if (!snap.hidden && displayedCameraForgotten()) {
+    lostAgeCapture = null;
+    clearDisplayedShot();
+  }
   if (snap.hidden) {
     restoreLastFrame();
     return;
@@ -6213,8 +6243,11 @@ async function restoreLastFrame() {
   // Every restored picture is camera output and gets the offline label,
   // whatever its stored time; showLastAge vets the time itself (Q1337).
   // Legacy records have no capture ID. Match their image data and timestamp.
-  setDisplayedCamera({ at: current.at, id: current.id ?? current.data });
-  displayedRestoreForget = current.forget ?? '';
+  setDisplayedCamera({
+    at: current.at,
+    id: current.id ?? current.data,
+    forget: current.forget ?? '',
+  });
   $('placeholder').setAttribute('hidden', '');
   labelShownFrame();
 }
