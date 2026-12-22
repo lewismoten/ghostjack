@@ -580,6 +580,7 @@ setInterval(() => {
   $('hClock').textContent = new Date().toLocaleTimeString([], {
     hour12: false,
   });
+  noteFrameClock();
   if (!$('lastBar').hidden) showLastAge();
 }, 1000);
 
@@ -595,6 +596,11 @@ let displayedCrop = null;
 // missing or unusable, and that picture is still camera output (Q1337).
 let displayedCamera = false;
 let displayedCameraAt = null;
+// Set once this computer's clock is seen before the shown capture's time (or
+// that time is otherwise unusable). The clock was rolled back, so catching up
+// later does not make the capture's wall time trustworthy again: its age stays
+// unknown until another picture takes the stage (Q1344).
+let displayedCameraAgeLost = false;
 // Earliest believable capture time (2020-01-01 UTC) and how far ahead of this
 // computer's clock a capture may sit (at most one HUD tick).
 const FRAME_TIME_FLOOR = Date.UTC(2020, 0, 1);
@@ -613,18 +619,30 @@ function labelLastFrame(state, description) {
   showLastAge();
   $('lastBar').hidden = false;
 }
+// Checked every HUD tick, caption shown or not, so a rollback while connected
+// is still remembered when the caption appears later.
+function noteFrameClock(now = Date.now()) {
+  if (displayedCamera && !usableFrameTime(displayedCameraAt, now))
+    displayedCameraAgeLost = true;
+}
+function setDisplayedCamera(at, camera = at != null) {
+  displayedCamera = camera;
+  displayedCameraAt = at;
+  displayedCameraAgeLost = false;
+}
 function showLastAge() {
   if (!displayedCamera) return;
   const now = Date.now();
-  const age = usableFrameTime(displayedCameraAt, now)
-    ? `(${ago(now - displayedCameraAt)})`
-    : '(age unknown)';
+  noteFrameClock(now);
+  const age = displayedCameraAgeLost
+    ? '(age unknown)'
+    : `(${ago(now - displayedCameraAt)})`;
   if ($('lastAge').textContent !== age) $('lastAge').textContent = age;
 }
 function clearDisplayedShot() {
   discardDrag();
-  displayedCrop = displayedCameraAt = null;
-  displayedCamera = false;
+  displayedCrop = null;
+  setDisplayedCamera(null);
   const snap = $('snap');
   if (snap.dataset.url) URL.revokeObjectURL(snap.dataset.url);
   delete snap.dataset.url;
@@ -639,8 +657,7 @@ function clearDisplayedShot() {
 function showImage(blob, description, sourceCrop, cameraAt = null) {
   discardDrag();
   displayedCrop = sourceCrop ?? null;
-  displayedCameraAt = cameraAt;
-  displayedCamera = cameraAt != null;
+  setDisplayedCamera(cameraAt);
   $('lastBar').hidden = true;
   const src = URL.createObjectURL(blob);
   const old = $('snap').dataset.url;
@@ -6056,6 +6073,9 @@ function labelShownFrame() {
 // a damaged record keeps the placeholder instead of a broken image under a
 // LAST KNOWN FRAME caption (Q1341). A decode that finishes after a newer
 // picture, a new connection, another restore or a Forget is dropped.
+// Another tab can replace the record while it decodes, so the record is read
+// again at the end: the same picture takes that record's time, and a
+// different one starts a restore of the latest record instead (Q1345).
 async function restoreLastFrame() {
   const frame = lastFrame();
   if (typeof frame?.data !== 'string' || !frame.data) return;
@@ -6064,29 +6084,30 @@ async function restoreLastFrame() {
   const forgotten = lastFrameGeneration;
   const probe = new Image();
   probe.src = frame.data;
-  try {
-    await probe.decode();
-  } catch {
-    return;
-  }
+  const decoded = await probe.decode().then(
+    () => probe.naturalWidth > 0 && probe.naturalHeight > 0,
+    () => false,
+  );
   const snap = $('snap');
   if (
-    !probe.naturalWidth ||
-    !probe.naturalHeight ||
     attempt !== lastFrameRestore ||
     display !== displayGeneration ||
     forgotten !== lastFrameGeneration ||
     connected ||
-    !snap.hidden ||
-    lastFrame()?.data !== frame.data
+    !snap.hidden
   )
     return;
-  snap.src = frame.data;
+  const current = lastFrame();
+  if (current?.data !== frame.data) {
+    restoreLastFrame();
+    return;
+  }
+  if (!decoded) return;
+  snap.src = current.data;
   snap.hidden = false;
   // Every restored picture is camera output and gets the offline label,
   // whatever its stored time; showLastAge vets the time itself (Q1337).
-  displayedCamera = true;
-  displayedCameraAt = frame.at;
+  setDisplayedCamera(current.at, true);
   $('placeholder').setAttribute('hidden', '');
   labelShownFrame();
 }

@@ -873,3 +873,12 @@ from the offline cache carry the signal-lost label, even when its stored time
 is missing or unusable, and made the caption say "age unknown" instead of a
 made-up age for missing, nonnumeric or out-of-range times. It added browser
 regressions for all three (Q1337).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) kept a frame's age unknown
+once the clock is seen before its capture time, so a clock rollback catching up
+no longer makes the same picture read "just now". It added browser regressions
+for the catch-up boundary and for reloading the same record (Q1344). It also
+made the offline restore read the stored frame again when its decode finishes:
+it takes that record's time when the picture still matches and restores the
+latest record when another tab replaced it meanwhile, with regressions for a
+peer writing a different image and the same image (Q1345).

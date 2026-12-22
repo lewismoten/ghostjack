@@ -14655,6 +14655,88 @@ export const surveyRaceCases = [
     },
   ],
   [
+    'Q1344: after a clock rollback, the same frame keeps an unknown age once the clock catches up',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
+      await colorSnapshots(page, 'red');
+      await trackFrameDecodes(page);
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await settleFrameDecodes(page);
+      assert.equal(await page.locator('#stills').inputValue(), '0');
+      const snapshots = await page.evaluate(() => globalThis.probe.snapshots);
+      const cached = () =>
+        page.evaluate(() => localStorage.getItem('lastFrame'));
+      const original = await cached();
+      const { at } = JSON.parse(original);
+      await jackOut(page);
+      await statusIs(page, /^Jacked out/);
+      const age = page.locator('#lastAge');
+      assert.equal(await age.textContent(), '(just now)');
+
+      await page.clock.setSystemTime(at - 3_600_000);
+      await page.clock.fastForward(1000);
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.fastForward(3_598_000); // One second before the capture.
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.fastForward(1000); // The clock reaches the capture time.
+      assert.equal(await page.evaluate(() => Date.now()), at);
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.fastForward(1000);
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.fastForward(600_000);
+      assert.equal(await age.textContent(), '(age unknown)');
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshots),
+        snapshots,
+        'no new capture',
+      );
+      assert.equal(await cached(), original, 'no replacement capture');
+    },
+  ],
+  [
+    'Q1344: a restored frame dated ahead keeps an unknown age after the clock passes it; a reload re-reads its stored time',
+    async (page) => {
+      const day = 86_400_000;
+      const at = await page.evaluate(() => {
+        const at = Date.now() + 3_600_000;
+        const c = document.createElement('canvas');
+        c.width = c.height = 8;
+        const brush = c.getContext('2d');
+        brush.fillStyle = 'red';
+        brush.fillRect(0, 0, 8, 8);
+        localStorage.setItem(
+          'lastFrame',
+          JSON.stringify({ at, data: c.toDataURL() }),
+        );
+        return at;
+      });
+      await openApp(page, false, false);
+      assert.equal(await stageColor(page), 'red');
+      const age = page.locator('#lastAge');
+      assert.ok(await age.isVisible());
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.setSystemTime(at - 1000);
+      await page.clock.fastForward(1000); // The clock reaches the stored time.
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.fastForward(day);
+      assert.equal(await age.textContent(), '(age unknown)');
+
+      // A reload has no record of the rollback this page saw: it vets the
+      // stored time against the clock afresh, as every offline restore does.
+      assert.deepEqual(await disconnectedFrame(page), {
+        cached: 'red',
+        shown: 'red',
+      });
+      assert.ok(await page.locator('#lastBar').isVisible());
+      assert.equal(await age.textContent(), '(24 h ago)');
+      await page.clock.setSystemTime(at - 60_000);
+      await page.clock.fastForward(1000);
+      assert.equal(await age.textContent(), '(age unknown)');
+    },
+  ],
+  [
     'Q1334/Q1342: a cache write finishing 5 minutes after capture keeps the capture time and age',
     async (page) => {
       await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
@@ -14907,6 +14989,83 @@ export const surveyRaceCases = [
         expected,
       );
       if (newer !== 'Forget') assert.equal(await stageColor(page), 'blue');
+    },
+  ]),
+  ...[
+    ['a different image', 'blue', 'blue'],
+    ['the same image', 'red', 'red'],
+  ].map(([kind, write, shown]) => [
+    `Q1345: a peer writing ${kind} during the startup restore shows the latest record and its age`,
+    async (page) => {
+      const day = 86_400_000;
+      const blank = page.url();
+      // An 8x8 PNG of one color, painted the same way in either tab.
+      const store = ([color, at]) => {
+        const c = document.createElement('canvas');
+        c.width = c.height = 8;
+        const brush = c.getContext('2d');
+        brush.fillStyle = color;
+        brush.fillRect(0, 0, 8, 8);
+        localStorage.setItem(
+          'lastFrame',
+          JSON.stringify({ at, data: c.toDataURL() }),
+        );
+      };
+      const old = await page.evaluate((day) => Date.now() - 12 * day, day);
+      await page.evaluate(store, ['red', old]);
+      // Hold the first data-URL decode (the restore probe) until released.
+      await page.addInitScript(() => {
+        const decode = HTMLImageElement.prototype.decode;
+        let held = false;
+        HTMLImageElement.prototype.decode = function () {
+          if (held || !this.src.startsWith('data:')) return decode.call(this);
+          held = true;
+          return new Promise((resolve, reject) => {
+            globalThis.releaseRestore = () =>
+              decode.call(this).then(resolve, reject);
+          });
+        };
+      });
+      await openApp(page, false, false);
+      await page.waitForFunction(() => globalThis.releaseRestore);
+      assert.equal(await page.locator('#snap').isHidden(), true);
+
+      // A same-origin peer tab stores a valid frame captured a minute ago.
+      const at = await page.evaluate(() => Date.now() - 60_000);
+      const peer = await page.context().newPage();
+      try {
+        await peer.goto(blank);
+        await peer.evaluate(store, [write, at]);
+      } finally {
+        await peer.close();
+      }
+      await page.waitForFunction(
+        (at) => JSON.parse(localStorage.getItem('lastFrame')).at === at,
+        at,
+      );
+
+      await page.evaluate(() => globalThis.releaseRestore());
+      for (let i = 0; i < 3; i++)
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(r)));
+      await page.clock.runFor(3000); // Three HUD ticks.
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          snap: document.getElementById('snap').hidden,
+          placeholder: document
+            .getElementById('placeholder')
+            .hasAttribute('hidden'),
+          caption: document.getElementById('lastBar').hidden,
+          alt: document.getElementById('snap').alt,
+        })),
+        {
+          snap: false,
+          placeholder: true,
+          caption: false,
+          alt: 'Last known camera frame, shown while not connected',
+        },
+      );
+      assert.equal(await stageColor(page), shown);
+      assert.equal(await page.locator('#lastAge').textContent(), '(1 min ago)');
     },
   ]),
   ...[
