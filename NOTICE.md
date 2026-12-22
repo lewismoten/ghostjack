@@ -932,3 +932,9 @@ unknown, so a failed or cancelled Jack-in that restores the same record no
 longer calls it "just now" (Q1356). It also made a Forget in another tab clear
 an offline picture already restored on screen while keeping a newer one, with
 regressions for the displayed and the still-decoding picture (Q1357).
+
+OpenAI Codex made keyboard-opened All shots visible on small screens, preserved
+focus when Escape cancels the first Sphere import, and tied clock-rollback
+observations to individual captures (Q1368–Q1370). It added browser coverage
+for those cases and strengthened the travel handoff, grid hit testing, and
+delayed replacement frame checks (Q1371–Q1373).

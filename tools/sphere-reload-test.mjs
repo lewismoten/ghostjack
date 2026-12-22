@@ -485,6 +485,14 @@ async function openApp(
         return Response.json({ receipt: null });
       }
       if (resource === 'travel') {
+        state.firstTravelStage ??= {
+          focus: document.activeElement.id,
+          sphereVisible: !!document
+            .querySelector('.sphereview')
+            ?.checkVisibility(),
+          gridVisible: document.getElementById('grid').checkVisibility(),
+          stageInert: document.getElementById('cameraStage').inert,
+        };
         const body = JSON.parse(options.body);
         delete body.attempt; // the recorded motion is independent of its random receipt key
         state.recallEvents?.push('travel');
@@ -13250,18 +13258,33 @@ function peerForget(generation) {
   localStorage.removeItem('lastFrame');
   localStorage.setItem('ghostjack-forget-generation', generation);
 }
-// Hold the first data-URL decode (the restore probe) until released.
-function holdRestoreDecode(page) {
-  return page.addInitScript(() => {
+// Hold the first detached restore decode. Optionally delay the second one's
+// delivery on the host clock, independently of the page's simulated HUD ticks.
+async function holdRestoreDecode(page, delayReplacement = false) {
+  if (delayReplacement)
+    await page.exposeFunction(
+      'delayReplacement',
+      () => new Promise((resolve) => setTimeout(resolve, 1600)),
+    );
+  await page.addInitScript(() => {
     const decode = HTMLImageElement.prototype.decode;
-    let held = false;
+    let probes = 0;
     HTMLImageElement.prototype.decode = function () {
-      if (held || !this.src.startsWith('data:')) return decode.call(this);
-      held = true;
-      return new Promise((resolve, reject) => {
-        globalThis.releaseRestore = () =>
-          decode.call(this).then(resolve, reject);
-      });
+      if (this.isConnected || !this.src.startsWith('data:'))
+        return decode.call(this);
+      probes++;
+      if (probes === 1)
+        return new Promise((resolve, reject) => {
+          globalThis.releaseRestore = () =>
+            decode.call(this).then(resolve, reject);
+        });
+      const decoded = decode.call(this);
+      if (probes === 2 && globalThis.delayReplacement)
+        return decoded.then(async () => {
+          await globalThis.delayReplacement();
+          globalThis.replacementDelivered = true;
+        });
+      return decoded;
     };
   });
 }
@@ -14726,7 +14749,11 @@ export const surveyRaceCases = [
   [
     'Q1344: after a clock rollback, the same frame keeps an unknown age once the clock catches up',
     async (page) => {
-      await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
+      const connect = await surveyApp(page, {
+        shots: nineShots(0),
+        aimPan: 0,
+        paused: true,
+      });
       await colorSnapshots(page, 'red');
       await trackFrameDecodes(page);
       await settleFirstSnapshot(page);
@@ -14762,6 +14789,15 @@ export const surveyRaceCases = [
         'no new capture',
       );
       assert.equal(await cached(), original, 'no replacement capture');
+
+      // Q1370: the retained camera picture and its stored thumbnail share
+      // the rollback observation even though the thumbnail was re-encoded.
+      await page.evaluate(() => (globalThis.probe.statusBody = '{}'));
+      await connect('A');
+      await statusIs(page, /Lost the angle/);
+      await page.locator('#snap').waitFor({ state: 'visible' });
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(await age.textContent(), '(age unknown)');
     },
   ],
   [
@@ -15220,35 +15256,7 @@ export const surveyRaceCases = [
       };
       const old = await page.evaluate((day) => Date.now() - 12 * day, day);
       await page.evaluate(store, ['red', old]);
-      // The replacement decode can finish well after simulated HUD ticks.
-      // A host binding keeps this delay independent of the page clock.
-      if (delayed)
-        await page.exposeFunction(
-          'delayReplacement',
-          () => new Promise((resolve) => setTimeout(resolve, 1600)),
-        );
-      // Hold the first detached data-URL decode until released.
-      await page.addInitScript(() => {
-        const decode = HTMLImageElement.prototype.decode;
-        let probes = 0;
-        HTMLImageElement.prototype.decode = function () {
-          if (this.isConnected || !this.src.startsWith('data:'))
-            return decode.call(this);
-          probes++;
-          if (probes === 1)
-            return new Promise((resolve, reject) => {
-              globalThis.releaseRestore = () =>
-                decode.call(this).then(resolve, reject);
-            });
-          const decoded = decode.call(this);
-          if (probes === 2 && globalThis.delayReplacement)
-            return decoded.then(async () => {
-              await globalThis.delayReplacement();
-              globalThis.replacementDelivered = true;
-            });
-          return decoded;
-        };
-      });
+      await holdRestoreDecode(page, delayed);
       await openApp(page, false, false);
       await page.waitForFunction(() => globalThis.releaseRestore);
       assert.equal(await page.locator('#snap').isHidden(), true);
@@ -15297,8 +15305,15 @@ export const surveyRaceCases = [
       assert.equal(await page.locator('#lastAge').textContent(), '(1 min ago)');
     },
   ]),
-  ...['moved focus', 'removed opener', 'superseding request'].map((kind) => [
-    `Q1360: a slow first Sphere load restores focus with ${kind}`,
+  ...[
+    'moved focus',
+    'removed opener',
+    'superseding request',
+    'Escape during import',
+  ].map((kind) => [
+    kind === 'Escape during import'
+      ? 'Q1369: Escape during the first Sphere import leaves SET focused'
+      : `Q1360: a slow first Sphere load restores focus with ${kind}`,
     async (page) => {
       const connect = await openApp(page, false, false);
       await connect('A');
@@ -15313,6 +15328,20 @@ export const surveyRaceCases = [
         await route.fallback();
       });
       try {
+        if (kind === 'Escape during import') {
+          await page.locator('#keySet').focus();
+          await page.keyboard.press('o');
+          await requested;
+          await page.keyboard.press('Escape');
+          const focused = () => page.evaluate(() => document.activeElement.id);
+          assert.equal(await focused(), 'keySet');
+          release();
+          const sphere = page.locator('.sphereview');
+          await sphere.waitFor({ state: 'attached' });
+          assert.ok(await sphere.isHidden());
+          assert.equal(await focused(), 'keySet');
+          return;
+        }
         if (kind === 'removed opener') {
           await page.locator('#keyAll').focus();
           await page.keyboard.press('o');
@@ -15555,8 +15584,34 @@ export const surveyRaceCases = [
       assert.ok(box.height >= 150, `after: ${box.height}`);
     },
   ],
+  [
+    'Q1368: A from Sound reveals the focused grid on a small phone',
+    async (page) => {
+      await page.setViewportSize({ width: 320, height: 568 });
+      await surveyApp(page, { shots: nineShots(0) });
+      await page.locator('#sound').focus();
+      await page
+        .locator('#sound')
+        .evaluate((el) => el.scrollIntoView({ block: 'start' }));
+      await page.keyboard.press('a');
+      const visibleFocus = await page.locator('#grid').evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return (
+          el === document.activeElement &&
+          r.top < innerHeight &&
+          r.bottom > 0 &&
+          r.left < innerWidth &&
+          r.right > 0
+        );
+      });
+      assert.ok(
+        visibleFocus,
+        'the focused grid intersects the viewport on open',
+      );
+    },
+  ],
   ...['Shift+Tab', 'Tab'].map((key) => [
-    `Q1353: ${key} out of the open grid never reaches a covered camera control`,
+    `Q1353: ${key} out of the open grid never reaches a covered camera control (Q1372)`,
     async (page) => {
       await page.setViewportSize({ width: 390, height: 844 });
       await showStaleFrame(page);
@@ -15592,6 +15647,7 @@ export const surveyRaceCases = [
       if (key === 'Tab') await page.locator('#gridClose').focus();
       // Walk past the grid's far end and well beyond it; every stop must be
       // a control the person can see at its own center.
+      let previousId;
       for (let i = 0; i < 14; i++) {
         await page.keyboard.press(key);
         const where = await page.evaluate(() => {
@@ -15600,8 +15656,7 @@ export const surveyRaceCases = [
             el.closest('#cameraStage') && !el.closest('#grid')
               ? el.ariaLabel || el.id || el.tagName
               : '';
-          if (el === document.body || !el.getClientRects().length)
-            return { covered };
+          if (el === document.body) return { body: true };
           el.scrollIntoView({ block: 'nearest' });
           const r = el.getBoundingClientRect();
           const top = document.elementFromPoint(
@@ -15610,12 +15665,22 @@ export const surveyRaceCases = [
           );
           return {
             covered,
-            under:
-              el === top || el.contains(top) ? '' : top?.id || top?.ariaLabel,
+            id: el.id,
+            hit: el.contains(top),
+            target: top
+              ? [top.tagName, top.id || top.ariaLabel].filter(Boolean).join(' ')
+              : 'outside viewport',
           };
         });
-        assert.equal(where.covered, '', `${key} ${i + 1}`);
-        assert.ok(!where.under, `${key} ${i + 1} under ${where.under}`);
+        if (where.body) {
+          // Reverse tabbing past the first control crosses browser chrome.
+          assert.equal(key, 'Shift+Tab');
+          assert.equal(previousId, 'uplinkState');
+        } else {
+          assert.equal(where.covered, '', `${key} ${i + 1}`);
+          assert.equal(where.hit, true, `${key} ${i + 1} hit ${where.target}`);
+        }
+        previousId = where.id;
       }
       for (const arrow of await page.locator('#stage .pad button').all()) {
         await arrow.focus();
@@ -15725,7 +15790,7 @@ export const surveyRaceCases = [
     30_000,
   ],
   ...['the A key', 'the ALL button'].map((how) => [
-    `Q1355: All shots by ${how} closes Sphere and shows the grid before the camera travels`,
+    `Q1355: All shots by ${how} closes Sphere and shows the grid before the camera travels (Q1371)`,
     async (page) => {
       await page.setViewportSize({ width: 390, height: 844 });
       await surveyApp(page, { shots: nineShots(10), aimPan: 0 });
@@ -15760,6 +15825,15 @@ export const surveyRaceCases = [
       );
       await statusIs(page, /^All shots taken/);
       assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.firstTravelStage),
+        {
+          focus: 'grid',
+          sphereVisible: false,
+          gridVisible: true,
+          stageInert: false,
+        },
+      );
+      assert.deepEqual(
         await page.evaluate(
           (before) =>
             globalThis.probe.travels
@@ -15788,7 +15862,7 @@ export const surveyRaceCases = [
     },
   ]),
   ...['a failed status read', 'Jack out while connecting'].map((how) => [
-    `Q1356: ${how} after the clock catches up keeps a rolled-back restored frame's age unknown`,
+    `Q1356: ${how} after the clock catches up keeps a rolled-back restored frame's age unknown until a peer replaces it (Q1370)`,
     async (page) => {
       const at = await page.evaluate(() => Date.now() + 3_600_000);
       await page.evaluate(storeLastFrame, ['red', at]);
@@ -15828,9 +15902,14 @@ export const surveyRaceCases = [
       assert.equal(await record(), original, 'the same stored record');
       assert.equal(await page.evaluate(() => globalThis.probe.snapshots), 0);
 
-      // Control: a genuinely different capture gets its own age.
-      const other = await page.evaluate(() => Date.now() - 60_000);
-      await page.evaluate(storeLastFrame, ['blue', other]);
+      // Q1370: a peer replaces the legacy record at the exact same wall time.
+      const peer = await page.context().newPage();
+      try {
+        await peer.goto(new URL('/', page.url()).href);
+        await peer.evaluate(storeLastFrame, ['blue', at]);
+      } finally {
+        await peer.close();
+      }
       const handshakes = await page.evaluate(
         () => globalThis.probe.handshakes?.length ?? 0,
       );
@@ -15911,12 +15990,12 @@ export const surveyRaceCases = [
     ['nothing new', false],
     ['the next generation', true],
   ].map(([kind, write]) => [
-    `Q1357: a Forget in another tab during the restore decode shows ${kind}`,
+    `Q1357: a Forget in another tab during the restore decode shows ${kind} (Q1373)`,
     async (page) => {
       const blank = page.url();
       const old = await page.evaluate(() => Date.now() - 12 * 86_400_000);
       await page.evaluate(storeLastFrame, ['red', old]);
-      await holdRestoreDecode(page);
+      await holdRestoreDecode(page, write);
       await openApp(page, false, false);
       await page.waitForFunction(() => globalThis.releaseRestore);
       assert.ok(await page.locator('#snap').isHidden());
@@ -15937,19 +16016,25 @@ export const surveyRaceCases = [
         write,
       );
       await page.evaluate(() => globalThis.releaseRestore());
-      for (let i = 0; i < 3; i++)
-        await page.evaluate(() => new Promise((r) => requestAnimationFrame(r)));
-      await page.clock.runFor(3000);
-      assert.deepEqual(
-        await shownStage(page),
-        write ? offlineStage : emptyStage,
-      );
       if (write) {
+        await page.locator('#snap').waitFor({ state: 'visible' });
+        assert.equal(
+          await page.evaluate(() => globalThis.replacementDelivered),
+          true,
+        );
+        assert.deepEqual(await shownStage(page), offlineStage);
         assert.equal(await stageColor(page), 'blue');
         assert.equal(
           await page.locator('#lastAge').textContent(),
           '(1 min ago)',
         );
+      } else {
+        for (let i = 0; i < 3; i++)
+          await page.evaluate(
+            () => new Promise((r) => requestAnimationFrame(r)),
+          );
+        await page.clock.runFor(3000);
+        assert.deepEqual(await shownStage(page), emptyStage);
       }
     },
   ]),
