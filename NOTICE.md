@@ -977,3 +977,15 @@ already sent settles on its own reply (Q1379). It drops a held model drag
 before All shots covers the camera, so releasing it leaves the grid and its
 pictures on screen and the camera still (Q1380). Browser regressions cover each
 case.
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) retired a canceled survey's
+progress line and cleared the current shot once an accepted trip moves the
+camera off it (Q1381). It made an interrupted model drag clear its abandoned
+target and moving indicator without touching newer motion, including when its
+pointer capture is released before it takes effect, so a later stationary click
+sends nothing (Q1382, Q1386). It ends a held model preview when another control
+moves or claims the camera, so its release cannot undo a pad nudge (Q1388); it
+retires a preview held from an earlier connection or with a lost capture at the
+next press (Q1389); and it starts a preview only on the primary button or a
+touch (Q1391). Browser regressions cover each case, including a drag held into
+a running survey (Q1387).

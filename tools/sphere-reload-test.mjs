@@ -16382,6 +16382,352 @@ export const surveyRaceCases = [
     },
     30_000,
   ],
+  ...['while its trip is held', 'during its first picture'].map((when) => [
+    `Q1381: canceling All shots ${when} retires its progress and stale shot`,
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      const tripHeld = when === 'while its trip is held';
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : 30)),
+        aimPan: 0,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      // Shot 1 is where the camera already is: it becomes current.
+      await page.locator('body').evaluate((body) => {
+        body.tabIndex = -1;
+        body.focus();
+      });
+      await page.keyboard.press('1');
+      const current = () =>
+        page.evaluate(() =>
+          [...document.querySelectorAll('#keys [data-slot]')]
+            .filter((b) => b.getAttribute('aria-current') === 'location')
+            .map((b) => +b.dataset.slot),
+        );
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('#keys [data-slot="1"]')
+            .getAttribute('aria-current') === 'location',
+      );
+      const travels = () =>
+        page.evaluate(() => (globalThis.probe.travels ?? []).length);
+      const before = await travels();
+      if (tripHeld)
+        await page.evaluate(() => (globalThis.probe.holdTravel = true));
+      else await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+      await page.keyboard.press('a');
+      if (tripHeld) {
+        await page.waitForFunction(
+          (n) => (globalThis.probe.travels ?? []).length > n,
+          before,
+        );
+        await statusIs(page, /^All shots: 1 of 2\.$/);
+      } else {
+        await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+        await statusIs(page, /^All shots: 2 stops on the shortest route\.$/);
+      }
+      await page.keyboard.press('o');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      await page.evaluate((tripHeld) => {
+        const probe = globalThis.probe;
+        if (tripHeld) {
+          probe.holdTravel = false;
+          probe.resumeTravel();
+        } else {
+          probe.holdProfiled = false;
+          probe.resumeProfiled();
+        }
+      }, tripHeld);
+      await page.clock.runFor(5000);
+      await page.keyboard.press('Escape');
+      await panorama.waitFor({ state: 'detached' });
+      assert.doesNotMatch(
+        await page.locator('#status').textContent(),
+        /^All shots: |shots taken/,
+      );
+      if (tripHeld) {
+        // The accepted trip still landed, off shot 1.
+        assert.equal(
+          await page.locator('#pose').textContent(),
+          'Pan +30 · Tilt 0 (estimated)',
+        );
+        assert.deepEqual(await current(), []);
+      } else {
+        assert.equal(await travels(), before);
+        assert.equal(
+          await page.locator('#pose').textContent(),
+          'Pan 0 · Tilt 0 (estimated)',
+        );
+        assert.deepEqual(await current(), [1]);
+      }
+    },
+    30_000,
+  ]),
+  ...['Sphere', 'lost capture'].map((how) => [
+    `Q1382/Q1386: a second drag ended by ${how} leaves a settled pose that a stationary click keeps`,
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const moves = () => page.evaluate(() => globalThis.probe.moves);
+      const start = await moves();
+      const box = await page.locator('#model').boundingBox();
+      const x = box.x + box.width / 2,
+        y = box.y + box.height / 2;
+      await page.evaluate(() => {
+        const m = document.getElementById('model');
+        m.addEventListener(
+          'pointerdown',
+          (e) => (globalThis.modelPointer = e.pointerId),
+          { capture: true },
+        );
+      });
+      // Freeze time so the second press lands between steps one and two.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 45, y);
+      await page.mouse.move(x + 90, y);
+      await page.mouse.up();
+      await page.waitForFunction(() =>
+        document.getElementById('pose').textContent.startsWith('Pan +10 '),
+      );
+      assert.equal(await moves(), start + 1);
+      // Press the model again, before the second step goes out.
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      assert.ok(
+        await page.evaluate(() =>
+          document
+            .getElementById('model')
+            .hasPointerCapture(globalThis.modelPointer),
+        ),
+      );
+      await page.clock.resume();
+      if (how === 'Sphere') {
+        await page.keyboard.press('o');
+        const panorama = page.getByRole('application', {
+          name: /photo sphere/i,
+        });
+        await panorama.waitFor();
+        await page.mouse.up();
+        await page.clock.runFor(4500);
+        await page.keyboard.press('Escape');
+        await panorama.waitFor({ state: 'detached' });
+      } else {
+        await page.evaluate(() =>
+          document
+            .getElementById('model')
+            .releasePointerCapture(globalThis.modelPointer),
+        );
+        await page.mouse.move(x + 30, y);
+        await page.mouse.up();
+        await page.clock.runFor(4500);
+      }
+      assert.equal(await moves(), start + 1);
+      assert.equal(
+        await page.locator('#pose').textContent(),
+        'Pan +10 · Tilt 0 (estimated)',
+      );
+      // A stationary click aims at the real pose: nothing to send.
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.up();
+      await page.clock.runFor(5000);
+      assert.equal(await moves(), start + 1);
+      assert.equal(
+        await page.locator('#pose').textContent(),
+        'Pan +10 · Tilt 0 (estimated)',
+      );
+    },
+    30_000,
+  ]),
+  [
+    'Q1387: a model drag held into a running survey releases over the grid without moving',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const motion = () =>
+        page.evaluate(() => [
+          globalThis.probe.moves,
+          (globalThis.probe.travels ?? []).length,
+        ]);
+      const start = await motion();
+      const box = await page.locator('#model').boundingBox();
+      const x = box.x + box.width / 2,
+        y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 60, y);
+      await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+      await page.keyboard.press('a');
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      assert.ok(await page.locator('#grid').isVisible());
+      assert.equal(
+        await page
+          .locator('#model')
+          .evaluate((el) =>
+            [1, 2, 3, 4, 5].some((id) => el.hasPointerCapture(id)),
+          ),
+        false,
+      );
+      await page.mouse.up();
+      await page.clock.runFor(3300);
+      // The survey still owns the camera and its grid.
+      assert.deepEqual(await motion(), start);
+      assert.ok(await page.locator('#grid').isVisible());
+      assert.match(await page.locator('#status').textContent(), /^All shots: /);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = false;
+        globalThis.probe.resumeProfiled();
+      });
+      await statusIs(page, /All shots taken/);
+      assert.deepEqual(await motion(), start);
+      assert.ok(await page.locator('#grid').isVisible());
+    },
+    30_000,
+  ],
+  [
+    "Q1388: a stationary model touch never reverses another finger's pad nudge",
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const session = await page.context().newCDPSession(page);
+      const touch = (type, touchPoints) =>
+        session.send('Input.dispatchTouchEvent', { type, touchPoints });
+      const box = await page.locator('#model').boundingBox();
+      const held = {
+        x: box.x + box.width / 2,
+        y: box.y + box.height / 2,
+        id: 1,
+      };
+      const pad = await page.locator('.pad .right').boundingBox();
+      const tap = {
+        x: pad.x + pad.width / 2,
+        y: pad.y + pad.height / 2,
+        id: 2,
+      };
+      await touch('touchStart', [held]);
+      await touch('touchStart', [held, tap]);
+      // touchEnd lifts the listed point: the pad finger, first.
+      await touch('touchEnd', [tap]);
+      await page.waitForFunction(() =>
+        document.getElementById('pose').textContent.startsWith('Pan +10 '),
+      );
+      await touch('touchEnd', []);
+      await page.clock.runFor(5000);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.moveRequests.map(([, { dx, dy }]) => [dx, dy]),
+        ),
+        [[10, 0]],
+      );
+      assert.equal(
+        await page.locator('#pose').textContent(),
+        'Pan +10 · Tilt 0 (estimated)',
+      );
+    },
+    30_000,
+  ],
+  [
+    'Q1389: a touch held on the old bridge never blocks a drag on the new one',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      const connect = await surveyApp(page, {
+        shots: nineShots(0),
+        aimPan: 0,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const session = await page.context().newCDPSession(page);
+      const touch = (type, touchPoints) =>
+        session.send('Input.dispatchTouchEvent', { type, touchPoints });
+      const box = await page.locator('#model').boundingBox();
+      const old = {
+        x: box.x + box.width / 2 - 20,
+        y: box.y + box.height / 2,
+        id: 1,
+      };
+      await touch('touchStart', [old]);
+      await touch('touchMove', [{ ...old, x: old.x + 30 }]);
+      await connect('B');
+      await page.waitForFunction(
+        () =>
+          !document.getElementById('keySet').disabled &&
+          !document.querySelector('.pad .right').disabled,
+      );
+      const held = { ...old, x: old.x + 30 };
+      const fresh = { ...old, x: old.x + 10, y: old.y + 10, id: 2 };
+      await touch('touchStart', [held, fresh]);
+      await touch('touchMove', [held, { ...fresh, x: fresh.x + 15 }]);
+      const moved = { ...fresh, x: fresh.x + 30 };
+      await touch('touchMove', [held, moved]);
+      // touchEnd lifts the listed point: the new finger, first.
+      await touch('touchEnd', [moved]);
+      await page.waitForFunction(() => globalThis.probe.moves === 1);
+      // The old bridge's touch lifts last and sends nothing.
+      await touch('touchEnd', []);
+      await page.clock.runFor(5000);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.moveRequests.map(([bridge, { dx, dy }]) => [
+            bridge,
+            dx,
+            dy,
+          ]),
+        ),
+        [['B', 10, 0]],
+      );
+    },
+    30_000,
+  ],
+  ...['secondary button', 'primary button', 'touch'].map((how) => [
+    `Q1391: a ${how} drag across the model ${how === 'secondary button' ? 'sends no move' : 'still aims the camera'}`,
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const box = await page.locator('#model').boundingBox();
+      const x = box.x + box.width / 2,
+        y = box.y + box.height / 2;
+      if (how === 'touch') {
+        const session = await page.context().newCDPSession(page);
+        const touch = (type, touchPoints) =>
+          session.send('Input.dispatchTouchEvent', { type, touchPoints });
+        await touch('touchStart', [{ x, y, id: 1 }]);
+        await touch('touchMove', [{ x: x + 16, y, id: 1 }]);
+        await touch('touchMove', [{ x: x + 31, y, id: 1 }]);
+        await touch('touchEnd', []);
+      } else {
+        const button = how === 'secondary button' ? 'right' : 'left';
+        await page.mouse.move(x, y);
+        await page.mouse.down({ button });
+        await page.mouse.move(x + 16, y);
+        await page.mouse.move(x + 31, y);
+        await page.mouse.up({ button });
+      }
+      await page.clock.runFor(5000);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          (globalThis.probe.moveRequests ?? []).map(([, { dx, dy }]) => [
+            dx,
+            dy,
+          ]),
+        ),
+        how === 'secondary button' ? [] : [[10, 0]],
+      );
+    },
+    30_000,
+  ]),
   [
     'Q1367: a late Strip scan import never covers the grid that replaced Sphere',
     async (page) => {
