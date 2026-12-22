@@ -867,3 +867,9 @@ regression from 320 px to 1440 px in both themes (Q1335). It also made the
 stale-age regression age the picture five minutes before the refresh fails and
 cross the next minute after Jack out, so it tells capture age from time since
 the warning appeared (Q1336).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made every picture restored
+from the offline cache carry the signal-lost label, even when its stored time
+is missing or unusable, and made the caption say "age unknown" instead of a
+made-up age for missing, nonnumeric or out-of-range times. It added browser
+regressions for all three (Q1337).
