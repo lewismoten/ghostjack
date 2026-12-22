@@ -945,3 +945,8 @@ made opening Sphere end a running All shots survey and close its grid before
 covering the camera, so a late survey picture can't send another trip behind
 the panorama (Q1363), and made it drop a camera-model drag still held down, so
 its release sends nothing (Q1364). Browser regressions cover each case.
+
+OpenAI Codex fixed multi-touch ownership on the camera model, kept camera arrow
+shortcuts inactive while All shots is visible, revealed keyboard-opened Sphere
+on small screens, and suppressed repeated A keydowns during a survey. It added
+browser regressions for Q1374–Q1377.

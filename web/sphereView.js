@@ -450,7 +450,7 @@ export async function createView(host, ctl) {
       preview = sphere;
       dirty = true;
     },
-    show() {
+    show(keyboard) {
       root.hidden = false;
       open = true;
       const p = ctl.pose();
@@ -461,7 +461,7 @@ export async function createView(host, ctl) {
       lastHand = 0;
       compose();
       if (!raf) raf = requestAnimationFrame(frame);
-      root.focus({ preventScroll: true });
+      root.focus({ preventScroll: !keyboard });
     },
     hide() {
       open = false;

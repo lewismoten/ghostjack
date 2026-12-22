@@ -2040,12 +2040,10 @@ document.addEventListener('keydown', (e) => {
   if (
     e.defaultPrevented ||
     sphereView?.isOpen || // the panorama owns the arrows, modified or not (Q1354)
+    !$('grid').hidden || // All shots covers the camera even when focus leaves the grid.
     !aimReady() ||
     !keys[e.key] ||
-    ['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) ||
-    // The open grid (the group itself, not only its cell buttons) covers the
-    // camera; its arrows never reach the pan/tilt shortcut (Q1362).
-    e.target.closest?.('#grid')
+    ['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)
   )
     return;
   e.preventDefault();
@@ -4410,7 +4408,7 @@ document.addEventListener('keydown', (e) => {
     pressSlot(+m[1]);
   } else if (e.code === 'KeyA') {
     e.preventDefault();
-    survey(true);
+    if (!e.repeat) survey(true);
   } else if (e.code === 'KeyS') {
     e.preventDefault();
     if (!e.repeat) setMode(!setting);
@@ -4427,26 +4425,35 @@ document.addEventListener('keydown', (e) => {
           axis === 'pan' ? -60 : -40,
           Math.min(axis === 'pan' ? 60 : 40, n),
         );
-  let captured = null; // the pointer this model holds, if any
+  const captured = new Set();
   const capture = (e) => {
     m.setPointerCapture(e.pointerId);
-    captured = e.pointerId;
+    captured.add(e.pointerId);
   };
   m.addEventListener('lostpointercapture', (e) => {
-    if (e.pointerId === captured) captured = null;
+    captured.delete(e.pointerId);
+    if (from?.pointerId === e.pointerId) {
+      const current = from.request === bridgeRequest;
+      from = null;
+      if (current) showPose(true);
+    }
   });
   // Something now covers the camera: forget the held drag and let go of the
   // pointer, so its release sends nothing behind the cover (Q1364).
   dropModelDrag = () => {
     const held = from;
     from = null;
-    if (captured !== null && m.hasPointerCapture(captured))
-      m.releasePointerCapture(captured);
-    captured = null;
+    for (const id of captured)
+      if (m.hasPointerCapture(id)) m.releasePointerCapture(id);
+    captured.clear();
     if (held) showPose(true);
   };
   m.addEventListener('pointerdown', (e) => {
     e.stopPropagation();
+    // Touch may already have implicit capture, including a second finger
+    // that does not own the preview. Release it too when Sphere opens.
+    if (m.hasPointerCapture(e.pointerId)) captured.add(e.pointerId);
+    if (from) return;
     if (!aimReady()) {
       // A pending reply blocks new movement, but a second touch can still
       // cancel the remaining unsent steps of a drag. Capture it so its
@@ -4468,6 +4475,7 @@ document.addEventListener('keydown', (e) => {
     }
     aimRun++; // stop sending the steps of an earlier drag
     from = {
+      pointerId: e.pointerId,
       request: bridgeRequest,
       x: e.clientX,
       y: e.clientY,
@@ -4480,19 +4488,21 @@ document.addEventListener('keydown', (e) => {
     p: clampTo(Math.round(from.p + (e.clientX - from.x) / PX_PER_STEP), 'pan'),
     t: clampTo(Math.round(from.t - (e.clientY - from.y) / PX_PER_STEP), 'tilt'),
   });
+  const ownsPreview = (e) =>
+    from?.pointerId === e.pointerId && from.request === bridgeRequest;
   m.addEventListener('pointermove', (e) => {
-    if (!from || from.request !== bridgeRequest) return;
+    if (!ownsPreview(e)) return;
     const t = target(e);
     scene?.setPose(t.p * degPer(), t.t * degPerTilt(), true);
   });
   m.addEventListener('pointerup', (e) => {
-    if (!from || from.request !== bridgeRequest) return;
+    if (!ownsPreview(e)) return;
     const t = target(e);
     from = null;
     aimTo(t.p, t.t);
   });
-  m.addEventListener('pointercancel', () => {
-    if (!from || from.request !== bridgeRequest) return;
+  m.addEventListener('pointercancel', (e) => {
+    if (!ownsPreview(e)) return;
     from = null;
     // A canceled preview cannot cancel the bridge's accepted trip. Without
     // one, the pointerdown already stopped any drag steps (aimRun), so no
@@ -5221,7 +5231,7 @@ function updateCaptionCoverage() {
   if (!covered && !$('lastBar').hidden) showLastAge();
 }
 let sphereOpener, restoreCameraInput, sphereOpenRequest;
-async function openSphere() {
+async function openSphere(keyboard = false) {
   const request = (sphereOpenRequest = { opener: document.activeElement });
   sphereWanted = true;
   try {
@@ -5255,7 +5265,7 @@ async function openSphere() {
   heldKey = null;
   holdStop();
   dropModelDrag();
-  sphereView.show();
+  sphereView.show(keyboard);
   updateCaptionCoverage();
   $('keySphere').setAttribute('aria-pressed', 'true');
 }
@@ -5592,10 +5602,10 @@ async function stripScan(st, o) {
     scanReleasesCamera(request, scanOwner);
   }
 }
-$('keySphere').onclick = () =>
+$('keySphere').onclick = (event) =>
   sphereWanted
     ? closeSphere()
-    : openSphere().catch((e) => setStatus(e.message, true));
+    : openSphere(event.detail === 0).catch((e) => setStatus(e.message, true));
 document.addEventListener('keydown', (e) => {
   if (
     e.metaKey ||

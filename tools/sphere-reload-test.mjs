@@ -16012,6 +16012,154 @@ export const surveyRaceCases = [
     },
     30_000,
   ],
+  ...['first finger first', 'second finger first', 'Sphere opens'].map(
+    (how) => [
+      `Q1374: two stationary touches on the model send no nudge when ${how}`,
+      async (page) => {
+        await page.setViewportSize({ width: 1024, height: 768 });
+        await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+        await settleFirstSnapshot(page);
+        await statusIs(page, /^Fresh frame/);
+        const model = page.locator('#model');
+        await model.evaluate((el) => {
+          globalThis.probe.modelTouches = [];
+          el.addEventListener('pointerdown', (e) =>
+            globalThis.probe.modelTouches.push(e.pointerId),
+          );
+        });
+        const session = await page.context().newCDPSession(page);
+        const touch = (type, touchPoints) =>
+          session.send('Input.dispatchTouchEvent', { type, touchPoints });
+        const box = await model.boundingBox();
+        const first = {
+          x: box.x + box.width / 2 - 15,
+          y: box.y + box.height / 2,
+          id: 1,
+        };
+        const second = { ...first, x: first.x + 30, id: 2 };
+        const captures = () =>
+          model.evaluate((el) =>
+            globalThis.probe.modelTouches.map((id) => el.hasPointerCapture(id)),
+          );
+        await touch('touchStart', [first]);
+        await touch('touchStart', [first, second]);
+        assert.equal(
+          (await captures()).length,
+          2,
+          'both touches reached the model',
+        );
+        if (how === 'Sphere opens') {
+          await page.keyboard.press('o');
+          await page
+            .getByRole('application', { name: /photo sphere/i })
+            .waitFor();
+          assert.deepEqual(await captures(), [false, false]);
+        }
+        await touch('touchEnd', [
+          how === 'second finger first' ? second : first,
+        ]);
+        await touch('touchEnd', []);
+        await page.clock.fastForward(5000);
+        assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+      },
+    ],
+  ),
+  [
+    'Q1375: Down outside the open grid keeps native behavior until Escape',
+    async (page) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await page.locator('#keyAll').press('Enter');
+      await statusIs(page, /^All shots taken/);
+      const grid = page.locator('#grid');
+      const summary = page
+        .locator('summary')
+        .filter({ hasText: 'Voice and chime' });
+      await summary.focus();
+      assert.ok(await summary.evaluate((el) => el === document.activeElement));
+      await page.evaluate(() => {
+        globalThis.probe.downPrevented = [];
+        window.addEventListener('keydown', (e) => {
+          if (e.key === 'ArrowDown')
+            globalThis.probe.downPrevented.push(e.defaultPrevented);
+        });
+      });
+      await page.keyboard.press('ArrowDown');
+      assert.ok(await grid.isVisible());
+      await page.locator('#pose').click();
+      await page.keyboard.press('ArrowDown');
+      assert.ok(await grid.isVisible());
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.downPrevented),
+        [false, false],
+      );
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+      await page.keyboard.press('Escape');
+      assert.ok(await grid.isHidden());
+      await page.keyboard.press('ArrowDown');
+      await page.waitForFunction(() =>
+        document
+          .getElementById('pose')
+          .textContent.startsWith('Pan 0 · Tilt -10 '),
+      );
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 1);
+    },
+  ],
+  ...['o', 'Enter'].map((key) => [
+    `Q1376: ${key} reveals the focused Sphere on a 320px phone`,
+    async (page) => {
+      await page.setViewportSize({ width: 320, height: 568 });
+      await surveyApp(page, { shots: nineShots(0) });
+      await page.locator(key === 'o' ? '#sound' : '#keySphere').focus();
+      await page
+        .locator('#sound')
+        .evaluate((el) => el.scrollIntoView({ block: 'start' }));
+      assert.ok(
+        await page
+          .locator('#stage')
+          .evaluate((el) => el.getBoundingClientRect().bottom <= 0),
+      );
+      await page.keyboard.press(key);
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      assert.ok(
+        await panorama.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          return (
+            el === document.activeElement &&
+            box.top >= 0 &&
+            box.bottom <= innerHeight
+          );
+        }),
+      );
+    },
+  ]),
+  [
+    'Q1377: holding A starts one survey and only aborts a previous survey once',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(0), paused: true });
+      await settleFirstSnapshot(page);
+      await page.evaluate(() => (globalThis.probe.stallProfiled = 'headers'));
+      for (const previous of [0, 1]) {
+        await page.keyboard.down('a');
+        await page.waitForFunction(
+          (previous) => globalThis.probe.profiledSignals?.length > previous,
+          previous,
+        );
+        for (let i = 0; i < 5; i++) await page.keyboard.down('a');
+        const counts = await page.evaluate((previous) => {
+          const signals = globalThis.probe.profiledSignals;
+          return {
+            started: signals.length - previous,
+            aborted: signals.filter((s) => s.aborted).length,
+          };
+        }, previous);
+        assert.deepEqual(counts, { started: 1, aborted: previous });
+        await page.keyboard.up('a');
+      }
+      await page.keyboard.press('Escape');
+    },
+  ],
   ...['a failed status read', 'Jack out while connecting'].map((how) => [
     `Q1356: ${how} after the clock catches up keeps a rolled-back restored frame's age unknown until a peer replaces it (Q1370)`,
     async (page) => {
@@ -19341,7 +19489,7 @@ export const surveyRaceCases = [
       assert.deepEqual(await page.evaluate(() => globalThis.probe.done), ['A']);
     },
   ]),
-  ...['ArrowRight key', 'arrow button'].map((how) => [
+  ...['ArrowRight after Escape', 'arrow button'].map((how) => [
     `Q757: a manual nudge (${how}) leaves a pending survey capture stale`,
     async (page) => {
       await surveyApp(page);
@@ -19355,19 +19503,25 @@ export const surveyRaceCases = [
         document.getElementById('keyAll').click();
       });
       await page.waitForFunction(() => globalThis.probe.resumeProfiled);
-      await page.evaluate((how) => {
-        globalThis.probe.holdProfiled = false;
-        if (how === 'arrow button')
-          document.querySelector('.pad button[data-dx="10"]').click();
-        else {
-          document.dispatchEvent(
-            new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }),
-          );
-          document.dispatchEvent(
-            new KeyboardEvent('keyup', { key: 'ArrowRight', bubbles: true }),
-          );
-        }
-      }, how);
+      await page.evaluate(() => (globalThis.probe.holdProfiled = false));
+      if (how === 'arrow button') {
+        await page
+          .locator('.pad button[data-dx="10"]')
+          .evaluate((b) => b.click());
+      } else {
+        await page.locator('#pose').click();
+        await page.keyboard.press('ArrowRight');
+        assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+        assert.equal(
+          await page.evaluate(
+            () => globalThis.probe.profiledSignals.at(-1).aborted,
+          ),
+          false,
+        );
+        await page.keyboard.press('Escape');
+        assert.ok(await page.locator('#grid').isHidden());
+        await page.keyboard.press('ArrowRight');
+      }
       await page.waitForFunction(() => globalThis.probe.moves >= 1);
       await page.clock.runFor(50);
       const responses = await page.evaluate(
