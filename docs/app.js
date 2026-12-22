@@ -5674,7 +5674,7 @@ document.addEventListener('keydown', (e) => {
     return;
   if (e.code === 'KeyO') {
     e.preventDefault();
-    $('keySphere').click();
+    if (!e.repeat) $('keySphere').click();
   } else if (e.key === 'Escape' && stripView?.isOpen) stripView.escape();
   else if (e.key === 'Escape' && sphereWanted) closeSphere();
 });
@@ -5816,7 +5816,7 @@ $('limitsSweep').onchange = () =>
 $('limitsStop').onclick = () => {
   findRun?.controller.abort();
 };
-$('limitsGo').onclick = async () => {
+$('limitsGo').onclick = async (event) => {
   if (!aimReady() || finding || stripping || sweeping) return;
   // The physical trip guard can finish before a survey's picture decodes.
   // Settle that survey too when Find takes over, including its pending reads
@@ -5845,7 +5845,7 @@ $('limitsGo').onclick = async () => {
   finding = true;
   liveLens = null;
   sphereView?.setPreview(run.sphere);
-  openSphere().catch(() => {}); // watch the room come together
+  openSphere(event.detail === 0).catch(() => {}); // watch the room come together
   holdStop();
   const scanOwner = scanTakesCamera(); // Find uses small snapshots
   const generation = scanGeneration;
