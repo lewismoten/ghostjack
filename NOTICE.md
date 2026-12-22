@@ -891,3 +891,12 @@ made the offline restore read the stored frame again when its decode finishes:
 it takes that record's time when the picture still matches and restores the
 latest record when another tab replaced it meanwhile, with regressions for a
 peer writing a different image and the same image (Q1345).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made All shots close Sphere
+before its survey moves the camera, so the grid and its close control are never
+hidden behind the panorama, with regressions for the A key and the ALL button
+(Q1355). It made a page remember a capture whose age a clock rollback made
+unknown, so a failed or cancelled Jack-in that restores the same record no
+longer calls it "just now" (Q1356). It also made a Forget in another tab clear
+an offline picture already restored on screen while keeping a newer one, with
+regressions for the displayed and the still-decoding picture (Q1357).

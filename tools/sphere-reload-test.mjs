@@ -13233,6 +13233,57 @@ const statusIs = (page, pattern) =>
       new RegExp(source).test(document.getElementById('status').textContent),
     [pattern.source],
   );
+// Q1356/Q1357: an 8x8 PNG of one color stored as the last frame, the same way
+// in the app's tab or a same-origin peer tab.
+function storeLastFrame([color, at, forget]) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 8;
+  const brush = c.getContext('2d');
+  brush.fillStyle = color;
+  brush.fillRect(0, 0, 8, 8);
+  const record = { at, data: c.toDataURL() };
+  if (forget !== undefined) record.forget = forget;
+  localStorage.setItem('lastFrame', JSON.stringify(record));
+}
+// What Forget the ICE writes to shared storage from another tab.
+function peerForget(generation) {
+  localStorage.removeItem('lastFrame');
+  localStorage.setItem('ghostjack-forget-generation', generation);
+}
+// Hold the first data-URL decode (the restore probe) until released.
+function holdRestoreDecode(page) {
+  return page.addInitScript(() => {
+    const decode = HTMLImageElement.prototype.decode;
+    let held = false;
+    HTMLImageElement.prototype.decode = function () {
+      if (held || !this.src.startsWith('data:')) return decode.call(this);
+      held = true;
+      return new Promise((resolve, reject) => {
+        globalThis.releaseRestore = () =>
+          decode.call(this).then(resolve, reject);
+      });
+    };
+  });
+}
+const stageState = (page) =>
+  page.evaluate(() => ({
+    snap: document.getElementById('snap').hidden,
+    placeholder: document.getElementById('placeholder').hasAttribute('hidden'),
+    caption: document.getElementById('lastBar').hidden,
+    alt: document.getElementById('snap').alt,
+  }));
+const offlineStage = {
+  snap: false,
+  placeholder: true,
+  caption: false,
+  alt: 'Last known camera frame, shown while not connected',
+};
+// No picture: an empty stage's alt text is not read, so it is not compared.
+const emptyStage = { snap: true, placeholder: false, caption: true };
+const shownStage = async (page) => {
+  const { alt, ...stage } = await stageState(page);
+  return stage.snap ? stage : { ...stage, alt };
+};
 // Read the durable panorama independently of the page that painted it.
 // `center` is the pixel at yaw 0 and `at` the one at the given yaw (degrees),
 // both on the horizon (pitch 0).
@@ -15296,6 +15347,233 @@ export const surveyRaceCases = [
       assert.match(await bar.innerText(), /7 min ago/i);
     },
   ],
+  ...['the A key', 'the ALL button'].map((how) => [
+    `Q1355: All shots by ${how} closes Sphere and shows the grid before the camera travels`,
+    async (page) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await surveyApp(page, { shots: nineShots(10), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.locator('#keySphere').press('Enter');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      assert.ok(await panorama.evaluate((el) => el === document.activeElement));
+      const before = await page.evaluate(
+        () => (globalThis.probe.travels ?? []).length,
+      );
+      if (how === 'the A key') await page.keyboard.press('a');
+      else await page.locator('#keyAll').click();
+      // Sphere hands the stage over before the survey's first trip.
+      assert.equal(await panorama.count(), 0);
+      assert.equal(
+        await page.locator('#keySphere').getAttribute('aria-pressed'),
+        'false',
+      );
+      assert.equal(
+        await page.locator('#cameraStage').evaluate((el) => el.inert),
+        false,
+      );
+      const grid = page.getByRole('group', { name: /^All nine shots/ });
+      assert.ok(await grid.isVisible());
+      assert.equal(
+        await page.evaluate(() => document.activeElement.id),
+        'keyAll',
+      );
+      await statusIs(page, /^All shots taken/);
+      assert.deepEqual(
+        await page.evaluate(
+          (before) =>
+            globalThis.probe.travels
+              .slice(before)
+              .map(([bridge, { dx, dy }]) => [bridge, dx, dy]),
+          before,
+        ),
+        [['A', 10, 0]],
+      );
+      assert.ok(
+        await page.locator('#grid [data-cell="5"]').evaluate((cell) => {
+          const r = cell.getBoundingClientRect();
+          return cell.contains(
+            document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2),
+          );
+        }),
+        'the middle cell is on top',
+      );
+      assert.equal(
+        await page.evaluate(() => document.activeElement.id),
+        'keyAll',
+      );
+      await page.keyboard.press('Escape');
+      assert.ok(await page.locator('#grid').isHidden());
+      assert.equal(await panorama.count(), 0);
+    },
+  ]),
+  ...['a failed status read', 'Jack out while connecting'].map((how) => [
+    `Q1356: ${how} after the clock catches up keeps a rolled-back restored frame's age unknown`,
+    async (page) => {
+      const at = await page.evaluate(() => Date.now() + 3_600_000);
+      await page.evaluate(storeLastFrame, ['red', at]);
+      const connect = await openApp(page, false, false);
+      await page.locator('#snap').waitFor({ state: 'visible' });
+      const age = page.locator('#lastAge');
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.setSystemTime(at - 1000);
+      await page.clock.fastForward(1000); // The clock reaches the stored time.
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.fastForward(60_000);
+      assert.equal(await age.textContent(), '(age unknown)');
+      const record = () =>
+        page.evaluate(() => localStorage.getItem('lastFrame'));
+      const original = await record();
+      if (how === 'a failed status read') {
+        await page.evaluate(() => (globalThis.probe.statusBody = '{}'));
+        await connect('A');
+        await statusIs(page, /Lost the angle/);
+      } else {
+        await page.evaluate(() => (globalThis.probe.holdStatus = true));
+        await connect('A');
+        await page.waitForFunction(() => globalThis.probe.statusHeld);
+        assert.ok(await page.locator('#snap').isHidden(), 'Jack-in cleared it');
+        await jackOut(page);
+        await statusIs(page, /^Jacked out/);
+        await page.evaluate(() => globalThis.probe.resumeStatus());
+      }
+      await page.waitForFunction(
+        () => document.getElementById('hConn').textContent === 'FLATLINE',
+      );
+      await page.locator('#snap').waitFor({ state: 'visible' });
+      await page.clock.runFor(3000); // Three HUD ticks.
+      assert.equal(await stageColor(page), 'red');
+      assert.ok(await page.locator('#lastBar').isVisible());
+      assert.equal(await age.textContent(), '(age unknown)');
+      assert.equal(await record(), original, 'the same stored record');
+      assert.equal(await page.evaluate(() => globalThis.probe.snapshots), 0);
+
+      // Control: a genuinely different capture gets its own age.
+      const other = await page.evaluate(() => Date.now() - 60_000);
+      await page.evaluate(storeLastFrame, ['blue', other]);
+      const handshakes = await page.evaluate(
+        () => globalThis.probe.handshakes?.length ?? 0,
+      );
+      await page.evaluate(() => (globalThis.probe.statusBody = '{}'));
+      await connect('A');
+      await page.waitForFunction(
+        (handshakes) =>
+          globalThis.probe.handshakes.length > handshakes &&
+          document.getElementById('hConn').textContent === 'FLATLINE' &&
+          !document.getElementById('snap').hidden,
+        handshakes,
+      );
+      await page.clock.runFor(1000);
+      assert.equal(await stageColor(page), 'blue');
+      assert.equal(await age.textContent(), '(1 min ago)');
+    },
+  ]),
+  [
+    'Q1357: a Forget in another tab clears an offline frame already on screen, but not the next generation',
+    async (page) => {
+      const blank = page.url();
+      const old = await page.evaluate(() => Date.now() - 60_000);
+      await page.evaluate(storeLastFrame, ['red', old]);
+      const connect = await openApp(page, false, false);
+      await page.locator('#snap').waitFor({ state: 'visible' });
+      await page.clock.runFor(1000);
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(await page.locator('#lastAge').textContent(), '(1 min ago)');
+      assert.deepEqual(await stageState(page), offlineStage);
+
+      const peer = await page.context().newPage();
+      let at;
+      try {
+        await peer.goto(blank);
+        await peer.evaluate(peerForget, 'peer-forget');
+        await page.waitForFunction(
+          () => localStorage.getItem('lastFrame') === null,
+        );
+        await page.locator('#snap').waitFor({ state: 'hidden' });
+        await page.clock.runFor(5000); // Five HUD ticks.
+        assert.deepEqual(await shownStage(page), emptyStage);
+
+        // Control: the peer's next frame, under the new generation.
+        at = await page.evaluate(() => Date.now() - 120_000);
+        await peer.evaluate(storeLastFrame, ['blue', at, 'peer-forget']);
+      } finally {
+        await peer.close();
+      }
+      await page.waitForFunction(
+        (at) => JSON.parse(localStorage.getItem('lastFrame'))?.at === at,
+        at,
+      );
+      await page.evaluate(() => (globalThis.probe.statusBody = '{}'));
+      await connect('A');
+      await page.waitForFunction(
+        () =>
+          globalThis.probe.handshakes?.length &&
+          document.getElementById('hConn').textContent === 'FLATLINE' &&
+          !document.getElementById('snap').hidden,
+      );
+      // A late delivery of the old Forget's event leaves it alone.
+      await page.evaluate(() =>
+        dispatchEvent(
+          new StorageEvent('storage', {
+            key: 'ghostjack-forget-generation',
+            oldValue: '',
+            newValue: 'peer-forget',
+          }),
+        ),
+      );
+      await page.clock.runFor(5000);
+      assert.deepEqual(await stageState(page), offlineStage);
+      assert.equal(await stageColor(page), 'blue');
+      assert.equal(await page.locator('#lastAge').textContent(), '(2 min ago)');
+    },
+  ],
+  ...[
+    ['nothing new', false],
+    ['the next generation', true],
+  ].map(([kind, write]) => [
+    `Q1357: a Forget in another tab during the restore decode shows ${kind}`,
+    async (page) => {
+      const blank = page.url();
+      const old = await page.evaluate(() => Date.now() - 12 * 86_400_000);
+      await page.evaluate(storeLastFrame, ['red', old]);
+      await holdRestoreDecode(page);
+      await openApp(page, false, false);
+      await page.waitForFunction(() => globalThis.releaseRestore);
+      assert.ok(await page.locator('#snap').isHidden());
+      const at = await page.evaluate(() => Date.now() - 60_000);
+      const peer = await page.context().newPage();
+      try {
+        await peer.goto(blank);
+        await peer.evaluate(peerForget, 'peer-forget');
+        if (write)
+          await peer.evaluate(storeLastFrame, ['blue', at, 'peer-forget']);
+      } finally {
+        await peer.close();
+      }
+      await page.waitForFunction(
+        (write) =>
+          localStorage.getItem('ghostjack-forget-generation') ===
+            'peer-forget' && !!localStorage.getItem('lastFrame') === write,
+        write,
+      );
+      await page.evaluate(() => globalThis.releaseRestore());
+      for (let i = 0; i < 3; i++)
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(r)));
+      await page.clock.runFor(3000);
+      assert.deepEqual(
+        await shownStage(page),
+        write ? offlineStage : emptyStage,
+      );
+      if (write) {
+        assert.equal(await stageColor(page), 'blue');
+        assert.equal(
+          await page.locator('#lastAge').textContent(),
+          '(1 min ago)',
+        );
+      }
+    },
+  ]),
   ...[
     [
       'Q1347: a four-choice question stays inside the desktop picture and leaves every warning glyph visible',
