@@ -873,3 +873,12 @@ from the offline cache carry the signal-lost label, even when its stored time
 is missing or unusable, and made the caption say "age unknown" instead of a
 made-up age for missing, nonnumeric or out-of-range times. It added browser
 regressions for all three (Q1337).
+
+OpenAI Codex kept the offline frame warning clear of the camera controls in
+short windows and made the caption report an unknown age when the capture time
+is too far ahead of the clock, including after a clock rollback (Q1338–Q1339).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) hid the frame caption while
+Sphere is open and made the offline view show a cached picture only after it
+decodes. It added a regression that checks the capture age across a delayed
+cache write and reload (Q1340–Q1342).

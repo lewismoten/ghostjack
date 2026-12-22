@@ -749,13 +749,16 @@ async function mockLive(page) {
   });
 }
 
-async function disconnectedFrame(page) {
+async function disconnectedFrame(page, expectedStage = '#snap') {
   await page.reload();
   await page.waitForFunction(
     () => document.getElementById('hConn').textContent === 'FLATLINE',
   );
+  const cached = await lastFrameColor(page);
+  // The app decodes its own image before revealing it on the stage.
+  await page.locator(expectedStage).waitFor({ state: 'visible' });
   return {
-    cached: await lastFrameColor(page),
+    cached,
     shown: (await page.locator('#snap').isVisible())
       ? await stageColor(page)
       : 'none',
@@ -9063,7 +9066,7 @@ export const reloadCases = [
         assert.ok(await page.locator('#lastBar').isVisible());
         return;
       }
-      assert.deepEqual(await disconnectedFrame(page), {
+      assert.deepEqual(await disconnectedFrame(page, '#placeholder'), {
         cached: 'none',
         shown: 'none',
       });
@@ -9080,7 +9083,7 @@ export const reloadCases = [
       );
       assert.deepEqual(
         {
-          shown: (await disconnectedFrame(page)).shown,
+          shown: (await disconnectedFrame(page, '#placeholder')).shown,
           bar: await page.locator('#lastBar').isVisible(),
         },
         { shown: 'none', bar: false },
@@ -9821,7 +9824,7 @@ export const reloadCases = [
         forgottenExpected,
         'a pending decode put a camera image back after Forget',
       );
-      assert.deepEqual(await disconnectedFrame(page), {
+      assert.deepEqual(await disconnectedFrame(page, '#placeholder'), {
         cached: 'none',
         shown: 'none',
       });
@@ -14609,7 +14612,7 @@ export const surveyRaceCases = [
       });
       await openApp(page, false, false);
       const age = page.locator('#lastAge');
-      assert.ok(await age.isVisible());
+      await age.waitFor({ state: 'visible' });
       assert.equal(await age.textContent(), '(age unknown)');
       await page.clock.fastForward(6 * 3_600_000);
       assert.equal(await age.textContent(), '(age unknown)');
