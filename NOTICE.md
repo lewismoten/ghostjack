@@ -959,3 +959,8 @@ OpenAI Codex fixed multi-touch ownership on the camera model, kept camera arrow
 shortcuts inactive while All shots is visible, revealed keyboard-opened Sphere
 on small screens, and suppressed repeated A keydowns during a survey. It added
 browser regressions for Q1374–Q1377.
+
+OpenAI Codex fixed capture-age tracking for malformed IDs and legacy frames
+restored after Forget (Q1383–Q1384). It added browser regressions for both and
+checked that two snapshots with identical pixels and capture times receive
+distinct stored IDs and independent ages (Q1385).

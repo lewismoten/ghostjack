@@ -13243,15 +13243,23 @@ const statusIs = (page, pattern) =>
   );
 // Q1356/Q1357: an 8x8 PNG of one color stored as the last frame, the same way
 // in the app's tab or a same-origin peer tab.
-function storeLastFrame([color, at, forget]) {
+function storeLastFrame([color, at, forget, id]) {
   const c = document.createElement('canvas');
   c.width = c.height = 8;
   const brush = c.getContext('2d');
   brush.fillStyle = color;
   brush.fillRect(0, 0, 8, 8);
-  const record = { at, data: c.toDataURL() };
-  if (forget !== undefined) record.forget = forget;
+  const record = { at, data: c.toDataURL(), forget, id };
   localStorage.setItem('lastFrame', JSON.stringify(record));
+}
+async function holdJackInWithEmptyStage(page, connect) {
+  await page.evaluate(() => (globalThis.probe.holdStatus = true));
+  await connect('A');
+  await page.waitForFunction(() => globalThis.probe.statusHeld);
+  assert.ok(
+    await page.locator('#snap').isHidden(),
+    'Jack-in cleared the frame',
+  );
 }
 // What Forget the ICE writes to shared storage from another tab.
 function peerForget(generation) {
@@ -14747,7 +14755,7 @@ export const surveyRaceCases = [
     },
   ],
   [
-    'Q1344: after a clock rollback, the same frame keeps an unknown age once the clock catches up',
+    'Q1344/Q1385: after a clock rollback, only the original of two identical, equal-time captures keeps an unknown age',
     async (page) => {
       const connect = await surveyApp(page, {
         shots: nineShots(0),
@@ -14798,6 +14806,38 @@ export const surveyRaceCases = [
       await page.locator('#snap').waitFor({ state: 'visible' });
       assert.equal(await stageColor(page), 'red');
       assert.equal(await age.textContent(), '(age unknown)');
+
+      // A second writer takes a real snapshot at the first one's wall time.
+      const peer = await page.context().newPage();
+      try {
+        await peer.goto(new URL('/', page.url()).href);
+        await surveyApp(peer, { paused: true });
+        await peer.clock.setSystemTime(at);
+        await colorSnapshots(peer, 'red');
+        await trackFrameDecodes(peer);
+        await peer.locator('#shot').evaluate((button) => button.onclick());
+        await settleFrameDecodes(peer);
+        assert.equal(await peer.evaluate(() => globalThis.probe.snapshots), 1);
+      } finally {
+        await peer.close();
+      }
+      const first = JSON.parse(original);
+      const second = JSON.parse(await cached());
+      assert.equal(second.at, first.at);
+      assert.equal(second.data, first.data);
+      assert.equal(second.forget, first.forget);
+      for (const frame of [first, second]) {
+        assert.equal(typeof frame.id, 'string');
+        assert.ok(frame.id.length);
+      }
+      assert.notEqual(second.id, first.id, 'each capture gets its own ID');
+
+      await page.clock.setSystemTime(at + 60_000);
+      await holdJackInWithEmptyStage(page, connect);
+      await jackOut(page);
+      await page.evaluate(() => globalThis.probe.resumeStatus());
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(await age.textContent(), '(1 min ago)');
     },
   ],
   [
@@ -16336,10 +16376,7 @@ export const surveyRaceCases = [
         await connect('A');
         await statusIs(page, /Lost the angle/);
       } else {
-        await page.evaluate(() => (globalThis.probe.holdStatus = true));
-        await connect('A');
-        await page.waitForFunction(() => globalThis.probe.statusHeld);
-        assert.ok(await page.locator('#snap').isHidden(), 'Jack-in cleared it');
+        await holdJackInWithEmptyStage(page, connect);
         await jackOut(page);
         await statusIs(page, /^Jacked out/);
         await page.evaluate(() => globalThis.probe.resumeStatus());
@@ -16378,6 +16415,60 @@ export const surveyRaceCases = [
       await page.clock.runFor(1000);
       assert.equal(await stageColor(page), 'blue');
       assert.equal(await age.textContent(), '(1 min ago)');
+    },
+  ]),
+  ...[
+    ['Q1383: an unchanged frame with a malformed ID', { bad: 1 }, false],
+    ['Q1384: a legacy frame restored in the same generation', undefined, false],
+    ['Q1384: an identical legacy frame written after Forget', undefined, true],
+  ].map(([name, id, forget]) => [
+    `${name} has ${forget ? 'a known' : 'an unknown'} age after Jack-in is canceled`,
+    async (page) => {
+      const peer = forget ? await page.context().newPage() : null;
+      if (peer) {
+        await peer.goto(page.url());
+        await openApp(peer, false, false);
+      }
+      const at = await page.evaluate(() => Date.now() + 3_600_000);
+      await page.evaluate(storeLastFrame, ['red', at, '', id]);
+      const record = () =>
+        page.evaluate(() => localStorage.getItem('lastFrame'));
+      const original = await record();
+      const connect = await openApp(page, false, false);
+      const age = page.locator('#lastAge');
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.setSystemTime(at + 60_000);
+      await page.clock.fastForward(1000);
+      assert.equal(await age.textContent(), '(age unknown)');
+
+      await holdJackInWithEmptyStage(page, connect);
+      if (peer) {
+        try {
+          await peer
+            .locator('#forgetIce')
+            .evaluate((button) => button.onclick());
+          const generation = await peer.evaluate(() =>
+            localStorage.getItem('ghostjack-forget-generation'),
+          );
+          assert.ok(generation);
+          await peer.evaluate(storeLastFrame, ['red', at, generation]);
+          assert.deepEqual(JSON.parse(await record()), {
+            ...JSON.parse(original),
+            forget: generation,
+          });
+        } finally {
+          await peer.close();
+        }
+      }
+      await jackOut(page);
+      await page.evaluate(() => globalThis.probe.resumeStatus());
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(
+        await age.textContent(),
+        forget ? '(1 min ago)' : '(age unknown)',
+      );
+      if (!forget) assert.equal(await record(), original);
     },
   ]),
   [

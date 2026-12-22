@@ -634,7 +634,10 @@ function setDisplayedCamera(capture) {
   if (
     capture &&
     lostAgeCapture &&
-    (capture.id !== lostAgeCapture.id || capture.at !== lostAgeCapture.at)
+    (capture.id !== lostAgeCapture.id ||
+      capture.data !== lostAgeCapture.data ||
+      capture.at !== lostAgeCapture.at ||
+      capture.forget !== lostAgeCapture.forget)
   )
     lostAgeCapture = null;
 }
@@ -6252,10 +6255,12 @@ async function restoreLastFrame() {
   snap.hidden = false;
   // Every restored picture is camera output and gets the offline label,
   // whatever its stored time; showLastAge vets the time itself (Q1337).
-  // Legacy records have no capture ID. Match their image data and timestamp.
+  // Without a usable ID, match the bytes and time within one Forget generation.
   setDisplayedCamera({
     at: current.at,
-    id: current.id ?? current.data,
+    ...(typeof current.id === 'string' && current.id.length
+      ? { id: current.id }
+      : { data: current.data }),
     forget: current.forget ?? '',
   });
   $('placeholder').setAttribute('hidden', '');
