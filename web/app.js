@@ -679,14 +679,10 @@ async function snapshot(
   const generation = showOnStage ? ++displayGeneration : null;
   // A frame asked for while a nudge is still traveling may be shown, but it
   // cannot supply a preset, and the settled refresh stays owed (Q1232).
-  // Travel is timed on the monotonic clock, so a wall-clock step can't stretch
-  // it, and what is left can never exceed one step's budget (Q1234).
-  const settleLeft = Math.min(
-    TRAVEL_MS,
-    (request.settlesAt ?? 0) - performance.now(),
-  );
+  const settleLeft = nudgeRemaining(request);
   const settling = settleLeft > 0;
   if (settling) scheduleSnapshot(settleLeft + 300, true, showOnStage);
+  else delete request.arrivalRefreshSignal;
   const scanAt = scanGeneration;
   const capture = shotCapture();
   const { cap } = capture;
@@ -1719,6 +1715,11 @@ let finding = false; // Find limits is running: no other moves
 const STEP_MS = 1150; // the bridge allows one move a second
 const TRAVEL_MS = 700; // a guess at how long one queued step takes to run
 
+// Use the monotonic clock so a wall-clock correction cannot extend a nudge.
+function nudgeRemaining(request) {
+  return Math.min(TRAVEL_MS, (request.settlesAt ?? 0) - performance.now());
+}
+
 // Startup, zoom and the settled refresh after a move share one timer.
 function scheduleSnapshot(ms, auto = true, showOnStage = true) {
   const request = bridgeRequest;
@@ -1731,10 +1732,14 @@ function scheduleSnapshot(ms, auto = true, showOnStage = true) {
     if (request.trip) return; // its release will re-arm the first frame
     const ownsStage = showOnStage && generation === displayGeneration;
     if (ownsStage || auto || request.initialSnapshotPending)
-      snapshot(auto, ownsStage);
+      snapshot(auto, ownsStage, {
+        // A transit capture can re-arm this timer. Keep the arrival policy
+        // with the recall that owns the upcoming settled frame.
+        afterArrival: request.arrivalRefreshSignal === signal,
+      });
   }, ms);
 }
-async function move(dx, dy, quiet) {
+async function move(dx, dy, quiet, afterArrival = false) {
   if (!aimReady()) return false;
   const request = bridgeRequest;
   stopSurvey(); // moving stops the survey, even a capture still on its way
@@ -1779,6 +1784,7 @@ async function move(dx, dy, quiet) {
     // The camera is still traveling for this step's budget (Q1232), timed on
     // the monotonic clock (Q1234).
     request.settlesAt = performance.now() + TRAVEL_MS;
+    request.arrivalRefreshSignal = afterArrival ? signal : null;
     if (!liveOn) scheduleSnapshot(TRAVEL_MS + 300);
     if (!quiet) setStatus('Nudged one small step.');
     return true;
@@ -2001,9 +2007,9 @@ function leaveAimSession() {
     sphereView?.note('Sweep stopped.');
   }
 }
-async function aimTo(tp, tt, fast, run) {
+async function aimTo(tp, tt, fast, recallRun) {
   if (!aimReady()) return;
-  const me = run ?? ++aimRun;
+  const me = recallRun ?? ++aimRun;
   const request = bridgeRequest;
   const current = () => request === bridgeRequest && connected && me === aimRun;
   stopSurvey();
@@ -2032,7 +2038,7 @@ async function aimTo(tp, tt, fast, run) {
     while (current() && Date.now() - lastMove < 1100)
       await new Promise((r) => setTimeout(r, 100));
     if (!current()) return;
-    if (!(await move(sx, sy, true))) break;
+    if (!(await move(sx, sy, true, recallRun !== undefined))) break;
     if (!current()) return;
     rx -= sx;
     ry -= sy;
@@ -2299,6 +2305,7 @@ function resumeTrip(request, active) {
       updateAimControls();
       // A manual transit snapshot can consume the startup obligation. Always
       // request a fresh destination frame once the recovered trip settles.
+      request.arrivalRefreshSignal = request.snapshotController.signal;
       if (request.snapshotReady) scheduleSnapshot(300);
     } catch {
       if (current()) wait(1000);
@@ -2875,13 +2882,14 @@ async function pressSlot(n) {
     return askName(n);
   }
   const request = bridgeRequest;
-  if (request.trip) {
+  const settleLeft = nudgeRemaining(request);
+  if (request.trip || settleLeft > 0) {
     atSlot = 0;
     renderKeys();
     // A cancelled survey can still have a physical trip awaiting its reply
     // or arrival. Only the last recall on this connection may follow it.
     setStatus(`Shot ${n} is waiting for the previous move.`);
-    await request.trip.finished;
+    await (request.trip?.finished ?? sleep(Math.ceil(settleLeft)));
     if (me !== aimRun || request !== bridgeRequest || request.picsRefreshing)
       return;
   }

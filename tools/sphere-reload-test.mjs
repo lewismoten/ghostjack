@@ -14213,6 +14213,175 @@ export const surveyRaceCases = [
       );
     },
   ]),
+  ...['final nudge', 'recovered trip'].flatMap((path) =>
+    ['empty', 'partial'].map((failure) => [
+      `Q1325: ${path} marks the retained frame stale on ${failure} destination response`,
+      async (page) => {
+        const recovered = path === 'recovered trip';
+        const pan = recovered ? 40 : 10;
+        const shots = nineShots(pan);
+        await surveyApp(page, { shots, aimPan: 0, paused: true });
+        await settleFirstSnapshot(page);
+        await statusIs(page, /^Fresh frame/);
+        await assertAim(page, 0, 0);
+        const slot = page.locator('#keys [data-slot="1"]');
+        const image = page.locator('#snap');
+        const recall = async () => {
+          await slot.press('1');
+          await page.waitForFunction(
+            (p) =>
+              document.getElementById('pose').textContent ===
+              `Pan +${p} · Tilt 0 (estimated, moving)`,
+            pan,
+          );
+        };
+        if (recovered) {
+          await page.evaluate(() => {
+            globalThis.probe.travelReply = {
+              dx: 40,
+              dy: 0,
+              ms: 3000,
+              ticket: 1,
+            };
+          });
+          await recall();
+          assert.equal(
+            await page.evaluate(() => globalThis.probe.travelRequests.length),
+            1,
+          );
+
+          // Reload the same tab while moving. The bridge has counted the
+          // displacement and still has two seconds on its physical guard.
+          const connect = await openApp(page, false, false);
+          await page.clock.pauseAt(
+            await page.evaluate(() => Date.now() + 10000),
+          );
+          await page.evaluate((shots) => {
+            globalThis.probe.shots = shots;
+            globalThis.probe.aimResponses = {
+              A: {
+                pan: 40,
+                tilt: 0,
+                issued: 1,
+                openMoves: [],
+                trip: { remainingMs: 2000 },
+              },
+            };
+          }, shots);
+          await connect('A');
+          await aimReady(page);
+          await assertAim(page, 40, 0, true);
+          await colorSnapshots(page, 'blue');
+          await page.locator('#shot').evaluate((b) => b.click());
+          await statusIs(page, /Snapshot taken/);
+          assert.equal(await stageColor(page), 'blue');
+          await page.evaluate(
+            () => delete globalThis.probe.aimResponses.A.trip,
+          );
+        }
+        const previous = await image.getAttribute('src');
+        assert.ok(previous);
+        assert.equal(await image.getAttribute('alt'), 'Latest camera snapshot');
+        if (failure === 'partial') {
+          await page.route('**/partial-recall.jpg', (route) =>
+            route.continue(),
+          );
+          await page.evaluate(
+            () => (globalThis.probe.nativeFull = '/partial-recall.jpg'),
+          );
+        } else {
+          await page.evaluate(
+            () => (globalThis.probe.snapshotFrame = new Blob()),
+          );
+        }
+        if (recovered) {
+          await page.clock.fastForward(2000);
+          await assertAim(page, pan, 0);
+          await page.clock.fastForward(300);
+        } else {
+          await recall();
+          await page.clock.fastForward(700);
+          assert.equal(await slot.getAttribute('aria-current'), 'location');
+          await page.clock.fastForward(300);
+        }
+        assert.deepEqual(
+          await page.evaluate(() => [
+            globalThis.probe.moves,
+            globalThis.probe.travelRequests.length,
+            globalThis.probe.fullSignals.length,
+          ]),
+          [recovered ? 0 : 1, 0, 2],
+        );
+        if (failure === 'partial') {
+          await page.waitForFunction(
+            () => globalThis.probe.fullRead?.bodyStarted,
+          );
+          await page.clock.fastForward(29_999);
+          assert.deepEqual(
+            await page.evaluate(() => [
+              globalThis.probe.fullRead.bodySettled,
+              globalThis.probe.fullSignals.at(-1).aborted,
+            ]),
+            [false, false],
+          );
+          await page.clock.fastForward(1);
+          assert.equal(
+            await page.evaluate(
+              () => globalThis.probe.fullSignals.at(-1).aborted,
+            ),
+            true,
+          );
+          await page.waitForFunction(
+            () => globalThis.probe.fullRead.bodySettled,
+          );
+        }
+        await statusIs(page, /failed:/);
+        await assertAim(page, pan, 0);
+        assert.equal(await image.getAttribute('src'), previous);
+        assert.ok(await image.isVisible());
+        assert.match(await image.getAttribute('alt'), /previous camera frame/i);
+        assert.ok(await page.locator('#lastBar').isVisible());
+        assert.match(await page.locator('#lastBar').innerText(), /stale/i);
+        assert.match(
+          await page.locator('#status').innerText(),
+          failure === 'partial'
+            ? /^Arrived\. Frame refresh failed: the bridge did not answer in time/
+            : /^Arrived\. Frame refresh failed: empty snapshot response/,
+        );
+      },
+    ]),
+  ),
+  [
+    'Q1326: same-slot recall waits for the acknowledged nudge to settle',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(10), aimPan: 0, paused: true });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await assertAim(page, 0, 0);
+      const image = page.locator('#snap');
+      const previous = await image.getAttribute('src');
+      const slot = page.locator('#keys [data-slot="1"]');
+      const fullCount = () =>
+        page.evaluate(() => globalThis.probe.fullSignals.length);
+      await nudgeRight(page);
+      await statusIs(page, /^Nudged one small step/);
+      await assertAim(page, 10, 0);
+      await colorSnapshots(page, 'red');
+      await slot.press('1');
+      assert.equal(await fullCount(), 1);
+      await page.clock.fastForward(699);
+      assert.equal(await fullCount(), 1);
+      assert.equal(await image.getAttribute('src'), previous);
+      assert.equal(await slot.getAttribute('aria-current'), null);
+      await colorSnapshots(page, 'blue');
+      await page.clock.fastForward(1);
+      await statusIs(page, /^Fresh frame/);
+      assert.equal(await stageColor(page), 'blue');
+      assert.equal(await slot.getAttribute('aria-current'), 'location');
+      await page.clock.fastForward(300);
+      assert.equal(await fullCount(), 2);
+    },
+  ],
   ...[
     ...['save/save', 'clear/save', 'save/clear'].map((order) => [
       `Q912: a delayed ${order} acknowledgment preserves both tabs' destination and rollback (Q1302, Q1319, Q1323, Q1324)`,

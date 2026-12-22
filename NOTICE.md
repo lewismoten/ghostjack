@@ -828,3 +828,8 @@ keyboard recall follows a rejected shot edit (Q1319).
 OpenAI Codex (gpt-6.2-astra) fixed saved-shot recall reporting for empty and
 timed-out frame reads. It added two-tab browser checks for retained frames,
 capture after arrival, and off-center crop offsets (Q1321–Q1324).
+
+OpenAI Codex (gpt-6.2-astra) carried the recall frame deadline and stale label
+through final nudges and recovered trips, and made recall wait for an
+acknowledged nudge to settle. It added browser regressions for empty and
+stalled destination frames and the 700 ms settlement boundary (Q1325, Q1326).
