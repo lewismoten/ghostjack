@@ -932,3 +932,10 @@ unknown, so a failed or cancelled Jack-in that restores the same record no
 longer calls it "just now" (Q1356). It also made a Forget in another tab clear
 an offline picture already restored on screen while keeping a newer one, with
 regressions for the displayed and the still-decoding picture (Q1357).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) kept arrow keys on the open
+nine-shot grid, plain, modified or held, from moving the camera (Q1362). It
+made opening Sphere end a running All shots survey and close its grid before
+covering the camera, so a late survey picture can't send another trip behind
+the panorama (Q1363), and made it drop a camera-model drag still held down, so
+its release sends nothing (Q1364). Browser regressions cover each case.

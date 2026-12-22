@@ -15787,6 +15787,157 @@ export const surveyRaceCases = [
       assert.equal(await panorama.count(), 0);
     },
   ]),
+  ...['the grid group', 'a grid cell'].map((where) => [
+    `Q1362: arrow keys on ${where} after All shots never move the camera`,
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.locator('#keySphere').press('Enter');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      await page.keyboard.press('a');
+      await statusIs(page, /^All shots taken/);
+      const motion = () =>
+        page.evaluate(() => [
+          globalThis.probe.moves,
+          (globalThis.probe.travels ?? []).length,
+        ]);
+      const start = await motion();
+      const target =
+        where === 'the grid group'
+          ? page.locator('#grid')
+          : page.locator('#grid [data-cell="5"]');
+      await target.focus();
+      const focused = () =>
+        target.evaluate((el) => el === document.activeElement);
+      assert.ok(await focused());
+      for (const key of [
+        'ArrowRight',
+        'Control+ArrowRight',
+        'Shift+ArrowLeft',
+        'Control+ArrowUp',
+        'ArrowDown',
+      ]) {
+        await page.keyboard.press(key);
+        await page.clock.runFor(1200);
+        assert.deepEqual(await motion(), start, key);
+        assert.ok(await page.locator('#grid').isVisible(), key);
+        assert.ok(await focused(), key);
+      }
+      // Held, plain and modified: no page repeat timer starts either.
+      for (const modifier of [null, 'Control', 'Shift']) {
+        if (modifier) await page.keyboard.down(modifier);
+        await page.keyboard.down('ArrowRight');
+        await page.clock.runFor(3500);
+        await page.keyboard.up('ArrowRight');
+        if (modifier) await page.keyboard.up(modifier);
+        assert.deepEqual(await motion(), start, `held ${modifier ?? 'plain'}`);
+        assert.ok(await page.locator('#grid').isVisible());
+      }
+      // Once the grid closes, the page arrows aim the camera again.
+      await page.keyboard.press('Escape');
+      assert.ok(await page.locator('#grid').isHidden());
+      await page.evaluate(() => document.activeElement.blur());
+      await page.keyboard.press('ArrowRight');
+      await page.waitForFunction((n) => globalThis.probe.moves > n, start[0]);
+    },
+    30_000,
+  ]),
+  [
+    'Q1363: opening Sphere during All shots ends the survey before its next trip',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : 10)),
+        aimPan: 0,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const travels = () =>
+        page.evaluate(() => (globalThis.probe.travels ?? []).length);
+      const before = await travels();
+      await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+      await page.keyboard.press('a');
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      assert.ok(await page.locator('#grid').isVisible());
+      await page.keyboard.press('o');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      await page.waitForFunction(() =>
+        document.activeElement?.closest?.('[role="application"]'),
+      );
+      assert.equal(await travels(), before);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = false;
+        globalThis.probe.resumeProfiled();
+      });
+      await page.clock.runFor(5000);
+      assert.equal(await travels(), before, 'no trip after the handoff');
+      // Sphere ended the survey and took the grid down before covering it.
+      assert.ok(await page.locator('#grid').isHidden());
+      assert.ok(
+        await panorama.evaluate((el) => el.contains(document.activeElement)),
+      );
+      assert.doesNotMatch(
+        await page.locator('#status').textContent(),
+        /All shots taken|shots taken/,
+      );
+      // Closing Sphere gives back a usable stage and the ALL key.
+      await page.keyboard.press('Escape');
+      await panorama.waitFor({ state: 'detached' });
+      assert.equal(
+        await page.locator('#cameraStage').evaluate((el) => el.inert),
+        false,
+      );
+      assert.ok(await page.locator('#keyAll').isEnabled());
+    },
+    30_000,
+  ],
+  [
+    'Q1364: releasing a model drag held into Sphere never moves the camera',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const motion = () =>
+        page.evaluate(() => [
+          globalThis.probe.moves,
+          (globalThis.probe.travels ?? []).length,
+        ]);
+      const start = await motion();
+      const box = await page.locator('#model').boundingBox();
+      const x = box.x + box.width / 2,
+        y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 45, y);
+      await page.mouse.move(x + 90, y);
+      await page.keyboard.press('o');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      await page.waitForFunction(() =>
+        document.activeElement?.closest?.('[role="application"]'),
+      );
+      await page.mouse.up();
+      await page.clock.runFor(5000);
+      assert.deepEqual(await motion(), start);
+      assert.ok(
+        await panorama.evaluate((el) => el.contains(document.activeElement)),
+      );
+      // After Sphere closes, a new drag still aims the camera.
+      await page.keyboard.press('Escape');
+      await panorama.waitFor({ state: 'detached' });
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 45, y);
+      await page.mouse.up();
+      await page.waitForFunction((n) => globalThis.probe.moves > n, start[0]);
+    },
+    30_000,
+  ],
   ...['a failed status read', 'Jack out while connecting'].map((how) => [
     `Q1356: ${how} after the clock catches up keeps a rolled-back restored frame's age unknown`,
     async (page) => {

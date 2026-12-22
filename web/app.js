@@ -2055,7 +2055,10 @@ document.addEventListener('keydown', (e) => {
     sphereView?.isOpen || // the panorama owns the arrows, modified or not (Q1354)
     !aimReady() ||
     !keys[e.key] ||
-    ['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)
+    ['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA'].includes(e.target.tagName) ||
+    // The open grid (the group itself, not only its cell buttons) covers the
+    // camera; its arrows never reach the pan/tilt shortcut (Q1362).
+    e.target.closest?.('#grid')
   )
     return;
   e.preventDefault();
@@ -2073,6 +2076,8 @@ addEventListener('blur', () => {
   holdStop();
 });
 
+// Set by the camera model below: drops a drag still held on the model (Q1364).
+let dropModelDrag = () => {};
 // Dragging the camera model turns it in real time (the model follows the pointer). On release the
 // camera is sent toward that orientation as small queued steps, one a second; the model is amber from
 // then until the estimated arrival (the last step sent, plus a guess at its travel time).
@@ -3067,7 +3072,9 @@ function shortestRoute(from, stops) {
 }
 // Close Sphere (and any strip view) for All shots. Focus outside the stage
 // stays put; focus inside Sphere, which is going away, lands on the ALL key
-// either way, whether A or the button asked (Q1355).
+// either way, whether A or the button asked (Q1355). That is only the return
+// target: showGrid() then focuses the grid group itself, and Escape or Close
+// brings focus back here (Q1362).
 function handStageToGrid() {
   if (!sphereWanted) return;
   const from = document.activeElement;
@@ -4433,6 +4440,24 @@ document.addEventListener('keydown', (e) => {
           axis === 'pan' ? -60 : -40,
           Math.min(axis === 'pan' ? 60 : 40, n),
         );
+  let captured = null; // the pointer this model holds, if any
+  const capture = (e) => {
+    m.setPointerCapture(e.pointerId);
+    captured = e.pointerId;
+  };
+  m.addEventListener('lostpointercapture', (e) => {
+    if (e.pointerId === captured) captured = null;
+  });
+  // Something now covers the camera: forget the held drag and let go of the
+  // pointer, so its release sends nothing behind the cover (Q1364).
+  dropModelDrag = () => {
+    const held = from;
+    from = null;
+    if (captured !== null && m.hasPointerCapture(captured))
+      m.releasePointerCapture(captured);
+    captured = null;
+    if (held) showPose(true);
+  };
   m.addEventListener('pointerdown', (e) => {
     e.stopPropagation();
     if (!aimReady()) {
@@ -4449,7 +4474,7 @@ document.addEventListener('keydown', (e) => {
         aimRun++;
         aim = null;
         scene?.setMoving(false);
-        m.setPointerCapture(e.pointerId);
+        capture(e);
         showPose(true);
       }
       return;
@@ -4462,7 +4487,7 @@ document.addEventListener('keydown', (e) => {
       p: aim ? aim.p : pan,
       t: aim ? aim.t : tilt,
     };
-    m.setPointerCapture(e.pointerId);
+    capture(e);
   });
   const target = (e) => ({
     p: clampTo(Math.round(from.p + (e.clientX - from.x) / PX_PER_STEP), 'pan'),
@@ -5227,12 +5252,22 @@ async function openSphere() {
     return;
   sphereView.setPreview(findRun?.sphere);
   sphereOpener = request.opener;
+  // A survey still running must not travel behind the panorama: end it and
+  // close its grid before covering the stage. A trip the bridge already
+  // accepted still finishes under its own guard (Q1363).
+  if (surveyController) {
+    aimRun++;
+    stopSurvey();
+    closeGrid();
+    if ($('grid').contains(sphereOpener)) sphereOpener = document.activeElement;
+  }
   restoreCameraInput = !$('cameraStage').inert;
   $('cameraStage').inert = true;
   // A pad or arrow key still held from before must not keep stepping the
-  // camera behind the panorama (Q1354).
+  // camera behind the panorama (Q1354), and neither may a model drag (Q1364).
   heldKey = null;
   holdStop();
+  dropModelDrag();
   sphereView.show();
   updateCaptionCoverage();
   $('keySphere').setAttribute('aria-pressed', 'true');
