@@ -636,8 +636,9 @@ function showImage(blob, description, sourceCrop, cameraAt = null) {
 let displayGeneration = 0; // a newer snapshot or Tape View supersedes older pictures
 // Capture order: a strictly rising millisecond stamp taken when a picture is
 // asked for. Writes to shot slots and the sphere carry it, so a slow decode of
-// an older picture cannot overwrite a newer one (Q757). Stamps are real times,
-// while thumbnail request order is reserved across tabs separately.
+// an older picture cannot overwrite a newer one (Q757). A backward clock
+// correction can put this stamp ahead of wall time; takenAt keeps the display
+// time separately. Thumbnail request order is reserved across tabs separately.
 let captureClock = 0;
 const captureStamp = () =>
   (captureClock = Math.max(Date.now(), captureClock + 1));
@@ -756,7 +757,14 @@ async function snapshot(
     const bitmap = await createImageBitmap(blob);
     bitmap.close();
     if (!captureCurrent()) return false;
-    rememberFrame(blob, scanAt, request, frameOrderPromise, cap);
+    rememberFrame(
+      blob,
+      scanAt,
+      request,
+      frameOrderPromise,
+      cap,
+      capture.takenAt,
+    );
     if (poseCurrent()) {
       // Tape and live can take the stage while this camera capture is in flight.
       if (!request.poseFrame || cap > request.poseFrame.cap)
@@ -5937,7 +5945,14 @@ function forgetFrame() {
 // A frame is stored only while its bridge request is still current (a switch
 // or reconnect supersedes it) and no newer snapshot has already stored one
 // (Q753).
-async function rememberFrame(blob, scanAt, request, frameOrderPromise, order) {
+async function rememberFrame(
+  blob,
+  scanAt,
+  request,
+  frameOrderPromise,
+  order,
+  takenAt,
+) {
   const generation = lastFrameGeneration;
   const reserved = await frameOrderPromise;
   if (reserved === null) return;
@@ -5970,7 +5985,7 @@ async function rememberFrame(blob, scanAt, request, frameOrderPromise, order) {
         return;
       localStorage.setItem(
         'lastFrame',
-        JSON.stringify({ at: order, data, forget }),
+        JSON.stringify({ at: takenAt, data, forget }),
       );
       lastFrameWritten = order;
     });
