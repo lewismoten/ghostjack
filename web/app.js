@@ -2495,6 +2495,16 @@ async function travel(
       aim: shared,
     } = await travelReply(dx, dy, attempt, expires);
     acceptMovement(request, acceptedDx, acceptedDy, ticket, shared);
+    // An accepted trip moves the camera even when the run that asked for it
+    // was canceled: a shot it left is no longer current (Q1381).
+    if (
+      request === bridgeRequest &&
+      atSlot &&
+      !atShotLocation(shots[atSlot - 1] ?? CENTER)
+    ) {
+      atSlot = 0;
+      renderKeys();
+    }
     if (!current() && !mine()) return { reached: false };
     const sentAt = Date.now();
     if (extendSurvey) expires = extendSurvey(sentAt + ms);
@@ -3128,6 +3138,10 @@ function closeGrid() {
 let surveyGeneration = 0,
   surveyController = null;
 function stopSurvey() {
+  // A canceled survey's progress is no longer news (Q1381). A caller with
+  // its own status (Grid closed, a nudge, a shot) replaces this line.
+  if (surveyController && /^All shots: /.test($('status').textContent))
+    setStatus('All shots stopped.');
   surveyGeneration++;
   surveyController?.abort();
   if (surveyController?.scanOwner)
@@ -4451,14 +4465,19 @@ document.addEventListener('keydown', (e) => {
   };
   // The preview ends without a release (canceled, capture lost, or dropped):
   // the pointerdown already stopped any drag steps (aimRun), so no motion
-  // owner is left to clear the moving color, unless the bridge has accepted a
-  // trip, which a canceled preview cannot cancel (Q1206). The preview never
-  // moved the camera, so the pose is only drawn, never saved or posted
-  // (Q1378).
+  // owner is left to clear the interrupted target and moving color, unless
+  // the bridge has accepted a trip, which a canceled preview cannot cancel
+  // (Q1206), or newer motion has claimed the camera since the press (Q1386).
+  // A later stationary click then starts from the real pose, not the
+  // abandoned target (Q1382, Q1386). The preview never moved the camera, so
+  // the pose is only drawn, never saved or posted (Q1378).
   const endPreview = (held = from) => {
-    const current = held?.request === bridgeRequest;
     from = null;
-    if (current && !bridgeRequest.trip) {
+    if (
+      held?.request === bridgeRequest &&
+      held.run === aimRun &&
+      !bridgeRequest.trip
+    ) {
       aim = null;
       scene?.setMoving(false);
     }
@@ -4498,6 +4517,22 @@ document.addEventListener('keydown', (e) => {
     // Touch may already have implicit capture, including a second finger
     // that does not own the preview. Release it too when Sphere opens.
     if (m.hasPointerCapture(e.pointerId)) captured.add(e.pointerId);
+    // Only the primary button (or a touch or pen contact) aims the camera,
+    // as on the pad: a secondary-button drag sends nothing (Q1391).
+    if (e.button !== 0) return;
+    // A preview still held from an earlier connection belongs to that line:
+    // retire it, so it never blocks a drag on this one (Q1389). So does one
+    // whose capture was released before it took effect, which fires no
+    // lostpointercapture (Q1386).
+    if (
+      from &&
+      (from.request !== bridgeRequest || !m.hasPointerCapture(from.pointerId))
+    ) {
+      const old = from.pointerId;
+      captured.delete(old);
+      if (m.hasPointerCapture(old)) m.releasePointerCapture(old);
+      endPreview();
+    }
     if (from) return;
     if (!aimReady()) {
       // A pending reply blocks new movement, but a second touch can still
@@ -4522,6 +4557,9 @@ document.addEventListener('keydown', (e) => {
     from = {
       pointerId: e.pointerId,
       request: bridgeRequest,
+      run: aimRun,
+      pan,
+      tilt,
       x: e.clientX,
       y: e.clientY,
       p: aim ? aim.p : pan,
@@ -4529,12 +4567,25 @@ document.addEventListener('keydown', (e) => {
     };
     capture(e);
   });
+  // Another control (the pad, a key, a shot) moved or claimed the camera
+  // while the model was held: the preview's starting pose is history, and
+  // releasing it would undo that move (Q1388).
+  const overtaken = () =>
+    from.run !== aimRun || from.pan !== pan || from.tilt !== tilt;
   const target = (e) => ({
     p: clampTo(Math.round(from.p + (e.clientX - from.x) / PX_PER_STEP), 'pan'),
     t: clampTo(Math.round(from.t - (e.clientY - from.y) / PX_PER_STEP), 'tilt'),
   });
-  const ownsPreview = (e) =>
-    from?.pointerId === e.pointerId && from.request === bridgeRequest;
+  // The owner still holds the model's capture (through its own pointerup).
+  // Capture released before it took effect fires no lostpointercapture, so
+  // check it here: an interrupted preview never resumes (Q1386).
+  const ownsPreview = (e) => {
+    if (from?.pointerId !== e.pointerId || from.request !== bridgeRequest)
+      return false;
+    if (!overtaken() && m.hasPointerCapture(e.pointerId)) return true;
+    endPreview();
+    return false;
+  };
   m.addEventListener('pointermove', (e) => {
     if (!ownsPreview(e)) return;
     const t = target(e);
