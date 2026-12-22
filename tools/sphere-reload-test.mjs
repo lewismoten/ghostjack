@@ -905,6 +905,79 @@ async function keyboardSetOne(page) {
   await page.keyboard.press('Enter');
 }
 
+// Q1327/Q1328: recall slot 1 from pan 0 to +40 with a 700 ms trip over a red
+// camera frame. "partial" holds the native destination JPEG open after its
+// headers; "held" holds a blue destination frame until releaseHeldFrame().
+async function farRecall(page, frame) {
+  const connect = await openApp(page, false, false);
+  await page.evaluate(() => {
+    globalThis.probe.shots = [{ name: 'far', pan: 40, tilt: 0 }];
+  });
+  await colorSnapshots(page, 'red');
+  await connect('A');
+  await aimReady(page);
+  await page.waitForFunction(
+    () => document.getElementById('snap').alt === 'Latest camera snapshot',
+  );
+  assert.equal(await stageColor(page), 'red');
+  const slot = page.locator('#keys [data-slot="1"]');
+  await page.waitForFunction(
+    () => !document.querySelector('#keys [data-slot="1"]').disabled,
+  );
+  if (frame === 'partial') {
+    await page.route('**/partial-recall.jpg', (route) => route.continue());
+    await page.evaluate(
+      () => (globalThis.probe.nativeFull = '/partial-recall.jpg'),
+    );
+  } else {
+    const blue = await page.evaluate(async () => {
+      const canvas = document.createElement('canvas');
+      const g = canvas.getContext('2d');
+      g.fillStyle = 'blue';
+      g.fillRect(0, 0, canvas.width, canvas.height);
+      const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
+      return Array.from(new Uint8Array(await blob.arrayBuffer()));
+    });
+    let release;
+    const held = new Promise((resolve) => (release = resolve));
+    await page.exposeFunction('releaseHeldFrameNode', () => release());
+    await page.route('**/held-recall.jpg', async (route) => {
+      await held;
+      await route.fulfill({
+        contentType: 'image/png',
+        body: Buffer.from(blue),
+      });
+    });
+    await page.evaluate(() => {
+      globalThis.probe.nativeFull = '/held-recall.jpg';
+      globalThis.probe.releaseHeldFrame = () =>
+        globalThis.releaseHeldFrameNode();
+    });
+  }
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1500));
+  await page.evaluate(() => {
+    globalThis.probe.travelMs = 700;
+    globalThis.probe.recallEvents = [];
+  });
+  await slot.focus();
+  await page.keyboard.press('1');
+  await page.waitForFunction(
+    () =>
+      document.getElementById('pose').textContent ===
+      'Pan +40 · Tilt 0 (estimated, moving)',
+  );
+  await page.clock.fastForward(1000);
+  await page.clock.resume();
+  await page.waitForFunction(() =>
+    globalThis.probe.recallEvents.includes('travel/done'),
+  );
+  return {
+    slot,
+    image: page.locator('#snap'),
+    events: () => page.evaluate(() => globalThis.probe.recallEvents),
+  };
+}
+
 async function setSlot(page, slot, name) {
   await page.evaluate(
     ([n, label]) => {
@@ -14406,6 +14479,91 @@ export const surveyRaceCases = [
     },
     20_000, // Two tabs each complete a separate rollback, trip and frame read.
   ]),
+  ...['partial', 'held'].map((frame) => [
+    `Q1328: a long recall selects its slot and says it is refreshing as soon as travel is done (${frame} frame)`,
+    async (page) => {
+      const { slot, image, events } = await farRecall(page, frame);
+      await page.waitForFunction(() =>
+        globalThis.probe.recallEvents.includes('full snapshot'),
+      );
+      assert.deepEqual(await events(), [
+        'travel',
+        'travel/done',
+        'full snapshot',
+      ]);
+      if (frame === 'partial') {
+        await page.waitForFunction(
+          () => globalThis.probe.fullRead?.bodyStarted,
+        );
+        // Well into the frame's 30-second deadline, motion is long over.
+        await page.clock.fastForward(25_900);
+      }
+      const arrived = async () => {
+        assert.match(
+          await page.locator('#status').innerText(),
+          /^Arrived\. Refreshing the frame\./,
+        );
+        assert.equal(await slot.getAttribute('aria-current'), 'location');
+        assert.equal(
+          (await cellState(page)).pose,
+          'Pan +40 · Tilt 0 (estimated)',
+        );
+        assert.match(await image.getAttribute('alt'), /previous camera frame/i);
+        assert.equal(await page.locator('#lastBar').isVisible(), true);
+        assert.match(await page.locator('#lastBar').innerText(), /refreshing/i);
+        assert.equal(await stageColor(page), 'red');
+      };
+      await arrived();
+      if (frame === 'partial') {
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.fullRead.bodySettled),
+          false,
+        );
+        await page.clock.fastForward(4_200);
+        await statusIs(
+          page,
+          /^Arrived\. Frame refresh failed: the bridge did not answer in time/,
+        );
+        assert.match(await page.locator('#lastBar').innerText(), /stale/i);
+        assert.equal(await slot.getAttribute('aria-current'), 'location');
+        return;
+      }
+      // The owned read replaces the pending picture when it lands.
+      await page.evaluate(() => globalThis.probe.releaseHeldFrame());
+      await statusIs(page, /^There\./);
+      assert.equal(await image.getAttribute('alt'), 'Latest camera snapshot');
+      assert.equal(await page.locator('#lastBar').isVisible(), false);
+      assert.equal(await stageColor(page), 'blue');
+      assert.equal(await slot.getAttribute('aria-current'), 'location');
+    },
+  ]),
+  [
+    'Q1327: a superseded recall frame that times out cannot overwrite a newer snapshot error',
+    async (page) => {
+      const { slot, image } = await farRecall(page, 'partial');
+      await page.waitForFunction(() => globalThis.probe.fullRead?.bodyStarted);
+      // The newer snapshot gets an empty body while the recall's is held.
+      await page.evaluate(() => {
+        globalThis.probe.nativeFull = null;
+        globalThis.probe.snapshotFrame = new Blob();
+        document.getElementById('shot').click();
+      });
+      await page.waitForFunction(emptySnapshotFailed);
+      // Now the older recall read hits its own deadline and settles.
+      await page.clock.fastForward(30_001);
+      await page.waitForFunction(
+        () =>
+          globalThis.probe.fullSignals[0].aborted &&
+          globalThis.probe.fullRead.bodySettled,
+      );
+      await page.clock.runFor(500);
+      assert.equal(await page.evaluate(emptySnapshotFailed), true);
+      assert.match(await image.getAttribute('alt'), /failed refresh/i);
+      assert.match(await page.locator('#lastBar').innerText(), /stale/i);
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(await slot.getAttribute('aria-current'), 'location');
+    },
+  ],
   [
     'Q912: a stale peer record cannot replace the slot returned by the bridge',
     async (page) => {

@@ -828,3 +828,9 @@ keyboard recall follows a rejected shot edit (Q1319).
 OpenAI Codex (gpt-6.2-astra) fixed saved-shot recall reporting for empty and
 timed-out frame reads. It added two-tab browser checks for retained frames,
 capture after arrival, and off-center crop offsets (Q1321–Q1324).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) stopped a superseded recall's
+late frame read from replacing a newer snapshot's error, and made a long recall
+select its slot and say it is refreshing the frame as soon as travel is done,
+marking the previous picture until the new one arrives. It added browser
+regressions for both (Q1327, Q1328).
