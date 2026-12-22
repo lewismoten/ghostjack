@@ -954,3 +954,8 @@ grid is open, so the question no longer covers the grid's cells or Close after
 Sphere hands off to All shots (Q1366). It voided a pending Strip scan open when
 Sphere closes, so a slow module load can no longer cover or take focus from the
 grid (Q1367). Browser regressions cover each case.
+
+OpenAI Codex fixed capture-age tracking for malformed IDs and legacy frames
+restored after Forget (Q1383–Q1384). It added browser regressions for both and
+checked that two snapshots with identical pixels and capture times receive
+distinct stored IDs and independent ages (Q1385).
