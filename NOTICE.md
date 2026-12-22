@@ -985,7 +985,18 @@ target and moving indicator without touching newer motion, including when its
 pointer capture is released before it takes effect, so a later stationary click
 sends nothing (Q1382, Q1386). It ends a held model preview when another control
 moves or claims the camera, so its release cannot undo a pad nudge (Q1388); it
-retires a preview held from an earlier connection or with a lost capture at the
-next press (Q1389); and it starts a preview only on the primary button or a
-touch (Q1391). Browser regressions cover each case, including a drag held into
-a running survey (Q1387).
+retires a preview with a lost capture at the next press; and it starts a
+preview only on the primary button or a touch (Q1391). A preview held from an
+earlier connection was already dropped with its line (Q1378), so Q1389 needed
+no fix: its regression guards that drop. Browser regressions cover each case,
+including a drag held into a running survey (Q1387).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made canceling All shots right
+after a failed stop say the rest of the route was stopped while keeping the
+failure, instead of leaving the failure line as if the survey were still
+running (Q1396). It marked the earlier-connection check at a model press as
+defensive only, corrected the Q1389 credit above, and relabeled its regression
+as a guard for Q1378 (Q1395). It added browser regressions that fail without
+the guard that keeps a shot's newer steps moving when a held preview ends, and
+without the press-time retirement of a preview whose capture never took effect
+(Q1397).
