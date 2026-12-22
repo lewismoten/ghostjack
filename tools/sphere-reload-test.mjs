@@ -16089,6 +16089,258 @@ export const surveyRaceCases = [
     },
     30_000,
   ],
+  ...[false, true].map((online) => [
+    online
+      ? 'Q1378: a drag dropped by Sphere posts no aim and sends no move'
+      : "Q1378: a drag dropped offline by Sphere keeps another tab's newer aim",
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      // Let any save from the Jack in finish before counting.
+      await page.clock.runFor(2000);
+      const motion = () =>
+        page.evaluate(() => ({
+          moves: globalThis.probe.moves,
+          travels: (globalThis.probe.travels ?? []).length,
+          posts: globalThis.probe.aimPosts.length,
+        }));
+      const start = await motion();
+      const box = await page.locator('#model').boundingBox();
+      const x = box.x + box.width / 2,
+        y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 45, y);
+      await page.mouse.move(x + 90, y);
+      const key = await page.evaluate(() => 'gm-aim:' + location.origin + '/A');
+      const saved = () =>
+        page.evaluate((key) => {
+          const aim = JSON.parse(localStorage.getItem(key));
+          return {
+            pan: aim.pan,
+            tilt: aim.tilt,
+            shared: [
+              localStorage.getItem('gm-pan'),
+              localStorage.getItem('gm-tilt'),
+            ],
+          };
+        }, key);
+      let expected;
+      if (!online) {
+        await jackOut(page);
+        await page.waitForFunction(
+          () => document.getElementById('hConn').textContent === 'FLATLINE',
+        );
+        // Another tab on the same bridge nudges right once and saves +10.
+        const other = await page.context().newPage();
+        await other.goto(page.url());
+        await other.evaluate((key) => {
+          const aim = JSON.parse(localStorage.getItem(key));
+          localStorage.setItem(key, JSON.stringify({ ...aim, pan: 10 }));
+          localStorage.setItem('gm-pan', '10');
+        }, key);
+        await other.close();
+        expected = await saved();
+        assert.equal(expected.pan, 10);
+      } else expected = await saved();
+      await page.keyboard.press('o');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      await page.mouse.up();
+      await page.clock.runFor(5000);
+      // Dropping the preview only redraws: nothing saved, posted or sent.
+      assert.deepEqual(await saved(), expected);
+      assert.deepEqual(await motion(), start);
+      assert.ok(
+        await panorama.evaluate((el) => el.contains(document.activeElement)),
+      );
+    },
+    30_000,
+  ]),
+  ...['pointercancel', 'lostpointercapture'].map((how) => [
+    `Q1378: a model preview ended by ${how} saves and posts no aim`,
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.clock.runFor(2000);
+      const motion = () =>
+        page.evaluate(() => ({
+          moves: globalThis.probe.moves,
+          travels: (globalThis.probe.travels ?? []).length,
+          posts: globalThis.probe.aimPosts.length,
+        }));
+      const start = await motion();
+      const box = await page.locator('#model').boundingBox();
+      const x = box.x + box.width / 2,
+        y = box.y + box.height / 2;
+      await page.evaluate(() => {
+        const m = document.getElementById('model');
+        m.addEventListener(
+          'pointerdown',
+          (e) => (globalThis.modelPointer = e.pointerId),
+          { capture: true, once: true },
+        );
+      });
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 90, y);
+      // Another tab on the same bridge saves a newer aim of +10.
+      const key = await page.evaluate(() => 'gm-aim:' + location.origin + '/A');
+      await page.evaluate((key) => {
+        const aim = JSON.parse(localStorage.getItem(key));
+        localStorage.setItem(key, JSON.stringify({ ...aim, pan: 10 }));
+        localStorage.setItem('gm-pan', '10');
+      }, key);
+      await page.evaluate((how) => {
+        const m = document.getElementById('model');
+        const pointerId = globalThis.modelPointer;
+        if (how === 'pointercancel')
+          m.dispatchEvent(
+            new PointerEvent('pointercancel', { pointerId, bubbles: true }),
+          );
+        else m.releasePointerCapture(pointerId);
+      }, how);
+      await page.mouse.up();
+      await page.clock.runFor(5000);
+      // The preview never moved the camera: it is only redrawn.
+      assert.deepEqual(
+        await page.evaluate(
+          (key) => [
+            JSON.parse(localStorage.getItem(key)).pan,
+            localStorage.getItem('gm-pan'),
+          ],
+          key,
+        ),
+        [10, '10'],
+      );
+      assert.deepEqual(await motion(), start);
+      assert.match(await page.locator('#pose').textContent(), /^Pan 0 /);
+    },
+    30_000,
+  ]),
+  ...[false, true].map((releasedFirst) => [
+    releasedFirst
+      ? 'Q1379: O stops the unsent steps of a drag released just before it'
+      : 'Q1379: a drag released during a slow Sphere import never moves the camera',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const moves = () =>
+        page.evaluate(() => [
+          globalThis.probe.moves,
+          (globalThis.probe.travels ?? []).length,
+        ]);
+      const [start, trips] = await moves();
+      let release;
+      const gate = new Promise((resolve) => (release = resolve));
+      let requestStarted;
+      const requested = new Promise((resolve) => (requestStarted = resolve));
+      await page.route('**/sphereView.js', async (route) => {
+        requestStarted();
+        await gate;
+        await route.fallback();
+      });
+      try {
+        const box = await page.locator('#model').boundingBox();
+        const x = box.x + box.width / 2,
+          y = box.y + box.height / 2;
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x + 45, y);
+        await page.mouse.move(x + 90, y);
+        // Released first: the first of three steps goes out at once.
+        const sent = releasedFirst ? 1 : 0;
+        if (releasedFirst) {
+          await page.mouse.up();
+          await page.waitForFunction((n) => globalThis.probe.moves > n, start);
+        }
+        await page.keyboard.press('o');
+        await requested;
+        assert.deepEqual(await moves(), [start + sent, trips], 'at request');
+        if (!releasedFirst) await page.mouse.up();
+        await page.clock.runFor(3000);
+        assert.deepEqual(await moves(), [start + sent, trips], 'held import');
+        release();
+        const panorama = page.getByRole('application', {
+          name: /photo sphere/i,
+        });
+        await panorama.waitFor();
+        await page.waitForFunction(() =>
+          document.activeElement?.closest?.('[role="application"]'),
+        );
+        assert.deepEqual(await moves(), [start + sent, trips], 'at show');
+        await page.clock.runFor(5000);
+        assert.deepEqual(await moves(), [start + sent, trips], 'settled');
+        assert.equal(
+          await page.locator('#pose').textContent(),
+          `Pan ${sent ? '+10' : '0'} · Tilt 0 (estimated)`,
+        );
+      } finally {
+        release();
+        await page.unroute('**/sphereView.js');
+      }
+    },
+    30_000,
+  ]),
+  [
+    'Q1380: a model drag released through All shots leaves the grid and camera alone',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const motion = () =>
+        page.evaluate(() => [
+          globalThis.probe.moves,
+          (globalThis.probe.travels ?? []).length,
+        ]);
+      const start = await motion();
+      const box = await page.locator('#model').boundingBox();
+      const x = box.x + box.width / 2,
+        y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 45, y);
+      await page.mouse.move(x + 90, y);
+      await page.keyboard.press('a');
+      await statusIs(page, /All shots taken/);
+      assert.equal(
+        await page.evaluate(() => document.activeElement.id),
+        'grid',
+      );
+      assert.equal(
+        await page
+          .locator('#model')
+          .evaluate((el) =>
+            [1, 2, 3, 4, 5].some((id) => el.hasPointerCapture(id)),
+          ),
+        false,
+      );
+      await page.mouse.up();
+      await page.clock.runFor(5000);
+      assert.deepEqual(await motion(), start);
+      assert.ok(await page.locator('#grid').isVisible());
+      assert.equal(
+        await page.locator('#grid [data-cell] img:not([hidden])').count(),
+        9,
+      );
+      assert.match(
+        await page.locator('#status').textContent(),
+        /All shots taken/,
+      );
+      assert.equal(
+        await page.locator('#pose').textContent(),
+        'Pan 0 · Tilt 0 (estimated)',
+      );
+    },
+    30_000,
+  ],
   [
     'Q1367: a late Strip scan import never covers the grid that replaced Sphere',
     async (page) => {
