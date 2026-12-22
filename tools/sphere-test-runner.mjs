@@ -34,6 +34,15 @@ export async function runSphereTests(cases, timeoutMs = 10000) {
       res.write('{"pan":');
       return; // Deliberately never end; the page must abort the body read.
     }
+    if (req.url === '/partial-recall.jpg') {
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Content-Length': 65536,
+      });
+      res.flushHeaders();
+      res.write(Buffer.alloc(4096));
+      return; // Keep the remaining bytes pending until the recall aborts.
+    }
     res.setHeader(
       'Content-Type',
       req.url === '/sphere.js' ? 'text/javascript' : 'text/html',

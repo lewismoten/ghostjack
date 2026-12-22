@@ -271,15 +271,20 @@ async function openApp(
         const responseFrame = state.snapshotFrame ?? frame;
         const profiled = new URL(url).searchParams.has('profile');
         if (profiled) (state.profiledSignals ??= []).push(options.signal);
-        else (state.fullSignals ??= []).push(options.signal);
+        else {
+          (state.fullSignals ??= []).push(options.signal);
+          state.fullCrop = state.snapshotCrop;
+          state.recallEvents?.push('full snapshot');
+        }
         state.snapshots++;
         state.snapshotBridges.push(bridge);
         (state.snapshotUrls ??= []).push(profiled ? 'profiled' : 'full');
         if (state.nativeZoom && new URL(url).searchParams.has('crop'))
           return nativeFetch(url, options);
-        if (profiled && state.nativeProfiled) {
-          const response = await nativeFetch(state.nativeProfiled, options);
-          const read = (state.profiledRead = {
+        const nativeFrame = profiled ? state.nativeProfiled : state.nativeFull;
+        if (nativeFrame) {
+          const response = await nativeFetch(nativeFrame, options);
+          const read = (state[profiled ? 'profiledRead' : 'fullRead'] = {
             status: response.status,
             bodyStarted: false,
             bodySettled: false,
@@ -464,8 +469,10 @@ async function openApp(
       }
       if (url.endsWith('/travel/done')) {
         const { travelId } = JSON.parse(options.body || '{}');
-        if (travelId && travelId === state.travelIds?.[bridge])
+        if (travelId && travelId === state.travelIds?.[bridge]) {
           (state.done ??= []).push(bridge);
+          state.recallEvents?.push('travel/done');
+        }
         return Response.json({ ok: true });
       }
       if (url.endsWith('/api/travel/reconcile')) {
@@ -476,6 +483,7 @@ async function openApp(
       if (resource === 'travel') {
         const body = JSON.parse(options.body);
         delete body.attempt; // the recorded motion is independent of its random receipt key
+        state.recallEvents?.push('travel');
         (state.travels ??= []).push([bridge, body]);
         state.travelRequests.push(body);
         if (state.holdTravel)
@@ -13214,6 +13222,26 @@ async function shareShots(tabs, shots) {
   }
 }
 
+async function dragOffCenterCrop(page) {
+  // The uncropped 2:1 fixture fills a 512 by 256 image. Drag a 4x
+  // selection with different horizontal and vertical origins.
+  const size = await page.addStyleTag({
+    content: '#stage { width: 514px; height: 258px; box-sizing: border-box; }',
+  });
+  const snap = page.locator('#snap');
+  await snap.waitFor({ state: 'visible' });
+  await snap.evaluate((image) => image.decode());
+  await snap.scrollIntoViewIfNeeded();
+  const { x, y } = await snap.boundingBox();
+  await page.mouse.move(x + 64, y + 128);
+  await page.mouse.down();
+  await page.mouse.move(x + 192, y + 192);
+  await page.mouse.up();
+  await size.evaluate((style) => style.remove());
+  await page.clock.fastForward(200);
+  await statusIs(page, /^Hold that frame\. Zoomed snapshot taken/);
+}
+
 // Two independently connected tabs with synthetic shots and paused timers.
 async function shotPeers(page, firstPan = 10, secondPan = 10) {
   const second = await page.context().newPage();
@@ -14185,16 +14213,31 @@ export const surveyRaceCases = [
       );
     },
   ]),
-  ...['save/save', 'clear/save', 'save/clear'].map((order) => [
-    `Q912: a delayed ${order} acknowledgment preserves both tabs' destination and rollback (Q1302, Q1319)`,
+  ...[
+    ...['save/save', 'clear/save', 'save/clear'].map((order) => [
+      `Q912: a delayed ${order} acknowledgment preserves both tabs' destination and rollback (Q1302, Q1319, Q1323, Q1324)`,
+      order,
+    ]),
+    [
+      'Q1321: an empty recall frame after rollback leaves the old picture marked stale',
+      'save/save',
+      'empty',
+    ],
+    [
+      'Q1322: a partial recall body times out after arrival and releases the frame request',
+      'save/save',
+      'partial',
+    ],
+  ].map(([name, order, failure]) => [
+    name,
     async (page) => {
       const second = await shotPeers(page, -30, 30);
       await second
         .locator('.pad [data-dy="10"]')
         .evaluate((button) => button.click());
       await statusIs(second, /^Nudged one small step/);
-      await second.locator('#zoom').press('End');
       await second.clock.fastForward(1200);
+      await dragOffCenterCrop(second);
       await page.evaluate(() => (globalThis.probe.holdShotAck = true));
       if (order.startsWith('clear')) await clearShotSlot(page, 1);
       else await setSlot(page, 1, 'older');
@@ -14212,7 +14255,7 @@ export const surveyRaceCases = [
             name: 'latest',
             pan: 30,
             tilt: 10,
-            crop: [0.375, 0.375, 0.25, 0.25],
+            crop: [0.125, 0.5, 0.25, 0.25],
           };
       assert.deepEqual(
         await second.evaluate(async () => (await globalThis.peerShots())[0]),
@@ -14239,13 +14282,14 @@ export const surveyRaceCases = [
         const slot = tab.locator('#keys [data-slot="1"]');
         assert.equal(await slot.getAttribute('title'), label);
         // The rejected edit and the live view use a third framing (1.25x).
+        await colorSnapshots(tab, 'red');
         const zoom = tab.locator('#zoom');
         await zoom.press('Home');
         await zoom.press('ArrowRight');
         await statusIs(tab, /^Hold that frame\. Zoomed snapshot taken/);
         await tab.evaluate(() => {
           globalThis.probe.rejectShotPost = true;
-          globalThis.probe.travelMs = 0;
+          globalThis.probe.travelMs = 2000;
           globalThis.probe.travelRequests = [];
         });
         await setSlot(tab, 1, 'rejected');
@@ -14255,15 +14299,48 @@ export const surveyRaceCases = [
           label,
           'rollback uses the bridge slot',
         );
-        const frames = await tab.evaluate(
-          () => globalThis.probe.fullSignals.length,
-        );
+        const image = tab.locator('#snap');
+        const previous = await image.getAttribute('src');
+        assert.equal(await stageColor(tab), 'red');
+        if (failure === 'partial') {
+          await tab.route('**/partial-recall.jpg', (route) => route.continue());
+          await tab.evaluate(
+            () => (globalThis.probe.nativeFull = '/partial-recall.jpg'),
+          );
+        }
+        await tab.clock.pauseAt(await tab.evaluate(() => Date.now() + 1500));
+        await tab.evaluate(() => (globalThis.probe.recallEvents = []));
         await slot.focus();
         await tab.keyboard.press('1');
+        const destination = cleared ? 'Pan 0 · Tilt 0' : 'Pan +30 · Tilt +10';
         await tab.waitForFunction(
-          (before) => globalThis.probe.fullSignals.length > before,
-          frames,
+          (pose) => document.getElementById('pose').textContent === pose,
+          destination + ' (estimated, moving)',
         );
+        await tab.clock.fastForward(550);
+        const events = () => tab.evaluate(() => globalThis.probe.recallEvents);
+        assert.deepEqual(
+          await events(),
+          ['travel'],
+          'no full capture during travel',
+        );
+        assert.equal(await image.getAttribute('src'), previous);
+        // Only a request made after this point can return the blue arrival frame.
+        if (failure === 'empty')
+          await tab.evaluate(
+            () => (globalThis.probe.snapshotFrame = new Blob()),
+          );
+        else await colorSnapshots(tab, 'blue');
+        await tab.clock.fastForward(2000);
+        await tab.clock.resume();
+        await tab.waitForFunction(() =>
+          globalThis.probe.recallEvents.includes('full snapshot'),
+        );
+        assert.deepEqual(await events(), [
+          'travel',
+          'travel/done',
+          'full snapshot',
+        ]);
         assert.deepEqual(
           await tab.evaluate(() =>
             globalThis.probe.travelRequests.map(({ dx, dy }) => [dx, dy]),
@@ -14273,12 +14350,61 @@ export const surveyRaceCases = [
         assert.equal(await zoom.inputValue(), cleared ? '1' : '4');
         assert.deepEqual(
           await tab.evaluate(
-            () => globalThis.probe.snapshotCrop?.split(',').map(Number) ?? null,
+            () => globalThis.probe.fullCrop?.split(',').map(Number) ?? null,
           ),
           expected?.crop ?? null,
         );
+        if (failure === 'partial') {
+          await tab.waitForFunction(
+            () => globalThis.probe.fullRead?.bodyStarted,
+          );
+          assert.equal(
+            await tab.evaluate(() => globalThis.probe.fullRead.bodySettled),
+            false,
+          );
+          await tab.clock.fastForward(30_001);
+          assert.equal(
+            await tab.evaluate(
+              () => globalThis.probe.fullSignals.at(-1).aborted,
+            ),
+            true,
+          );
+          await tab.waitForFunction(
+            () => globalThis.probe.fullRead.bodySettled,
+          );
+        }
+        if (failure) {
+          await tab.waitForFunction(() =>
+            document
+              .querySelector('#keys [data-slot="1"]')
+              .hasAttribute('aria-current'),
+          );
+          assert.equal(await slot.getAttribute('aria-current'), 'location');
+          assert.equal(
+            (await cellState(tab)).pose,
+            destination + ' (estimated)',
+          );
+          assert.match(
+            await tab.locator('#status').innerText(),
+            failure === 'partial'
+              ? /^Arrived\. Frame refresh failed: the bridge did not answer in time/
+              : /^Arrived\. Frame refresh failed: empty snapshot response/,
+          );
+          assert.equal(await image.getAttribute('src'), previous);
+          assert.equal(await image.isVisible(), true);
+          assert.match(
+            await image.getAttribute('alt'),
+            /previous camera frame/i,
+          );
+          assert.match(await tab.locator('#lastBar').innerText(), /stale/i);
+          assert.equal(await tab.locator('#lastBar').isVisible(), true);
+        } else {
+          await statusIs(tab, /^There\./);
+          assert.equal(await stageColor(tab), 'blue');
+        }
       }
     },
+    20_000, // Two tabs each complete a separate rollback, trip and frame read.
   ]),
   [
     'Q912: a stale peer record cannot replace the slot returned by the bridge',

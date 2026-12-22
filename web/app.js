@@ -581,11 +581,18 @@ setInterval(() => {
   });
 }, 1000);
 
+const RECALL_FRAME_TIMEOUT_MS = 30_000;
 const snapshotAlt = 'Latest camera snapshot';
 const offlineFrameAlt = 'Last known camera frame, shown while not connected';
 let displayedShot = null;
 let displayedCrop = null;
 let displayedCameraAt = null;
+function labelLastFrame(state, description) {
+  $('snap').alt = description;
+  $('frameState').textContent = state;
+  $('lastAge').textContent = `(${ago(Date.now() - displayedCameraAt)})`;
+  $('lastBar').hidden = false;
+}
 function clearDisplayedShot() {
   discardDrag();
   displayedCrop = displayedCameraAt = null;
@@ -656,7 +663,11 @@ function scheduleInitialSnapshot() {
 // line or shutter sound, just a fresh frame.
 // Results distinguish a current failed attempt (which Stills should retry)
 // from a usable capture and from an attempt superseded by another display.
-async function snapshot(auto = false, showOnStage = true) {
+async function snapshot(
+  auto = false,
+  showOnStage = true,
+  { afterArrival = false } = {},
+) {
   const request = bridgeRequest;
   if (!request?.snapshotReady || moveReplyPending(request)) return;
   const { signal } = request.snapshotController;
@@ -712,9 +723,14 @@ async function snapshot(auto = false, showOnStage = true) {
     : '';
   const frameOrderPromise = reserveFrameOrder();
   try {
-    const r = await api('/api/snapshot.jpg' + q, { signal });
-    if (!r.ok) throw new Error((await r.json()).error);
-    const blob = await r.blob();
+    const readFrame = async (readSignal) => {
+      const r = await api('/api/snapshot.jpg' + q, { signal: readSignal });
+      if (!r.ok) throw new Error((await r.json()).error);
+      return r.blob();
+    };
+    const blob = afterArrival
+      ? await ownedRead(signal, readFrame, RECALL_FRAME_TIMEOUT_MS)
+      : await readFrame(signal);
     if (request !== bridgeRequest) return;
     // A scan took the camera while this was in flight: it may have moved
     // since, so keep the frame out of shot slots, the sphere, the last
@@ -749,7 +765,17 @@ async function snapshot(auto = false, showOnStage = true) {
   } catch (e) {
     if (signal.aborted || !isCurrent() || scanAt !== scanGeneration)
       return false;
-    setStatus(`Lost the angle. Snapshot failed: ${e.message}`, true);
+    if (afterArrival && displayedCameraAt != null && !$('snap').hidden)
+      labelLastFrame(
+        'Stale',
+        'Previous camera frame, shown after a failed refresh',
+      );
+    setStatus(
+      afterArrival
+        ? `Arrived. Frame refresh failed: ${e.message}`
+        : `Lost the angle. Snapshot failed: ${e.message}`,
+      true,
+    );
     foley.staticBurst();
     return { current: true, captured: false };
   } finally {
@@ -2420,9 +2446,11 @@ async function travel(
       return { reached: false, error };
     }
     if (quiet) return { reached: true };
-    if (!liveOn) await snapshot(true);
+    const refresh = liveOn
+      ? null
+      : await snapshot(true, true, { afterArrival: true });
     if (!current()) return { reached: false };
-    setStatus(glass.line('moveDone'));
+    if (refresh?.captured !== false) setStatus(glass.line('moveDone'));
     return { reached: true };
   } catch (e) {
     if (e instanceof UnconfirmedTravel) {
@@ -2871,7 +2899,7 @@ async function pressSlot(n) {
   renderKeys();
   setStatus(`Shot ${n}: ${s.name}.`);
   if (atSlot) {
-    if (!liveOn) snapshot(true);
+    if (!liveOn) snapshot(true, true, { afterArrival: true });
     return;
   }
   const trip = await aimTo(s.pan, s.tilt, true, me);
@@ -5922,11 +5950,8 @@ function showLastFrame() {
     $('placeholder').setAttribute('hidden', '');
   }
   // Tape pictures keep their own accessible name and have no camera-loss caption.
-  $('lastBar').hidden = displayedCameraAt == null;
-  if (displayedCameraAt != null) {
-    snap.alt = offlineFrameAlt;
-    $('lastAge').textContent = `(${ago(Date.now() - displayedCameraAt)})`;
-  }
+  if (displayedCameraAt != null) labelLastFrame('SIGNAL LOST', offlineFrameAlt);
+  else $('lastBar').hidden = true;
 }
 
 // Stills (bank-camera mode): one quiet snapshot every N seconds while not live.
