@@ -954,3 +954,8 @@ grid is open, so the question no longer covers the grid's cells or Close after
 Sphere hands off to All shots (Q1366). It voided a pending Strip scan open when
 Sphere closes, so a slow module load can no longer cover or take focus from the
 grid (Q1367). Browser regressions cover each case.
+
+OpenAI Codex fixed multi-touch ownership on the camera model, kept camera arrow
+shortcuts inactive while All shots is visible, revealed keyboard-opened Sphere
+on small screens, and suppressed repeated A keydowns during a survey. It added
+browser regressions for Q1374–Q1377.
