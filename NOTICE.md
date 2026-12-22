@@ -945,3 +945,12 @@ made opening Sphere end a running All shots survey and close its grid before
 covering the camera, so a late survey picture can't send another trip behind
 the panorama (Q1363), and made it drop a camera-model drag still held down, so
 its release sends nothing (Q1364). Browser regressions cover each case.
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made a Forget in another tab
+also clear the camera picture Jack out keeps on stage, whether the Forget came
+before or after Jack out, while a capture taken after that Forget stays
+(Q1365). It gave a pending desktop question its own row while the nine-shot
+grid is open, so the question no longer covers the grid's cells or Close after
+Sphere hands off to All shots (Q1366). It voided a pending Strip scan open when
+Sphere closes, so a slow module load can no longer cover or take focus from the
+grid (Q1367). Browser regressions cover each case.

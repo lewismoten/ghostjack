@@ -15461,6 +15461,83 @@ export const surveyRaceCases = [
     30_000,
   ],
   [
+    'Q1366: a pending desktop question keeps its own row when Sphere hands off to All shots',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 400 });
+      await showStaleFrame(page);
+      await page.evaluate(() => {
+        globalThis.probe.pendingAsk = {
+          id: 'grid-question',
+          question:
+            'Which of the following pictures would you like me to save for this room? Please check before choosing a view.',
+          choices: [
+            'The long view from the window beside the table',
+            'The bookshelf near the corner',
+            'The kitchen counter near the stove',
+            'The garden door and its handle',
+          ],
+          other: true,
+        };
+      });
+      await page.clock.fastForward(2000);
+      const other = page.getByRole('textbox', { name: 'Another answer' });
+      await other.waitFor();
+      const grid = page.locator('#grid');
+      for (const theme of ['dark', 'light']) {
+        await page.evaluate((theme) => {
+          if (document.documentElement.dataset.theme !== theme)
+            document.getElementById('theme').click();
+        }, theme);
+        await page.locator('#keySphere').press('Enter');
+        const panorama = page.getByRole('application', {
+          name: /photo sphere/i,
+        });
+        await panorama.waitFor();
+        await page.keyboard.press('a');
+        await grid.waitFor();
+        assert.equal(await panorama.count(), 0);
+        assert.ok(await other.isVisible(), `${theme}: question pending`);
+        const picture = await page.locator('#stage').boundingBox();
+        const form = await page.locator('#askBar').boundingBox();
+        assert.ok(form.y >= picture.y + picture.height, `${theme}: own row`);
+        const controls = [
+          ...(await page.locator('#grid [data-cell]').all()),
+          page.locator('#gridClose'),
+        ];
+        assert.equal(controls.length, 10);
+        for (const control of controls) {
+          await control.scrollIntoViewIfNeeded();
+          const target = await control.evaluate((el) => {
+            const r = el.getBoundingClientRect();
+            const top = document.elementFromPoint(
+              r.left + r.width / 2,
+              r.top + r.height / 2,
+            );
+            return {
+              hit: el.contains(top),
+              inQuestion: !!top?.closest('#askBar'),
+              what: el.dataset.cell ?? el.id,
+            };
+          });
+          assert.ok(
+            target.hit && !target.inQuestion,
+            `${theme}: ${target.what} accepts pointer input`,
+          );
+        }
+        await page.locator('#gridClose').click();
+        assert.ok(await grid.isHidden(), `${theme}: Close closed the grid`);
+        assert.ok(await other.isVisible(), `${theme}: question still pending`);
+        assert.ok(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= innerWidth,
+          ),
+          `${theme}: no horizontal scroll`,
+        );
+      }
+    },
+    30_000,
+  ],
+  [
     'Q1348: Sphere removes covered camera controls and the image from keyboard and accessibility navigation',
     async (page) => {
       await page.setViewportSize({ width: 390, height: 844 });
@@ -16012,6 +16089,83 @@ export const surveyRaceCases = [
     },
     30_000,
   ],
+  [
+    'Q1367: a late Strip scan import never covers the grid that replaced Sphere',
+    async (page) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      let release;
+      const gate = new Promise((resolve) => (release = resolve));
+      let requestStarted;
+      const requested = new Promise((resolve) => (requestStarted = resolve));
+      await page.route('**/stripView.js', async (route) => {
+        requestStarted();
+        await gate;
+        await route.fallback();
+      });
+      try {
+        await page.locator('#keySphere').press('Enter');
+        const panorama = page.getByRole('application', {
+          name: /photo sphere/i,
+        });
+        await panorama.waitFor();
+        await page
+          .locator('.spherebar button')
+          .filter({ hasText: 'Strip scan' })
+          .click();
+        await requested;
+        await panorama.focus();
+        await page.keyboard.press('a');
+        const grid = page.locator('#grid');
+        await grid.waitFor();
+        assert.equal(await panorama.count(), 0);
+        assert.equal(
+          await page.evaluate(() => document.activeElement.id),
+          'grid',
+        );
+        release();
+        // The same module records the page's own imports use: once these
+        // resolve, the app's pending open has its modules too.
+        await page.evaluate(() =>
+          Promise.all([
+            import(new URL('stripView.js', location.href).href),
+            import(new URL('strips.js', location.href).href),
+          ]),
+        );
+        for (let i = 0; i < 3; i++)
+          await page.evaluate(
+            () => new Promise((r) => requestAnimationFrame(r)),
+          );
+        await statusIs(page, /^(All|Only \d+ of 9|No) shots taken/);
+        assert.equal(await page.locator('.stripview:visible').count(), 0);
+        assert.equal(
+          await page.evaluate(() => document.activeElement.id),
+          'grid',
+        );
+        assert.ok(await grid.isVisible());
+        await page.keyboard.press('Escape');
+        assert.ok(await grid.isHidden());
+        // Strip scan still opens from a fresh Sphere afterward.
+        await page.locator('#keySphere').press('Enter');
+        await panorama.waitFor();
+        await page
+          .locator('.spherebar button')
+          .filter({ hasText: 'Strip scan' })
+          .click();
+        await page.locator('.stripview').waitFor({ state: 'visible' });
+        assert.equal(
+          await page.evaluate(() => document.activeElement.className),
+          'stripview',
+        );
+      } finally {
+        release();
+        await page.unrouteAll({ behavior: 'wait' });
+      }
+    },
+    30_000,
+  ],
   ...['a failed status read', 'Jack out while connecting'].map((how) => [
     `Q1356: ${how} after the clock catches up keeps a rolled-back restored frame's age unknown until a peer replaces it (Q1370)`,
     async (page) => {
@@ -16189,6 +16343,96 @@ export const surveyRaceCases = [
       }
     },
   ]),
+  ...['after Jack out', 'while still connected'].map((when) => [
+    `Q1365: a Forget in another tab ${when} clears the capture Jack out keeps on stage`,
+    async (page) => {
+      const blank = page.url();
+      const connect = await openApp(page, false, false);
+      await colorSnapshots(page, 'red', 'image/jpeg');
+      await connect('A');
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      assert.equal(await stageColor(page), 'red');
+      const forget = async () => {
+        const peer = await page.context().newPage();
+        try {
+          await peer.goto(blank);
+          await peer.evaluate(peerForget, 'peer-forget');
+        } finally {
+          await peer.close();
+        }
+        await page.waitForFunction(
+          () =>
+            localStorage.getItem('ghostjack-forget-generation') ===
+              'peer-forget' && localStorage.getItem('lastFrame') === null,
+        );
+      };
+      if (when === 'after Jack out') {
+        await jackOut(page);
+        await statusIs(page, /^Jacked out/);
+        // Jack out keeps the very capture on stage, not a decoded restore.
+        assert.match(await page.locator('#snap').getAttribute('src'), /^blob:/);
+        assert.deepEqual(await stageState(page), offlineStage);
+        await forget();
+      } else {
+        await forget();
+        await page.clock.runFor(3000); // Three HUD ticks.
+        // A connected tab keeps showing its own camera's output.
+        assert.equal(await stageColor(page), 'red');
+        await jackOut(page);
+        await statusIs(page, /^Jacked out/);
+      }
+      await page.locator('#snap').waitFor({ state: 'hidden' });
+      await page.clock.runFor(3000); // Three HUD ticks.
+      assert.deepEqual(await shownStage(page), emptyStage);
+      assert.equal(
+        await page.evaluate(() => localStorage.getItem('lastFrame')),
+        null,
+      );
+    },
+  ]),
+  [
+    'Q1365: a capture taken after another tab forgot stays on stage after Jack out',
+    async (page) => {
+      const blank = page.url();
+      const connect = await openApp(page, false, false);
+      await colorSnapshots(page, 'red', 'image/jpeg');
+      await connect('A');
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      const peer = await page.context().newPage();
+      try {
+        await peer.goto(blank);
+        await peer.evaluate(peerForget, 'peer-forget');
+      } finally {
+        await peer.close();
+      }
+      await page.waitForFunction(
+        () => localStorage.getItem('lastFrame') === null,
+      );
+      await colorSnapshots(page, 'blue');
+      await page.locator('#shot').click();
+      await page.waitForFunction(
+        () =>
+          JSON.parse(localStorage.getItem('lastFrame') ?? 'null')?.forget ===
+          'peer-forget',
+      );
+      assert.equal(await stageColor(page), 'blue');
+      await jackOut(page);
+      await statusIs(page, /^Jacked out/);
+      // A late delivery of the older Forget's event leaves it alone.
+      await page.evaluate(() =>
+        dispatchEvent(
+          new StorageEvent('storage', {
+            key: 'ghostjack-forget-generation',
+            oldValue: '',
+            newValue: 'peer-forget',
+          }),
+        ),
+      );
+      await page.clock.runFor(3000); // Three HUD ticks.
+      assert.deepEqual(await stageState(page), offlineStage);
+      assert.equal(await stageColor(page), 'blue');
+    },
+  ],
   ...[
     [
       'Q1347: a four-choice question stays inside the desktop picture and leaves every warning glyph visible',
