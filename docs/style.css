@@ -1156,7 +1156,8 @@ code {
 .lastbar strong {
   color: var(--magenta, #ff2bd6);
 }
-.lastbar[hidden] {
+.lastbar[hidden],
+.lastbar.covered {
   display: none;
 }
 @media (max-width: 899px) {

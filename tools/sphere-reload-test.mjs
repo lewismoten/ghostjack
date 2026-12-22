@@ -14596,6 +14596,261 @@ export const surveyRaceCases = [
     },
   ],
   [
+    'Q1334/Q1342: a cache write finishing 5 minutes after capture keeps the capture time and age',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
+      await colorSnapshots(page, 'blue');
+      await trackFrameDecodes(page);
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await settleFrameDecodes(page);
+      const blue = /^0,0,2[45]\d$/; // JPEG thumbnails round slightly
+      assert.match(await lastFrameColor(page), blue);
+
+      // Capture red, then hold its cache write for five minutes.
+      await colorSnapshots(page, 'red');
+      const capturedAt = await page.evaluate(() => Date.now());
+      await holdFrameCache(page);
+      assert.equal(await stageColor(page), 'red');
+      assert.match(await lastFrameColor(page), blue, 'write is held');
+      await page.clock.fastForward(300_000);
+      await settleFrameDecodes(page);
+      const stored = await page.evaluate(() =>
+        JSON.parse(localStorage.getItem('lastFrame')),
+      );
+      assert.equal(await lastFrameColor(page), 'red');
+      assert.equal(
+        stored.at,
+        capturedAt,
+        'the delayed write stores the capture time, not the write time',
+      );
+
+      await page.evaluate(() => (globalThis.probe.snapshotFrame = new Blob()));
+      await page.locator('#keys [data-slot="1"]').press('1');
+      await statusIs(page, /^Arrived\. Frame refresh failed: empty snapshot/);
+      const age = page.locator('#lastAge');
+      assert.equal(await age.textContent(), '(5 min ago)');
+      assert.equal(await stageColor(page), 'red');
+
+      assert.deepEqual(await disconnectedFrame(page), {
+        cached: 'red',
+        shown: 'red',
+      });
+      assert.ok(await page.locator('#lastBar').isVisible());
+      assert.equal(await age.textContent(), '(5 min ago)');
+    },
+  ],
+  [
+    'Q1340: at 390px with touch, Sphere hides the frame caption and Escape reveals its current age',
+    async (page) => {
+      const context = await page
+        .context()
+        .browser()
+        .newContext({
+          hasTouch: true,
+          isMobile: true,
+          viewport: { width: 390, height: 844 },
+        });
+      try {
+        const touch = await context.newPage();
+        await touch.goto(page.url());
+        const day = 86_400_000;
+        await touch.evaluate((day) => {
+          const c = document.createElement('canvas');
+          c.width = c.height = 8;
+          const brush = c.getContext('2d');
+          brush.fillStyle = 'red';
+          brush.fillRect(0, 0, 8, 8);
+          localStorage.setItem(
+            'lastFrame',
+            JSON.stringify({ at: Date.now() - 12 * day, data: c.toDataURL() }),
+          );
+        }, day);
+        await openApp(touch, false, false);
+        assert.equal(await stageColor(touch), 'red');
+        const bar = touch.locator('#lastBar');
+        const age = touch.locator('#lastAge');
+        assert.ok(await bar.isVisible());
+        assert.equal(await age.textContent(), '(12 days ago)');
+
+        await touch.locator('#keySphere').tap();
+        await touch.locator('.sphereview').waitFor({ state: 'visible' });
+        assert.equal(await bar.isVisible(), false, 'caption labels the sphere');
+        assert.equal(
+          await touch
+            .getByRole('note')
+            .filter({ hasText: /last known/i })
+            .count(),
+          0,
+        );
+        // A day passes while the sphere is open; nothing ticks meanwhile.
+        await touch.clock.setSystemTime(
+          await touch.evaluate((day) => Date.now() + day, day),
+        );
+        assert.equal(await bar.isVisible(), false);
+
+        await touch.keyboard.press('Escape');
+        assert.equal(await touch.locator('.sphereview').isHidden(), true);
+        assert.ok(await bar.isVisible());
+        assert.equal(await age.textContent(), '(13 days ago)');
+        assert.equal(
+          await touch.locator('#keySphere').getAttribute('aria-pressed'),
+          'false',
+        );
+        const fits = await touch.evaluate(
+          () =>
+            document.documentElement.scrollWidth <=
+            document.documentElement.clientWidth,
+        );
+        assert.ok(fits, 'no horizontal scroll at 390px');
+      } finally {
+        await context.close();
+      }
+    },
+    20000,
+  ],
+  ...[
+    ['an empty', ''],
+    ['an empty-canvas', 'data:,'],
+    ['a corrupt', 'data:image/png;base64,iVBORw0KGgoAAAA'],
+  ].map(([kind, data]) => [
+    `Q1341: ${kind} cached image keeps the no-picture placeholder`,
+    async (page) => {
+      await page.evaluate((data) => {
+        localStorage.setItem(
+          'lastFrame',
+          JSON.stringify({ at: Date.now() - 60_000, data }),
+        );
+      }, data);
+      await openApp(page, false, false);
+      await page.waitForFunction(
+        () => document.getElementById('hConn').textContent === 'FLATLINE',
+      );
+      // Let a decode of the same record fail first, then a few frames pass.
+      await page.evaluate(async (data) => {
+        const img = new Image();
+        img.src = data;
+        await img.decode().catch(() => {});
+        for (let i = 0; i < 3; i++)
+          await new Promise((r) => requestAnimationFrame(r));
+      }, data);
+      await page.clock.runFor(1500);
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          snap: document.getElementById('snap').hidden,
+          placeholder: document
+            .getElementById('placeholder')
+            .hasAttribute('hidden'),
+          caption: document.getElementById('lastBar').hidden,
+        })),
+        { snap: true, placeholder: false, caption: true },
+      );
+    },
+  ]),
+  [
+    'Q1341: a 1600x1 snapshot survives the cache round trip as a decodable frame',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate(async () => {
+        const c = document.createElement('canvas');
+        c.width = 1600;
+        c.height = 1;
+        const brush = c.getContext('2d');
+        brush.fillStyle = 'red';
+        brush.fillRect(0, 0, 1600, 1);
+        globalThis.probe.snapshotFrame = await new Promise((r) =>
+          c.toBlob(r, 'image/png'),
+        );
+      });
+      await connect('A');
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      const size = await page.evaluate(async () => {
+        const { data } = JSON.parse(localStorage.getItem('lastFrame'));
+        const img = new Image();
+        img.src = data;
+        await img.decode();
+        return [
+          data.startsWith('data:image/jpeg'),
+          img.naturalWidth,
+          img.naturalHeight,
+        ];
+      });
+      assert.deepEqual(size, [true, 640, 1]);
+      assert.deepEqual(await disconnectedFrame(page), {
+        cached: 'red',
+        shown: 'red',
+      });
+      assert.ok(await page.locator('#lastBar').isVisible());
+      assert.equal(await page.locator('#placeholder').isHidden(), true);
+    },
+  ],
+  ...['Forget', 'a fresh snapshot'].map((newer) => [
+    `Q1341: a restored frame decoding after ${newer} does not take the stage`,
+    async (page) => {
+      await page.evaluate(() => {
+        const c = document.createElement('canvas');
+        c.width = c.height = 8;
+        const brush = c.getContext('2d');
+        brush.fillStyle = 'red';
+        brush.fillRect(0, 0, 8, 8);
+        localStorage.setItem(
+          'lastFrame',
+          JSON.stringify({ at: Date.now() - 60_000, data: c.toDataURL() }),
+        );
+      });
+      // Hold the first data-URL decode (the restore probe) until released.
+      await page.addInitScript(() => {
+        const decode = HTMLImageElement.prototype.decode;
+        let held = false;
+        HTMLImageElement.prototype.decode = function () {
+          if (held || !this.src.startsWith('data:')) return decode.call(this);
+          held = true;
+          return new Promise((resolve, reject) => {
+            globalThis.releaseRestore = () =>
+              decode.call(this).then(resolve, reject);
+          });
+        };
+      });
+      const connect = await openApp(page, false, false);
+      await page.waitForFunction(() => globalThis.releaseRestore);
+      assert.equal(await page.locator('#snap').isHidden(), true);
+      let expected;
+      if (newer === 'Forget') {
+        await page.locator('#forgetIce').evaluate((button) => button.click());
+        expected = { snap: true, placeholder: false, caption: true, alt: '' };
+      } else {
+        await colorSnapshots(page, 'blue', 'image/jpeg');
+        await connect('A');
+        await page.waitForFunction(
+          () => !document.getElementById('snap').hidden,
+        );
+        assert.equal(await stageColor(page), 'blue');
+        expected = {
+          snap: false,
+          placeholder: true,
+          caption: true,
+          alt: 'Latest camera snapshot',
+        };
+      }
+      await page.evaluate(() => globalThis.releaseRestore());
+      for (let i = 0; i < 3; i++)
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(r)));
+      await page.clock.runFor(1000);
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          snap: document.getElementById('snap').hidden,
+          placeholder: document
+            .getElementById('placeholder')
+            .hasAttribute('hidden'),
+          caption: document.getElementById('lastBar').hidden,
+          alt: document.getElementById('snap').alt,
+        })),
+        expected,
+      );
+      if (newer !== 'Forget') assert.equal(await stageColor(page), 'blue');
+    },
+  ]),
+  [
     'Q1335: no stage control covers the stale caption on any screen width',
     async (page) => {
       await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
