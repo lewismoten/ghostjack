@@ -2038,6 +2038,7 @@ let heldKey = null;
 document.addEventListener('keydown', (e) => {
   if (
     e.defaultPrevented ||
+    sphereView?.isOpen || // the panorama owns the arrows, modified or not (Q1354)
     !aimReady() ||
     !keys[e.key] ||
     ['INPUT', 'BUTTON', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)
@@ -3053,9 +3054,33 @@ function shortestRoute(from, stops) {
 function gridCell(n) {
   return document.querySelector(`#grid [data-cell="${n}"]`);
 }
+// While the grid covers the picture, the camera image and its controls leave
+// keyboard, pointer and accessibility navigation; the grid stays usable (Q1353).
+let gridOpener = null;
+function coverCameraWithGrid(on) {
+  for (const el of $('cameraStage').children)
+    if (el.id !== 'grid') el.inert = on;
+}
+function showGrid() {
+  if (!$('grid').hidden) return;
+  gridOpener = document.activeElement;
+  $('grid').hidden = false;
+  coverCameraWithGrid(true);
+  updateCaptionCoverage();
+  // The group itself takes focus, so a held Enter cannot press a cell.
+  $('grid').focus({ preventScroll: true });
+}
 function closeGrid() {
   if ($('grid').hidden) return;
+  const hadFocus = $('grid').contains(document.activeElement);
   $('grid').hidden = true;
+  coverCameraWithGrid(false);
+  if (hadFocus) {
+    gridOpener?.focus();
+    if (!gridOpener?.isConnected || document.activeElement === document.body)
+      $('keyAll').focus();
+  }
+  gridOpener = null;
   updateCaptionCoverage();
   for (const b of document.querySelectorAll('#grid [data-cell]')) {
     const img = b.querySelector('img');
@@ -3208,8 +3233,7 @@ async function survey() {
       img.hidden = false;
     }
   }
-  $('grid').hidden = false;
-  updateCaptionCoverage();
+  showGrid();
   if (request.trip) {
     setStatus('All shots: waiting for the previous move.');
     await request.trip.finished;
@@ -5175,6 +5199,10 @@ async function openSphere() {
   sphereOpener = document.activeElement;
   restoreCameraInput = !$('cameraStage').inert;
   $('cameraStage').inert = true;
+  // A pad or arrow key still held from before must not keep stepping the
+  // camera behind the panorama (Q1354).
+  heldKey = null;
+  holdStop();
   sphereView.show();
   updateCaptionCoverage();
   $('keySphere').setAttribute('aria-pressed', 'true');

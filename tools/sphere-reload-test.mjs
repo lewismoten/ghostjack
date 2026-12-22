@@ -15296,6 +15296,226 @@ export const surveyRaceCases = [
       assert.match(await bar.innerText(), /7 min ago/i);
     },
   ],
+  [
+    'Q1352: Sphere and All shots keep a usable picture and reachable controls on a short desktop',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 400 });
+      await showStaleFrame(page);
+      const stage = page.locator('#stage');
+      const hits = (locator) =>
+        locator.evaluate((el) => {
+          el.scrollIntoView({ block: 'nearest' });
+          const r = el.getBoundingClientRect();
+          const top = document.elementFromPoint(
+            r.left + r.width / 2,
+            r.top + r.height / 2,
+          );
+          return el === top || el.contains(top);
+        });
+      const before = await stage.boundingBox();
+      assert.ok(before.height >= 150, `before: ${before.height}`);
+      await page.locator('#keySphere').press('Enter');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      let box = await stage.boundingBox();
+      assert.ok(
+        box.width >= 250 && box.height >= 150,
+        `Sphere: ${box.width}x${box.height}`,
+      );
+      const closeSphere = page.locator('.spherebar button').last();
+      assert.ok(await hits(closeSphere), 'Sphere toolbar reachable');
+      await page.keyboard.press('Escape');
+      await panorama.waitFor({ state: 'detached' });
+      await page.locator('#keyAll').press('Enter');
+      await page.locator('#grid').waitFor();
+      box = await stage.boundingBox();
+      assert.ok(
+        box.width >= 250 && box.height >= 150,
+        `grid: ${box.width}x${box.height}`,
+      );
+      assert.ok(await hits(page.locator('#grid [data-cell="5"]')), 'cell 5');
+      assert.ok(await hits(page.locator('#gridClose')), 'grid close');
+      assert.equal(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= window.innerWidth,
+        ),
+        true,
+      );
+      await page.keyboard.press('Escape');
+      assert.ok(await page.locator('#grid').isHidden());
+      box = await stage.boundingBox();
+      assert.ok(box.height >= 150, `after: ${box.height}`);
+    },
+  ],
+  ...['Shift+Tab', 'Tab'].map((key) => [
+    `Q1353: ${key} out of the open grid never reaches a covered camera control`,
+    async (page) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await showStaleFrame(page);
+      const cdp = await page.context().newCDPSession(page);
+      async function exposed() {
+        const { nodes } = await cdp.send('Accessibility.getFullAXTree');
+        const has = (role, name) =>
+          nodes.some(
+            (node) =>
+              !node.ignored &&
+              node.role?.value === role &&
+              name.test(node.name?.value),
+          );
+        return {
+          camera: has('image', /previous camera frame/i),
+          tilt: has('button', /^Tilt (up|down)$/),
+          grid: has('group', /^All nine shots/),
+        };
+      }
+      const moves = () => page.evaluate(() => globalThis.probe.moves);
+      const start = await moves();
+      await page.locator('#keyAll').press('Enter');
+      await page.locator('#grid').waitFor();
+      assert.equal(
+        await page.evaluate(() => document.activeElement.id),
+        'grid',
+      );
+      assert.deepEqual(await exposed(), {
+        camera: false,
+        tilt: false,
+        grid: true,
+      });
+      if (key === 'Tab') await page.locator('#gridClose').focus();
+      // Walk past the grid's far end and well beyond it; every stop must be
+      // a control the person can see at its own center.
+      for (let i = 0; i < 14; i++) {
+        await page.keyboard.press(key);
+        const where = await page.evaluate(() => {
+          const el = document.activeElement;
+          const covered =
+            el.closest('#cameraStage') && !el.closest('#grid')
+              ? el.ariaLabel || el.id || el.tagName
+              : '';
+          if (el === document.body || !el.getClientRects().length)
+            return { covered };
+          el.scrollIntoView({ block: 'nearest' });
+          const r = el.getBoundingClientRect();
+          const top = document.elementFromPoint(
+            r.left + r.width / 2,
+            r.top + r.height / 2,
+          );
+          return {
+            covered,
+            under:
+              el === top || el.contains(top) ? '' : top?.id || top?.ariaLabel,
+          };
+        });
+        assert.equal(where.covered, '', `${key} ${i + 1}`);
+        assert.ok(!where.under, `${key} ${i + 1} under ${where.under}`);
+      }
+      for (const arrow of await page.locator('#stage .pad button').all()) {
+        await arrow.focus();
+        assert.equal(
+          await arrow.evaluate((el) => el === document.activeElement),
+          false,
+        );
+      }
+      assert.equal(await moves(), start);
+      assert.ok(await page.locator('#grid').isVisible());
+      if (key === 'Tab') {
+        // The open grid passes axe at 1440 and 390, dark and light. axe
+        // waits on real timers.
+        await page.clock.resume();
+        await checkNoticeAccessibility(page);
+        await page.setViewportSize({ width: 390, height: 844 });
+      }
+
+      // Closing gives the camera back.
+      await page.locator('#gridClose').focus();
+      await page.keyboard.press('Escape');
+      assert.ok(await page.locator('#grid').isHidden());
+      assert.equal(
+        await page.evaluate(() => document.activeElement.id),
+        'keyAll',
+      );
+      assert.deepEqual(await exposed(), {
+        camera: true,
+        tilt: true,
+        grid: false,
+      });
+      const tilt = page.getByRole('button', { name: 'Tilt down' });
+      await tilt.focus();
+      assert.ok(await tilt.evaluate((el) => el === document.activeElement));
+      await page.keyboard.press('Enter');
+      await page.waitForFunction((n) => globalThis.probe.moves > n, start);
+    },
+    30_000,
+  ]),
+  [
+    'Q1354: modified arrows on the panorama do not move the camera, and Enter still aims',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await showStaleFrame(page);
+      const moves = () => page.evaluate(() => globalThis.probe.moves);
+      const start = await moves();
+      await page.locator('#keySphere').press('Enter');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      assert.ok(await panorama.evaluate((el) => el === document.activeElement));
+      for (const key of [
+        'ArrowRight',
+        'Control+ArrowRight',
+        'Alt+ArrowLeft',
+        'Meta+ArrowUp',
+        'Shift+ArrowDown',
+      ]) {
+        await page.keyboard.press(key);
+        assert.equal(await moves(), start, key);
+      }
+      await page.clock.runFor(1500);
+      assert.equal(await moves(), start);
+      // Hold a modified arrow down: no page repeat timer starts either.
+      await page.keyboard.down('Control');
+      await page.keyboard.down('ArrowRight');
+      await page.clock.runFor(3500);
+      await page.keyboard.up('ArrowRight');
+      await page.keyboard.up('Control');
+      assert.equal(await moves(), start);
+      assert.ok(await panorama.evaluate((el) => el === document.activeElement));
+      // Sphere's own Enter still reaches its aim action.
+      await page.keyboard.press('Enter');
+      await statusIs(page, /sphere/i);
+      assert.equal(await moves(), start);
+      await page.keyboard.press('Escape');
+      await panorama.waitFor({ state: 'detached' });
+    },
+    30_000,
+  ],
+  [
+    'Q1354: opening Sphere stops a camera pad already held down',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await showStaleFrame(page);
+      const moves = () => page.evaluate(() => globalThis.probe.moves);
+      const start = await moves();
+      const right = page.getByRole('button', { name: 'Pan right' });
+      const r = await right.boundingBox();
+      await page.mouse.move(r.x + r.width / 2, r.y + r.height / 2);
+      await page.mouse.down();
+      await page.waitForFunction((n) => globalThis.probe.moves > n, start);
+      await page.keyboard.press('o');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      const atOpen = await moves();
+      await page.clock.runFor(3500);
+      assert.equal(await moves(), atOpen);
+      await page.mouse.up();
+      assert.equal(await moves(), atOpen);
+      await page.keyboard.press('Escape');
+      await panorama.waitFor({ state: 'detached' });
+      // The pad works again once the camera has the stage back.
+      await page.clock.runFor(2000);
+      await right.click();
+      await page.waitForFunction((n) => globalThis.probe.moves > n, atOpen);
+    },
+    30_000,
+  ],
   ...[
     [
       'Q1347: a four-choice question stays inside the desktop picture and leaves every warning glyph visible',
