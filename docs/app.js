@@ -368,6 +368,10 @@ async function connect(e) {
   showPose(true);
   stopLive();
   clearDisplayedShot();
+  // `connected` stays null until the handshake ends, so a restore that began
+  // before this Jack-in could refill the stage it just cleared, and the first
+  // capture would then update only the cache (Q1343).
+  lastFrameRestore++;
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;
   const current = () => request === bridgeRequest;

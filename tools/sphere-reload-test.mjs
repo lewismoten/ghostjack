@@ -14909,6 +14909,97 @@ export const surveyRaceCases = [
       if (newer !== 'Forget') assert.equal(await stageColor(page), 'blue');
     },
   ]),
+  ...['while the status reply is held', 'after the status reply'].map(
+    (when) => [
+      `Q1343: a restore decoding ${when} leaves Jack-in's first frame on stage`,
+      async (page) => {
+        // A 12-day-old red frame whose restore decode Jack-in overtakes.
+        await page.evaluate(() => {
+          const c = document.createElement('canvas');
+          c.width = c.height = 8;
+          const brush = c.getContext('2d');
+          brush.fillStyle = 'red';
+          brush.fillRect(0, 0, 8, 8);
+          localStorage.setItem(
+            'lastFrame',
+            JSON.stringify({
+              at: Date.now() - 12 * 86_400_000,
+              data: c.toDataURL(),
+            }),
+          );
+        });
+        await page.addInitScript(() => {
+          const decode = HTMLImageElement.prototype.decode;
+          let held = false;
+          HTMLImageElement.prototype.decode = function () {
+            if (held || !this.src.startsWith('data:')) return decode.call(this);
+            held = true;
+            return new Promise((resolve, reject) => {
+              globalThis.releaseRestore = () =>
+                decode.call(this).then(resolve, reject);
+            });
+          };
+        });
+        const connect = await openApp(page, false, false);
+        await page.waitForFunction(() => globalThis.releaseRestore);
+        await colorSnapshots(page, 'blue', 'image/jpeg');
+        await page.evaluate(() => (globalThis.probe.holdStatus = true));
+        await connect('A');
+        await page.waitForFunction(() => globalThis.probe.statusHeld);
+        const header = page.locator('#hConn');
+        assert.equal(await header.textContent(), 'CONNECTING');
+        const settle = async () => {
+          await page.evaluate(() => globalThis.releaseRestore());
+          for (let i = 0; i < 3; i++)
+            await page.evaluate(
+              () => new Promise((r) => requestAnimationFrame(r)),
+            );
+        };
+        if (when.startsWith('while')) await settle();
+        await page.evaluate(() => globalThis.probe.resumeStatus());
+        await page.waitForFunction(
+          () => document.getElementById('hConn').textContent === 'JACKED IN',
+        );
+        if (!when.startsWith('while')) await settle();
+        // The first successful capture reaches the cache ...
+        await page.waitForFunction(() => {
+          const raw = localStorage.getItem('lastFrame');
+          return raw && JSON.parse(raw).at > Date.now() - 60_000;
+        });
+        await page.clock.runFor(3000);
+        const cached = await page.evaluate(async () => {
+          const img = new Image();
+          img.src = JSON.parse(localStorage.getItem('lastFrame')).data;
+          await img.decode();
+          const c = document.createElement('canvas');
+          c.width = c.height = 1;
+          c.getContext('2d').drawImage(img, 0, 0, 1, 1);
+          const [r, g, b] = c.getContext('2d').getImageData(0, 0, 1, 1).data;
+          return b > 240 && g < 10 && r < 10 ? 'blue' : [r, g, b];
+        });
+        assert.equal(cached, 'blue');
+        // ... and the stage, with no offline name or caption left behind.
+        assert.equal(await header.textContent(), 'JACKED IN');
+        assert.equal(await stageColor(page), 'blue');
+        assert.deepEqual(
+          await page.evaluate(() => ({
+            snap: document.getElementById('snap').hidden,
+            placeholder: document
+              .getElementById('placeholder')
+              .hasAttribute('hidden'),
+            caption: document.getElementById('lastBar').hidden,
+            alt: document.getElementById('snap').alt,
+          })),
+          {
+            snap: false,
+            placeholder: true,
+            caption: true,
+            alt: 'Latest camera snapshot',
+          },
+        );
+      },
+    ],
+  ),
   ...[
     ['Q1338: the stale caption clears controls at 900x600', [[900, 600]]],
     ['Q1338: the stale caption clears controls at 1024x600', [[1024, 600]]],
