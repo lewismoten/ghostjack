@@ -655,6 +655,9 @@ function showImage(blob, description, sourceCrop, cameraAt = null) {
   $('shotSave').disabled = $('shotDl').disabled = false;
 }
 let displayGeneration = 0; // a newer snapshot or Tape View supersedes older pictures
+// Declared before the first restore at startup reads them (Q1341).
+let lastFrameGeneration = 0; // Forget invalidates every pending frame write.
+let lastFrameRestore = 0; // a newer restore attempt supersedes an older one
 // Capture order: a strictly rising millisecond stamp taken when a picture is
 // asked for. Writes to shot slots and the sphere carry it, so a slow decode of
 // an older picture cannot overwrite a newer one (Q757). A backward clock
@@ -5141,6 +5144,9 @@ async function openSphere() {
   if (!sphereWanted || sphereView.isOpen) return;
   sphereView.setPreview(findRun?.sphere);
   sphereView.show();
+  // Sphere owns the stage now: on phones the caption sits below it, where the
+  // camera frame's age would otherwise label the panorama (Q1340).
+  $('lastBar').classList.add('covered');
   $('keySphere').setAttribute('aria-pressed', 'true');
 }
 function closeSphere() {
@@ -5151,6 +5157,9 @@ function closeSphere() {
     cancelSweep();
   }
   sphereView?.hide();
+  // The frame is back in view: show its caption with the age as of now.
+  $('lastBar').classList.remove('covered');
+  if (!$('lastBar').hidden) showLastAge();
   $('keySphere').setAttribute('aria-pressed', 'false');
   $('keySphere').focus();
 }
@@ -5901,7 +5910,6 @@ $('forgetIce').onclick = () => {
 // browser, shown in grayscale under a SIGNAL LOST bar when the deck opens
 // flatlined. Forget the ICE removes it too.
 
-let lastFrameGeneration = 0; // Forget invalidates every pending frame write.
 let lastFrameWritten = 0; // capture stamp of the newest frame stored
 // Web Locks serialize allocation and commits across tabs sharing this origin.
 // The durable counter also invalidates captures when Forget removes the image.
@@ -5975,8 +5983,10 @@ async function rememberFrame(
   const { order: frameOrder, forget } = reserved;
   try {
     const bmp = await createImageBitmap(blob);
+    // At least one pixel tall: a very wide picture would otherwise round to
+    // an empty canvas, whose data URL ('data:,') never decodes (Q1341).
     const w = 640;
-    const h = Math.round((bmp.height / bmp.width) * w);
+    const h = Math.max(1, Math.round((bmp.height / bmp.width) * w));
     const c = document.createElement('canvas');
     c.width = w;
     c.height = h;
@@ -6032,19 +6042,53 @@ function showLastFrame() {
   if (connected) return;
   const snap = $('snap');
   if (snap.hidden) {
-    const frame = lastFrame();
-    if (typeof frame?.data !== 'string') return;
-    snap.src = frame.data;
-    snap.hidden = false;
-    // Every restored picture is camera output and gets the offline label,
-    // whatever its stored time; showLastAge vets the time itself (Q1337).
-    displayedCamera = true;
-    displayedCameraAt = frame.at;
-    $('placeholder').setAttribute('hidden', '');
+    restoreLastFrame();
+    return;
   }
+  labelShownFrame();
+}
+function labelShownFrame() {
   // Tape pictures keep their own accessible name and have no camera-loss caption.
   if (displayedCamera) labelLastFrame('SIGNAL LOST', offlineFrameAlt);
   else $('lastBar').hidden = true;
+}
+// A stored picture replaces the no-picture placeholder only once it decodes:
+// a damaged record keeps the placeholder instead of a broken image under a
+// LAST KNOWN FRAME caption (Q1341). A decode that finishes after a newer
+// picture, a new connection, another restore or a Forget is dropped.
+async function restoreLastFrame() {
+  const frame = lastFrame();
+  if (typeof frame?.data !== 'string' || !frame.data) return;
+  const attempt = ++lastFrameRestore;
+  const display = displayGeneration;
+  const forgotten = lastFrameGeneration;
+  const probe = new Image();
+  probe.src = frame.data;
+  try {
+    await probe.decode();
+  } catch {
+    return;
+  }
+  const snap = $('snap');
+  if (
+    !probe.naturalWidth ||
+    !probe.naturalHeight ||
+    attempt !== lastFrameRestore ||
+    display !== displayGeneration ||
+    forgotten !== lastFrameGeneration ||
+    connected ||
+    !snap.hidden ||
+    lastFrame()?.data !== frame.data
+  )
+    return;
+  snap.src = frame.data;
+  snap.hidden = false;
+  // Every restored picture is camera output and gets the offline label,
+  // whatever its stored time; showLastAge vets the time itself (Q1337).
+  displayedCamera = true;
+  displayedCameraAt = frame.at;
+  $('placeholder').setAttribute('hidden', '');
+  labelShownFrame();
 }
 
 // Stills (bank-camera mode): one quiet snapshot every N seconds while not live.

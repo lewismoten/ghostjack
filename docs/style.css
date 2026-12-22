@@ -1162,7 +1162,8 @@ code {
 .lastbar strong {
   color: var(--magenta, #ff2bd6);
 }
-.lastbar[hidden] {
+.lastbar[hidden],
+.lastbar.covered {
   display: none;
 }
 @container (min-width: 28rem) and (min-height: 13.5rem) {
