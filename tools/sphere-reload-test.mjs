@@ -16466,6 +16466,177 @@ export const surveyRaceCases = [
     },
     30_000,
   ]),
+  [
+    'Q1381/Q1396: canceling All shots right after a failed stop says the rest was stopped',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : 30)),
+        aimPan: 0,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.locator('body').evaluate((body) => {
+        body.tabIndex = -1;
+        body.focus();
+      });
+      const before = await page.evaluate(
+        () => (globalThis.probe.travels ?? []).length,
+      );
+      await page.evaluate(() => {
+        globalThis.probe.failProfiledFrom = 0;
+        globalThis.probe.holdTravel = true;
+      });
+      await page.keyboard.press('a');
+      // The first stop (shot 1, where the camera is) fails its picture, and
+      // the trip to the second stop is held.
+      await page.waitForFunction(
+        (n) => (globalThis.probe.travels ?? []).length > n,
+        before,
+      );
+      await statusIs(page, /^Lost the angle\. Shot 1 failed: /);
+      await page.keyboard.press('o');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.holdTravel = false;
+        probe.resumeTravel();
+      });
+      await page.clock.runFor(5000);
+      await page.keyboard.press('Escape');
+      await panorama.waitFor({ state: 'detached' });
+      assert.match(
+        await page.locator('#status').textContent(),
+        /^All shots stopped\. Shot 1 failed: /,
+      );
+    },
+    30_000,
+  ],
+  [
+    "Q1386/Q1397: an interrupted preview leaves a shot's newer steps moving",
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      // Shot 2 is one step away: pressing it steps there (no trip).
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 2 ? 10 : 0)),
+        aimPan: 0,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.evaluate(() => {
+        const m = document.getElementById('model');
+        m.addEventListener(
+          'pointerdown',
+          (e) => (globalThis.modelPointer = e.pointerId),
+          { capture: true },
+        );
+      });
+      const box = await page.locator('#model').boundingBox();
+      const x = box.x + box.width / 2,
+        y = box.y + box.height / 2;
+      // Freeze time so the shot's steps stay moving (their arrival wait)
+      // until the preview has ended.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 30, y);
+      await page.locator('body').evaluate((body) => {
+        body.tabIndex = -1;
+        body.focus();
+      });
+      // The shot claims the camera while the preview is still held.
+      await page.keyboard.press('2');
+      await page.waitForFunction(
+        () =>
+          document.getElementById('pose').textContent ===
+          'Pan +10 · Tilt 0 (estimated, moving)',
+      );
+      // Then the held preview ends without a release.
+      await page.evaluate(
+        () =>
+          new Promise((resolve) => {
+            const m = document.getElementById('model');
+            m.addEventListener('lostpointercapture', () => resolve(), {
+              once: true,
+            });
+            m.releasePointerCapture(globalThis.modelPointer);
+          }),
+      );
+      assert.equal(
+        await page.locator('#pose').textContent(),
+        'Pan +10 · Tilt 0 (estimated, moving)',
+      );
+      await page.clock.resume();
+      await page.mouse.up();
+      await page.clock.runFor(5000);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.moveRequests.map(([, { dx, dy }]) => [dx, dy]),
+        ),
+        [[10, 0]],
+      );
+      assert.equal(
+        await page.locator('#pose').textContent(),
+        'Pan +10 · Tilt 0 (estimated)',
+      );
+    },
+    30_000,
+  ],
+  [
+    'Q1386/Q1397: a preview whose capture never took effect does not swallow the next press',
+    async (page) => {
+      await page.setViewportSize({ width: 1024, height: 768 });
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      // Release the capture in the same press, before it takes effect: no
+      // lostpointercapture follows.
+      await page.evaluate(() => {
+        const m = document.getElementById('model');
+        m.addEventListener(
+          'pointerdown',
+          (e) => m.releasePointerCapture(e.pointerId),
+          { once: true },
+        );
+      });
+      const box = await page.locator('#model').boundingBox();
+      const x = box.x + box.width / 2,
+        y = box.y + box.height / 2;
+      const off = { x: box.x + box.width / 2, y: box.y - 10 };
+      assert.equal(
+        await page.evaluate(
+          ({ x, y }) => !!document.elementFromPoint(x, y)?.closest('#model'),
+          off,
+        ),
+        false,
+      );
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      // Released off the model: the model sees no move and no release.
+      await page.mouse.move(off.x, off.y);
+      await page.mouse.up();
+      // The next press comes straight down on the model, as a touch does.
+      const session = await page.context().newCDPSession(page);
+      const touch = (type, touchPoints) =>
+        session.send('Input.dispatchTouchEvent', { type, touchPoints });
+      await touch('touchStart', [{ x, y, id: 1 }]);
+      await touch('touchMove', [{ x: x + 16, y, id: 1 }]);
+      await touch('touchMove', [{ x: x + 31, y, id: 1 }]);
+      await touch('touchEnd', []);
+      await page.clock.runFor(5000);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          (globalThis.probe.moveRequests ?? []).map(([, { dx, dy }]) => [
+            dx,
+            dy,
+          ]),
+        ),
+        [[10, 0]],
+      );
+    },
+    30_000,
+  ],
   ...['Sphere', 'lost capture'].map((how) => [
     `Q1382/Q1386: a second drag ended by ${how} leaves a settled pose that a stationary click keeps`,
     async (page) => {
@@ -16637,8 +16808,10 @@ export const surveyRaceCases = [
     },
     30_000,
   ],
+  // Q1389 needed no fix of its own (Q1395): leaving the old line already
+  // drops a held preview (Q1378). This case guards that drop.
   [
-    'Q1389: a touch held on the old bridge never blocks a drag on the new one',
+    "Q1389: a touch held on the old bridge never blocks a drag on the new one (guards Q1378's line-ending drop)",
     async (page) => {
       await page.setViewportSize({ width: 1024, height: 768 });
       const connect = await surveyApp(page, {

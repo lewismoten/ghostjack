@@ -3139,9 +3139,16 @@ let surveyGeneration = 0,
   surveyController = null;
 function stopSurvey() {
   // A canceled survey's progress is no longer news (Q1381). A caller with
-  // its own status (Grid closed, a nudge, a shot) replaces this line.
-  if (surveyController && /^All shots: /.test($('status').textContent))
-    setStatus('All shots stopped.');
+  // its own status (Grid closed, a nudge, a shot) replaces this line. The
+  // survey's last line may be a stop's failure rather than progress (Q1396):
+  // keep the failure, but say the rest of the route was abandoned.
+  const last = surveyController?.status;
+  if (last && $('status').textContent === last)
+    setStatus(
+      last.startsWith('All shots: ')
+        ? 'All shots stopped.'
+        : `All shots stopped. ${last.replace(/^Lost the angle\. /, '')}`,
+    );
   surveyGeneration++;
   surveyController?.abort();
   if (surveyController?.scanOwner)
@@ -3238,6 +3245,8 @@ async function survey(keyboard) {
   holdStop();
   ctl.scanOwner = scanTakesCamera();
   ctl.request = bridgeRequest;
+  // The last line this survey wrote, so a cancel can retire it (Q1396).
+  const tell = (text, bad) => setStatus((ctl.status = text), bad);
   const request = bridgeRequest,
     scanAt = scanGeneration,
     current = () =>
@@ -3288,7 +3297,7 @@ async function survey(keyboard) {
   }
   showGrid(keyboard);
   if (request.trip) {
-    setStatus('All shots: waiting for the previous move.');
+    tell('All shots: waiting for the previous move.');
     await request.trip.finished;
     if (!current()) return;
   }
@@ -3296,7 +3305,7 @@ async function survey(keyboard) {
     { pan, tilt },
     stops.filter((st) => !st.beyond),
   );
-  setStatus(`All shots: ${route.length} stops on the shortest route.`);
+  tell(`All shots: ${route.length} stops on the shortest route.`);
   // What really happened at each stop: only a stop the camera reached and
   // answered with a readable picture counts as taken.
   const taken = [],
@@ -3386,13 +3395,13 @@ async function survey(keyboard) {
     if (stopFailed) {
       failed.push(...st.slots);
       lastWhy = why;
-      setStatus(
+      tell(
         `Lost the angle. Shot${st.slots.length > 1 ? 's' : ''} ${st.slots.join(', ')} failed: ${why}.`,
         true,
       );
     } else {
       taken.push(...st.slots);
-      setStatus(`All shots: ${k + 1} of ${route.length}.`);
+      tell(`All shots: ${k + 1} of ${route.length}.`);
     }
   }
   for (const st of stops)
@@ -4520,10 +4529,12 @@ document.addEventListener('keydown', (e) => {
     // Only the primary button (or a touch or pen contact) aims the camera,
     // as on the pad: a secondary-button drag sends nothing (Q1391).
     if (e.button !== 0) return;
-    // A preview still held from an earlier connection belongs to that line:
-    // retire it, so it never blocks a drag on this one (Q1389). So does one
-    // whose capture was released before it took effect, which fires no
-    // lostpointercapture (Q1386).
+    // A preview whose capture was released before it took effect fires no
+    // lostpointercapture: retire it, so it never swallows this press
+    // (Q1386, Q1397). The line check is only defensive: bridgeRequest is
+    // reassigned only after leaveAimSession, whose dropModelDrag(true)
+    // already cleared any held preview (Q1378), so it can never be true
+    // here (Q1389, Q1395).
     if (
       from &&
       (from.request !== bridgeRequest || !m.hasPointerCapture(from.pointerId))
