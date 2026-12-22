@@ -59,5 +59,5 @@ export const streamUrl = async () => files.stream;
 export async function talkUrl() {
   return talkFile(++talks);
 }
-export const status = async () => ({ mode: 'auto', ir: false });
+export const status = async () => ({ night: 'auto', inNightVision: false });
 export const shutdown = async () => {};

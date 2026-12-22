@@ -111,137 +111,141 @@
           </div>
           <div class="stagewrap">
             <div class="stage" id="stage">
-              <video
-                id="video"
-                muted
-                playsinline
-                hidden
-                aria-label="Live camera video"
-              ></video>
-              <img
-                id="snap"
-                alt="Latest camera snapshot"
-                hidden
-                draggable="false"
-              />
-              <div class="tint" aria-hidden="true"></div>
-              <svg
-                id="placeholder"
-                viewBox="0 0 160 90"
-                role="img"
-                aria-label="No picture yet: no carrier, not connected"
-              >
-                <rect width="160" height="90" class="ph-bg" />
-                <circle cx="80" cy="45" r="16" class="ph-ring" />
-                <circle cx="80" cy="45" r="6" class="ph-dot" />
-                <text x="80" y="76" text-anchor="middle" class="ph-text">
-                  NO CARRIER
-                </text>
-              </svg>
-              <div class="radar" id="radar" hidden aria-hidden="true"></div>
-              <div class="hud" aria-hidden="true">
-                <span id="hClock">--:--:--</span>
-                <span id="hConn">FLATLINE</span>
-                <span id="hNight">NV AUTO</span>
-                <span id="hRec" hidden><i></i> REC <b id="hRecT">0:00</b></span>
+              <div id="cameraStage">
+                <video
+                  id="video"
+                  muted
+                  playsinline
+                  hidden
+                  aria-label="Live camera video"
+                ></video>
+                <img
+                  id="snap"
+                  alt="Latest camera snapshot"
+                  hidden
+                  draggable="false"
+                />
+                <div class="tint" aria-hidden="true"></div>
+                <svg
+                  id="placeholder"
+                  viewBox="0 0 160 90"
+                  role="img"
+                  aria-label="No picture yet: no carrier, not connected"
+                >
+                  <rect width="160" height="90" class="ph-bg" />
+                  <circle cx="80" cy="45" r="16" class="ph-ring" />
+                  <circle cx="80" cy="45" r="6" class="ph-dot" />
+                  <text x="80" y="76" text-anchor="middle" class="ph-text">
+                    NO CARRIER
+                  </text>
+                </svg>
+                <div class="radar" id="radar" hidden aria-hidden="true"></div>
+                <div class="hud" aria-hidden="true">
+                  <span id="hClock">--:--:--</span>
+                  <span id="hConn">FLATLINE</span>
+                  <span id="hNight">NV AUTO</span>
+                  <span id="hRec" hidden
+                    ><i></i> REC <b id="hRecT">0:00</b></span
+                  >
+                </div>
+                <div id="box" hidden></div>
+                <div
+                  id="grid"
+                  class="shotgrid"
+                  hidden
+                  role="group"
+                  aria-label="All nine shots: press one to go there; Esc closes"
+                >
+                  <button type="button" data-cell="1">
+                    <img alt="" hidden /><span>1</span>
+                  </button>
+                  <button type="button" data-cell="2">
+                    <img alt="" hidden /><span>2</span>
+                  </button>
+                  <button type="button" data-cell="3">
+                    <img alt="" hidden /><span>3</span>
+                  </button>
+                  <button type="button" data-cell="4">
+                    <img alt="" hidden /><span>4</span>
+                  </button>
+                  <button type="button" data-cell="5">
+                    <img alt="" hidden /><span>5</span>
+                  </button>
+                  <button type="button" data-cell="6">
+                    <img alt="" hidden /><span>6</span>
+                  </button>
+                  <button type="button" data-cell="7">
+                    <img alt="" hidden /><span>7</span>
+                  </button>
+                  <button type="button" data-cell="8">
+                    <img alt="" hidden /><span>8</span>
+                  </button>
+                  <button type="button" data-cell="9">
+                    <img alt="" hidden /><span>9</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="gridClose"
+                    class="gridclose"
+                    aria-label="Close the grid"
+                  >
+                    &times;
+                  </button>
+                </div>
+                <div
+                  class="pad"
+                  role="group"
+                  aria-label="Pan and tilt (small steps)"
+                >
+                  <button
+                    type="button"
+                    data-dx="0"
+                    data-dy="10"
+                    aria-label="Tilt up"
+                    class="up"
+                    disabled
+                  >
+                    &#9650;
+                  </button>
+                  <button
+                    type="button"
+                    data-dx="-10"
+                    data-dy="0"
+                    aria-label="Pan left"
+                    class="left"
+                    disabled
+                  >
+                    &#9664;
+                  </button>
+                  <button
+                    type="button"
+                    data-dx="10"
+                    data-dy="0"
+                    aria-label="Pan right"
+                    class="right"
+                    disabled
+                  >
+                    &#9654;
+                  </button>
+                  <button
+                    type="button"
+                    data-dx="0"
+                    data-dy="-10"
+                    aria-label="Tilt down"
+                    class="down"
+                    disabled
+                  >
+                    &#9660;
+                  </button>
+                </div>
+                <canvas
+                  id="model"
+                  width="240"
+                  height="200"
+                  aria-label="Camera model, turned to the estimated aim. Drag it to turn the camera; it glows amber while the camera is moving."
+                  role="img"
+                ></canvas>
               </div>
-              <div id="box" hidden></div>
-              <div
-                id="grid"
-                class="shotgrid"
-                hidden
-                role="group"
-                aria-label="All nine shots: press one to go there; Esc closes"
-              >
-                <button type="button" data-cell="1">
-                  <img alt="" hidden /><span>1</span>
-                </button>
-                <button type="button" data-cell="2">
-                  <img alt="" hidden /><span>2</span>
-                </button>
-                <button type="button" data-cell="3">
-                  <img alt="" hidden /><span>3</span>
-                </button>
-                <button type="button" data-cell="4">
-                  <img alt="" hidden /><span>4</span>
-                </button>
-                <button type="button" data-cell="5">
-                  <img alt="" hidden /><span>5</span>
-                </button>
-                <button type="button" data-cell="6">
-                  <img alt="" hidden /><span>6</span>
-                </button>
-                <button type="button" data-cell="7">
-                  <img alt="" hidden /><span>7</span>
-                </button>
-                <button type="button" data-cell="8">
-                  <img alt="" hidden /><span>8</span>
-                </button>
-                <button type="button" data-cell="9">
-                  <img alt="" hidden /><span>9</span>
-                </button>
-                <button
-                  type="button"
-                  id="gridClose"
-                  class="gridclose"
-                  aria-label="Close the grid"
-                >
-                  &times;
-                </button>
-              </div>
-              <div
-                class="pad"
-                role="group"
-                aria-label="Pan and tilt (small steps)"
-              >
-                <button
-                  type="button"
-                  data-dx="0"
-                  data-dy="10"
-                  aria-label="Tilt up"
-                  class="up"
-                  disabled
-                >
-                  &#9650;
-                </button>
-                <button
-                  type="button"
-                  data-dx="-10"
-                  data-dy="0"
-                  aria-label="Pan left"
-                  class="left"
-                  disabled
-                >
-                  &#9664;
-                </button>
-                <button
-                  type="button"
-                  data-dx="10"
-                  data-dy="0"
-                  aria-label="Pan right"
-                  class="right"
-                  disabled
-                >
-                  &#9654;
-                </button>
-                <button
-                  type="button"
-                  data-dx="0"
-                  data-dy="-10"
-                  aria-label="Tilt down"
-                  class="down"
-                  disabled
-                >
-                  &#9660;
-                </button>
-              </div>
-              <canvas
-                id="model"
-                width="240"
-                height="200"
-                aria-label="Camera model, turned to the estimated aim. Drag it to turn the camera; it glows amber while the camera is moving."
-                role="img"
-              ></canvas>
             </div>
             <!-- Outside the stage so no stage control can cover it (Q1335). -->
             <div id="lastBar" class="lastbar" hidden role="note">
