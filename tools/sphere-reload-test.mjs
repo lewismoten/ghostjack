@@ -15149,7 +15149,8 @@ export const surveyRaceCases = [
   ...[
     ['a different image', 'blue', 'blue'],
     ['the same image', 'red', 'red'],
-  ].map(([kind, write, shown]) => [
+    ['a different image with delayed delivery (Q1359)', 'blue', 'blue', true],
+  ].map(([kind, write, shown, delayed]) => [
     `Q1345: a peer writing ${kind} during the startup restore shows the latest record and its age`,
     async (page) => {
       const day = 86_400_000;
@@ -15168,17 +15169,33 @@ export const surveyRaceCases = [
       };
       const old = await page.evaluate((day) => Date.now() - 12 * day, day);
       await page.evaluate(store, ['red', old]);
-      // Hold the first data-URL decode (the restore probe) until released.
+      // The replacement decode can finish well after simulated HUD ticks.
+      // A host binding keeps this delay independent of the page clock.
+      if (delayed)
+        await page.exposeFunction(
+          'delayReplacement',
+          () => new Promise((resolve) => setTimeout(resolve, 1600)),
+        );
+      // Hold the first detached data-URL decode until released.
       await page.addInitScript(() => {
         const decode = HTMLImageElement.prototype.decode;
-        let held = false;
+        let probes = 0;
         HTMLImageElement.prototype.decode = function () {
-          if (held || !this.src.startsWith('data:')) return decode.call(this);
-          held = true;
-          return new Promise((resolve, reject) => {
-            globalThis.releaseRestore = () =>
-              decode.call(this).then(resolve, reject);
-          });
+          if (this.isConnected || !this.src.startsWith('data:'))
+            return decode.call(this);
+          probes++;
+          if (probes === 1)
+            return new Promise((resolve, reject) => {
+              globalThis.releaseRestore = () =>
+                decode.call(this).then(resolve, reject);
+            });
+          const decoded = decode.call(this);
+          if (probes === 2 && globalThis.delayReplacement)
+            return decoded.then(async () => {
+              await globalThis.delayReplacement();
+              globalThis.replacementDelivered = true;
+            });
+          return decoded;
         };
       });
       await openApp(page, false, false);
@@ -15203,6 +15220,12 @@ export const surveyRaceCases = [
       for (let i = 0; i < 3; i++)
         await page.evaluate(() => new Promise((r) => requestAnimationFrame(r)));
       await page.clock.runFor(3000); // Three HUD ticks.
+      await page.locator('#snap').waitFor({ state: 'visible' });
+      if (delayed)
+        assert.equal(
+          await page.evaluate(() => globalThis.replacementDelivered),
+          true,
+        );
       assert.deepEqual(
         await page.evaluate(() => ({
           snap: document.getElementById('snap').hidden,
@@ -15223,6 +15246,140 @@ export const surveyRaceCases = [
       assert.equal(await page.locator('#lastAge').textContent(), '(1 min ago)');
     },
   ]),
+  ...['moved focus', 'removed opener', 'superseding request'].map((kind) => [
+    `Q1360: a slow first Sphere load restores focus with ${kind}`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await connect('A');
+      await aimReady(page);
+      let release;
+      const gate = new Promise((resolve) => (release = resolve));
+      let requestStarted;
+      const requested = new Promise((resolve) => (requestStarted = resolve));
+      await page.route('**/sphereView.js', async (route) => {
+        requestStarted();
+        await gate;
+        await route.fallback();
+      });
+      try {
+        if (kind === 'removed opener') {
+          await page.locator('#keyAll').focus();
+          await page.keyboard.press('o');
+        } else await page.locator('#keySphere').press('Enter');
+        await requested;
+        assert.equal(await page.locator('.sphereview').count(), 0);
+        if (kind === 'removed opener') {
+          await page.locator('#keyAll').evaluate((el) => el.remove());
+          await page.locator('#keySet').focus();
+        } else {
+          await page.keyboard.press('Shift+Tab');
+          assert.equal(
+            await page.evaluate(() => document.activeElement.id),
+            'keyAll',
+          );
+          if (kind === 'superseding request') {
+            await page.keyboard.press('Escape');
+            await page.locator('#keyAll').focus();
+            await page.keyboard.press('o');
+          }
+        }
+        release();
+        await page.waitForFunction(() =>
+          document.activeElement.matches('.sphereview'),
+        );
+        await page.keyboard.press('Escape');
+        assert.ok(await page.locator('.sphereview').isHidden());
+        assert.equal(
+          await page.evaluate(() => document.activeElement.id),
+          kind === 'superseding request' ? 'keyAll' : 'keySphere',
+        );
+      } finally {
+        release();
+        await page.unrouteAll({ behavior: 'wait' });
+      }
+    },
+  ]),
+  [
+    'Q1358: a pending question and Sphere toolbar both accept pointer input on short desktops and phones',
+    async (page) => {
+      await showStaleFrame(page);
+      await page.evaluate(() => {
+        globalThis.probe.pendingAsk = {
+          id: 'sphere-question',
+          question:
+            'Which of the following pictures would you like me to save for this room? Please check before choosing a view.',
+          choices: [
+            'The long view from the window beside the table',
+            'The bookshelf near the corner',
+            'The kitchen counter near the stove',
+            'The garden door and its handle',
+          ],
+          other: true,
+        };
+      });
+      await page.clock.fastForward(2000);
+      const other = page.getByRole('textbox', { name: 'Another answer' });
+      await other.waitFor();
+      for (const [width, height] of [
+        [1440, 600],
+        [1024, 600],
+        [320, 568],
+        [390, 844],
+      ]) {
+        await page.setViewportSize({ width, height });
+        for (const theme of ['dark', 'light']) {
+          await page.evaluate((theme) => {
+            if (document.documentElement.dataset.theme !== theme)
+              document.getElementById('theme').click();
+          }, theme);
+          await page.locator('#keySphere').press('Enter');
+          await page.locator('.sphereview').waitFor();
+          const picture = await page.locator('#stage').boundingBox();
+          const form = await page.locator('#askBar').boundingBox();
+          const at = `${width}x${height} ${theme}`;
+          assert.ok(form.y >= picture.y + picture.height, `${at}: own row`);
+          const buttons = page.locator('.spherebar button');
+          assert.equal(await buttons.count(), 5);
+          for (const button of await buttons.all()) {
+            await button.scrollIntoViewIfNeeded();
+            assert.ok(
+              await button.evaluate((el) => {
+                const r = el.getBoundingClientRect();
+                return el.contains(
+                  document.elementFromPoint(
+                    r.left + r.width / 2,
+                    r.top + r.height / 2,
+                  ),
+                );
+              }),
+              `${at}: ${await button.textContent()} accepts pointer input`,
+            );
+          }
+          // The question remains reachable while Sphere is open.
+          await other.click();
+          await other.fill('A different view');
+          assert.ok(
+            await other.evaluate((el) => el === document.activeElement),
+          );
+          assert.equal(await page.locator('#askChoices button').count(), 5);
+          await page.locator('.spherebar button').last().click();
+          assert.ok(await page.locator('.sphereview').isHidden());
+          assert.ok(await other.isVisible());
+          assert.ok(
+            await page.evaluate(
+              () => document.documentElement.scrollWidth <= innerWidth,
+            ),
+            `${at}: no horizontal scroll`,
+          );
+        }
+      }
+      await page.locator('#keySphere').press('Enter');
+      await page.locator('.sphereview').waitFor();
+      await page.clock.resume();
+      await checkNoticeAccessibility(page);
+    },
+    30_000,
+  ],
   [
     'Q1348: Sphere removes covered camera controls and the image from keyboard and accessibility navigation',
     async (page) => {

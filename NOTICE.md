@@ -883,6 +883,11 @@ Sphere is open and made the offline view show a cached picture only after it
 decodes. It added a regression that checks the capture age across a delayed
 cache write and reload (Q1340–Q1342).
 
+Claude Opus (Claude Code) invalidated a pending offline frame restore when
+Jack-in starts, so a late decode cannot replace the connection placeholder or a
+fresh snapshot. It added browser regressions for both connection phases
+(Q1343).
+
 Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) kept a frame's age unknown
 once the clock is seen before its capture time, so a clock rollback catching up
 no longer makes the same picture read "just now". It added browser regressions
@@ -891,3 +896,21 @@ made the offline restore read the stored frame again when its decode finishes:
 it takes that record's time when the picture still matches and restores the
 latest record when another tab replaced it meanwhile, with regressions for a
 peer writing a different image and the same image (Q1345).
+
+OpenAI Codex preserved the entire prior offline frame record when JPEG encoding
+produces no image and kept the question form inside the desktop picture while
+reserving space for its stale caption (Q1346, Q1347). It removed covered camera
+controls from keyboard and accessibility navigation while Sphere is open and
+hid the stale caption under the nine-shot grid, refreshing its age when the
+grid closes (Q1348, Q1349). It added browser regressions for these changes.
+
+OpenAI Codex made the offline frame age tests wait for a visible restored image
+or caption within the existing case deadline, retaining placeholder and
+hidden-image checks for records that should not display (Q1350). It also
+repaired the missing Q1338–Q1342 contribution credits (Q1351).
+
+OpenAI Codex gave pending questions their own row while a viewer is open,
+waited for a visible replacement frame in the peer-write regression, and
+captured Sphere's initiating focus before its lazy import (Q1358–Q1360). It
+added pointer, delayed-decode and slow-load keyboard regressions and repaired
+the Q1343, Q1346–Q1349 and Q1350 contribution credits above (Q1361).
