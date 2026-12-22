@@ -596,9 +596,9 @@ let displayedCrop = null;
 let displayedCamera = false;
 let displayedCameraAt = null;
 // Earliest believable capture time (2020-01-01 UTC) and how far ahead of this
-// computer's clock a stored time may sit before it is treated as garbage.
+// computer's clock a capture may sit (at most one HUD tick).
 const FRAME_TIME_FLOOR = Date.UTC(2020, 0, 1);
-const FRAME_TIME_SKEW_MS = 24 * 60 * 60 * 1000;
+const FRAME_TIME_SKEW_MS = 1000;
 function usableFrameTime(at, now = Date.now()) {
   return (
     typeof at === 'number' &&
