@@ -603,8 +603,17 @@ let displayedCameraAt = null;
 // Set once this computer's clock is seen before the shown capture's time (or
 // that time is otherwise unusable). The clock was rolled back, so catching up
 // later does not make the capture's wall time trustworthy again: its age stays
-// unknown until another picture takes the stage (Q1344).
+// unknown until another capture takes the stage (Q1344, Q1356).
 let displayedCameraAgeLost = false;
+// The capture time whose age this page has seen become untrustworthy. It
+// outlives the stage: a failed or cancelled Jack-in clears the picture and
+// restores the same record, which must not read as fresh once the clock
+// catches up. Another capture, a Forget here, or another tab's Forget
+// clearing the restored record ends it (Q1356).
+let lostAgeCapture = null;
+// The Forget generation of the restored record on stage, or undefined when
+// the stage shows anything else. A Forget in another tab clears it (Q1357).
+let displayedRestoreForget;
 // Earliest believable capture time (2020-01-01 UTC) and how far ahead of this
 // computer's clock a capture may sit (at most one HUD tick).
 const FRAME_TIME_FLOOR = Date.UTC(2020, 0, 1);
@@ -626,13 +635,18 @@ function labelLastFrame(state, description) {
 // Checked every HUD tick, caption shown or not, so a rollback while connected
 // is still remembered when the caption appears later.
 function noteFrameClock(now = Date.now()) {
-  if (displayedCamera && !usableFrameTime(displayedCameraAt, now))
+  if (displayedCamera && !usableFrameTime(displayedCameraAt, now)) {
     displayedCameraAgeLost = true;
+    lostAgeCapture = displayedCameraAt;
+  }
 }
 function setDisplayedCamera(at, camera = at != null) {
   displayedCamera = camera;
   displayedCameraAt = at;
-  displayedCameraAgeLost = false;
+  displayedRestoreForget = undefined;
+  // Clearing the stage keeps the observation; a different capture ends it.
+  if (camera && at !== lostAgeCapture) lostAgeCapture = null;
+  displayedCameraAgeLost = camera && lostAgeCapture !== null;
 }
 function showLastAge() {
   if (!displayedCamera) return;
@@ -3051,6 +3065,16 @@ function shortestRoute(from, stops) {
   })(from, 0);
   return best.map((i) => stops[i]);
 }
+// Close Sphere (and any strip view) for All shots. Focus outside the stage
+// stays put; focus inside Sphere, which is going away, lands on the ALL key
+// either way, whether A or the button asked (Q1355).
+function handStageToGrid() {
+  if (!sphereWanted) return;
+  const from = document.activeElement;
+  const outside = from && from !== document.body && !$('stage').contains(from);
+  closeSphere();
+  (outside ? from : $('keyAll')).focus();
+}
 function gridCell(n) {
   return document.querySelector(`#grid [data-cell="${n}"]`);
 }
@@ -3178,6 +3202,10 @@ async function survey() {
       'Position unknown. Run Find limits before All shots, so each picture lands on its shot.',
       true,
     );
+  // The grid and its close control live in the camera stage, which Sphere
+  // makes inert: give the stage back first, so the survey never runs unseen
+  // behind it (Q1355). Before claiming the camera: closing ends a sweep.
+  handStageToGrid();
   const me = ++aimRun;
   stopSurvey();
   const mySurvey = surveyGeneration,
@@ -5931,6 +5959,7 @@ $('jackOut').onclick = () => {
 };
 $('forgetIce').onclick = () => {
   lastFrameGeneration++;
+  lostAgeCapture = null;
   // forgetFrame removes the stored frame synchronously, which also frees room
   // for the shared Forget generation. Persist that before anything confirms:
   // a reload can drop the locked cleanup, but not this (Q1246).
@@ -5990,6 +6019,20 @@ function forgetGeneration() {
     return null;
   }
 }
+// Another tab's Forget removes the record a restore here put on stage. The
+// generation is read from storage, not the event, so a late event cannot
+// clear a picture restored under the newer generation (Q1357).
+addEventListener('storage', (e) => {
+  if (e.key !== 'ghostjack-forget-generation' && e.key !== null) return;
+  if (
+    displayedRestoreForget === undefined ||
+    forgetGeneration() === displayedRestoreForget
+  )
+    return;
+  lastFrameRestore++;
+  lostAgeCapture = null;
+  clearDisplayedShot();
+});
 function advanceForgetGeneration() {
   // Unique rather than counted: two tabs forgetting at once must not agree
   // on a value a capture between them already read.
@@ -6146,6 +6189,7 @@ async function restoreLastFrame() {
   // Every restored picture is camera output and gets the offline label,
   // whatever its stored time; showLastAge vets the time itself (Q1337).
   setDisplayedCamera(current.at, true);
+  displayedRestoreForget = current.forget ?? '';
   $('placeholder').setAttribute('hidden', '');
   labelShownFrame();
 }
