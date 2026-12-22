@@ -839,3 +839,11 @@ late frame read from replacing a newer snapshot's error, and made a long recall
 select its slot and say it is refreshing the frame as soon as travel is done,
 marking the previous picture until the new one arrives. It added browser
 regressions for both (Q1327, Q1328).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) tightened the two-tab recall
+regressions so they bound the real timing: no arrival or full capture through
+the last millisecond of a 2,000 ms travel receipt, and a frame body still open
+one millisecond before its 30-second deadline and aborted just after it
+(Q1331). It also made a stale or signal-lost caption keep counting its frame's
+age on the HUD clock tick, with a regression that crosses one and ten minutes
+with Stills off (Q1332).
