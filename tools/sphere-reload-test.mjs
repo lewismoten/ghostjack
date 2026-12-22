@@ -14596,7 +14596,79 @@ export const surveyRaceCases = [
     },
   ],
   [
-    'Q1335: no stage control covers the stale caption on any screen width',
+    'Q1339: a restored frame dated 23 hours ahead still has unknown age six hours later',
+    async (page) => {
+      await page.evaluate(() => {
+        localStorage.setItem(
+          'lastFrame',
+          JSON.stringify({
+            at: Date.now() + 23 * 3_600_000,
+            data: document.createElement('canvas').toDataURL(),
+          }),
+        );
+      });
+      await openApp(page, false, false);
+      const age = page.locator('#lastAge');
+      assert.ok(await age.isVisible());
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.fastForward(6 * 3_600_000);
+      assert.equal(await age.textContent(), '(age unknown)');
+    },
+  ],
+  [
+    'Q1339: rolling the clock back after the last capture leaves its age unknown through an offline reload',
+    async (page) => {
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
+      await colorSnapshots(page, 'red');
+      await trackFrameDecodes(page);
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await settleFrameDecodes(page);
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(await page.locator('#stills').inputValue(), '0');
+      const cached = () =>
+        page.evaluate(() => localStorage.getItem('lastFrame'));
+      const original = await cached();
+      const { at } = JSON.parse(original);
+      await jackOut(page);
+      await statusIs(page, /^Jacked out/);
+      const age = page.locator('#lastAge');
+      assert.equal(await age.textContent(), '(just now)');
+
+      await page.clock.setSystemTime(at - 3_600_000);
+      await page.clock.fastForward(1000); // The HUD updates the existing caption.
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.fastForward(1_799_000);
+      assert.deepEqual(await disconnectedFrame(page), {
+        cached: 'red',
+        shown: 'red',
+      });
+      assert.ok(await page.locator('#lastBar').isVisible());
+      assert.equal(
+        await page.locator('#frameState').textContent(),
+        'SIGNAL LOST',
+      );
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.fastForward(1000);
+      assert.equal(await age.textContent(), '(age unknown)');
+      assert.equal(await cached(), original, 'no replacement capture');
+    },
+  ],
+  ...[
+    ['Q1338: the stale caption clears controls at 900x600', [[900, 600]]],
+    ['Q1338: the stale caption clears controls at 1024x600', [[1024, 600]]],
+    [
+      'Q1335: no stage control covers the stale caption on any screen width',
+      [
+        [320, 900],
+        [390, 900],
+        [900, 900],
+        [1440, 900],
+        [1440, 600],
+      ],
+    ],
+  ].map(([name, sizes]) => [
+    name,
     async (page) => {
       await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
       await settleFirstSnapshot(page);
@@ -14612,10 +14684,10 @@ export const surveyRaceCases = [
       await page.locator('#radar').waitFor({ state: 'hidden' });
       const overlaps = () =>
         bar.evaluate((bar) => {
-          // Everything drawn over the stage that is not the caption itself.
+          // Include the saved-shot keys directly below the stage.
           const others = [
             ...document.querySelectorAll(
-              '#stage button, #stage .hud span, #model',
+              '#stage button, #stage .hud span, #model, #keys button',
             ),
           ]
             .filter((el) => el.getClientRects().length)
@@ -14656,7 +14728,9 @@ export const surveyRaceCases = [
           return {
             text: bar.innerText,
             glyphs: glyphs.length,
-            controls: others.length,
+            controls: others.filter(([el]) => el.closest('#stage')).length,
+            slots: others.filter(([el]) => el.matches('#keys [data-slot]'))
+              .length,
             fits: document.documentElement.scrollWidth <= window.innerWidth,
             problems,
           };
@@ -14680,13 +14754,7 @@ export const surveyRaceCases = [
         }
         assert.equal(await page.locator('#frameState').textContent(), state);
         assert.equal(await page.locator('#lastAge').textContent(), ageText);
-        for (const [width, height] of [
-          [320, 900],
-          [390, 900],
-          [900, 900],
-          [1440, 900],
-          [1440, 600],
-        ]) {
+        for (const [width, height] of sizes) {
           await page.setViewportSize({ width, height });
           for (const theme of ['dark', 'light']) {
             await page.evaluate((theme) => {
@@ -14699,6 +14767,7 @@ export const surveyRaceCases = [
             assert.ok(result.text.includes(ageText.toUpperCase()), at);
             assert.ok(result.glyphs >= 29, `${at}: ${result.glyphs} glyphs`);
             assert.ok(result.controls >= 5, `${at}: ${result.controls}`);
+            assert.equal(result.slots, 9, at);
             assert.ok(result.fits, at);
             assert.deepEqual(
               result.problems,
@@ -14709,8 +14778,8 @@ export const surveyRaceCases = [
         }
       }
     },
-    30_000, // Thirty layout probes.
-  ],
+    30_000,
+  ]),
   [
     'Q1332/Q1336: a stale frame caption counts from its capture, with Stills off and after Jack out',
     async (page) => {

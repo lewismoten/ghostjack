@@ -739,11 +739,12 @@ code {
   position: relative;
   display: grid;
   place-items: center;
+  grid-template-rows: minmax(0, 1fr) auto;
   min-height: 0;
   flex: 1 1 auto;
 }
 .stage {
-  width: min(100cqw, 100cqh * 16 / 9);
+  height: min(100%, 100cqw * 9 / 16);
 }
 .pad button {
   position: absolute;
@@ -967,6 +968,14 @@ code {
   .eyepanel {
     min-height: 0;
   }
+  /* Keep both tilt buttons usable when the warning takes a second row.
+     On very short windows the rest of the panel can scroll into view. */
+  .eyepanel:has(.lastbar:not([hidden])) {
+    overflow-y: auto;
+  }
+  .stagewrap:has(.lastbar:not([hidden])) {
+    min-height: 12.5rem;
+  }
   /* The page does not scroll here, so a tall status would take its height
      from the camera preview. Show at most four lines (Q1308). */
   #sayStatus {
@@ -991,6 +1000,7 @@ code {
     line-height: 1.3;
   }
   .stage {
+    height: auto;
     width: 100%;
   }
   .stagewrap {
@@ -1134,16 +1144,12 @@ code {
   transition: filter 0.4s ease;
 }
 
-/* Keep the last-frame warning readable over any picture. It lives beside the
-   stage, like the ask bar, so no stage control can cover it (Q1335). On wide
-   screens it sits over the picture's middle, clear of both pan buttons (10px
-   inset, 44px wide, plus a gap); on narrow ones it is a strip under it. */
+/* Reserve a row for the warning unless the stage has room between its
+   controls for the wrapped text (Q1335, Q1338). */
 .lastbar {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: calc(min(100cqw, 100cqh * 16 / 9) - 2 * 64px);
+  width: 100%;
+  margin-top: 6px;
+  border-radius: 4px;
   padding: 0.5rem 1rem;
   background: var(--bg);
   color: var(--amber, #ffb000);
@@ -1159,13 +1165,14 @@ code {
 .lastbar[hidden] {
   display: none;
 }
-@media (max-width: 899px) {
+@container (min-width: 28rem) and (min-height: 13.5rem) {
   .lastbar {
-    position: static;
-    transform: none;
-    width: 100%;
-    margin-top: 6px;
-    border-radius: 4px;
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: calc(min(100cqw, 100cqh * 16 / 9) - 2 * 64px);
+    margin: 0;
   }
 }
 /* The caption follows the stage in the page, so the overlays that used to
@@ -1405,7 +1412,8 @@ code {
 .askbar {
   position: absolute;
   width: calc(min(100cqw, 100cqh * 16 / 9) - 16px);
-  bottom: calc((100cqh - min(100cqh, 100cqw * 9 / 16)) / 2 + 8px);
+  grid-area: 1 / 1 / 2 / 2;
+  bottom: calc((100% - min(100%, 100cqw * 9 / 16)) / 2 + 8px);
   max-height: calc(100% - 16px);
   overflow: auto;
   overflow-wrap: anywhere;
