@@ -938,3 +938,10 @@ focus when Escape cancels the first Sphere import, and tied clock-rollback
 observations to individual captures (Q1368–Q1370). It added browser coverage
 for those cases and strengthened the travel handoff, grid hit testing, and
 delayed replacement frame checks (Q1371–Q1373).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) kept arrow keys on the open
+nine-shot grid, plain, modified or held, from moving the camera (Q1362). It
+made opening Sphere end a running All shots survey and close its grid before
+covering the camera, so a late survey picture can't send another trip behind
+the panorama (Q1363), and made it drop a camera-model drag still held down, so
+its release sends nothing (Q1364). Browser regressions cover each case.
