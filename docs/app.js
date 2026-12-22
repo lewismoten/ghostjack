@@ -595,21 +595,11 @@ const pendingFrameAlt =
   'Previous camera frame, shown while the arrival frame loads';
 let displayedShot = null;
 let displayedCrop = null;
-// Whether the stage shows a camera picture (Tape pictures are not), kept apart
-// from its capture time: a restored cache can hold a picture whose time is
-// missing or unusable, and that picture is still camera output (Q1337).
-let displayedCamera = false;
-let displayedCameraAt = null;
-// Set once this computer's clock is seen before the shown capture's time (or
-// that time is otherwise unusable). The clock was rolled back, so catching up
-// later does not make the capture's wall time trustworthy again: its age stays
-// unknown until another capture takes the stage (Q1344, Q1356).
-let displayedCameraAgeLost = false;
-// The capture time whose age this page has seen become untrustworthy. It
-// outlives the stage: a failed or cancelled Jack-in clears the picture and
-// restores the same record, which must not read as fresh once the clock
-// catches up. Another capture, a Forget here, or another tab's Forget
-// clearing the restored record ends it (Q1356).
+// A camera picture has an identity even when its cached timestamp is missing
+// or unusable. Tape and an empty stage have no camera capture (Q1337).
+let displayedCamera = null;
+// Keep a rollback observation across a failed Jack-in and restore of the same
+// capture. A different capture can have the same wall time (Q1356, Q1370).
 let lostAgeCapture = null;
 // The Forget generation of the restored record on stage, or undefined when
 // the stage shows anything else. A Forget in another tab clears it (Q1357).
@@ -635,26 +625,26 @@ function labelLastFrame(state, description) {
 // Checked every HUD tick, caption shown or not, so a rollback while connected
 // is still remembered when the caption appears later.
 function noteFrameClock(now = Date.now()) {
-  if (displayedCamera && !usableFrameTime(displayedCameraAt, now)) {
-    displayedCameraAgeLost = true;
-    lostAgeCapture = displayedCameraAt;
-  }
+  if (displayedCamera && !usableFrameTime(displayedCamera.at, now))
+    lostAgeCapture = displayedCamera;
 }
-function setDisplayedCamera(at, camera = at != null) {
-  displayedCamera = camera;
-  displayedCameraAt = at;
+function setDisplayedCamera(capture) {
+  displayedCamera = capture;
   displayedRestoreForget = undefined;
-  // Clearing the stage keeps the observation; a different capture ends it.
-  if (camera && at !== lostAgeCapture) lostAgeCapture = null;
-  displayedCameraAgeLost = camera && lostAgeCapture !== null;
+  if (
+    capture &&
+    lostAgeCapture &&
+    (capture.id !== lostAgeCapture.id || capture.at !== lostAgeCapture.at)
+  )
+    lostAgeCapture = null;
 }
 function showLastAge() {
   if (!displayedCamera) return;
   const now = Date.now();
   noteFrameClock(now);
-  const age = displayedCameraAgeLost
+  const age = lostAgeCapture
     ? '(age unknown)'
-    : `(${ago(now - displayedCameraAt)})`;
+    : `(${ago(now - displayedCamera.at)})`;
   if ($('lastAge').textContent !== age) $('lastAge').textContent = age;
 }
 function clearDisplayedShot() {
@@ -672,10 +662,10 @@ function clearDisplayedShot() {
   $('lastBar').hidden = true;
   $('placeholder').removeAttribute('hidden');
 }
-function showImage(blob, description, sourceCrop, cameraAt = null) {
+function showImage(blob, description, sourceCrop, capture = null) {
   discardDrag();
   displayedCrop = sourceCrop ?? null;
-  setDisplayedCamera(cameraAt);
+  setDisplayedCamera(capture);
   $('lastBar').hidden = true;
   const src = URL.createObjectURL(blob);
   const old = $('snap').dataset.url;
@@ -811,14 +801,11 @@ async function snapshot(
     const bitmap = await createImageBitmap(blob);
     bitmap.close();
     if (!captureCurrent()) return false;
-    rememberFrame(
-      blob,
-      scanAt,
-      request,
-      frameOrderPromise,
-      cap,
-      capture.takenAt,
-    );
+    const frame = {
+      at: capture.takenAt,
+      id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
+    };
+    rememberFrame(blob, scanAt, request, frameOrderPromise, cap, frame);
     if (poseCurrent()) {
       // Tape and live can take the stage while this camera capture is in flight.
       if (!request.poseFrame || cap > request.poseFrame.cap)
@@ -829,7 +816,7 @@ async function snapshot(
     // A valid background frame can update its caches while Live or Tape owns
     // the display. Only the current display owner may show it or report success.
     if (!isCurrent()) return false;
-    showImage(blob, snapshotAlt, sourceCrop, capture.takenAt);
+    showImage(blob, snapshotAlt, sourceCrop, frame);
     setStatus(
       auto
         ? 'Fresh frame.'
@@ -3085,14 +3072,14 @@ function coverCameraWithGrid(on) {
   for (const el of $('cameraStage').children)
     if (el.id !== 'grid') el.inert = on;
 }
-function showGrid() {
+function showGrid(keyboard) {
   if (!$('grid').hidden) return;
   gridOpener = document.activeElement;
   $('grid').hidden = false;
   coverCameraWithGrid(true);
   updateCaptionCoverage();
   // The group itself takes focus, so a held Enter cannot press a cell.
-  $('grid').focus({ preventScroll: true });
+  $('grid').focus({ preventScroll: !keyboard });
 }
 function closeGrid() {
   if ($('grid').hidden) return;
@@ -3188,7 +3175,7 @@ async function surveyPicture(
     survey.removeEventListener('abort', stop);
   }
 }
-async function survey() {
+async function survey(keyboard) {
   if (
     !connected ||
     finding ||
@@ -3261,7 +3248,7 @@ async function survey() {
       img.hidden = false;
     }
   }
-  showGrid();
+  showGrid(keyboard);
   if (request.trip) {
     setStatus('All shots: waiting for the previous move.');
     await request.trip.finished;
@@ -3395,7 +3382,7 @@ async function survey() {
     scanReleasesCamera(request, ctl.scanOwner);
   }
 }
-$('keyAll').onclick = () => survey();
+$('keyAll').onclick = (e) => survey(e.detail === 0);
 for (const b of document.querySelectorAll('#grid [data-cell]'))
   b.onclick = () => pressSlot(+b.dataset.cell);
 $('gridClose').onclick = () => {
@@ -4416,7 +4403,7 @@ document.addEventListener('keydown', (e) => {
     pressSlot(+m[1]);
   } else if (e.code === 'KeyA') {
     e.preventDefault();
-    survey();
+    survey(true);
   } else if (e.code === 'KeyS') {
     e.preventDefault();
     if (!e.repeat) setMode(!setting);
@@ -5245,11 +5232,13 @@ function closeSphere() {
     aimRun++;
     cancelSweep();
   }
+  const wasOpen = sphereView?.isOpen;
   sphereView?.hide();
   if (restoreCameraInput) $('cameraStage').inert = false;
   restoreCameraInput = false;
   updateCaptionCoverage();
   $('keySphere').setAttribute('aria-pressed', 'false');
+  if (!wasOpen) return;
   sphereOpener?.focus();
   if (!sphereOpener || document.activeElement === document.body)
     $('keySphere').focus();
@@ -6082,7 +6071,7 @@ async function rememberFrame(
   request,
   frameOrderPromise,
   order,
-  takenAt,
+  frame,
 ) {
   const generation = lastFrameGeneration;
   const reserved = await frameOrderPromise;
@@ -6109,7 +6098,7 @@ async function rememberFrame(
         return;
       localStorage.setItem(
         'lastFrame',
-        JSON.stringify({ at: takenAt, data, forget }),
+        JSON.stringify({ ...frame, data, forget }),
       );
       lastFrameWritten = order;
     });
@@ -6188,7 +6177,8 @@ async function restoreLastFrame() {
   snap.hidden = false;
   // Every restored picture is camera output and gets the offline label,
   // whatever its stored time; showLastAge vets the time itself (Q1337).
-  setDisplayedCamera(current.at, true);
+  // Legacy records have no capture ID. Match their image data and timestamp.
+  setDisplayedCamera({ at: current.at, id: current.id ?? current.data });
   displayedRestoreForget = current.forget ?? '';
   $('placeholder').setAttribute('hidden', '');
   labelShownFrame();
