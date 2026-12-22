@@ -1134,13 +1134,16 @@ code {
   transition: filter 0.4s ease;
 }
 
-/* Keep the last-frame warning readable over any picture. */
+/* Keep the last-frame warning readable over any picture. It lives beside the
+   stage, like the ask bar, so no stage control can cover it (Q1335). On wide
+   screens it sits over the picture's middle, clear of both pan buttons (10px
+   inset, 44px wide, plus a gap); on narrow ones it is a strip under it. */
 .lastbar {
   position: absolute;
-  left: 0;
-  right: 0;
   top: 50%;
-  transform: translateY(-50%);
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: calc(min(100cqw, 100cqh * 16 / 9) - 2 * 64px);
   padding: 0.5rem 1rem;
   background: var(--bg);
   color: var(--amber, #ffb000);
@@ -1152,6 +1155,27 @@ code {
 }
 .lastbar strong {
   color: var(--magenta, #ff2bd6);
+}
+.lastbar[hidden] {
+  display: none;
+}
+@media (max-width: 899px) {
+  .lastbar {
+    position: static;
+    transform: none;
+    width: 100%;
+    margin-top: 6px;
+    border-radius: 4px;
+  }
+}
+/* The caption follows the stage in the page, so the overlays that used to
+   paint after it step up a layer to stay on top of it, in the same order. */
+.radar,
+.hud,
+#box,
+.pad button,
+#model {
+  z-index: 1;
 }
 
 .stills {

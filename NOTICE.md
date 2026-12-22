@@ -858,3 +858,12 @@ completed bitmap decodes and arrival assertions while the clock stays paused
 (Q1333). It kept the cached frame's wall-clock capture time separate from its
 write-order stamp and added a backward-clock and offline-reload age regression
 (Q1334).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) moved the stale and
+signal-lost caption out of the stage so no pan button or other stage control
+covers it: a strip under the picture on narrow screens, and over the picture's
+middle clear of both pan buttons on wide ones. It added a per-glyph overlap
+regression from 320 px to 1440 px in both themes (Q1335). It also made the
+stale-age regression age the picture five minutes before the refresh fails and
+cross the next minute after Jack out, so it tells capture age from time since
+the warning appeared (Q1336).

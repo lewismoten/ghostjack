@@ -125,11 +125,6 @@
                 draggable="false"
               />
               <div class="tint" aria-hidden="true"></div>
-              <div id="lastBar" class="lastbar" hidden role="note">
-                <strong id="frameState">SIGNAL LOST</strong> &middot; last known
-                frame
-                <span id="lastAge"></span>
-              </div>
               <svg
                 id="placeholder"
                 viewBox="0 0 160 90"
@@ -247,6 +242,12 @@
                 aria-label="Camera model, turned to the estimated aim. Drag it to turn the camera; it glows amber while the camera is moving."
                 role="img"
               ></canvas>
+            </div>
+            <!-- Outside the stage so no stage control can cover it (Q1335). -->
+            <div id="lastBar" class="lastbar" hidden role="note">
+              <strong id="frameState">SIGNAL LOST</strong> &middot; last known
+              frame
+              <span id="lastAge"></span>
             </div>
             <form
               id="askBar"
