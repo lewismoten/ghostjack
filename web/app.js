@@ -590,7 +590,23 @@ const pendingFrameAlt =
   'Previous camera frame, shown while the arrival frame loads';
 let displayedShot = null;
 let displayedCrop = null;
+// Whether the stage shows a camera picture (Tape pictures are not), kept apart
+// from its capture time: a restored cache can hold a picture whose time is
+// missing or unusable, and that picture is still camera output (Q1337).
+let displayedCamera = false;
 let displayedCameraAt = null;
+// Earliest believable capture time (2020-01-01 UTC) and how far ahead of this
+// computer's clock a stored time may sit before it is treated as garbage.
+const FRAME_TIME_FLOOR = Date.UTC(2020, 0, 1);
+const FRAME_TIME_SKEW_MS = 24 * 60 * 60 * 1000;
+function usableFrameTime(at, now = Date.now()) {
+  return (
+    typeof at === 'number' &&
+    Number.isFinite(at) &&
+    at >= FRAME_TIME_FLOOR &&
+    at <= now + FRAME_TIME_SKEW_MS
+  );
+}
 function labelLastFrame(state, description) {
   $('snap').alt = description;
   $('frameState').textContent = state;
@@ -598,13 +614,17 @@ function labelLastFrame(state, description) {
   $('lastBar').hidden = false;
 }
 function showLastAge() {
-  if (displayedCameraAt == null) return;
-  const age = `(${ago(Date.now() - displayedCameraAt)})`;
+  if (!displayedCamera) return;
+  const now = Date.now();
+  const age = usableFrameTime(displayedCameraAt, now)
+    ? `(${ago(now - displayedCameraAt)})`
+    : '(age unknown)';
   if ($('lastAge').textContent !== age) $('lastAge').textContent = age;
 }
 function clearDisplayedShot() {
   discardDrag();
   displayedCrop = displayedCameraAt = null;
+  displayedCamera = false;
   const snap = $('snap');
   if (snap.dataset.url) URL.revokeObjectURL(snap.dataset.url);
   delete snap.dataset.url;
@@ -620,6 +640,7 @@ function showImage(blob, description, sourceCrop, cameraAt = null) {
   discardDrag();
   displayedCrop = sourceCrop ?? null;
   displayedCameraAt = cameraAt;
+  displayedCamera = cameraAt != null;
   $('lastBar').hidden = true;
   const src = URL.createObjectURL(blob);
   const old = $('snap').dataset.url;
@@ -724,12 +745,7 @@ async function snapshot(
   }
   // Until the arrival frame lands, the picture on stage shows the previous
   // view. Say so; the owned read replaces it on success (Q1328).
-  if (
-    afterArrival &&
-    isCurrent() &&
-    displayedCameraAt != null &&
-    !$('snap').hidden
-  )
+  if (afterArrival && isCurrent() && displayedCamera && !$('snap').hidden)
     labelLastFrame('Refreshing', pendingFrameAlt);
   const sourceCrop = crop;
   const q = sourceCrop
@@ -783,7 +799,7 @@ async function snapshot(
     // picture, which no read will replace now (Q1327).
     if (
       (afterArrival || $('snap').alt === pendingFrameAlt) &&
-      displayedCameraAt != null &&
+      displayedCamera &&
       !$('snap').hidden
     )
       labelLastFrame(
@@ -6002,14 +6018,17 @@ function showLastFrame() {
   const snap = $('snap');
   if (snap.hidden) {
     const frame = lastFrame();
-    if (!frame) return;
+    if (typeof frame?.data !== 'string') return;
     snap.src = frame.data;
     snap.hidden = false;
+    // Every restored picture is camera output and gets the offline label,
+    // whatever its stored time; showLastAge vets the time itself (Q1337).
+    displayedCamera = true;
     displayedCameraAt = frame.at;
     $('placeholder').setAttribute('hidden', '');
   }
   // Tape pictures keep their own accessible name and have no camera-loss caption.
-  if (displayedCameraAt != null) labelLastFrame('SIGNAL LOST', offlineFrameAlt);
+  if (displayedCamera) labelLastFrame('SIGNAL LOST', offlineFrameAlt);
   else $('lastBar').hidden = true;
 }
 

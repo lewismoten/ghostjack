@@ -9623,6 +9623,48 @@ export const reloadCases = [
       await assertStage('red', offline);
     },
   ],
+  ...[
+    ['a missing', undefined],
+    ['a nonnumeric', 'unknown'],
+    ['an out-of-range', 1e300],
+  ].map(([kind, at]) => [
+    `Q1337: a cached frame with ${kind} time is labeled offline with an unknown age`,
+    async (page) => {
+      await page.evaluate((at) => {
+        const c = document.createElement('canvas');
+        c.width = c.height = 8;
+        const brush = c.getContext('2d');
+        brush.fillStyle = 'red';
+        brush.fillRect(0, 0, 8, 8);
+        // JSON drops an undefined time, leaving the record without one.
+        localStorage.setItem(
+          'lastFrame',
+          JSON.stringify({ at, data: c.toDataURL() }),
+        );
+      }, at);
+      await openApp(page, false, false);
+      assert.equal(await stageColor(page), 'red');
+      const offline = 'Last known camera frame, shown while not connected';
+      assert.equal(
+        await page
+          .locator('#snap')
+          .and(page.getByRole('img', { name: offline, exact: true }))
+          .count(),
+        1,
+      );
+      const bar = page.locator('#lastBar');
+      const age = page.locator('#lastAge');
+      assert.ok(await bar.isVisible());
+      assert.equal(
+        await page.locator('#frameState').textContent(),
+        'SIGNAL LOST',
+      );
+      assert.equal(await age.textContent(), '(age unknown)');
+      await page.clock.fastForward(61_000);
+      assert.equal(await age.textContent(), '(age unknown)');
+      assert.doesNotMatch(await bar.innerText(), /NaN|just now|ago/);
+    },
+  ]),
   [
     'Q890: SET binds the matching crop before its bridge acknowledgment',
     async (page) => {

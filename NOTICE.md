@@ -852,3 +852,9 @@ one millisecond before its 30-second deadline and aborted just after it
 (Q1331). It also made a stale or signal-lost caption keep counting its frame's
 age on the HUD clock tick, with a regression that crosses one and ten minutes
 with Stills off (Q1332).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made every picture restored
+from the offline cache carry the signal-lost label, even when its stored time
+is missing or unusable, and made the caption say "age unknown" instead of a
+made-up age for missing, nonnumeric or out-of-range times. It added browser
+regressions for all three (Q1337).
