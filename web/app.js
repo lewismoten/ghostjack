@@ -5381,8 +5381,14 @@ const dropPendingSphere = (e) => {
 };
 document.addEventListener('focusin', dropPendingSphere, true);
 document.addEventListener('beforeinput', dropPendingSphere, true);
-async function openSphere(keyboard = false) {
-  const request = (sphereOpenRequest = { opener: document.activeElement });
+// find: the Find limits run asking. Its pending opening is its own only when
+// Sphere was not already open or asked for, so canceling that run retires it
+// without dropping a Sphere the person wanted anyway (Q1413).
+async function openSphere(keyboard = false, find = null) {
+  const request = (sphereOpenRequest = {
+    opener: document.activeElement,
+    find: sphereWanted ? null : find,
+  });
   sphereWanted = true;
   // The request alone ends a model drag: Sphere's module may arrive after the
   // pointer is released, and that release must not move the camera (Q1379).
@@ -5587,6 +5593,9 @@ globalThis.gjStrip = () => stripView?.panorama ?? null;
 // take focus from whatever replaced Sphere, such as All shots (Q1367).
 let stripOpenRequest = null;
 async function openStrips() {
+  // Find limits owns the preview while it runs: Strip scan's panel would
+  // cover the preview's Cancel (Q1411).
+  if (finding) return;
   const request = (stripOpenRequest = {});
   if (!stripView) {
     let m, st;
@@ -5607,7 +5616,7 @@ async function openStrips() {
       close: closeStrips,
     });
   }
-  if (stripOpenRequest !== request) return;
+  if (stripOpenRequest !== request || finding) return;
   stripOpenRequest = null;
   stripView.show();
 }
@@ -5934,8 +5943,15 @@ $('limitsSweep').checked = store.get('gm-limits-sweep', '1') === '1';
 $('limitsSweep').onchange = () =>
   store.set('gm-limits-sweep', $('limitsSweep').checked ? '1' : '0');
 // Dials' Cancel and the one on the Find preview stop the same run (Q1399).
+// A canceled run's Sphere opening still loading is retired with it: its late
+// arrival must not take focus from whatever the person turned to (Q1413).
 function cancelFind() {
-  findRun?.controller.abort();
+  const run = findRun;
+  run?.controller.abort();
+  if (run && sphereOpenRequest?.find === run && !sphereView?.isOpen) {
+    sphereOpenRequest = null;
+    sphereWanted = false;
+  }
 }
 $('limitsStop').onclick = cancelFind;
 $('limitsGo').onclick = async (event) => {
@@ -5966,8 +5982,13 @@ $('limitsGo').onclick = async (event) => {
   };
   finding = true;
   liveLens = null;
+  // Find owns the preview: an idle Strip scan panel closes and one still
+  // loading is voided, so neither covers the preview's Cancel (Q1411).
+  if (stripView?.isOpen) closeStrips();
+  stripOpenRequest = null;
   sphereView?.setPreview(run.sphere);
-  openSphere(event.detail === 0).catch(() => {}); // watch the room come together
+  // watch the room come together
+  openSphere(event.detail === 0, run).catch(() => {});
   holdStop();
   const scanOwner = scanTakesCamera(); // Find uses small snapshots
   const generation = scanGeneration;

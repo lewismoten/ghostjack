@@ -1024,6 +1024,19 @@ slots and a bounded explanation across later stops (Q1405–Q1407, Q1410). It
 added browser coverage for those cases and strengthened the old-finger capture
 and canceled-shot reason assertions (Q1408–Q1409).
 
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made Find limits own its
+preview while it runs: an idle Strip scan panel closes, one still loading is
+voided, and Strip scan stays off until Find ends, so the panel can't cover the
+preview's Cancel (Q1411). It keeps that Cancel at the bottom left of the part
+of the preview on screen, narrowed so its label wraps, under pinch zoom and in
+landscape (Q1412). It made canceling Find retire the Sphere opening that Find
+alone asked for, so a late module can't open Sphere and take focus afterward,
+while keeping a Sphere the person asked for or already had open (Q1413). It
+made the letter shortcut regressions count activations directly and wait for
+Sphere to open instead of sampling after a fixed delay, and added a remapped A
+and another letter on physical KeyA (Q1414). Browser regressions cover each
+case.
+
 OpenAI Codex fixed late survey thumbnail saves, panorama checkpoint and
 startup-frame announcements, and the attribution and truncation of shot
 failures. It added browser regressions for Q1415–Q1421.
