@@ -133,8 +133,9 @@ export async function waitSettled(
           readingSnapshot = false;
         }
         if (signal.aborted || performance.now() >= end) return false;
-        const t = await thumb(jpg, signal);
-        if (prev && meanAbsDiff(prev, t) < threshold)
+        // A failed thumbnail breaks the pair. Poll for two fresh frames.
+        const t = await thumb(jpg, signal).catch(() => null);
+        if (prev && t && meanAbsDiff(prev, t) < threshold)
           return performance.now() < end;
         prev = t;
       }

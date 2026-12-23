@@ -1163,3 +1163,8 @@ visible across ticket eviction, blocked repeat scans from a fresh browser, and
 cleared the selected shot when its location became uncertain. Jack in recovers
 from malformed cached steps. Survey tests mark the held frame, and route
 planning skips a redundant range check (Q1482–Q1487).
+
+Codex (`gpt-6.2-astra`) fixed goto so it keeps checking for arrival after a
+failed thumbnail (Q1496) and made travel completion return a clean 400 for a
+JSON null body (Q1497). Bridge regressions cover thumbnail recovery, the
+settling deadline, and the validation response.
