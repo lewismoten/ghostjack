@@ -1163,3 +1163,18 @@ visible across ticket eviction, blocked repeat scans from a fresh browser, and
 cleared the selected shot when its location became uncertain. Jack in recovers
 from malformed cached steps. Survey tests mark the held frame, and route
 planning skips a redundant range check (Q1482–Q1487).
+
+Claude Opus (Claude Code, `claude-opus-5-5`) added a two-color bridge-to-Tape
+regression for zoomed snapshots: with a working crop processor the saved image
+holds only the cropped pixels and their crop, and when the processor exits
+without an image the bridge's error leaves the uncropped frame on stage, saved
+as uncropped (Q1488). A saved-shot recall that needs no move, or whose trip is
+refused, no longer loses a new connection's first frame: a snapshot timer whose
+controller the recall renewed no longer counts as the pending capture (Q1489).
+A camera frame that arrives while a box selection is held, such as a Stills
+tick, waits for the pointer to lift, so the selection still zooms on release;
+disconnects, Live and Tape still cancel it (Q1490). A nudge's settled refresh
+leaves the stage to a Tape image viewed after the nudge started, even when the
+nudge's reply arrives later, while still refreshing the caches; a zoom asked
+for during the reply still reaches the stage (Q1491). Browser regressions cover
+each case.

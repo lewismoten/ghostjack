@@ -729,6 +729,17 @@ function showImage(
   capture = null,
   imageIR = capture?.ir,
 ) {
+  // A camera frame that lands while a box selection is held waits for the
+  // pointer to lift, so the box keeps the picture it was drawn on (Q1490).
+  // Tape and other sources still replace the stage and end the selection.
+  if (drag && capture) {
+    drag.deferred = {
+      show: [blob, description, sourceCrop, capture, imageIR],
+      generation: displayGeneration,
+      request: bridgeRequest,
+    };
+    return;
+  }
   discardDrag();
   displayedCrop = sourceCrop ?? null;
   setDisplayedCamera(capture);
@@ -748,6 +759,7 @@ function showImage(
   updateTint();
 }
 let displayGeneration = 0; // a newer snapshot or Tape View supersedes older pictures
+let tapeViewGeneration = 0; // the display generation of the latest Tape View (Q1491)
 // Declared before the first restore at startup reads them (Q1341).
 let lastFrameGeneration = 0; // Forget invalidates every pending frame write.
 let lastFrameRestore = 0; // a newer restore attempt supersedes an older one
@@ -793,7 +805,9 @@ function scheduleInitialSnapshot() {
   // the stage permission and display generation that authorized it, so a
   // Tape View since then keeps the stage (Q1464), and an arrival's bounded
   // read with its stale-picture handling (Q1465).
-  if (autoSnapTimer) return;
+  // A timer whose controller a recall or zoom renewed can no longer capture:
+  // it does not count as the pending frame (Q1489).
+  if (autoSnapTimer && !autoSnapSignal?.aborted) return;
   if (!owed) {
     scheduleSnapshot(300, true, $('snap').hidden);
     return;
@@ -1387,7 +1401,7 @@ async function renderTape() {
         mk('View', () => {
           if (it.kind === 'image') {
             stopLive();
-            displayGeneration++;
+            tapeViewGeneration = ++displayGeneration;
             // Older Tape images have no IR metadata: show their original colors.
             showImage(
               it.blob,
@@ -2101,6 +2115,8 @@ function nudgeRemaining(request) {
 // An automatic refresh remembers how many survey lines existed when it was
 // armed, so its completion knows whether a survey spoke since (Q1458).
 let autoSnapArmed = null;
+// The controller signal of whichever capture that timer will take (Q1489).
+let autoSnapSignal = null;
 // What an owed refresh carries across a scan: the survey line count, the
 // stage permission with the display generation that granted it (Q1464), and
 // whether it is a recall's arrival read with its deadline (Q1465).
@@ -2133,6 +2149,7 @@ function scheduleSnapshot(
   const request = bridgeRequest;
   const { signal } = request.snapshotController;
   clearTimeout(autoSnapTimer);
+  autoSnapSignal = signal;
   const armed = (autoSnapArmed = auto
     ? { request, signal, surveyWrites, showOnStage, generation }
     : null);
@@ -2181,6 +2198,11 @@ async function move(dx, dy, quiet, afterArrival = false) {
   const poseFrame = request.poseFrame;
   const initialSnapshotPending = request.initialSnapshotPending;
   const { signal } = request.snapshotController;
+  // The stage this nudge may refresh is the one shown when it started. A Tape
+  // View while the reply is pending supersedes it: the settled refresh still
+  // updates the caches but leaves that picture on stage (Q1491). A zoom asked
+  // for meanwhile is a camera request, which the settled refresh carries.
+  const stageGeneration = displayGeneration;
   // The camera can move before its acknowledgment reaches us.
   invalidatePoseFrames(request);
   const pendingGeneration = request.poseGeneration;
@@ -2207,7 +2229,17 @@ async function move(dx, dy, quiet, afterArrival = false) {
     showPose();
     wallCheck(request, dx, dy, before, beforeLive);
     request.arrivalRefreshSignal = afterArrival ? signal : null;
-    if (!liveOn) scheduleSnapshot(TRAVEL_MS + 300);
+    const tapeSince =
+      tapeViewGeneration > stageGeneration &&
+      tapeViewGeneration === displayGeneration;
+    if (!liveOn)
+      scheduleSnapshot(
+        TRAVEL_MS + 300,
+        true,
+        true,
+        surveyStatusWrites,
+        tapeSince ? stageGeneration : displayGeneration,
+      );
     if (!quiet) setStatus('Nudged one small step.');
     return true;
   } catch (e) {
@@ -3444,6 +3476,10 @@ async function pressSlot(n) {
   // A long trip selects the slot once motion settles, before its frame (Q1328).
   const trip = await aimTo(s.pan, s.tilt, true, me, arrived);
   if (trip?.reached !== false) arrived();
+  // Renewing the controller above voided the startup timer's first frame.
+  // A recall that needed no move, or whose move was refused, schedules no
+  // capture of its own: keep the connection's first-frame obligation (Q1489).
+  if (me === aimRun && request === bridgeRequest) scheduleInitialSnapshot();
 }
 // All nine shots at once: visit every distinct shot (empty slots share the
 // center) on the shortest route from here, take a small picture at each, and
@@ -5247,11 +5283,26 @@ $('zoomReset').onclick = () => {
 };
 let drag = null;
 const stage = $('stage');
+// Disconnects and new sources drop a camera frame held for the selection.
 function discardDrag() {
   if (drag && stage.hasPointerCapture(drag.pointerId))
     stage.releasePointerCapture(drag.pointerId);
   drag = null;
   $('box').hidden = true;
+}
+// The pointer lifted or was cancelled: show the camera frame that arrived
+// during the selection, if its display still owns the stage (Q1490).
+function endDrag() {
+  const deferred = drag?.deferred;
+  discardDrag();
+  if (
+    deferred &&
+    deferred.generation === displayGeneration &&
+    deferred.request === bridgeRequest &&
+    connected &&
+    !liveOn
+  )
+    showImage(...deferred.show);
 }
 function dragPoint(e) {
   const { left, top, width, height } = drag;
@@ -5309,11 +5360,12 @@ stage.addEventListener('pointerup', (e) => {
   if (e.pointerId !== drag?.pointerId) return;
   const [x, y] = dragPoint(e);
   const { x: startX, y: startY, width, height } = drag;
-  discardDrag();
+  // The box was drawn on the picture still on stage, before any held frame.
+  const [sx, sy, sw, sh] = displayedCrop ?? [0, 0, 1, 1];
+  endDrag();
   const w = Math.abs(x - startX) / width,
     h = Math.abs(y - startY) / height;
   if (w < 0.04 || h < 0.04) return;
-  const [sx, sy, sw, sh] = displayedCrop ?? [0, 0, 1, 1];
   setZoom(
     1 / Math.max(w * sw, h * sh),
     sx + ((x + startX) / (2 * width)) * sw,
@@ -5323,7 +5375,7 @@ stage.addEventListener('pointerup', (e) => {
 });
 for (const type of ['pointercancel', 'lostpointercapture'])
   stage.addEventListener(type, (e) => {
-    if (e.pointerId === drag?.pointerId) discardDrag();
+    if (e.pointerId === drag?.pointerId) endDrag();
   });
 
 // Info and settings: read-only facts, plus the safe writes (image, microphone, clock).
