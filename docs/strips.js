@@ -344,7 +344,9 @@ export function paintStrips(rows, step, done, sp, calib) {
 }
 
 // deps: { snap(): Promise<ImageBitmap> (the chosen picture size), step(dx, dy): Promise<void> (one small move,
-// resolves once sent), pose(): { pan, tilt } (the page's estimate, only used to paint the sphere), moved(dx, dy) (measured displacement, including zero at a wall), travelBy(dx): Promise<void>
+// resolves once sent), pose(): { pan, tilt } (the page's estimate, only used to paint the sphere), moved(dx, dy) (measured displacement, including zero at a wall),
+// still() (optional: also called alongside a measured-zero moved(0, 0) when the settled pictures matched with no
+// shift; an ambiguous or cancelled measurement calls neither), travelBy(dx): Promise<void>
 // (one fast trip sideways by these units, resolves once the picture settles), cancelled(), note(text), update(state) }.
 // plan: { step (units), multi (several rows: bottom wall, then up by measured shifts), maxRows (8), hd, waitMs? }.
 // Rows never use the lens or limits: walls are found from measured shifts and rows are placed by them.
@@ -425,6 +427,7 @@ export async function stripScan(d, plan) {
       } else if (s < stillPx(cur)) {
         d.moved(0, 0);
         ambiguous = 0;
+        d.still?.();
         if (++still >= WALL_STILLS) {
           wall = true;
           break;
@@ -462,7 +465,10 @@ export async function stripScan(d, plan) {
       if (shift >= stillPx(cur)) {
         row.moves = (row.moves || 0) + 1;
         d.moved(plan.step, 0);
-      } else d.moved(0, 0);
+      } else {
+        d.moved(0, 0);
+        if (Math.abs(shift) < stillPx(cur)) d.still?.();
+      }
     }
     let Xc = 0,
       still = 0,
@@ -492,6 +498,7 @@ export async function stripScan(d, plan) {
         ambiguous = 0;
         if (m < stillPx(cur)) {
           d.moved(0, 0);
+          if (Math.abs(m) < stillPx(cur)) d.still?.();
           cur.bmp.close();
           if (++still >= WALL_STILLS) {
             wall = true;
@@ -581,6 +588,7 @@ export async function stripScan(d, plan) {
       } else if (s < stillV(cur)) {
         d.moved(0, 0);
         ambiguous = 0;
+        d.still?.();
         if (i >= THROWAWAY && ++still >= WALL_STILLS) {
           wall = true;
           break;
@@ -625,6 +633,7 @@ export async function stripScan(d, plan) {
       } else if (Math.abs(s) < stillV(cur)) {
         d.moved(0, 0);
         ambiguous = 0;
+        d.still?.();
         if (i >= THROWAWAY && ++still >= WALL_STILLS) {
           top = true;
           break;

@@ -112,8 +112,16 @@ const controls = [
 const pads = [...document.querySelectorAll('.pad button')];
 
 let statusOwner;
+// Every write to the status line, and every survey write, is counted. A
+// finished task compares these to tell whether a newer line has taken over
+// since it last wrote, or since it was armed (Q1456, Q1458).
+let statusWrites = 0,
+  surveyStatusWrites = 0;
 function setStatus(t, bad, owner) {
   statusOwner = owner;
+  statusWrites++;
+  if (typeof owner === 'symbol' && owner.description === 'survey')
+    surveyStatusWrites++;
   $('status').textContent = t;
   if (bad) snd.sfx.error();
 }
@@ -574,7 +582,16 @@ const showNight = (m) => {
 var ir = false;
 function setIR(on) {
   ir = !!on;
-  $('stage').classList.toggle('ir', ir);
+  updateTint();
+}
+// Live video follows the camera's current state. A camera still on stage
+// keeps the infrared flag bound when its bytes arrived: a later poll cannot
+// tint (or untint) a picture that was taken the other way (Q1459).
+function updateTint() {
+  const still = !liveOn && !$('snap').hidden;
+  const flag =
+    still && typeof displayedCamera?.ir === 'boolean' ? displayedCamera.ir : ir;
+  $('stage').classList.toggle('ir', flag);
 }
 // One poll at a time per connection, each bounded through its body (Q1280).
 const IR_POLL_TIMEOUT_MS = 15_000;
@@ -645,6 +662,7 @@ function noteFrameClock(now = Date.now()) {
 }
 function setDisplayedCamera(capture) {
   displayedCamera = capture;
+  updateTint();
   if (
     capture &&
     lostAgeCapture &&
@@ -678,6 +696,7 @@ function clearDisplayedShot() {
   $('shotSave').disabled = $('shotDl').disabled = true;
   $('lastBar').hidden = true;
   $('placeholder').removeAttribute('hidden');
+  updateTint();
 }
 function showImage(blob, description, sourceCrop, capture = null) {
   discardDrag();
@@ -695,6 +714,7 @@ function showImage(blob, description, sourceCrop, capture = null) {
   $('video').hidden = true;
   displayedShot = blob;
   $('shotSave').disabled = $('shotDl').disabled = false;
+  updateTint();
 }
 let displayGeneration = 0; // a newer snapshot or Tape View supersedes older pictures
 // Declared before the first restore at startup reads them (Q1341).
@@ -718,13 +738,18 @@ function shotCapture() {
 // A scan taking the camera voids every snapshot already in flight (Q750).
 let scanGeneration = 0;
 // Each connection owes its own first frame once its aim is ready.
+// A settled refresh that a scan kept from running stays owed on its
+// connection until a current full-frame attempt can run (Q1454).
 function scheduleInitialSnapshot() {
   const request = bridgeRequest;
+  const owed = request?.owedRefresh;
+  const signal = request?.snapshotController?.signal;
   if (
     !connected ||
     !request?.snapshotReady ||
-    !request.initialSnapshotPending ||
-    request.initialSnapshotSignal === request.snapshotController.signal ||
+    !(request.initialSnapshotPending || owed) ||
+    request.initialSnapshotSignal === signal ||
+    (owed && owed.signal === signal) ||
     request.scanActive ||
     request.trip ||
     !$('grid').hidden ||
@@ -733,7 +758,14 @@ function scheduleInitialSnapshot() {
     return;
   // An early nudge's settled refresh also satisfies the initial obligation.
   // Keep its later deadline when aim loading or live view finishes (Q742).
-  if (!autoSnapTimer) scheduleSnapshot(300, true, $('snap').hidden);
+  // An owed refresh keeps the status generation it was armed with (Q1458).
+  if (!autoSnapTimer)
+    scheduleSnapshot(
+      300,
+      true,
+      owed ? true : $('snap').hidden,
+      owed?.surveyWrites,
+    );
 }
 // auto: a quiet refresh (after jacking in or a move while not live): no voice
 // line or shutter sound, just a fresh frame.
@@ -742,12 +774,13 @@ function scheduleInitialSnapshot() {
 async function snapshot(
   auto = false,
   showOnStage = true,
-  { afterArrival = false } = {},
+  { afterArrival = false, armedSurveyWrites } = {},
 ) {
   const request = bridgeRequest;
   if (!request?.snapshotReady || moveReplyPending(request)) return;
   const { signal } = request.snapshotController;
   if (request.initialSnapshotPending) request.initialSnapshotSignal = signal;
+  if (request.owedRefresh) request.owedRefresh.signal = signal;
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;
   stopLive();
@@ -757,15 +790,25 @@ async function snapshot(
   // newer line that replaced that result before this frame finished (Q1423).
   // Neither does the settled refresh an earlier nudge still owes: it updates
   // the frame and caches but leaves a survey's line in place (Q1441).
+  // A survey that announced anything after this refresh was armed also
+  // keeps its line, and any newer line that replaced it (Q1458).
   const behindSurvey = () =>
     auto &&
     ((request.initialSnapshotPending && request.initialSnapshotBehindSurvey) ||
-      surveyOwnsStatus());
+      surveyOwnsStatus() ||
+      (armedSurveyWrites !== undefined &&
+        armedSurveyWrites !== surveyStatusWrites));
   // A frame asked for while a nudge is still traveling may be shown, but it
   // cannot supply a preset, and the settled refresh stays owed (Q1232).
   const settleLeft = nudgeSettling(request);
   const settling = settleLeft > 0;
-  if (settling) scheduleSnapshot(settleLeft + 300, true, showOnStage);
+  if (settling)
+    scheduleSnapshot(
+      settleLeft + 300,
+      true,
+      showOnStage,
+      armedSurveyWrites ?? surveyStatusWrites,
+    );
   else delete request.arrivalRefreshSignal;
   const scanAt = scanGeneration;
   const capture = shotCapture();
@@ -837,6 +880,8 @@ async function snapshot(
       at: capture.takenAt,
       id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
       forget: captureForget,
+      // The displayed still is tinted by its own flag, not the latest poll.
+      ir: seenIr,
     };
     rememberFrame(blob, scanAt, request, frameOrderPromise, cap, frame);
     if (poseCurrent()) {
@@ -891,6 +936,8 @@ async function snapshot(
   } finally {
     // A superseding zoom still owes the first capture if it aborted this one.
     if (!signal.aborted) {
+      // A settled attempt ran: the refresh a scan held back is paid (Q1454).
+      if (!settling) delete request.owedRefresh;
       request.initialSnapshotPending = false;
       delete request.initialSnapshotBehindSurvey;
       // A refused nudge may re-arm this obligation after a fenced capture
@@ -959,6 +1006,9 @@ function scanTakesCamera() {
   const request = bridgeRequest;
   const owner = (request.scanActive = {});
   if (liveOn && $('snap').hidden) request.initialSnapshotPending = true;
+  // A settled refresh still waiting on its timer is owed after the scan.
+  if (autoSnapTimer && autoSnapArmed?.request === request)
+    oweRefresh(request, autoSnapArmed.surveyWrites);
   renewSnapshotController(request);
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;
@@ -1850,13 +1900,31 @@ function nudgeRemaining(request) {
 }
 
 // Startup, zoom and the settled refresh after a move share one timer.
-function scheduleSnapshot(ms, auto = true, showOnStage = true) {
+// An automatic refresh remembers how many survey lines existed when it was
+// armed, so its completion knows whether a survey spoke since (Q1458).
+let autoSnapArmed = null;
+function oweRefresh(request, surveyWrites) {
+  // The earliest arming wins: a survey since then still counts.
+  request.owedRefresh ??= { surveyWrites };
+}
+function scheduleSnapshot(
+  ms,
+  auto = true,
+  showOnStage = true,
+  surveyWrites = surveyStatusWrites,
+) {
   const request = bridgeRequest;
   const { signal } = request.snapshotController;
   const generation = displayGeneration;
   clearTimeout(autoSnapTimer);
+  const armed = (autoSnapArmed = auto ? { request, surveyWrites } : null);
   autoSnapTimer = setTimeout(() => {
     autoSnapTimer = 0;
+    if (autoSnapArmed === armed) autoSnapArmed = null;
+    // A scan holding the camera when this fires leaves the refresh owed; its
+    // release re-arms it (Q1454).
+    if (!signal.aborted && connected && auto && request.scanActive)
+      oweRefresh(request, surveyWrites);
     if (signal.aborted || !connected || liveOn || request.scanActive) return;
     if (request.trip) return; // its release will re-arm the first frame
     const ownsStage = showOnStage && generation === displayGeneration;
@@ -1865,6 +1933,7 @@ function scheduleSnapshot(ms, auto = true, showOnStage = true) {
         // A transit capture can re-arm this timer. Keep the arrival policy
         // with the recall that owns the upcoming settled frame.
         afterArrival: request.arrivalRefreshSignal === signal,
+        armedSurveyWrites: auto ? surveyWrites : undefined,
       });
   }, ms);
 }
@@ -5825,6 +5894,37 @@ async function sendMove(dx, dy, signal, belongs, stripStep) {
   }
   throw new Error('the bridge kept refusing moves');
 }
+// A picture decode has no signal of its own and can stall after its fetch
+// finished. Race it against the scan's cancellation and a deadline; a bitmap
+// that arrives after either is closed unused (Q1455).
+const STRIP_DECODE_TIMEOUT_MS = 10000;
+function decodeStripPicture(blob, signal) {
+  return new Promise((resolve, reject) => {
+    let open = true;
+    const finish = (settle, value) => {
+      if (!open) return false;
+      open = false;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', stop);
+      settle(value);
+      return true;
+    };
+    const stop = () =>
+      finish(reject, new DOMException('Stopped', 'AbortError'));
+    const timer = setTimeout(
+      () => finish(reject, new Error('the picture did not decode in time')),
+      STRIP_DECODE_TIMEOUT_MS,
+    );
+    signal.addEventListener('abort', stop, { once: true });
+    if (signal.aborted) stop();
+    createImageBitmap(blob).then(
+      (bitmap) => {
+        if (!finish(resolve, bitmap)) bitmap.close();
+      },
+      (error) => finish(reject, error),
+    );
+  });
+}
 async function stripScan(st, o) {
   if (!aimReady() || finding || sweeping || stripping) return;
   const calib = calibNow(); // only for painting the sphere
@@ -5841,6 +5941,8 @@ async function stripScan(st, o) {
   holdStop();
   const request = bridgeRequest,
     scanOwner = scanTakesCamera();
+  // The status line stays this scan's until another line replaces it.
+  let lastWrite = statusWrites;
   const profile = o.hd ? 'p0' : 'p1';
   const painted = new Map(); // row -> strips already on the sphere
   let lastRows = [];
@@ -5854,6 +5956,10 @@ async function stripScan(st, o) {
   }
   window.addEventListener('pagehide', stopStrips);
   try {
+    const tell = (text, bad) => {
+      setStatus(text, bad);
+      lastWrite = statusWrites;
+    };
     const res = await st.stripScan(
       {
         // the camera now and then sends a picture the browser can't decode;
@@ -5870,7 +5976,10 @@ async function stripScan(st, o) {
                 ]),
               });
               if (!r.ok) throw new Error((await r.json()).error);
-              return await createImageBitmap(await r.blob());
+              return await decodeStripPicture(
+                await r.blob(),
+                controller.signal,
+              );
             } catch (e) {
               if (!current()) throw e;
               last = e;
@@ -5898,6 +6007,17 @@ async function stripScan(st, o) {
           releaseStep();
           showPose();
         },
+        // Two settled pictures matched with no shift: the step was measured
+        // and moved nothing (a wall). Settle its ticket at zero (Q1457).
+        still: () => {
+          if (!current()) return;
+          if (stripTicket != null) {
+            request.pose.moves.push({ dx: 0, dy: 0, ticket: stripTicket });
+            stripTicket = undefined;
+            cachePose(request.pose);
+          }
+          releaseStep(true);
+        },
         travelBy: async (dx) => {
           if (!current()) return false;
           const result = await travel(
@@ -5911,9 +6031,11 @@ async function stripScan(st, o) {
           return result.reached;
         },
         cancelled: () => !current(),
+        // A retired scan still updates its own panel, but the shared status
+        // line belongs to whatever replaced it (Q1456).
         note: (t) => {
           stripView.note(t);
-          setStatus(t);
+          if (current()) tell(t);
         },
         update: (s) => {
           lastRows = s.rows;
@@ -5946,7 +6068,7 @@ async function stripScan(st, o) {
     const message = current()
       ? `Strip scan failed: ${e.message} Partial coverage.`
       : 'Strip scan stopped. Partial coverage.';
-    setStatus(message, current());
+    if (current() || statusWrites === lastWrite) setStatus(message, current());
     stripView.note(message);
     stripView.update(lastRows, true, true); // keep what was scanned, ready to download
     if (e instanceof UnconfirmedMove) showUnconfirmedMove(request, e.message);
