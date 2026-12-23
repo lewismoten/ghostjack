@@ -1076,3 +1076,8 @@ long unbroken text on phones like the status line (Q1442). Survey and snapshot
 frames keep the infrared state seen when their bytes arrived, not one polled
 during their decode (Q1443). The Q1422 cases now hold the transit picture until
 1 ms before the settling deadline (Q1444). Browser regressions cover each case.
+
+Hermes Agent / OpenAI Codex (`gpt-6.2-astra`) added browser coverage for
+unchanged frame ages after Forget, successive Forget generations, and visible
+caption text. It also checked the model's rendered colors, pointer capture on a
+stationary press, and keyboard focus on saved-shot buttons (Q1445–Q1450).
