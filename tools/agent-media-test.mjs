@@ -75,6 +75,11 @@ for output do
   if test "$output" = 'scale=64:36,format=gray' && test -f fail-thumb; then
     if test "$(cat fail-thumb)" = always || test "$(cat snapshot-request)" = 11; then exit 1; fi
   fi
+  # The final picture's conversion (not a thumbnail) can hang until killed.
+  if test "$output" = mjpeg && test -f stall-reshape; then
+    echo $$ > reshape-pid
+    exec sleep 30
+  fi
   previous=$output
 done
 case "$output" in
@@ -249,6 +254,99 @@ for (const failure of ['second', 'always']) {
     if (failure === 'second') assert.equal(reads, 4);
     else assert.ok(reads >= 1);
     assert.equal(statSync(f.path('move-request')).size, 1);
+  });
+}
+
+test('Q1510 repeating an unconfirmed goto stays unsettled until two pictures match', async (t) => {
+  const f = fixture(t);
+  f.write('fail-thumb', 'always');
+  const { api } = await f.bridge();
+  const goto = async () => {
+    const response = await api('goto', { pan: 10, tilt: 0, width: 320 });
+    assert.equal(response.status, 200);
+    assert.ok((await response.arrayBuffer()).byteLength);
+    assert.equal(response.headers.get('x-gj-pan'), '10');
+    return response.headers.get('x-gj-settled');
+  };
+  assert.equal(await goto(), '0');
+  const previews = statSync(f.path('snapshot-request')).size;
+  // Same target, nothing to move: the earlier timeout must still stand.
+  assert.equal(await goto(), '0');
+  assert.ok(statSync(f.path('snapshot-request')).size > previews);
+  assert.equal(statSync(f.path('move-request')).size, 1);
+  // Fresh matching pictures for this pose confirm it, still without a move.
+  rmSync(f.path('fail-thumb'));
+  assert.equal(await goto(), '1');
+  assert.equal(await goto(), '1');
+  assert.equal(statSync(f.path('move-request')).size, 1);
+});
+
+test('Q1511 a goto whose requester leaves stops taking previews but keeps the movement guard', async (t) => {
+  const f = fixture(t);
+  f.write('fail-thumb', 'always');
+  const { api } = await f.bridge();
+  const client = new AbortController();
+  // A 14.5-second travel estimate: without cancellation it polls throughout.
+  const trip = api('goto', { pan: 200, tilt: 0 }, client.signal).catch(
+    (e) => e,
+  );
+  await until(() => existsSync(f.path('snapshot-request')));
+  client.abort();
+  assert.equal((await trip).name, 'AbortError');
+  await sleep(300);
+  const previews = statSync(f.path('snapshot-request')).size;
+  await sleep(1200);
+  assert.equal(statSync(f.path('snapshot-request')).size, previews);
+  assert.equal(existsSync(f.path('full-snapshot-request')), false);
+  // The trip was never confirmed, so a competing move still waits.
+  assert.equal((await api('move', { dx: 10 })).status, 429);
+  assert.equal(statSync(f.path('move-request')).size, 1);
+});
+
+for (const leave of [true, false]) {
+  test(`Q1512 a stalled final goto conversion ${leave ? 'dies with its departed requester' : 'times out for a waiting requester'}`, async (t) => {
+    const f = fixture(t);
+    f.write('fail-thumb', 'always');
+    f.write('stall-reshape', '');
+    const alive = (pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const pid = () => Number(readFileSync(f.path('reshape-pid'), 'utf8'));
+    t.after(() => {
+      if (existsSync(f.path('reshape-pid')) && alive(pid()))
+        process.kill(pid(), 'SIGKILL');
+    });
+    // The waiting case gets a short conversion limit; the leaving case keeps
+    // the default (far longer than this test waits).
+    const { api } = await f.bridge(
+      undefined,
+      leave ? {} : { GJ_RESHAPE_MS: '400' },
+    );
+    const client = new AbortController();
+    const started = performance.now();
+    const trip = api('goto', { pan: 10, tilt: 0 }, client.signal).catch(
+      (e) => e,
+    );
+    await until(() => existsSync(f.path('reshape-pid')));
+    assert.ok(alive(pid()));
+    if (leave) {
+      client.abort();
+      assert.equal((await trip).name, 'AbortError');
+      await until(() => !alive(pid()), 1500);
+    } else {
+      const response = await trip;
+      assert.equal(response.status, 504);
+      assert.deepEqual(await response.json(), {
+        error: 'image conversion timed out',
+      });
+      assert.ok(performance.now() - started < 5000);
+      await until(() => !alive(pid()), 1500);
+    }
   });
 }
 

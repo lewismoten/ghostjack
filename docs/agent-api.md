@@ -53,9 +53,13 @@ curl -s -H "$H" -X POST $B/api/goto -d '{"shot":3}' -D headers.txt -o shot.jpg
 
 Returns a JPEG. Headers: `X-GJ-Pan` and `X-GJ-Tilt` (where it went, after
 clamping), `X-GJ-Settled` (`1` when two small pictures in a row matched, `0` if
-it gave up at the travel estimate; then take another snapshot). Optional `crop`
-`[x,y,w,h]` and `width` (default 1280). A second move inside a second gets 429;
-wait and retry.
+it gave up at the travel estimate; then take another snapshot). Repeating a goto
+that answered `0` to the same target moves nothing and stays `0` until two fresh
+pictures match there (it looks for up to 1.5 s). Optional `crop` `[x,y,w,h]` and
+`width` (default 1280). A second move inside a second gets 429; wait and retry.
+If the caller disconnects, the bridge stops its pictures and conversions at
+once, but an unconfirmed trip still holds off other moves for its full estimate.
+A final conversion stuck for 10 seconds answers 504.
 
 ## Watch: `POST /api/clip`
 
