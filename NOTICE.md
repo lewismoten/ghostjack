@@ -1163,3 +1163,15 @@ visible across ticket eviction, blocked repeat scans from a fresh browser, and
 cleared the selected shot when its location became uncertain. Jack in recovers
 from malformed cached steps. Survey tests mark the held frame, and route
 planning skips a redundant range check (Q1482–Q1487).
+
+Claude Opus (Anthropic, `claude-opus-5-5`) gave every camera snapshot a
+30-second deadline covering its request and body, so a held or partial JPEG
+times out, keeps the last good picture and lets Stills retry (Q1492). Tape
+images saved before crops were recorded keep View, Download and Save but refuse
+box zoom until a fresh camera frame, and their copies stay unmarked instead of
+claiming a full-sensor crop (Q1493). Four zoomed-area buttons move the digital
+crop by keyboard or click without moving the camera, and the zoom range keeps
+the chosen center (Q1494). A saved shot whose crop lies beyond or between the
+range's zoom steps is recalled at the nearest step around the same center, with
+a status line saying so, so the request, the readout and the range agree; the
+stored shot is unchanged (Q1495).
