@@ -43,6 +43,9 @@ async function openApp(
     } else if (isolate === 'ir-poll') {
       // Run the page's own infrared status poll on demand (Q1426).
       appSource += '\nglobalThis.testPollIR = () => pollIR();\n';
+      // The camera's latest reported state, which a displayed still no
+      // longer follows (Q1459).
+      appSource += '\nglobalThis.testIR = () => ir;\n';
     } else if (isolate === 'say-jobs') {
       // A read-only observer on the speech job records (Q1291).
       appSource +=
@@ -13064,6 +13067,50 @@ const nineShots = (pan, name = 's') =>
   }));
 
 // A bridge whose nine shots are loaded and whose first snapshot has settled.
+// Q1457: identical textured 160x90 frames (deterministic gray noise, seed
+// 17), so Strip scan measures every step as a still one.
+async function texturedSnapshots(page) {
+  await page.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 160;
+    canvas.height = 90;
+    const g = canvas.getContext('2d');
+    const img = g.createImageData(160, 90);
+    let seed = 17;
+    for (let i = 0; i < img.data.length; i += 4) {
+      seed = (seed * 16807) % 2147483647;
+      img.data[i] = img.data[i + 1] = img.data[i + 2] = 30 + (seed % 190);
+      img.data[i + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+    globalThis.probe.snapshotFrame = await new Promise((r) =>
+      canvas.toBlob(r, 'image/png'),
+    );
+  });
+}
+// Q1459: one composited screen pixel inside the displayed still, tint and
+// all, as [r, g, b].
+async function stagePixel(page) {
+  const box = await page.locator('#snap').boundingBox();
+  const png = await page.screenshot({
+    clip: {
+      x: Math.round(box.x + box.width * 0.3),
+      y: Math.round(box.y + box.height * 0.6),
+      width: 1,
+      height: 1,
+    },
+  });
+  return page.evaluate(async (data) => {
+    const img = new Image();
+    img.src = 'data:image/png;base64,' + data;
+    await img.decode();
+    const c = document.createElement('canvas');
+    c.width = c.height = 1;
+    const g = c.getContext('2d');
+    g.drawImage(img, 0, 0);
+    return [...g.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+  }, png.toString('base64'));
+}
 async function surveyApp(
   page,
   { shots, calibrated, aimPan, panLimit, paused, withScene, isolate = '' } = {},
@@ -17351,9 +17398,7 @@ export const surveyRaceCases = [
         });
       });
       await page.evaluate(() => globalThis.testPollIR());
-      await page.waitForFunction(() =>
-        document.getElementById('stage').classList.contains('ir'),
-      );
+      await page.waitForFunction(() => globalThis.testIR());
       await page.evaluate(async () => {
         globalThis.probe.releaseDecodes();
         await Promise.all(globalThis.probe.decodes);
@@ -17618,11 +17663,7 @@ export const surveyRaceCases = [
             });
             return globalThis.testPollIR();
           }, on);
-          await page.waitForFunction(
-            (on) =>
-              document.getElementById('stage').classList.contains('ir') === on,
-            on,
-          );
+          await page.waitForFunction((on) => globalThis.testIR() === on, on);
         };
         if (from) await poll(true);
         await colorSnapshots(page, 'red');
@@ -17669,6 +17710,437 @@ export const surveyRaceCases = [
       30_000,
     ]),
   ),
+  [
+    'Q1454: a refresh whose timer expires during a held survey picture runs once the grid closes',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(10),
+        aimPan: 0,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const startup = await lastFrameColor(page);
+      assert.notEqual(startup, 'red');
+      const trace = () => page.evaluate(() => globalThis.probe.snapshotUrls);
+      const before = (await trace()).length;
+      await page.evaluate(() => (globalThis.probe.holdMove = true));
+      await nudgeRight(page);
+      await page.waitForFunction(() => globalThis.probe.resumeMove);
+      await page.locator('#keyAll').press('a');
+      await statusIs(page, /^All shots: waiting for the previous move\.$/);
+      await page.evaluate(() => {
+        globalThis.probe.holdProfiled = true;
+        globalThis.probe.holdMove = false;
+        globalThis.probe.resumeMove();
+      });
+      await page.waitForFunction(
+        () =>
+          document.getElementById('pose').textContent ===
+          'Pan +10 · Tilt 0 (estimated)',
+      );
+      await page.clock.runFor(700);
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      // The owed refresh's deadline (1,000 ms after the reply) passes while
+      // the survey's one picture is still out.
+      await page.clock.runFor(400);
+      assert.deepEqual((await trace()).slice(before), ['profiled']);
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => {
+        globalThis.probe.failProfiledFrom = 0;
+        globalThis.probe.holdProfiled = false;
+        globalThis.probe.resumeProfiled();
+      });
+      const result =
+        'No shots taken. 9 failed (shots 1, 2, 3, 4, 5, 6, 7, 8, 9): failed.';
+      await statusIs(page, /^No shots taken/);
+      assert.equal(await page.locator('#status').textContent(), result);
+      await page.evaluate(() => document.getElementById('gridClose').click());
+      await statusIs(page, /^Grid closed\.$/);
+      for (let i = 0; i < 60; i++) {
+        if ((await lastFrameColor(page)) === 'red') break;
+        await page.clock.runFor(100);
+      }
+      assert.deepEqual((await trace()).slice(before), ['profiled', 'full']);
+      assert.equal(await lastFrameColor(page), 'red', 'the frame refreshed');
+      assert.equal(await stageColor(page), 'red');
+      await page.clock.runFor(2000);
+      // The line that followed the survey keeps the status; nothing failed.
+      assert.equal(await page.locator('#status').textContent(), 'Grid closed.');
+      assert.ok(await page.locator('#frameNotice').isHidden());
+      assert.deepEqual((await trace()).slice(before), ['profiled', 'full']);
+    },
+    30_000,
+  ],
+  [
+    'Q1458: the refresh a held nudge owes keeps a newer line chosen after the failed survey',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(10),
+        aimPan: 0,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const trace = () => page.evaluate(() => globalThis.probe.snapshotUrls);
+      const before = (await trace()).length;
+      await page.evaluate(() => {
+        globalThis.probe.holdMove = true;
+        globalThis.probe.failProfiledFrom = 0;
+      });
+      await nudgeRight(page);
+      await page.waitForFunction(() => globalThis.probe.resumeMove);
+      await page.locator('#keyAll').press('a');
+      await statusIs(page, /^All shots: waiting for the previous move\.$/);
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => {
+        globalThis.probe.holdMove = false;
+        globalThis.probe.resumeMove();
+      });
+      await page.waitForFunction(
+        () =>
+          document.getElementById('pose').textContent ===
+          'Pan +10 · Tilt 0 (estimated)',
+      );
+      await page.clock.runFor(700);
+      await statusIs(page, /^No shots taken/);
+      assert.deepEqual((await trace()).slice(before), ['profiled']);
+      // A newer line from the person replaces the survey result.
+      await chooseFineAim(page);
+      const line = 'Aim speed: fine (4 a step).';
+      for (let i = 0; i < 40; i++) {
+        if ((await lastFrameColor(page)) === 'red') break;
+        await page.clock.runFor(100);
+      }
+      assert.deepEqual((await trace()).slice(before), ['profiled', 'full']);
+      assert.equal(await lastFrameColor(page), 'red', 'the frame refreshed');
+      await page.clock.runFor(2000);
+      assert.equal(await page.locator('#status').textContent(), line);
+      assert.ok(await page.locator('#frameNotice').isHidden());
+    },
+    30_000,
+  ],
+  [
+    'Q1458: a failed refresh a held nudge owes reports in the frame notice, not over a newer line',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(10),
+        aimPan: 0,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.evaluate(() => {
+        globalThis.probe.holdMove = true;
+        globalThis.probe.failProfiledFrom = 0;
+      });
+      await nudgeRight(page);
+      await page.waitForFunction(() => globalThis.probe.resumeMove);
+      await page.locator('#keyAll').press('a');
+      await statusIs(page, /^All shots: waiting for the previous move\.$/);
+      await page.evaluate(() => {
+        globalThis.probe.holdMove = false;
+        globalThis.probe.resumeMove();
+      });
+      await page.waitForFunction(
+        () =>
+          document.getElementById('pose').textContent ===
+          'Pan +10 · Tilt 0 (estimated)',
+      );
+      await page.clock.runFor(700);
+      await statusIs(page, /^No shots taken/);
+      await chooseFineAim(page);
+      await page.evaluate(() => (globalThis.probe.failSnapshot = true));
+      await page.clock.runFor(600);
+      await page
+        .locator('#frameNotice')
+        .waitFor({ state: 'visible', timeout: 5000 });
+      assert.equal(
+        await page.locator('#frameNotice').textContent(),
+        'Frame refresh failed: failed.',
+      );
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'Aim speed: fine (4 a step).',
+      );
+    },
+    30_000,
+  ],
+  ...[
+    ['cancellation', false],
+    ['its deadline', true],
+  ].map(([name, deadline]) => [
+    `Q1455: a stalled Strip scan picture decode ends at ${name} while the decode is still held`,
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(0),
+        aimPan: 0,
+        isolate: 'strip',
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await settleShotPics(page);
+      const old = await rawPics(page);
+      await page.keyboard.press('o');
+      await page.locator('.sphereview').waitFor();
+      await page.evaluate(async () => {
+        globalThis.probe.holdMove = true;
+        await globalThis.testOpenStrips();
+      });
+      await page.getByRole('button', { name: /Start the strip scan/ }).click();
+      await page.waitForFunction(() => globalThis.probe.resumeMove, null, {
+        timeout: 20_000,
+      });
+      // Acknowledge the first step; the next picture's decode never ends.
+      await holdDecodes(page, false, { profiledOnly: true });
+      await page.evaluate(() => {
+        globalThis.probe.holdMove = false;
+        globalThis.probe.resumeMove();
+      });
+      await page.waitForFunction(
+        () => globalThis.probe.heldDecodes >= 1,
+        null,
+        {
+          timeout: 20_000,
+        },
+      );
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 500));
+      const profiled = () =>
+        page.evaluate(
+          () =>
+            globalThis.probe.snapshotUrls.filter((s) => s === 'profiled')
+              .length,
+        );
+      if (deadline) {
+        // Each attempt is bounded; four stalled attempts end the scan.
+        const status = page.locator('#status');
+        // Jump over each deadline: the open Sphere draws every frame of a
+        // stepped clock, which makes runFor slow here.
+        for (let i = 0; i < 40; i++) {
+          if (/^Strip scan failed/.test(await status.textContent())) break;
+          await page.clock.fastForward(2000);
+          await page.clock.runFor(50);
+        }
+        assert.equal(
+          await status.textContent(),
+          'Strip scan failed: the picture did not decode in time Partial coverage.',
+        );
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.heldDecodes),
+          4,
+        );
+        assert.deepEqual(
+          await page.evaluate(() =>
+            globalThis.probe.moveRequests.map(([, b]) => [b.dx, b.dy]),
+          ),
+          [[-4, 0]],
+        );
+        return;
+      }
+      const before = await profiled();
+      await page.locator('#keyAll').press('a');
+      const stop = /^All shots stopped\. A Strip scan step ended unmeasured/;
+      for (let i = 0; i < 40; i++) {
+        if (stop.test(await page.locator('#status').textContent())) break;
+        await page.clock.runFor(250);
+      }
+      // The decode is still held: cancellation alone ended the wait.
+      assert.equal(await page.evaluate(() => globalThis.probe.heldDecodes), 1);
+      await statusIs(page, stop);
+      assert.equal(await page.locator('#grid .fresh').count(), 0);
+      assert.equal(await profiled(), before, 'no further picture');
+      // A bitmap that arrives late is closed unused.
+      await page.evaluate(async () => {
+        globalThis.probe.restoreDecodes();
+        globalThis.probe.releaseDecodes();
+        await Promise.all(globalThis.probe.decodes);
+      });
+      await page.clock.runFor(3000);
+      await settleShotPics(page);
+      assert.equal(await page.locator('#grid .fresh').count(), 0);
+      assert.equal(await rawPics(page), old);
+      await statusIs(page, stop);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.moveRequests.map(([, b]) => [b.dx, b.dy]),
+        ),
+        [[-4, 0]],
+      );
+    },
+    60_000,
+  ]),
+  [
+    "Q1456: a canceled Strip scan leaves the replacement survey's failure on the status line",
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(0),
+        aimPan: 0,
+        isolate: 'strip',
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.keyboard.press('o');
+      await page.locator('.sphereview').waitFor();
+      await page.evaluate(() => globalThis.testOpenStrips());
+      await page.getByRole('button', { name: /Start the strip scan/ }).click();
+      await statusIs(page, /^Looking for the left wall\.$/);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 400));
+      await page.evaluate(() => (globalThis.probe.failProfiledFrom = 0));
+      const result =
+        'No shots taken. 9 failed (shots 1, 2, 3, 4, 5, 6, 7, 8, 9): failed.';
+      await page.locator('#keyAll').press('a');
+      for (let i = 0; i < 40; i++) {
+        if ((await page.locator('#status').textContent()) === result) break;
+        await page.clock.runFor(100);
+      }
+      assert.equal(await page.locator('#status').textContent(), result);
+      // The scan's own wait ends after the survey: it notes its stop in its
+      // panel and leaves the survey's line alone.
+      await page.clock.runFor(1800);
+      await page.waitForFunction(
+        () =>
+          document.querySelector('.stripnote').textContent ===
+          'Strip scan stopped. Partial coverage.',
+      );
+      assert.equal(await page.locator('#status').textContent(), result);
+      assert.ok(await page.locator('#grid').isVisible());
+      assert.equal(
+        await page.evaluate(() => (globalThis.probe.moveRequests ?? []).length),
+        0,
+      );
+    },
+    40_000,
+  ],
+  [
+    'Q1457: a step confirmed still at the left wall is settled before the first row starts',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(0),
+        aimPan: 0,
+        isolate: 'strip',
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.keyboard.press('o');
+      await page.locator('.sphereview').waitFor();
+      await texturedSnapshots(page);
+      // Hold the first row's baseline read: the third profiled read after
+      // the third (still) step. The step before it already has its two
+      // settled, matching pictures.
+      await page.evaluate(async () => {
+        const probe = globalThis.probe;
+        const fetch = window.fetch;
+        let afterThird = 0;
+        window.fetch = async (url, options) => {
+          if (
+            /\/api\/snapshot\.jpg\?profile=/.test(url) &&
+            (probe.moveRequests ?? []).length === 3 &&
+            ++afterThird === 3
+          ) {
+            probe.rowReadHeld = true;
+            await new Promise((resolve) => (probe.releaseRowRead = resolve));
+          }
+          return fetch(url, options);
+        };
+        await globalThis.testOpenStrips();
+      });
+      await page.getByRole('button', { name: /Start the strip scan/ }).click();
+      await page.waitForFunction(() => globalThis.probe.rowReadHeld, null, {
+        timeout: 40_000,
+      });
+      const moves = () =>
+        page.evaluate(() =>
+          globalThis.probe.moveRequests.map(([, b]) => [b.dx, b.dy]),
+        );
+      assert.deepEqual(await moves(), [
+        [-4, 0],
+        [-4, 0],
+        [-4, 0],
+      ]);
+      await page.locator('#keyAll').press('a');
+      await page.evaluate(() => globalThis.probe.releaseRowRead());
+      const status = page.locator('#status');
+      for (let i = 0; i < 100; i++) {
+        if (/^All shots taken/.test(await status.textContent())) break;
+        await page.waitForTimeout(100);
+      }
+      assert.equal(
+        await status.textContent(),
+        'All shots taken. Press one to go there.',
+      );
+      assert.equal(await page.locator('#grid .fresh').count(), 9);
+      assert.deepEqual(await moves(), [
+        [-4, 0],
+        [-4, 0],
+        [-4, 0],
+      ]);
+    },
+    60_000,
+  ],
+  ...[false, true].map((from) => [
+    `Q1459: the displayed still keeps its own infrared tint when a poll turns infrared ${from ? 'off' : 'on'} during its decode`,
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(0),
+        aimPan: 0,
+        isolate: 'ir-poll',
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const poll = async (on) => {
+        await page.evaluate((on) => {
+          globalThis.probe.statusBody = JSON.stringify({
+            night: 'auto',
+            inNightVision: on,
+          });
+          return globalThis.testPollIR();
+        }, on);
+        await page.waitForFunction((on) => globalThis.testIR() === on, on);
+      };
+      if (from) await poll(true);
+      await colorSnapshots(page, 'rgb(128, 128, 128)');
+      await holdDecodes(page);
+      await page.locator('#shot').click();
+      await page.waitForFunction(() => globalThis.probe.heldDecodes >= 1);
+      await poll(!from);
+      await page.evaluate(async () => {
+        globalThis.probe.restoreDecodes();
+        globalThis.probe.releaseDecodes();
+        await Promise.all(globalThis.probe.decodes);
+      });
+      await statusIs(page, /^Hold that frame\. Snapshot taken\.$/);
+      const tinted = ([r, g, b]) => r - g > 60 && r - b > 60;
+      // The stage's own overlays darken the still; untinted stays neutral.
+      const gray = ([r, g, b]) =>
+        Math.max(r, g, b) - Math.min(r, g, b) <= 6 && r > 20;
+      const check = async (why) => {
+        const pixel = await stagePixel(page);
+        assert.ok(from ? tinted(pixel) : gray(pixel), `${why}: ${pixel}`);
+        assert.equal(
+          await page
+            .locator('#stage')
+            .evaluate((el) => el.classList.contains('ir')),
+          from,
+        );
+      };
+      await check('after the decode');
+      await page.waitForFunction(() =>
+        localStorage.getItem('lastFrame')?.includes('"ir":'),
+      );
+      assert.equal(
+        await page.evaluate(
+          () => JSON.parse(localStorage.getItem('lastFrame')).ir,
+        ),
+        from,
+      );
+      assert.equal(await lastFrameColor(page), '128,128,128');
+      // A later poll the other way still does not retint this still.
+      await poll(from);
+      await poll(!from);
+      await check('after another poll');
+    },
+    30_000,
+  ]),
   ...[false, true].map((failed) => [
     `Q1406: Sphere keeps a completed survey result during the final save after a ${failed ? 'failed' : 'successful'} last stop`,
     async (page) => {

@@ -1081,3 +1081,14 @@ Hermes Agent / OpenAI Codex (`gpt-6.2-astra`) added browser coverage for
 unchanged frame ages after Forget, successive Forget generations, and visible
 caption text. It also checked the model's rendered colors, pointer capture on a
 stationary press, and keyboard focus on saved-shot buttons (Q1445–Q1450).
+
+Claude Opus (Claude Code, `claude-opus-5-5`) kept the settled refresh a scan
+holds back owed on its connection, so it runs once the survey grid closes
+(Q1454). Strip scan picture decodes now end at cancellation or a deadline, and
+a late bitmap is closed unused (Q1455). A canceled Strip scan notes its stop in
+its own panel without replacing a newer status line (Q1456). A step measured
+still at a wall is settled as a zero move, so All shots no longer reports it as
+unmeasured (Q1457). An owed refresh keeps any line written after a survey spoke
+and reports its failure in the frame notice (Q1458). A displayed still keeps
+the infrared tint of the moment its bytes arrived, while live video follows the
+camera (Q1459). Browser regressions cover each case.
