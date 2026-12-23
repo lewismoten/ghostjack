@@ -1040,3 +1040,7 @@ case.
 OpenAI Codex fixed late survey thumbnail saves, panorama checkpoint and
 startup-frame announcements, and the attribution and truncation of shot
 failures. It added browser regressions for Q1415–Q1421.
+
+OpenAI Codex extended the Q1381–Q1385 browser regressions for survey and drag
+cancellation, legacy frame ages across restores and Forget, and capture IDs
+within and across tabs (Q1429–Q1433).
