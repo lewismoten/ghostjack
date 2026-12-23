@@ -1117,3 +1117,14 @@ Codex fixed Strip scan's treatment of significant reverse image shifts so
 uncertain movement cannot settle as zero or confirm a wall (Q1466), removed the
 unreachable still callback (Q1473), and added signed-shift regressions and real
 bridge ticket settlement checks for stationary steps (Q1474).
+
+Claude Opus (Claude Code, `claude-opus-5-5`) kept a stopped Strip scan step
+unmeasured for every tab and device on the bridge: the bridge lists its ticket
+as unmeasured until a measurement or Find limits settles it, and another tab's
+write no longer clears it from the shared browser cache (Q1460). All shots now
+files a picture only while the pose it was asked from still stands at its stop
+within the current limits, so a shared aim change during the read is recorded
+as a failed stop (Q1461). Shot keys and SET refuse an unmeasured pose, with no
+current-location mark, while clearing a slot still works (Q1462). Browser
+regressions cover two tabs, a fresh browser, the current and next survey stops,
+and the shot keys.

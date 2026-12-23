@@ -25698,6 +25698,434 @@ export const surveyRaceCases = [
   ],
 ];
 
+// ---- Q1460-Q1462: the unmeasured-pose guard across tabs, stops and keys ----
+
+// A disposable bridge whose motor sits at -4 after a stopped Strip scan
+// step: frames are red only there. Shared by Q1460 and Q1462.
+async function stopUnmeasuredStep(page, client, motorFrames) {
+  let motor = 0;
+  client.moved = async ({ dx }) => {
+    motor += dx;
+    await motorFrames(motor);
+  };
+  await page.clock.fastForward(3000);
+  await page.locator('#keySphere').press('o');
+  await page.locator('.sphereview').waitFor();
+  await page.evaluate(() => globalThis.testOpenStrips());
+  client.holdMove = true;
+  const held = new Promise((resolve) => (client.held = resolve));
+  await page
+    .getByRole('button', { name: /Start the strip scan/ })
+    .evaluate((b) => b.click());
+  for (let i = 0; i < 60 && !client.movements.length; i++) {
+    await page.clock.fastForward(250);
+    await page.waitForTimeout(20); // allow native decode and the bridge reply
+  }
+  await held;
+  assert.equal(motor, -4);
+  await page
+    .getByRole('button', { name: 'Stop the strip scan' })
+    .evaluate((b) => b.click());
+  client.holdMove = false;
+  client.release();
+  await aimReady(page);
+  await page.clock.fastForward(3000);
+  await statusIs(page, /^Strip scan stopped/);
+  return () => motor;
+}
+const configureShots = (p, shots) =>
+  p.evaluate((s) => (globalThis.probe.shots = s), shots);
+// The page's next first-frame request once a Jack-in's aim has loaded.
+async function nextStartupFrame(p) {
+  const before = await p.evaluate(() => globalThis.probe.snapshotUrls.length);
+  for (let i = 0; i < 40; i++) {
+    if ((await p.evaluate(() => globalThis.probe.snapshotUrls.length)) > before)
+      break;
+    await p.clock.runFor(100);
+  }
+  await p.clock.runFor(1200);
+}
+async function refusesAllShots(p) {
+  await p.locator('#keyAll').press('a');
+  await p.clock.fastForward(1500);
+  await p.waitForFunction(() =>
+    /^(All shots stopped|All shots taken|No shots taken|Only)/.test(
+      document.getElementById('status').textContent,
+    ),
+  );
+  assert.equal(await p.locator('#grid .fresh').count(), 0, 'fresh cells');
+  assert.match(
+    await p.locator('#status').textContent(),
+    /^All shots stopped\. A Strip scan step ended unmeasured/,
+  );
+}
+const pictureColors = async (p) =>
+  Object.values((await shotPicRecords(p)).A ?? {});
+
+const unmeasuredPoseCases = [
+  ...['second tab', 'fresh browser'].map((who) => [
+    `Q1460: a ${who} on the same bridge keeps a stopped Strip scan step unmeasured`,
+    async (page) => {
+      const context =
+        who === 'fresh browser'
+          ? await page.context().browser().newContext()
+          : page.context();
+      try {
+        await withAimBridge(
+          page,
+          { pan: 0, tilt: 0 },
+          async (client, attach, read) => {
+            const tabs = [page];
+            const frames = (motor) =>
+              Promise.all(
+                tabs.map((p) =>
+                  colorSnapshots(p, motor === -4 ? 'red' : 'black'),
+                ),
+              );
+            await configureShots(page, nineShots(0));
+            await client.connect();
+            await settleFirstSnapshot(page);
+            await statusIs(page, /^Fresh frame/);
+            await page.waitForFunction(() =>
+              localStorage.getItem(
+                'gm-shotpics:' + location.origin + '/A:slot:9',
+              ),
+            );
+            let other, peer;
+            if (who === 'second tab') {
+              // Already connected before the scan, sharing this storage.
+              other = await context.newPage();
+              await other.goto(new URL(page.url()).origin);
+              peer = await attach(other);
+              tabs.push(other);
+              await configureShots(other, nineShots(0));
+              await peer.connect();
+              await settleFirstSnapshot(other);
+              await statusIs(other, /^Fresh frame/);
+              await settleShotPics(other);
+            }
+            await settleShotPics(page);
+            const old = await rawPics(page);
+            assert.ok(!(await pictureColors(page)).includes('red'));
+            const motor = await stopUnmeasuredStep(page, client, frames);
+            await refusesAllShots(page);
+            assert.equal((await cachedAim(page, 'A')).stripSteps.length, 1);
+            assert.deepEqual((await read()).openMoves, [1]);
+            if (other) {
+              // The second tab Jacks in again: its pose write must not clear
+              // the first tab's record, and its own aim read learns the step.
+              await frames(motor());
+              await peer.connect();
+              await nextStartupFrame(other);
+              assert.equal(
+                (await cachedAim(page, 'A')).stripSteps?.length,
+                1,
+                'the shared cache keeps the unmeasured step',
+              );
+              await refusesAllShots(other);
+              assert.match(
+                await other.locator('#pose').textContent(),
+                /Strip scan step unmeasured/,
+              );
+              assert.deepEqual(peer.movements, []);
+              // The original tab reloads from that shared cache.
+              const again = await attach(page);
+              await configureShots(page, nineShots(0));
+              await frames(motor());
+              await again.connect();
+              await settleFirstSnapshot(page);
+              await page.clock.runFor(1200);
+              await refusesAllShots(page);
+              assert.match(
+                await page.locator('#pose').textContent(),
+                /Strip scan step unmeasured/,
+              );
+              assert.deepEqual(again.movements, []);
+            } else {
+              // A browser with no local record at all learns the step from
+              // the bridge before its startup frame can file thumbnails.
+              await context.addInitScript(() => {
+                globalThis.testStoredPictures = (key) => {
+                  const pictures = {};
+                  let present = false;
+                  for (let slot = 1; slot <= 9; slot++) {
+                    const raw = localStorage.getItem(`${key}:slot:${slot}`);
+                    if (raw === null) continue;
+                    present = true;
+                    const entry = JSON.parse(raw);
+                    if (entry) pictures[slot] = entry;
+                  }
+                  return present ? JSON.stringify(pictures) : null;
+                };
+              });
+              const fresh = await context.newPage();
+              await fresh.goto(page.url());
+              const device = await attach(fresh);
+              tabs.push(fresh);
+              await configureShots(fresh, nineShots(0));
+              await frames(motor());
+              await device.connect();
+              await settleFirstSnapshot(fresh);
+              await fresh.clock.runFor(1200);
+              await settleShotPics(fresh);
+              assert.deepEqual(
+                await pictureColors(fresh),
+                [],
+                'startup thumbnails',
+              );
+              await refusesAllShots(fresh);
+              await settleShotPics(fresh);
+              assert.deepEqual(await rawPics(fresh), null);
+              assert.match(
+                await fresh.locator('#pose').textContent(),
+                /Strip scan step unmeasured/,
+              );
+              assert.deepEqual(device.movements, []);
+            }
+            await page.evaluate(() => globalThis.testStripPicWrite);
+            await settleShotPics(page);
+            assert.equal(await rawPics(page), old);
+            assert.ok(!(await pictureColors(page)).includes('red'));
+            assert.equal(motor(), -4);
+            assert.deepEqual(client.movements, [['/api/move', 200]]);
+            const shared = await read();
+            assert.deepEqual(
+              [shared.openMoves, shared.unmeasured, shared.pan],
+              [[1], [1], 0],
+            );
+          },
+          'strip-guard',
+        );
+      } finally {
+        if (who === 'fresh browser') await context.close();
+      }
+    },
+    60_000,
+  ]),
+  ...['current stop', 'current stop beyond the limits', 'next stop'].map(
+    (where) => [
+      `Q1461: All shots files no picture once its ${where} moved under a shared aim write`,
+      async (page) => {
+        const next = where === 'next stop';
+        const start = {
+          pan: next ? 100 : 90,
+          tilt: 0,
+          panMin: -100,
+          panMax: 100,
+          tiltMin: -20,
+          tiltMax: 20,
+        };
+        await withAimBridge(
+          page,
+          start,
+          async (client, attach, read, replace) => {
+            await configureShots(
+              page,
+              nineShots((n) => (next && n > 1 ? 95 : 100)),
+            );
+            await client.connect();
+            await settleFirstSnapshot(page);
+            await statusIs(page, /^Fresh frame/);
+            await page.clock.runFor(1200);
+            await settleShotPics(page);
+            const old = await storedPics(page);
+            if (!next) {
+              // The Q1451 held-picture route: a held +10 nudge, then A.
+              client.holdMove = true;
+              const held = new Promise((resolve) => (client.held = resolve));
+              await nudgeRight(page);
+              await held;
+              await page.locator('#keyAll').press('a');
+              await statusIs(page, /waiting for the previous move/);
+              await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+              client.holdMove = false;
+              client.release();
+              await page.waitForFunction(() =>
+                document
+                  .getElementById('pose')
+                  .textContent.startsWith('Pan +100 '),
+              );
+              await page.clock.runFor(700);
+            } else {
+              // Stop 1 is taken as usual; the survey travels on to stop 2
+              // and holds that picture instead.
+              await page.locator('#keyAll').press('a');
+              await page.locator('#grid [data-cell="1"].fresh').waitFor();
+              // Hold stop 2's own picture, not the trip's arrival reads.
+              await page.evaluate(() => {
+                let armed = true;
+                Object.defineProperty(globalThis.probe, 'holdProfiled', {
+                  configurable: true,
+                  get: () =>
+                    armed &&
+                    !/moving/.test(document.getElementById('pose').textContent),
+                  set: (on) => {
+                    armed = on;
+                  },
+                });
+                globalThis.probe.resumeProfiled = null;
+              });
+              for (let i = 0; i < 60; i++) {
+                if (
+                  await page.evaluate(() => !!globalThis.probe.resumeProfiled)
+                )
+                  break;
+                await page.clock.runFor(100);
+              }
+              assert.deepEqual(
+                client.movements.map(([path]) => path),
+                ['/api/travel'],
+              );
+              await page.waitForFunction(() =>
+                document
+                  .getElementById('pose')
+                  .textContent.startsWith('Pan +95 '),
+              );
+            }
+            await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+            const release = () =>
+              page.evaluate(() => {
+                globalThis.probe.holdProfiled = false;
+                globalThis.probe.resumeProfiled();
+              });
+            const { revision, openMoves } = await read();
+            assert.equal(openMoves.length, next ? 0 : 1);
+            const writes = client.writes.length;
+            // Another writer moves the shared pose while the picture is out.
+            assert.equal(
+              (
+                await replace({
+                  ...start,
+                  pan: 40,
+                  ...(where.includes('beyond') && { panMin: -90, panMax: 90 }),
+                  settle: { revision, tickets: [] },
+                })
+              ).status,
+              200,
+            );
+            // The page's next debounced aim save (the nudge settlement, or
+            // the arrival at stop 2) conflicts and adopts the shared pose.
+            await page.clock.runFor(next ? 900 : 100);
+            const moved = next ? 'Pan +40 ' : 'Pan +50 ';
+            await page.waitForFunction(
+              (moved) =>
+                document.getElementById('pose').textContent.startsWith(moved),
+              moved,
+            );
+            assert.deepEqual(
+              client.writes.slice(writes).map(([, status]) => status),
+              [409],
+            );
+            await colorSnapshots(page, 'red');
+            await release();
+            for (let i = 0; i < 80; i++) {
+              if (
+                /shots taken/i.test(await page.locator('#status').textContent())
+              )
+                break;
+              await page.clock.runFor(100);
+            }
+            const status = await page.locator('#status').textContent();
+            assert.equal(
+              await page.locator('#grid .fresh').count(),
+              next ? 1 : 0,
+              `fresh cells (${status})`,
+            );
+            await page.clock.runFor(1000);
+            await settleShotPics(page);
+            const pics = await storedPics(page);
+            for (let n = next ? 2 : 1; n <= 9; n++)
+              assert.deepEqual(pics[n], old[n], `slot ${n} keeps its picture`);
+            assert.ok(!(await pictureColors(page)).includes('red'));
+            assert.match(
+              status,
+              next
+                ? /^Only 1 of 9 shots taken\. 8 failed \(shots 2, 3, 4, 5, 6, 7, 8, 9\): the position changed before its picture arrived\./
+                : /^No shots taken\. 9 failed \(shots 1, 2, 3, 4, 5, 6, 7, 8, 9\): the position changed before its picture arrived\./,
+            );
+            assert.deepEqual(
+              client.movements.map(([path]) => path),
+              next ? ['/api/travel'] : ['/api/move'],
+            );
+            assert.match(
+              await page.locator('#pose').textContent(),
+              next ? /^Pan \+40 / : /^Pan \+50 /,
+            );
+          },
+        );
+      },
+      40_000,
+    ],
+  ),
+  [
+    'Q1462: shot keys and SET refuse a pose a stopped Strip scan step left unmeasured',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client) => {
+          await configureShots(page, nineShots(0));
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          const motor = await stopUnmeasuredStep(page, client, (m) =>
+            colorSnapshots(page, m === -4 ? 'red' : 'black'),
+          );
+          await page.waitForFunction(() =>
+            /Strip scan step unmeasured/.test(
+              document.getElementById('pose').textContent,
+            ),
+          );
+          // Recall: no current-location mark and no move from the estimate.
+          await page.locator('#keyAll').press('1');
+          await page.clock.runFor(2000);
+          assert.equal(
+            await page.locator('#keys [aria-current]').count(),
+            0,
+            'no shot key marks the current location',
+          );
+          assert.equal(await page.locator('#keys .at').count(), 0);
+          assert.match(
+            await page.locator('#status').textContent(),
+            /^A Strip scan step ended unmeasured, .*Run Find limits before going to shot 1\.$/,
+          );
+          // SET: the current view is not saved at its last estimate.
+          await page.locator('#keyAll').press('s');
+          await page.locator('#keyAll').press('2');
+          await page.locator('#shotName').waitFor();
+          await page.locator('#shotName').fill('Here');
+          await page.locator('#shotName').press('Enter');
+          await page.clock.runFor(2000);
+          assert.deepEqual(
+            await page.evaluate(() => globalThis.probe.shotPosts),
+            [],
+            'no shot write from the unmeasured pose',
+          );
+          assert.match(
+            await page.locator('#status').textContent(),
+            /^Shot 2 not saved\. A Strip scan step/,
+          );
+          assert.equal(await page.locator('#keys [aria-current]').count(), 0);
+          // Clearing a slot needs no pose and stays available.
+          await page.locator('#keyAll').press('s');
+          await page.locator('#keyAll').press('3');
+          await page.locator('#shotClear').click();
+          await page.clock.runFor(1000);
+          await statusIs(page, /^Shot 3 cleared\./);
+          assert.deepEqual(
+            await page.evaluate(() => globalThis.probe.shotPosts),
+            [['A', null, 3]],
+          );
+          assert.equal(motor(), -4);
+          assert.deepEqual(client.movements, [['/api/move', 200]]);
+        },
+        'strip-guard',
+      );
+    },
+    40_000,
+  ],
+];
+
 // Shared browser fixtures for the storage suite.
 export {
   openApp,
@@ -25709,4 +26137,8 @@ export {
 };
 
 if (process.argv[1] === fileURLToPath(import.meta.url))
-  await runSphereTests([...reloadCases, ...surveyRaceCases]);
+  await runSphereTests([
+    ...reloadCases,
+    ...surveyRaceCases,
+    ...unmeasuredPoseCases,
+  ]);

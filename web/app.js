@@ -96,9 +96,19 @@ const moveReplyPending = (request) => !!request?.pose?.moveReplies?.size;
 const aimSessionReady = () =>
   connected && bridgeRequest?.ready && !bridgeRequest.trip;
 const aimReady = () => aimSessionReady() && !moveReplyPending(bridgeRequest);
+// Strip scan steps the bridge still lists as unmeasured, whichever tab or
+// device sent them, less any this page has since measured and not yet
+// settled (Q1460).
+const sharedUnmeasured = (state) =>
+  (state?.sharedAim?.unmeasured ?? []).filter(
+    (ticket) => !state.moves.some((move) => move.ticket === ticket),
+  );
+// A Strip scan step moved the camera by an amount no picture has measured.
+const stripUnmeasured = (state) =>
+  !!(state?.stripSteps.length || sharedUnmeasured(state).length);
 // Find limits and Strip scan both need pictures to establish where the neck is.
 const poseLost = (request) =>
-  !!(request?.pose?.findInterrupted || request?.pose?.stripSteps.length);
+  !!(request?.pose?.findInterrupted || stripUnmeasured(request?.pose));
 const controls = [
   'live',
   'sound',
@@ -1508,6 +1518,9 @@ function restoreLocalAim(request) {
       stripSteps: Array.isArray(mine?.stripSteps) ? mine.stripSteps : [],
       findInterrupted: mine?.findInterrupted === true || undefined,
     });
+    // This tab now holds the restored steps and clears them itself (Q1460).
+    const state = bridgePoses.get(key);
+    state.knownSteps = new Set(state.stripSteps.map((step) => step.attempt));
   }
   const state = (request.pose = bridgePoses.get(key));
   ({ pan, tilt, limits, lens } = state);
@@ -1521,9 +1534,34 @@ function cachePose(state) {
   if (state.travelUnconfirmed)
     record.travelUnconfirmed = state.travelUnconfirmed;
   if (state.pendingMoves.size) record.pendingMoves = [...state.pendingMoves];
-  if (state.stripSteps.length) record.stripSteps = state.stripSteps;
+  // Another tab's unmeasured steps in this browser's shared copy stay there
+  // until the bridge closes their tickets: a tab that never sent them cannot
+  // clear them by writing its own pose (Q1460).
+  const stripSteps = [...state.stripSteps, ...otherTabSteps(state)];
+  if (stripSteps.length) record.stripSteps = stripSteps;
   if (state.findInterrupted) record.findInterrupted = true;
   store.set(state.key, JSON.stringify(record));
+}
+// A ticket the bridge has issued and no longer lists as open is settled.
+const ticketClosed = (state, ticket) =>
+  ticket != null &&
+  ticket <= state.sharedAim?.issued &&
+  !state.sharedAim.openMoves?.includes(ticket);
+function otherTabSteps(state) {
+  let stored;
+  try {
+    stored = JSON.parse(store.get(state.key, 'null'))?.stripSteps;
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(stored)) return [];
+  return stored.filter(
+    (step) =>
+      typeof step?.attempt === 'string' &&
+      !state.knownSteps?.has(step.attempt) &&
+      !state.stripSteps.some((mine) => mine.attempt === step.attempt) &&
+      !ticketClosed(state, step.ticket),
+  );
 }
 function invalidatePoseFrames(request) {
   // Even a move away and back invalidates pending and held captures (Q993).
@@ -1592,6 +1630,10 @@ function reconcileAim(request, shared) {
   const open = new Set(shared.openMoves);
   state.moves = state.moves.filter(
     ({ ticket }) => !ticket || ticket > shared.issued || open.has(ticket),
+  );
+  // Another tab's Find limits can settle a step this page could not measure.
+  state.stripSteps = state.stripSteps.filter(
+    (step) => !ticketClosed(state, step.ticket),
   );
   // Re-center without a range and Find limits explicitly set a new origin.
   // A newer shared revision can already include that reset and subsequent moves.
@@ -1844,7 +1886,7 @@ function showPoseLabel() {
     $('pose').textContent = 'Position unknown. Run Find limits to measure it.';
     return;
   }
-  if (poseRequest?.pose?.stripSteps.length) {
+  if (stripUnmeasured(poseRequest?.pose)) {
     $('pose').textContent =
       `Pan ${sgn(pan)} · Tilt ${sgn(tilt)} (last estimate). Strip scan step unmeasured. Run Find limits to recover the position.`;
     return;
@@ -2392,6 +2434,11 @@ async function trackedMove(request, dx, dy, stripStep) {
   if (stripStep) {
     Object.assign(stripStep, { attempt, dx, dy });
     state.stripSteps.push(stripStep);
+    // Steps this tab sent are its own to clear from the shared cache.
+    state.knownSteps ??= new Set();
+    state.knownSteps.add(attempt);
+    if (state.knownSteps.size > 256)
+      state.knownSteps.delete(state.knownSteps.values().next().value);
   }
   state.pendingMoves.add(attempt);
   cachePose(state);
@@ -2403,13 +2450,13 @@ async function trackedMove(request, dx, dy, stripStep) {
   };
   movesInFlight.set(attempt, flight);
   try {
-    return await moveReceipt(request, flight, attempt, dx, dy);
+    return await moveReceipt(request, flight, attempt, dx, dy, !!stripStep);
   } finally {
     movesInFlight.delete(attempt);
     settle();
   }
 }
-async function moveReceipt(request, flight, attempt, dx, dy) {
+async function moveReceipt(request, flight, attempt, dx, dy, unmeasured) {
   const state = request.pose;
   let receipt, failure;
   (state.moveReplies ??= new Set()).add(attempt);
@@ -2417,7 +2464,16 @@ async function moveReceipt(request, flight, attempt, dx, dy) {
   try {
     receipt = await bridgeJson('/api/move', {
       method: 'POST',
-      body: JSON.stringify({ dx, dy, speed: 100, trackAim: true, attempt }),
+      // A Strip scan step stays unmeasured on the bridge until a picture
+      // measures it, so other tabs and devices see it too (Q1460).
+      body: JSON.stringify({
+        dx,
+        dy,
+        speed: 100,
+        trackAim: true,
+        attempt,
+        ...(unmeasured && { unmeasured: true }),
+      }),
     });
   } catch (e) {
     if (e.status >= 400 && e.status < 500) {
@@ -3166,8 +3222,10 @@ function setMode(on) {
 }
 const sameCrop = (a, b) =>
   (!a && !b) || (a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.002));
+// An unmeasured pose is at no shot, whatever its last estimate says (Q1462).
 function atShotLocation(s) {
   return (
+    !poseLost(poseRequest) &&
     Math.abs(s.pan - pan) < 2 &&
     Math.abs(s.tilt - tilt) < 2 &&
     sameCrop(s.crop, crop)
@@ -3217,6 +3275,14 @@ async function pressSlot(n) {
     await (request.trip?.finished ?? sleep(Math.ceil(settleLeft)));
     if (me !== aimRun || request !== bridgeRequest || request.picsRefreshing)
       return;
+  }
+  // Recall moves by the difference from the estimate. Like All shots, it
+  // waits for Find limits to measure a lost pose (Q1462).
+  if (poseLost(request)) {
+    atSlot = 0;
+    renderKeys();
+    setStatus(lostPoseLine(request, `going to shot ${n}`), true);
+    return;
   }
   const s = shots[n - 1] ?? CENTER;
   // zoom first, so the snapshot after the move is already framed
@@ -3482,6 +3548,12 @@ const beyondLimits = (pan, tilt) =>
     tilt < limits.tiltMin ||
     tilt > limits.tiltMax);
 const excludedShot = 'the shot is beyond the measured limits';
+const leftStop = 'the position changed before its picture arrived';
+// Why a lost pose refuses an action that needs it (Q1440, Q1462).
+const lostPoseLine = (request, action) =>
+  stripUnmeasured(request.pose)
+    ? `A Strip scan step ended unmeasured, so the camera may be a step off. Run Find limits before ${action}.`
+    : `Position unknown. Run Find limits before ${action}.`;
 async function survey(keyboard) {
   if (
     !connected ||
@@ -3573,7 +3645,7 @@ async function survey(keyboard) {
   // A stopped Strip scan step moved the camera by an unmeasured amount: every
   // picture could land beside its shot (Q1440).
   if (poseLost(request)) {
-    ctl.result = request.pose.stripSteps.length
+    ctl.result = stripUnmeasured(request.pose)
       ? 'All shots stopped. A Strip scan step ended unmeasured, so the camera may be a step off its shots. Run Find limits before taking the shots.'
       : 'Position unknown. Run Find limits before All shots, so each picture lands on its shot.';
     tell(ctl.result, true);
@@ -3647,6 +3719,22 @@ async function survey(keyboard) {
     if (!stopFailed) {
       const capture = shotCapture();
       const { cap } = capture;
+      // The picture belongs to this stop only while the estimate is at the
+      // stop, unchanged since the picture was asked for, and the current
+      // limits still reach it. A travel receipt or shared aim read can move
+      // the estimate or the range before or while the read is out: check
+      // before asking and again before it is painted, shown or saved (Q1461).
+      const issued = { pan, tilt, generation: request.poseGeneration };
+      const atStop = () =>
+        current() &&
+        !request.trip &&
+        !poseLost(request) &&
+        pan === issued.pan &&
+        tilt === issued.tilt &&
+        request.poseGeneration === issued.generation &&
+        !Math.round(st.pan - pan) &&
+        !Math.round(st.tilt - tilt) &&
+        !beyondLimits(st.pan, st.tilt);
       try {
         const q = st.crop
           ? `&crop=${st.crop.map((v) => v.toFixed(4)).join(',')}`
@@ -3655,7 +3743,7 @@ async function survey(keyboard) {
           `/api/snapshot.jpg?profile=p1${q}`,
           ctl.signal,
           expires,
-          current,
+          atStop,
           (bmp, blob, seenIr) => {
             // Paint the validated bitmap at this stop, before its read releases it.
             if (!st.crop && canPaintFrame(request))
@@ -3668,6 +3756,7 @@ async function survey(keyboard) {
           },
         );
         if (!current()) return;
+        if (!atStop()) throw new Error(leftStop);
         for (const n of st.slots) {
           const b = gridCell(n),
             img = b.querySelector('img');
@@ -3688,7 +3777,7 @@ async function survey(keyboard) {
       } catch (e) {
         if (!current()) return;
         stopFailed = true;
-        why = e.message || 'picture failed';
+        why = atStop() ? e.message || 'picture failed' : leftStop;
       }
     }
     if (!current()) return;
@@ -4725,6 +4814,15 @@ $('shotForm').onsubmit = (e) => {
     name = $('shotName').value.trim().slice(0, 24);
   if (n && !namingCurrent(n)) return;
   closeName();
+  // Saving the current view needs a measured pose; clearing never does (Q1462).
+  if (n && name && poseLost(bridgeRequest)) {
+    setStatus(
+      `Shot ${n} not saved. ${lostPoseLine(bridgeRequest, 'saving this view')}`,
+      true,
+    );
+    renderKeys();
+    return;
+  }
   if (n && name) storeShot(n, { name, pan, tilt, crop });
 };
 $('shotClear').onclick = () => {
@@ -6432,6 +6530,12 @@ $('limitsGo').onclick = async (event) => {
     // tickets with the reset, without adding old steps to this measurement.
     for (const { ticket } of request.pose.stripSteps)
       if (ticket) request.pose.moves.push({ dx: 0, dy: 0, ticket });
+    // Steps another tab or device left unmeasured close the same way. The
+    // reset drops any the bridge's open list has already pruned (Q1460).
+    const open = request.pose.sharedAim?.openMoves ?? [];
+    for (const ticket of sharedUnmeasured(request.pose))
+      if (open.includes(ticket))
+        request.pose.moves.push({ dx: 0, dy: 0, ticket });
     request.pose.stripSteps = [];
     request.pose.reset = {
       id: crypto.getRandomValues(new Uint32Array(4)).join('-'),

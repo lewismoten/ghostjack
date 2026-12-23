@@ -125,6 +125,7 @@ let aim = {
   revision: 0,
   issued: 0,
   openMoves: [],
+  unmeasured: [],
   journal: [],
   resets: [],
 };
@@ -211,10 +212,16 @@ function movementReceipt(b, accepted, travel) {
   // A receipt whose reply was lost is never settled (Q1210). Keep only the
   // newest tickets so the record stays bounded; a page still holding a pruned
   // ticket drops it on its next read instead of replaying it.
+  // A Strip scan step's displacement is known only once a picture measures
+  // it. Its ticket stays unmeasured here, for every browser and device, until
+  // a write settles it or Find limits resets the origin (Q1460).
   commitAim({
     ...aim,
     issued: ticket,
     openMoves: [...aim.openMoves, ticket].slice(-MAX_OPEN_MOVES),
+    ...(b.unmeasured === true && {
+      unmeasured: [...(aim.unmeasured ?? []), ticket].slice(-MAX_OPEN_MOVES),
+    }),
     journal,
   });
   return { ticket };
@@ -247,6 +254,13 @@ function setAim(b) {
     issued: aim.issued,
     ...(settle?.writer && { writer: settle.writer }),
     openMoves: aim.openMoves.filter((id) => !tickets.has(id)),
+    // Only a write naming an unmeasured ticket settles it. A reset (Find
+    // limits) also drops tickets the open list has already pruned, which no
+    // write can name any more; another write never clears one (Q1460).
+    unmeasured: (aim.unmeasured ?? []).filter(
+      (id) =>
+        !tickets.has(id) && (!settle?.reset || aim.openMoves.includes(id)),
+    ),
     journal: aim.journal ?? [],
     // Pages recognize their own committed re-centers by these IDs, even after
     // later writes from other browsers (Q1228).
