@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27182,6 +27182,341 @@ const mediumReviewCases = [
   ],
 ];
 surveyRaceCases.push(...mediumReviewCases);
+
+// A 320x160 red JPEG with a blue 80x40 center: a 4x centered crop is all
+// blue, the full frame has red corners (Q1488).
+const twoColorJpeg = (page) =>
+  page.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    Object.assign(canvas, { width: 320, height: 160 });
+    const g = canvas.getContext('2d');
+    g.fillStyle = 'red';
+    g.fillRect(0, 0, 320, 160);
+    g.fillStyle = 'blue';
+    g.fillRect(120, 60, 80, 40);
+    const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 1));
+    globalThis.probe.snapshotFrame = blob;
+    return Array.from(new Uint8Array(await blob.arrayBuffer()));
+  });
+// The saved Tape images: size, crop and two sample pixels (near a corner
+// and the center), each as 'red', 'blue' or the raw color.
+const savedTapeImages = (page) =>
+  page.evaluate(async () => {
+    const items = await (await import('/tape.js')).list();
+    const color = ([r, g, b]) =>
+      r > 200 && g < 60 && b < 60
+        ? 'red'
+        : b > 200 && r < 60 && g < 60
+          ? 'blue'
+          : [r, g, b].join(',');
+    return Promise.all(
+      items.map(async ({ blob, crop }) => {
+        const bitmap = await createImageBitmap(blob);
+        const { width, height } = bitmap;
+        const canvas = new OffscreenCanvas(width, height);
+        const g = canvas.getContext('2d');
+        g.drawImage(bitmap, 0, 0);
+        bitmap.close();
+        const at = (fx, fy) =>
+          color(
+            g.getImageData(
+              Math.floor(width * fx),
+              Math.floor(height * fy),
+              1,
+              1,
+            ).data,
+          );
+        return {
+          width,
+          height,
+          crop: crop ?? null,
+          corner: at(0.1, 0.1),
+          center: at(0.5, 0.5),
+        };
+      }),
+    );
+  });
+// Hold a box selection with the mouse: down at (x0, y0), moved to (x1, y1),
+// as fractions of the displayed 2:1 picture in a 400x300 element (Q1490).
+async function holdBox(page, [x0, y0], [x1, y1]) {
+  await page.locator('#stage').evaluate((el) => {
+    Object.assign(el.style, {
+      width: '402px',
+      height: '302px',
+      boxSizing: 'border-box',
+    });
+  });
+  const snap = page.locator('#snap');
+  await snap.scrollIntoViewIfNeeded();
+  const rect = await snap.boundingBox();
+  const fit = Math.min(rect.width / 320, rect.height / 160);
+  const [w, h] = [320 * fit, 160 * fit];
+  const left = rect.x + (rect.width - w) / 2,
+    top = rect.y + (rect.height - h) / 2;
+  await page.mouse.move(left + x0 * w, top + y0 * h);
+  await page.mouse.down();
+  await page.mouse.move(left + x1 * w, top + y1 * h, { steps: 4 });
+  await page.locator('#box').waitFor({ state: 'visible', timeout: 2000 });
+}
+
+const blueish = (color) => {
+  const [r, g, b] = color.split(',').map(Number);
+  return b > 200 && r < 60 && g < 60;
+};
+const crossFrameCases = [
+  ...['works', 'fails'].map((processor) => [
+    processor === 'works'
+      ? 'Q1488: a 4x crop saves only the cropped pixels to the Tape'
+      : 'Q1488: a 4x crop whose processor fails adds no saveable frame',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      const jpeg = Buffer.from(await twoColorJpeg(page));
+      const ffmpeg = process.env.FFMPEG;
+      // The bridge reads its processor path at startup. /usr/bin/false exits
+      // unsuccessfully without output, like a failed encode.
+      if (processor === 'fails') process.env.FFMPEG = '/usr/bin/false';
+      try {
+        await withBridge(
+          async ({ request, home }) => {
+            await writeFile(join(home, 'frame.jpg'), jpeg);
+            // Crop requests reach the real bridge and its media module.
+            await page.route('**/A/api/snapshot.jpg?*', async (route) => {
+              const { search } = new URL(route.request().url());
+              const res = await request('/api/snapshot.jpg' + search);
+              await route.fulfill({
+                status: res.status,
+                headers: { 'Content-Type': res.headers.get('content-type') },
+                body: Buffer.from(await res.arrayBuffer()),
+              });
+            });
+            await page.evaluate(() => (globalThis.probe.nativeZoom = true));
+            await connect('A');
+            await aimReady(page);
+            await page.waitForFunction(
+              () =>
+                document.getElementById('snap').alt ===
+                'Latest camera snapshot',
+            );
+            await page.locator('#zoom').press('End');
+            await page.clock.fastForward(200);
+            if (processor === 'works')
+              await statusIs(page, /Zoomed snapshot taken/);
+            else
+              await statusIs(
+                page,
+                /^Lost the angle\. Snapshot failed: ffmpeg image conversion failed/,
+              );
+            assert.equal(
+              await page.evaluate(() => globalThis.probe.snapshotCrop),
+              '0.3750,0.3750,0.2500,0.2500',
+            );
+            await page.locator('#shotSave').evaluate((b) => b.onclick());
+            await page.waitForFunction(
+              () => document.querySelectorAll('#tapeList li').length === 1,
+            );
+            const [saved] = await savedTapeImages(page);
+            if (processor === 'works')
+              assert.deepEqual(saved, {
+                width: 1280,
+                height: 640,
+                crop: [0.375, 0.375, 0.25, 0.25],
+                corner: 'blue',
+                center: 'blue',
+              });
+            // No new saveable frame: Save keeps the full, uncropped frame
+            // that was already on stage, labeled as uncropped.
+            else
+              assert.deepEqual(saved, {
+                width: 320,
+                height: 160,
+                crop: null,
+                corner: 'red',
+                center: 'blue',
+              });
+          },
+          [],
+          {
+            cameraSource: `
+            import { readFileSync } from 'node:fs';
+            import { homedir } from 'node:os';
+            import { join } from 'node:path';
+            export async function snapshot() {
+              return readFileSync(join(homedir(), 'frame.jpg'));
+            }
+            export async function move() {}
+            export function status() { return {}; }
+            export async function shutdown() {}
+          `,
+          },
+        );
+      } finally {
+        if (ffmpeg === undefined) delete process.env.FFMPEG;
+        else process.env.FFMPEG = ffmpeg;
+      }
+    },
+    30_000,
+  ]),
+  ...['needs no move', 'is refused'].map((exit) => [
+    `Q1489: a recall before the first frame that ${exit} still takes exactly one frame`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate((exit) => {
+        const near = exit === 'needs no move';
+        // Pan 4 is under half of a 10-unit step from pan 0: no move. Pan 40
+        // asks for a trip the bridge refuses before moving.
+        globalThis.probe.shots = [
+          { name: near ? 'near' : 'far', pan: near ? 4 : 40, tilt: 0 },
+        ];
+        if (!near) globalThis.probe.travelStatus = 429;
+      }, exit);
+      await colorSnapshots(page, 'red');
+      assert.equal(await page.locator('#stills').inputValue(), '0');
+      // The startup timer cannot fire until the case advances the clock.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await connect('A');
+      await aimReady(page);
+      const slot = page.locator('#keys [data-slot="1"]');
+      await page.waitForFunction(
+        () => !document.querySelector('#keys [data-slot="1"]').disabled,
+      );
+      assert.equal(await page.evaluate(() => globalThis.probe.snapshots), 0);
+      await slot.press('Enter');
+      if (exit === 'is refused') {
+        await statusIs(page, /^Lost the angle\. Move failed:/);
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.travelRequests.length),
+          1,
+        );
+      } else {
+        await statusIs(page, /^Shot 1: near\./);
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.travelRequests.length),
+          0,
+        );
+      }
+      for (let i = 0; i < 60; i++) await page.clock.runFor(1000);
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(await page.evaluate(() => globalThis.probe.snapshots), 1);
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+    },
+    30_000,
+  ]),
+  [
+    'Q1490: a box selection held across a Stills frame still zooms on release',
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await twoColorJpeg(page);
+      await connect('A');
+      await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.selectOption('#stills', '1');
+      await statusIs(page, /Frame 1\.$/);
+      const cached = await page.evaluate(() =>
+        localStorage.getItem('lastFrame'),
+      );
+      // The next Stills frame is a different picture: blue all over.
+      await colorSnapshots(page, 'blue', 'image/jpeg');
+      await holdBox(page, [0.25, 0.25], [0.7, 0.7]);
+      const before = await page.evaluate(() => globalThis.probe.snapshots);
+      await page.clock.runFor(1000);
+      await statusIs(page, /Frame 2\.$/);
+      await page.waitForFunction(
+        (old) => localStorage.getItem('lastFrame') !== old,
+        cached,
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshots),
+        before + 1,
+      );
+      // The frame went to the caches; the held box and its picture stay.
+      assert.equal(await page.locator('#box').isVisible(), true);
+      assert.notEqual(await stageColor(page), 'blue');
+      await page.mouse.up();
+      await page.locator('#box').waitFor({ state: 'hidden', timeout: 2000 });
+      // Release shows the frame that arrived during the selection.
+      assert.equal(await stageColor(page), 'blue');
+      await page.clock.runFor(200);
+      await page.waitForFunction(() => globalThis.probe.snapshotCrop);
+      const crop = await page.evaluate(() =>
+        globalThis.probe.snapshotCrop.split(',').map(Number),
+      );
+      // A 45% box over the 1x picture snaps to the range's 2.25x step.
+      [0.475 - 2 / 9, 0.475 - 2 / 9, 4 / 9, 4 / 9].forEach((v, i) =>
+        assert.ok(Math.abs(crop[i] - v) < 0.01, crop.join(',')),
+      );
+      assert.equal(await page.locator('#zoom').inputValue(), '2.25');
+    },
+  ],
+  ...['before', 'after'].map((when) => [
+    `Q1491: a Tape View ${when} a nudge's delayed reply keeps the stage`,
+    async (page) => {
+      await openRedSnapshot(page);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.locator('#shotSave').evaluate((b) => b.click());
+      await page.waitForFunction(
+        () => document.querySelectorAll('#tapeList li').length === 1,
+      );
+      const name = `Saved Tape snapshot ${await page.evaluate(
+        async () => (await (await import('/tape.js')).list())[0].name,
+      )}`;
+      const view = () =>
+        page
+          .locator('#tapeList button', { hasText: 'View' })
+          .evaluate((b) => b.click());
+      await colorSnapshots(page, 'blue');
+      await page.evaluate(() => (globalThis.probe.holdMove = true));
+      await nudgeRight(page);
+      await page.waitForFunction(() => globalThis.probe.resumeMove);
+      if (when === 'before') await view();
+      await page.evaluate(() => globalThis.probe.resumeMove());
+      await page.waitForFunction(
+        () =>
+          document.getElementById('pose').textContent ===
+          'Pan +10 · Tilt 0 (estimated)',
+      );
+      if (when === 'after') await view();
+      for (let i = 0; i < 40; i++) {
+        if (blueish(await lastFrameColor(page))) break;
+        await page.clock.runFor(100);
+      }
+      assert.ok(blueish(await lastFrameColor(page)), 'cache refreshed');
+      await page.clock.runFor(2000);
+      assert.equal(await stageColor(page), 'red');
+      assert.equal(
+        await page
+          .locator('#snap')
+          .and(page.getByRole('img', { name, exact: true }))
+          .count(),
+        1,
+      );
+    },
+  ]),
+  [
+    'Q1491: a zoom asked for during a nudge reply still reaches the stage',
+    async (page) => {
+      await openRedSnapshot(page);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await colorSnapshots(page, 'blue');
+      await page.evaluate(() => (globalThis.probe.holdMove = true));
+      await nudgeRight(page);
+      await page.waitForFunction(() => globalThis.probe.resumeMove);
+      await page.locator('#zoom').press('End');
+      await page.clock.runFor(200);
+      await page.evaluate(() => globalThis.probe.resumeMove());
+      for (let i = 0; i < 40; i++) {
+        if ((await stageColor(page)) === 'blue') break;
+        await page.clock.runFor(100);
+      }
+      assert.equal(await stageColor(page), 'blue');
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshotCrop),
+        '0.3750,0.3750,0.2500,0.2500',
+      );
+    },
+  ],
+];
+surveyRaceCases.push(...crossFrameCases);
 
 // Shared browser fixtures for the storage suite.
 export {
