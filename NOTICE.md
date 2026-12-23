@@ -1231,3 +1231,9 @@ snapshots, stops when the requester leaves and has its own 10-second limit,
 answering 504 instead of hanging (Q1512). Bridge regressions cover the
 same-target retry, a reload mid-goto and a stalled final encoder with and
 without a waiting client.
+
+OpenAI Codex (GPT-6) strengthened the goto tests to check recovery after one
+failed preview and the wait for the main frame when every preview fails
+(Q1513). It also fixed travel completion so a zero-byte request receives a 400
+and tested that an empty object or a stale trip ID preserves the movement guard
+(Q1514).

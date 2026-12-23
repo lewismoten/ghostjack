@@ -73,7 +73,11 @@ previous=''
 for output do
   if test "$previous" = -t; then seconds=$output; fi
   if test "$output" = 'scale=64:36,format=gray' && test -f fail-thumb; then
-    if test "$(cat fail-thumb)" = always || test "$(cat snapshot-request)" = 11; then exit 1; fi
+    case "$(cat fail-thumb):$(cat thumb-results)" in
+      always:*|first:|second:M) printf F >> thumb-results; exit 1 ;;
+    esac
+    # Every successful preview below emits the same 2304 zero bytes.
+    printf M >> thumb-results
   fi
   # The final picture's conversion (not a thumbnail) can hang until killed.
   if test "$output" = mjpeg && test -f stall-reshape; then
@@ -142,7 +146,7 @@ esac
     await once(child.stdout, 'data');
     const api = (route, body, signal) =>
       fetch(`http://127.0.0.1:${port}/api/${route}`, {
-        method: body ? 'POST' : 'GET',
+        method: body != null ? 'POST' : 'GET',
         signal,
         body: typeof body === 'string' ? body : body && JSON.stringify(body),
         headers: { Authorization: 'Bearer offline-test' },
@@ -235,12 +239,13 @@ test('Q935 a stale arrival cannot shorten another trip', async (t) => {
   assert.ok(second.travelId && second.travelId !== first.travelId);
 });
 
-for (const failure of ['second', 'always']) {
-  test(`Q1496 goto returns a snapshot when the thumbnail fails (${failure})`, async (t) => {
+for (const failure of ['first', 'second', 'always']) {
+  test(`Q1496/Q1513 goto returns a snapshot when the thumbnail fails (${failure})`, async (t) => {
     const f = fixture(t);
     f.write('fail-thumb', failure);
+    f.write('thumb-results', '');
     const { api } = await f.bridge();
-    const pan = failure === 'second' ? 60 : 10;
+    const pan = failure === 'always' ? 10 : 60;
     const response = await api('goto', { pan, tilt: 0 });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-type'), 'image/jpeg');
@@ -248,12 +253,26 @@ for (const failure of ['second', 'always']) {
     assert.equal(response.headers.get('x-gj-pan'), String(pan));
     assert.equal(
       response.headers.get('x-gj-settled'),
-      failure === 'second' ? '1' : '0',
+      failure === 'always' ? '0' : '1',
     );
-    const reads = statSync(f.path('snapshot-request')).size;
-    if (failure === 'second') assert.equal(reads, 4);
-    else assert.ok(reads >= 1);
-    assert.equal(statSync(f.path('move-request')).size, 1);
+    const previews = readFileSync(f.path('thumb-results'), 'utf8');
+    assert.equal(count(f, 'full-snapshot-request'), 1);
+    assert.equal(count(f, 'move-request'), 1);
+    if (failure === 'always') {
+      // A 10-unit trip has a 1200 ms settling budget (500 + 10 * 70).
+      // Observe the camera request itself, before final image conversion.
+      const elapsed =
+        statSync(f.path('full-snapshot-request')).mtimeMs -
+        statSync(f.path('move-ack')).mtimeMs;
+      assert.ok(
+        elapsed >= 1100 && elapsed <= 1800,
+        `main frame at ${elapsed} ms`,
+      );
+      assert.match(previews, /^F{2,}$/);
+    } else {
+      assert.equal(previews, failure === 'first' ? 'FMM' : 'MFMM');
+      assert.equal(count(f, 'snapshot-request'), previews.length);
+    }
   });
 }
 
@@ -355,6 +374,24 @@ test('Q1497 travel/done rejects a literal JSON null', async (t) => {
   const response = await api('travel/done', 'null');
   assert.equal(response.status, 400);
   assert.deepEqual(await response.json(), { error: 'JSON object needed' });
+});
+
+test('Q1514 travel/done requires a body and leaves unmatched travel guarded', async (t) => {
+  const f = fixture(t);
+  const { api } = await f.bridge();
+  assert.equal((await api('travel', { dx: 80 })).status, 200);
+  const missing = await api('travel/done', '');
+  assert.equal(missing.status, 400);
+  assert.deepEqual(await missing.json(), { error: 'JSON object needed' });
+  for (const body of [{}, { travelId: 'stale' }]) {
+    const response = await api('travel/done', body);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true });
+  }
+  // Past the 1 s completion cooldown but still inside the 6.1 s trip guard.
+  await sleep(1100);
+  assert.equal((await api('move', { dx: 10 })).status, 429);
+  assert.equal(count(f, 'move-request'), 1);
 });
 
 for (const endpoint of ['move', 'travel']) {
