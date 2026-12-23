@@ -1237,3 +1237,5 @@ failed preview and the wait for the main frame when every preview fails
 (Q1513). It also fixed travel completion so a zero-byte request receives a 400
 and tested that an empty object or a stale trip ID preserves the movement guard
 (Q1514).
+
+Codex (`gpt-6.2-astra`) fixed eviction clears and peer-trip aim (Q1518, Q1519).
