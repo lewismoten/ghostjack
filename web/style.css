@@ -1538,7 +1538,8 @@ code {
   gap: 4px;
   pointer-events: none;
 }
-.spherebar button {
+.spherebar button,
+.spherefind {
   pointer-events: auto;
   min-width: 28px;
   min-height: 28px;
@@ -1550,7 +1551,8 @@ code {
   border-radius: 3px;
   cursor: pointer;
 }
-.spherebar button:focus-visible {
+.spherebar button:focus-visible,
+.spherefind:focus-visible {
   outline: 2px solid #ffb000;
 }
 .spherenote {
@@ -1563,6 +1565,16 @@ code {
   color: #e8f6ff;
   background: rgba(8, 12, 18, 0.7);
   border-radius: 3px;
+}
+/* Find limits' own Cancel, at the bottom of the preview it paints (Q1399);
+   the note moves up above it. */
+.spherefind {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+}
+.sphereview:has(.spherefind:not([hidden])) .spherenote {
+  bottom: 40px;
 }
 .spherenote:empty {
   display: none;

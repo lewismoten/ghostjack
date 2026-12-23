@@ -978,6 +978,10 @@ before All shots covers the camera, so releasing it leaves the grid and its
 pictures on screen and the camera still (Q1380). Browser regressions cover each
 case.
 
+OpenAI Codex revealed a focused Sphere panorama that opened fully offscreen on
+narrow phones, kept a held O key from toggling Sphere, and strengthened the
+survey keydown and two-finger model-touch regressions (Q1390, Q1392–Q1394).
+
 Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) retired a canceled survey's
 progress line and cleared the current shot once an accepted trip moves the
 camera off it (Q1381). It made an interrupted model drag clear its abandoned
@@ -1000,3 +1004,16 @@ as a guard for Q1378 (Q1395). It added browser regressions that fail without
 the guard that keeps a shot's newer steps moving when a held preview ends, and
 without the press-time retirement of a preview whose capture never took effect
 (Q1397).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made editing a field cancel a
+Sphere opening whose module is still loading, so its late arrival can't take
+focus and turn the next letters into camera shortcuts (Q1398). It gave the Find
+limits preview its own Cancel Find limits button, wired to the same stop as the
+one in Dials (Q1399). It made Sphere reveal its toolbar and as much of the
+panorama as fits inside the visual viewport, including under pinch zoom and
+when the stage is only partly on screen (Q1400, Q1402), and made Find limits
+reveal and focus a Sphere that is already open, with Close returning to a
+control rather than the page (Q1401). It made the O, A and S shortcuts follow
+the letter typed rather than the physical key, so they match their labels on
+any keyboard layout (Q1403), and added the Codex credit above (Q1404). Browser
+regressions cover each case.

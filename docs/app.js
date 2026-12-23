@@ -4430,6 +4430,9 @@ $('shotForm').onkeydown = (e) => {
 for (const b of document.querySelectorAll('#keys [data-slot]'))
   b.onclick = () => pressSlot(+b.dataset.slot);
 $('keySet').onclick = () => setMode(!setting);
+// Letter shortcuts follow the letter typed, as labeled, in any keyboard
+// layout; digits keep their physical keys (Q1403).
+const letter = (e) => (e.key?.length === 1 ? e.key.toLowerCase() : '');
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('grid').hidden) {
     e.preventDefault();
@@ -4448,10 +4451,10 @@ document.addEventListener('keydown', (e) => {
   if (m) {
     e.preventDefault();
     pressSlot(+m[1]);
-  } else if (e.code === 'KeyA') {
+  } else if (letter(e) === 'a') {
     e.preventDefault();
     if (!e.repeat) survey(true);
-  } else if (e.code === 'KeyS') {
+  } else if (letter(e) === 's') {
     e.preventDefault();
     if (!e.repeat) setMode(!setting);
   } else if (e.key === 'Escape' && setting) setMode(false);
@@ -5321,6 +5324,7 @@ async function loadSphereView() {
       aimRun++;
       cancelSweep();
     },
+    stopFind: cancelFind,
     stripScan: openStrips,
     exportJpg: downloadPanorama,
     close: closeSphere,
@@ -5332,6 +5336,20 @@ function updateCaptionCoverage() {
   if (!covered && !$('lastBar').hidden) showLastAge();
 }
 let sphereOpener, restoreCameraInput, sphereOpenRequest;
+// Editing a field while Sphere's module still loads cancels that opening: its
+// late arrival must not take focus and turn the next letters into camera
+// shortcuts (Q1398).
+const editable = (el) =>
+  el instanceof HTMLElement &&
+  (['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName) ||
+    el.isContentEditable);
+const dropPendingSphere = (e) => {
+  if (!sphereOpenRequest || sphereView?.isOpen || !editable(e.target)) return;
+  sphereOpenRequest = null;
+  sphereWanted = false;
+};
+document.addEventListener('focusin', dropPendingSphere, true);
+document.addEventListener('beforeinput', dropPendingSphere, true);
 async function openSphere(keyboard = false) {
   const request = (sphereOpenRequest = { opener: document.activeElement });
   sphereWanted = true;
@@ -5349,8 +5367,18 @@ async function openSphere(keyboard = false) {
     }
     return;
   }
-  if (!sphereWanted || sphereOpenRequest !== request || sphereView.isOpen)
+  if (!sphereWanted || sphereOpenRequest !== request) return;
+  sphereView.setFinding(!!findRun);
+  if (sphereView.isOpen) {
+    // Asked again while open (Find limits): show and focus the same preview
+    // as a new opening would, and return to the asking control on Close
+    // rather than leaving focus on a control that Find disables (Q1401).
+    sphereView.setPreview(findRun?.sphere);
+    if (request.opener && !sphereView.root.contains(request.opener))
+      sphereOpener = request.opener;
+    sphereView.reveal(keyboard);
     return;
+  }
   sphereView.setPreview(findRun?.sphere);
   sphereOpener = request.opener;
   // A survey still running must not travel behind the panorama: end it and
@@ -5734,7 +5762,7 @@ document.addEventListener('keydown', (e) => {
     ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)
   )
     return;
-  if (e.code === 'KeyO') {
+  if (letter(e) === 'o') {
     e.preventDefault();
     if (!e.repeat) $('keySphere').click();
   } else if (e.key === 'Escape' && stripView?.isOpen) stripView.escape();
@@ -5875,9 +5903,11 @@ let findRun = null;
 $('limitsSweep').checked = store.get('gm-limits-sweep', '1') === '1';
 $('limitsSweep').onchange = () =>
   store.set('gm-limits-sweep', $('limitsSweep').checked ? '1' : '0');
-$('limitsStop').onclick = () => {
+// Dials' Cancel and the one on the Find preview stop the same run (Q1399).
+function cancelFind() {
   findRun?.controller.abort();
-};
+}
+$('limitsStop').onclick = cancelFind;
 $('limitsGo').onclick = async (event) => {
   if (!aimReady() || finding || stripping || sweeping) return;
   // The physical trip guard can finish before a survey's picture decodes.
@@ -5913,6 +5943,7 @@ $('limitsGo').onclick = async (event) => {
   const generation = scanGeneration;
   $('limitsGo').disabled = true;
   $('limitsStop').hidden = false;
+  sphereView?.setFinding(true);
   $('limitsBar').hidden = false;
   $('limitsBar').value = 0;
   setStatus(glass.line('limitsStart'));
@@ -5998,6 +6029,7 @@ $('limitsGo').onclick = async (event) => {
   run.sphere = null;
   $('limitsGo').disabled = !aimReady();
   $('limitsStop').hidden = true;
+  sphereView?.setFinding(false);
   $('limitsBar').hidden = true;
   if (!sameBridge()) return;
   if (res) {

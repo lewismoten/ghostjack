@@ -13098,6 +13098,79 @@ async function surveyApp(
     );
   return connect;
 }
+// Q1399-Q1402: a touch phone page with the survey bridge loaded.
+async function touchSurveyApp(page, viewport, options) {
+  const context = await page
+    .context()
+    .browser()
+    .newContext({ hasTouch: true, isMobile: true, viewport });
+  const touch = await context.newPage();
+  await touch.goto(page.url());
+  await surveyApp(touch, options);
+  return { touch, context };
+}
+// A native touch at the element's center. CDP takes CSS pixels measured from
+// the visual viewport, which a pinch zoom shifts inside the layout viewport.
+async function nativeTap(page, selector) {
+  const { x, y } = await page.locator(selector).evaluate((el) => {
+    const r = el.getBoundingClientRect(),
+      v = visualViewport;
+    return {
+      x: r.left + r.width / 2 - v.offsetLeft,
+      y: r.top + r.height / 2 - v.offsetTop,
+    };
+  });
+  const session = await page.context().newCDPSession(page);
+  await session.send('Input.dispatchTouchEvent', {
+    type: 'touchStart',
+    touchPoints: [{ x, y }],
+  });
+  await session.send('Input.dispatchTouchEvent', {
+    type: 'touchEnd',
+    touchPoints: [],
+  });
+  await session.detach();
+}
+// Whether the element lies wholly inside the visual viewport.
+const onScreen = (locator) =>
+  locator.evaluate((el) => {
+    const r = el.getBoundingClientRect(),
+      v = visualViewport;
+    return (
+      r.width > 0 &&
+      r.left >= v.offsetLeft - 1 &&
+      r.top >= v.offsetTop - 1 &&
+      r.right <= v.offsetLeft + v.width + 1 &&
+      r.bottom <= v.offsetTop + v.height + 1
+    );
+  });
+// What a person sees of the open Sphere: focused, with at least half of the
+// panorama that could fit in the visual viewport and its Close button.
+const SHOWN = { focused: true, panorama: true, close: true };
+const sphereShown = (page) =>
+  page.locator('.sphereview').evaluate((el) => {
+    const r = el.getBoundingClientRect(),
+      v = visualViewport,
+      down =
+        Math.min(r.bottom, v.offsetTop + v.height) -
+        Math.max(r.top, v.offsetTop),
+      across =
+        Math.min(r.right, v.offsetLeft + v.width) -
+        Math.max(r.left, v.offsetLeft),
+      close = el.querySelector('.spherebar button:last-child'),
+      c = close.getBoundingClientRect();
+    return {
+      focused: el === document.activeElement,
+      panorama:
+        down >= Math.min(r.height, v.height) / 2 &&
+        across >= Math.min(r.width, v.width) / 2,
+      close:
+        c.left >= v.offsetLeft - 1 &&
+        c.top >= v.offsetTop - 1 &&
+        c.right <= v.offsetLeft + v.width + 1 &&
+        c.bottom <= v.offsetTop + v.height + 1,
+    };
+  });
 async function showStaleFrame(page) {
   await surveyApp(page, { shots: nineShots(0), aimPan: 0, paused: true });
   await settleFirstSnapshot(page);
@@ -17216,6 +17289,274 @@ export const surveyRaceCases = [
             box.left < innerWidth
           );
         }),
+      );
+    },
+  ]),
+  [
+    'Q1398: typing into a field while Sphere loads keeps the text, focus and camera',
+    async (page) => {
+      await page.setViewportSize({ width: 320, height: 568 });
+      await surveyApp(page, { aimPan: 30 });
+      let release;
+      const held = new Promise((resolve) => (release = resolve));
+      await page.route('**/sphereView.js', async (route) => {
+        await held;
+        await route.fallback();
+      });
+      await page.locator('#tab-glass').click();
+      await page.locator('#keySphere').click();
+      const field = page.locator('#sayText');
+      await field.click();
+      await page.keyboard.type('c');
+      release();
+      await page.locator('.sphereview').waitFor({ state: 'attached' });
+      await page.evaluate(() => new Promise((r) => setTimeout(r, 50)));
+      await page.keyboard.type('a');
+      await page.waitForTimeout(500);
+      assert.equal(await field.inputValue(), 'ca');
+      assert.ok(await field.evaluate((el) => el === document.activeElement));
+      assert.equal(
+        await page.locator('#keySphere').getAttribute('aria-pressed'),
+        'false',
+      );
+      assert.ok(await page.locator('.sphereview').isHidden());
+      assert.ok(await page.locator('#grid').isHidden());
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travels ?? []),
+        [],
+      );
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+    },
+  ],
+  [
+    'Q1399: on a 320px touch phone, the Find preview has its own Cancel that stops further steps',
+    async (page) => {
+      const { touch, context } = await touchSurveyApp(page, {
+        width: 320,
+        height: 568,
+      });
+      try {
+        await touch.evaluate(() => (globalThis.probe.holdProfiled = true));
+        await touch.locator('#tab-dials').tap();
+        await touch
+          .locator('#limitsGo')
+          .evaluate((el) => el.scrollIntoView({ block: 'start' }));
+        assert.ok(
+          await touch
+            .locator('#stage')
+            .evaluate((el) => el.getBoundingClientRect().bottom <= 0),
+        );
+        await nativeTap(touch, '#limitsGo');
+        await touch.waitForFunction(() => globalThis.probe.resumeProfiled);
+        const cancel = touch.getByRole('button', {
+          name: /^Cancel Find limits/,
+        });
+        assert.equal(await onScreen(cancel), true, 'Cancel is on screen');
+        await nativeTap(touch, '.spherefind');
+        await touch.evaluate(() => globalThis.probe.resumeProfiled());
+        await touch.waitForFunction(
+          () =>
+            !document.getElementById('limitsGo').disabled ||
+            globalThis.probe.moves > 0,
+        );
+        await touch.waitForTimeout(1500);
+        assert.equal(await touch.evaluate(() => globalThis.probe.moves), 0);
+        assert.ok(await cancel.isHidden());
+        assert.ok(await touch.locator('#limitsStop').isHidden());
+        assert.ok(
+          await touch.evaluate(
+            () =>
+              document.activeElement === document.querySelector('.sphereview'),
+          ),
+        );
+      } finally {
+        await context.close();
+      }
+    },
+    20000,
+  ],
+  ...[1440, 390].flatMap((width) =>
+    ['dark', 'light'].map((theme) => [
+      `Q1399: the Find preview's Cancel passes axe at ${width}px in ${theme} without sideways scroll`,
+      async (page) => {
+        await page.setViewportSize({ width, height: 900 });
+        await surveyApp(page);
+        await page.evaluate((theme) => {
+          globalThis.probe.holdProfiled = true;
+          if (document.documentElement.dataset.theme !== theme)
+            document.getElementById('theme').click();
+        }, theme);
+        await page.locator('#tab-dials').click();
+        await page.locator('#limitsGo').press('Enter');
+        await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+        const cancel = page.locator('.sphereview').getByRole('button', {
+          name: /^Cancel Find limits/,
+        });
+        assert.equal(await cancel.innerText(), 'Cancel Find limits');
+        assert.equal(await onScreen(cancel), true);
+        await page.addScriptTag({ content: axe.source });
+        const violations = await page.evaluate(async () =>
+          (await window.axe.run('.sphereview')).violations.map((v) => v.id),
+        );
+        assert.deepEqual(violations, []);
+        assert.ok(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= window.innerWidth,
+          ),
+        );
+        await cancel.click();
+        await page.evaluate(() => globalThis.probe.resumeProfiled());
+        await page.waitForFunction(
+          () => !document.getElementById('limitsGo').disabled,
+        );
+      },
+      20000,
+    ]),
+  ),
+  ...['at 200% zoom', 'with the stage bottom at y=2'].map((how) => [
+    `Q1400: a native tap on SPH ${how} reveals the panorama and its toolbar`,
+    async (page) => {
+      const { touch, context } = await touchSurveyApp(page, {
+        width: 320,
+        height: 568,
+      });
+      try {
+        const button = touch.locator('#keySphere');
+        if (how === 'at 200% zoom') {
+          const session = await context.newCDPSession(touch);
+          await session.send('Emulation.setPageScaleFactor', {
+            pageScaleFactor: 2,
+          });
+          await touch.waitForFunction(() => visualViewport.scale === 2);
+          await button.evaluate((el) => el.scrollIntoView({ block: 'start' }));
+        } else {
+          await touch.locator('#stage').evaluate((el) => {
+            scrollBy(0, el.getBoundingClientRect().bottom - 2);
+          });
+          assert.equal(
+            await touch
+              .locator('#stage')
+              .evaluate((el) => Math.round(el.getBoundingClientRect().bottom)),
+            2,
+          );
+        }
+        await touch.evaluate(() => {
+          globalThis.probe.downOn = [];
+          addEventListener(
+            'pointerdown',
+            (e) => globalThis.probe.downOn.push(e.target.closest('button')?.id),
+            true,
+          );
+        });
+        await nativeTap(touch, '#keySphere');
+        assert.deepEqual(await touch.evaluate(() => globalThis.probe.downOn), [
+          'keySphere',
+        ]);
+        await touch.locator('.sphereview').waitFor();
+        await touch.waitForTimeout(300); // let layout settle after the scroll
+        assert.deepEqual(await sphereShown(touch), SHOWN);
+      } finally {
+        await context.close();
+      }
+    },
+    20000,
+  ]),
+  ...['already open', 'newly opened'].map((state) => [
+    `Q1401: Enter on Find limits with Sphere ${state} reveals and focuses the preview, and Close returns to a control`,
+    async (page) => {
+      await page.setViewportSize({ width: 320, height: 568 });
+      await surveyApp(page);
+      await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+      if (state === 'already open') {
+        await page.locator('#keySphere').click();
+        await page.locator('.sphereview').waitFor();
+      }
+      await page.locator('#tab-dials').click();
+      await page.locator('#limitsGo').focus();
+      await page
+        .locator('#limitsGo')
+        .evaluate((el) => el.scrollIntoView({ block: 'start' }));
+      assert.ok(
+        await page
+          .locator('#stage')
+          .evaluate((el) => el.getBoundingClientRect().bottom <= 0),
+      );
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      await page.waitForTimeout(300);
+      assert.deepEqual(await sphereShown(page), SHOWN);
+      await page.keyboard.press('Escape');
+      assert.ok(await page.locator('.sphereview').isHidden());
+      const back = await page.evaluate(() => document.activeElement.id);
+      assert.ok(['limitsGo', 'keySphere'].includes(back), back);
+      await page.locator('#limitsStop').click();
+      await page.evaluate(() => globalThis.probe.resumeProfiled());
+      await page.waitForFunction(
+        () => !document.getElementById('limitsGo').disabled,
+      );
+    },
+    20000,
+  ]),
+  [
+    'Q1402: Enter on Find limits with the stage bottom at y=2 on a 320x844 phone reveals the panorama and toolbar',
+    async (page) => {
+      await page.setViewportSize({ width: 320, height: 844 });
+      await surveyApp(page);
+      await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+      await page.locator('#tab-dials').click();
+      const find = page.locator('#limitsGo');
+      await find.focus();
+      await page.locator('#stage').evaluate((el) => {
+        scrollBy(0, el.getBoundingClientRect().bottom - 2);
+      });
+      assert.equal(
+        await page
+          .locator('#stage')
+          .evaluate((el) => Math.round(el.getBoundingClientRect().bottom)),
+        2,
+      );
+      assert.equal(await onScreen(find), true, 'Find is on screen');
+      await page.keyboard.press('Enter');
+      await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+      await page.waitForTimeout(300);
+      assert.deepEqual(await sphereShown(page), SHOWN);
+      await page.locator('#limitsStop').evaluate((b) => b.click());
+      await page.evaluate(() => globalThis.probe.resumeProfiled());
+      await page.waitForFunction(
+        () => !document.getElementById('limitsGo').disabled,
+      );
+    },
+    20000,
+  ],
+  ...[
+    // [letter typed, physical key, Dvorak]: the letter decides (Q1403).
+    ['o', 'KeyS', 'Sphere'],
+    ['r', 'KeyO', 'nothing'],
+    ['s', 'Semicolon', 'SET'],
+    ['o', 'KeyO', 'Sphere'],
+  ].map(([key, code, expected]) => [
+    `Q1403: the letter ${key} on physical ${code} opens ${expected}`,
+    async (page) => {
+      await surveyApp(page);
+      await page.locator('#sound').focus();
+      const session = await page.context().newCDPSession(page);
+      for (const type of ['keyDown', 'keyUp'])
+        await session.send('Input.dispatchKeyEvent', {
+          type,
+          key,
+          code,
+          text: type === 'keyDown' ? key : undefined,
+          windowsVirtualKeyCode: key.toUpperCase().charCodeAt(0),
+        });
+      await page.waitForTimeout(300);
+      const pressed = (id) => page.locator(id).getAttribute('aria-pressed');
+      assert.equal(
+        await pressed('#keySphere'),
+        expected === 'Sphere' ? 'true' : 'false',
+      );
+      assert.equal(
+        await pressed('#keySet'),
+        expected === 'SET' ? 'true' : 'false',
       );
     },
   ]),
