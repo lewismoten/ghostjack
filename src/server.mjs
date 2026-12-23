@@ -131,6 +131,11 @@ let aim = {
 };
 try {
   Object.assign(aim, JSON.parse(readFileSync(AIM_FILE, 'utf8')));
+  // Older records can still list an unmeasured ticket outside the open window.
+  if (aim.unmeasured.some((id) => !aim.openMoves.includes(id))) {
+    aim.evictedUnmeasured = true;
+    aim.unmeasured = aim.unmeasured.filter((id) => aim.openMoves.includes(id));
+  }
 } catch {
   /* none yet */
 }
@@ -215,13 +220,17 @@ function movementReceipt(b, accepted, travel) {
   // A Strip scan step's displacement is known only once a picture measures
   // it. Its ticket stays unmeasured here, for every browser and device, until
   // a write settles it or Find limits resets the origin (Q1460).
+  const openMoves = [...aim.openMoves, ticket].slice(-MAX_OPEN_MOVES);
+  const unmeasured = aim.unmeasured.filter((id) => openMoves.includes(id));
+  const evictedUnmeasured =
+    aim.evictedUnmeasured || unmeasured.length < aim.unmeasured.length;
+  if (b.unmeasured === true) unmeasured.push(ticket);
   commitAim({
     ...aim,
     issued: ticket,
-    openMoves: [...aim.openMoves, ticket].slice(-MAX_OPEN_MOVES),
-    ...(b.unmeasured === true && {
-      unmeasured: [...(aim.unmeasured ?? []), ticket].slice(-MAX_OPEN_MOVES),
-    }),
+    openMoves,
+    unmeasured,
+    evictedUnmeasured,
     journal,
   });
   return { ticket };
@@ -254,13 +263,13 @@ function setAim(b) {
     issued: aim.issued,
     ...(settle?.writer && { writer: settle.writer }),
     openMoves: aim.openMoves.filter((id) => !tickets.has(id)),
-    // Only a write naming an unmeasured ticket settles it. A reset (Find
-    // limits) also drops tickets the open list has already pruned, which no
-    // write can name any more; another write never clears one (Q1460).
-    unmeasured: (aim.unmeasured ?? []).filter(
-      (id) =>
-        !tickets.has(id) && (!settle?.reset || aim.openMoves.includes(id)),
-    ),
+    unmeasured: aim.unmeasured.filter((id) => !tickets.has(id)),
+    // Evicted tickets cannot be named again. Only Find limits measuring a
+    // new origin clears this flag. Re-center also has a reset ID, and a
+    // delayed calibration cannot vouch for moves issued since it started.
+    evictedUnmeasured:
+      !!aim.evictedUnmeasured &&
+      !(settle?.reset && settle.measuredThrough === aim.issued),
     journal: aim.journal ?? [],
     // Pages recognize their own committed re-centers by these IDs, even after
     // later writes from other browsers (Q1228).

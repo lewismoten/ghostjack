@@ -296,7 +296,7 @@ globalThis.testRefreshRetention = () => ({
       }
       if (resource === 'snapshot.jpg') {
         state.snapshotCrop = new URL(url).searchParams.get('crop');
-        const responseFrame = state.snapshotFrame ?? frame;
+        let responseFrame = state.snapshotFrame ?? frame;
         const profiled = new URL(url).searchParams.has('profile');
         if (profiled) (state.profiledSignals ??= []).push(options.signal);
         else {
@@ -341,8 +341,10 @@ globalThis.testRefreshRetention = () => ({
           if (state.stallProfiled === 'headers') return stalled;
           return { ok: true, blob: () => stalled };
         }
-        if (profiled && state.holdProfiled)
+        if (profiled && state.holdProfiled) {
+          responseFrame = state.heldProfiledFrame ?? responseFrame;
           await new Promise((resolve) => (state.resumeProfiled = resolve));
+        }
         if (state.holdSnapshot)
           await new Promise((resolve) => (state.resumeSnapshot = resolve));
         if (state.holdSnapshots?.includes(bridge))
@@ -25825,7 +25827,7 @@ const pictureColors = async (p) =>
 
 const unmeasuredPoseCases = [
   ...['second tab', 'fresh browser'].map((who) => [
-    `Q1460: a ${who} on the same bridge keeps a stopped Strip scan step unmeasured`,
+    `Q1460: a ${who} on the same bridge keeps a stopped Strip scan step unmeasured${who === 'fresh browser' ? ' and refuses Start (Q1482)' : ''}`,
     async (page) => {
       const context =
         who === 'fresh browser'
@@ -25941,6 +25943,16 @@ const unmeasuredPoseCases = [
                 await fresh.locator('#pose').textContent(),
                 /Strip scan step unmeasured/,
               );
+              await fresh.locator('#gridClose').click();
+              await openTestStrips(fresh);
+              await fresh
+                .getByRole('button', { name: /Start the strip scan/ })
+                .click();
+              await statusIs(
+                fresh,
+                /^Position unknown. Run Find limits before another Strip scan/,
+              );
+              await fresh.clock.runFor(2000);
               assert.deepEqual(device.movements, []);
             }
             await page.evaluate(() => globalThis.testStripPicWrite);
@@ -25963,9 +25975,11 @@ const unmeasuredPoseCases = [
     },
     60_000,
   ]),
-  ...['current stop', 'current stop beyond the limits', 'next stop'].map(
+  ...['current stop', 'outside limits', 'next stop', 'unchanged stop'].map(
     (where) => [
-      `Q1461: All shots files no picture once its ${where} moved under a shared aim write`,
+      where === 'unchanged stop'
+        ? 'Q1461/Q1486: a held capture at an unchanged stop files its red marker'
+        : `Q1461/Q1486: All shots rejects a held picture after a shared aim write (${where})`,
       async (page) => {
         const next = where === 'next stop';
         const start = {
@@ -25990,6 +26004,14 @@ const unmeasuredPoseCases = [
             await page.clock.runFor(1200);
             await settleShotPics(page);
             const old = await storedPics(page);
+            // Only the held request gets this frame. Arrival and later reads
+            // retain the default black payload.
+            await colorSnapshots(page, 'red');
+            await page.evaluate(() => {
+              globalThis.probe.heldProfiledFrame =
+                globalThis.probe.snapshotFrame;
+              delete globalThis.probe.snapshotFrame;
+            });
             if (!next) {
               // The Q1451 held-picture route: a held +10 nudge, then A.
               client.holdMove = true;
@@ -26049,6 +26071,23 @@ const unmeasuredPoseCases = [
                 globalThis.probe.holdProfiled = false;
                 globalThis.probe.resumeProfiled();
               });
+            if (where === 'unchanged stop') {
+              await release();
+              await statusIs(page, /^All shots taken/);
+              await page.waitForFunction(
+                () =>
+                  Object.keys(
+                    JSON.parse(
+                      globalThis.testStoredPictures(
+                        'gm-shotpics:' + location.origin + '/A',
+                      ) ?? '{}',
+                    ),
+                  ).length === 9,
+              );
+              await settleShotPics(page);
+              assert.deepEqual(await pictureColors(page), Array(9).fill('red'));
+              return;
+            }
             const { revision, openMoves } = await read();
             assert.equal(openMoves.length, next ? 0 : 1);
             const writes = client.writes.length;
@@ -26058,7 +26097,10 @@ const unmeasuredPoseCases = [
                 await replace({
                   ...start,
                   pan: 40,
-                  ...(where.includes('beyond') && { panMin: -90, panMax: 90 }),
+                  ...(where === 'outside limits' && {
+                    panMin: -90,
+                    panMax: 90,
+                  }),
                   settle: { revision, tickets: [] },
                 })
               ).status,
@@ -26077,7 +26119,6 @@ const unmeasuredPoseCases = [
               client.writes.slice(writes).map(([, status]) => status),
               [409],
             );
-            await colorSnapshots(page, 'red');
             await release();
             for (let i = 0; i < 80; i++) {
               if (
@@ -26119,7 +26160,7 @@ const unmeasuredPoseCases = [
     ],
   ),
   [
-    'Q1462: shot keys and SET refuse a pose a stopped Strip scan step left unmeasured',
+    'Q1462/Q1484: shot keys and SET refuse a pose a stopped Strip scan step left unmeasured',
     async (page) => {
       await withAimBridge(
         page,
@@ -26129,6 +26170,11 @@ const unmeasuredPoseCases = [
           await client.connect();
           await settleFirstSnapshot(page);
           await statusIs(page, /^Fresh frame/);
+          await page.locator('#keyAll').press('1');
+          const selected = page.locator(
+            '#keys [data-slot="1"].at[aria-current="location"]',
+          );
+          await selected.waitFor();
           const motor = await stopUnmeasuredStep(page, client, (m) =>
             colorSnapshots(page, m === -4 ? 'red' : 'black'),
           );
@@ -26137,6 +26183,9 @@ const unmeasuredPoseCases = [
               document.getElementById('pose').textContent,
             ),
           );
+          // Inspect both marks before recall gets a chance to clear them.
+          assert.equal(await page.locator('#keys [aria-current]').count(), 0);
+          assert.equal(await page.locator('#keys .at').count(), 0);
           // Recall: no current-location mark and no move from the estimate.
           await page.locator('#keyAll').press('1');
           await page.clock.runFor(2000);
@@ -26242,6 +26291,122 @@ async function openTestStrips(page) {
 }
 
 const mediumReviewCases = [
+  ...[32, 33].map((count) => [
+    `Q1483: settling the open window at ${count} tickets preserves any evicted uncertainty`,
+    async (page) => {
+      const first = Array.from({ length: 32 }, (_, i) => i + 1);
+      await withBridge(
+        async ({ request, home }) => {
+          const post = async (path, body) => {
+            const r = await request(path, {
+              method: 'POST',
+              body: JSON.stringify(body),
+            });
+            assert.equal(r.status, 200);
+            return r.json();
+          };
+          if (count === 33) {
+            const move = await post('/api/move', {
+              dx: 4,
+              dy: 0,
+              trackAim: true,
+              unmeasured: true,
+            });
+            assert.equal(move.ticket, 33);
+          }
+          const open = await (await request('/api/aim')).json();
+          const tickets = count === 33 ? [...first.slice(1), 33] : first;
+          assert.deepEqual(open.openMoves, tickets);
+          assert.deepEqual(open.unmeasured, tickets);
+          const settle = (revision, tickets, extra) =>
+            post('/api/aim', {
+              pan: 0,
+              tilt: 0,
+              settle: { revision, tickets, ...extra },
+            });
+          const saved = await settle(open.revision, tickets);
+          assert.deepEqual(
+            [saved.openMoves, saved.unmeasured, saved.resets],
+            [[], [], []],
+          );
+          assert.equal(saved.evictedUnmeasured, count === 33);
+          if (count === 32) return;
+          const disk = JSON.parse(
+            await readFile(
+              join(home, '.config', 'ghostjack', 'aim.json'),
+              'utf8',
+            ),
+          );
+          assert.equal(disk.evictedUnmeasured, true);
+          const connect = await openApp(page, false, false);
+          await page.evaluate(
+            (aim) => (globalThis.probe.aimResponses = { A: aim }),
+            saved,
+          );
+          await connect('A');
+          await aimReady(page);
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Strip scan step unmeasured/,
+          );
+          const centered = await settle(saved.revision, [], {
+            reset: 'center',
+          });
+          assert.equal(centered.evictedUnmeasured, true);
+          const older = await settle(centered.revision, [], {
+            reset: 'older-find',
+            measuredThrough: 32,
+          });
+          assert.equal(older.evictedUnmeasured, true);
+          const measured = await settle(older.revision, [], {
+            reset: 'find',
+            measuredThrough: 33,
+          });
+          assert.equal(measured.evictedUnmeasured, false);
+        },
+        undefined,
+        {
+          aimSource: JSON.stringify({
+            revision: 0,
+            issued: 32,
+            openMoves: first,
+            unmeasured: first,
+          }),
+        },
+      );
+    },
+  ]),
+  [
+    'Q1485: Jack in recovers a cache containing a valid strip step and null from the bridge',
+    async (page) => {
+      await withAimBridge(page, { pan: 30, tilt: 4 }, async (client) => {
+        await page.evaluate(() => {
+          localStorage.setItem(
+            'gm-aim:' + location.origin + '/A',
+            JSON.stringify({
+              trusted: true,
+              pan: 0,
+              tilt: 0,
+              stripSteps: [{ attempt: 'older', dx: 4, dy: 0 }, null],
+            }),
+          );
+        });
+        client.failRead = true;
+        await client.connect();
+        assert.match(
+          await page.locator('#pose').textContent(),
+          /Aim unavailable/,
+        );
+        assert.equal(await page.locator('#keyAll').isDisabled(), true);
+        client.failRead = false;
+        await client.connect();
+        await assertAim(page, 30, 4);
+        assert.equal((await cachedAim(page, 'A')).stripSteps, undefined);
+        assert.equal(await page.locator('#keyAll').isEnabled(), true);
+        assert.deepEqual(client.movements, []);
+      });
+    },
+  ],
   [
     'Q1468: twelve blank scan attempts and reload cannot grow unresolved receipts past the bridge window',
     async (page) => {

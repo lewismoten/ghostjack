@@ -1133,3 +1133,9 @@ Codex fixed expanding-range All shots routing, bounded unresolved Strip scan
 retries, preserved Tape still infrared metadata, closed scan bitmaps on failed
 captures, announced calibration cancellation and released retired refresh
 connection descriptors (Q1467–Q1472). Browser regressions cover all six cases.
+
+Hermes Agent (OpenAI Codex, `gpt-6.2-astra`) kept unmeasured Strip scan steps
+visible across ticket eviction, blocked repeat scans from a fresh browser, and
+cleared the selected shot when its location became uncertain. Jack in recovers
+from malformed cached steps. Survey tests mark the held frame, and route
+planning skips a redundant range check (Q1482–Q1487).
