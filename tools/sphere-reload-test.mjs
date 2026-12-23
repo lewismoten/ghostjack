@@ -1879,88 +1879,98 @@ async function findIdle(page, disabled = false) {
 
 // Exercise the production aim store on a throwaway bridge. Only move, travel
 // and aim are forwarded to it. The camera is the withBridge stand-in.
-async function withAimBridge(page, start, test, isolate = '') {
-  await withBridge(async ({ request, home }) => {
-    const path = '/api/aim';
-    assert.equal(
-      (await request(path, { method: 'POST', body: JSON.stringify(start) }))
-        .status,
-      200,
-    );
-    const read = async () => (await request(path)).json();
-    const attach = async (p) => {
-      const connect = await openApp(p, false, false, isolate);
-      await p.clock.pauseAt(await p.evaluate(() => Date.now() + 10000));
-      const client = { writes: [], movements: [], reconciles: [] };
-      await p.route('**/A/api/**', async (route) => {
-        const req = route.request();
-        const apiPath = new URL(req.url()).pathname.slice(2);
-        const write = apiPath === path && req.method() === 'POST';
-        if (apiPath === path && !write && client.failRead)
-          return route.fulfill({ status: 503, json: {} });
-        if (apiPath === '/api/move/reconcile' && client.failReconcile) {
-          client.reconciles.push([503, null]);
-          return route.fulfill({ status: 503, json: { error: 'offline' } });
-        }
-        let res, json;
-        try {
-          res = await request(apiPath, {
-            method: req.method(),
-            body: req.postData() ?? undefined,
-          });
-          json = await res.json();
-        } catch {
-          // The case ended (and its bridge stopped) while the page still ran.
-          return route.abort().catch(() => {});
-        }
-        if (write) {
-          client.writes.push([req.postDataJSON(), res.status]);
-          if (client.dropSave && res.ok) {
-            client.dropSave = false;
-            return route.abort();
+async function withAimBridge(
+  page,
+  start,
+  test,
+  isolate = '',
+  bridgeOptions = undefined,
+) {
+  await withBridge(
+    async ({ request, home }) => {
+      const path = '/api/aim';
+      assert.equal(
+        (await request(path, { method: 'POST', body: JSON.stringify(start) }))
+          .status,
+        200,
+      );
+      const read = async () => (await request(path)).json();
+      const attach = async (p) => {
+        const connect = await openApp(p, false, false, isolate);
+        await p.clock.pauseAt(await p.evaluate(() => Date.now() + 10000));
+        const client = { writes: [], movements: [], reconciles: [] };
+        await p.route('**/A/api/**', async (route) => {
+          const req = route.request();
+          const apiPath = new URL(req.url()).pathname.slice(2);
+          const write = apiPath === path && req.method() === 'POST';
+          if (apiPath === path && !write && client.failRead)
+            return route.fulfill({ status: 503, json: {} });
+          if (apiPath === '/api/move/reconcile' && client.failReconcile) {
+            client.reconciles.push([503, null]);
+            return route.fulfill({ status: 503, json: { error: 'offline' } });
           }
-        }
-        if (apiPath === '/api/move/reconcile')
-          client.reconciles.push([res.status, json.receipt ?? null]);
-        if (apiPath === '/api/move' || apiPath === '/api/travel') {
-          client.movements.push([apiPath, res.status]);
-          if (res.ok) await client.moved?.(json);
-          // The bridge accepted the move; the page never hears back.
-          if (client.dropMove && res.ok) {
-            client.dropMove = false;
-            return route.abort();
-          }
-          if (client.holdMove)
-            await new Promise((resolve) => {
-              client.release = resolve;
-              client.held();
+          let res, json;
+          try {
+            res = await request(apiPath, {
+              method: req.method(),
+              body: req.postData() ?? undefined,
             });
-        }
-        return route.fulfill({ status: res.status, json });
-      });
-      await p.evaluate((b) => {
-        globalThis.probe.realAimBridge = 'A';
-        globalThis.probe.aimResponses = { B: b };
-      }, measuredAim);
-      client.connect = async (name = 'A') => {
-        await connect(name);
-        await aimReady(p);
-      };
-      client.flush = async () => {
-        const response = p.waitForEvent('requestfinished', {
-          predicate: (req) =>
-            req.url().endsWith('/A/api/aim') && req.method() === 'POST',
-          timeout: 3000,
+            json = await res.json();
+          } catch {
+            // The case ended (and its bridge stopped) while the page still ran.
+            return route.abort().catch(() => {});
+          }
+          if (write) {
+            client.writes.push([req.postDataJSON(), res.status]);
+            if (client.dropSave && res.ok) {
+              client.dropSave = false;
+              return route.abort();
+            }
+          }
+          if (apiPath === '/api/move/reconcile')
+            client.reconciles.push([res.status, json.receipt ?? null]);
+          if (apiPath === '/api/move' || apiPath === '/api/travel') {
+            client.movements.push([apiPath, res.status]);
+            if (res.ok) await client.moved?.(json);
+            // The bridge accepted the move; the page never hears back.
+            if (client.dropMove && res.ok) {
+              client.dropMove = false;
+              return route.abort();
+            }
+            if (client.holdMove)
+              await new Promise((resolve) => {
+                client.release = resolve;
+                client.held();
+              });
+          }
+          return route.fulfill({ status: res.status, json });
         });
-        await p.clock.runFor(1000);
-        await response;
+        await p.evaluate((b) => {
+          globalThis.probe.realAimBridge = 'A';
+          globalThis.probe.aimResponses = { B: b };
+        }, measuredAim);
+        client.connect = async (name = 'A') => {
+          await connect(name);
+          await aimReady(p);
+        };
+        client.flush = async () => {
+          const response = p.waitForEvent('requestfinished', {
+            predicate: (req) =>
+              req.url().endsWith('/A/api/aim') && req.method() === 'POST',
+            timeout: 3000,
+          });
+          await p.clock.runFor(1000);
+          await response;
+        };
+        return client;
       };
-      return client;
-    };
-    const replace = (pose) =>
-      request(path, { method: 'POST', body: JSON.stringify(pose) });
-    await test(await attach(page), attach, read, replace, home, request);
-  });
+      const replace = (pose) =>
+        request(path, { method: 'POST', body: JSON.stringify(pose) });
+      await test(await attach(page), attach, read, replace, home, request);
+    },
+    undefined,
+    bridgeOptions,
+  );
 }
 const jackOut = (page) =>
   page.locator('#jackOut').evaluate((button) => button.click());
@@ -26751,6 +26761,168 @@ const lostPoseCases = [
   ],
 ];
 unmeasuredPoseCases.push(...lostPoseCases);
+
+// ---- Q1498-Q1499: shared uncertainty when the aim read fails ----
+
+// The status line All shots ends with when it cannot read the shared aim.
+const aimUnavailableLine =
+  /^All shots stopped\. The bridge's shared aim could not be read/;
+const sharedAimCases = [
+  [
+    'Q1498: evicted uncertainty survives a reload whose aim read fails',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace) => {
+          // The boundary Q1483's 33-ticket regression reaches once the
+          // surviving tickets have settled.
+          const seeded = await read();
+          assert.equal(seeded.evictedUnmeasured, true);
+          assert.deepEqual([seeded.openMoves, seeded.unmeasured], [[], []]);
+          await configureShots(page, nineShots(0));
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await page.clock.runFor(1200);
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Strip scan step unmeasured/,
+          );
+          await refusesAllShots(page);
+          const cached = await cachedAim(page, 'A');
+          assert.equal(cached.sharedUnmeasured, undefined);
+          assert.equal(typeof cached.evictedUnmeasured, 'object');
+          // Reload with the same storage while only GET aim fails.
+          const device = await attach(page);
+          device.failRead = true;
+          await configureShots(page, nineShots(0));
+          await colorSnapshots(page, 'red');
+          await device.connect();
+          await page.clock.runFor(1200);
+          await settleShotPics(page);
+          const old = await rawPics(page);
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Strip scan step unmeasured/,
+          );
+          await refusesAllShots(page);
+          await page.clock.runFor(1000);
+          await settleShotPics(page);
+          assert.equal(await page.locator('#grid .fresh').count(), 0);
+          assert.equal(await rawPics(page), old);
+          assert.ok(!(await pictureColors(page)).includes('red'));
+          assert.equal(
+            typeof (await cachedAim(page, 'A')).evictedUnmeasured,
+            'object',
+            'only a successful bridge read clears the evicted warning',
+          );
+          assert.deepEqual(device.movements, []);
+          assert.equal((await read()).evictedUnmeasured, true);
+          // Find limits measures a new origin through ticket 33; the next
+          // successful read clears the warning and its cached copy.
+          const { revision } = await read();
+          const found = await replace({
+            pan: 0,
+            tilt: 0,
+            settle: {
+              revision,
+              tickets: [],
+              reset: 'find',
+              measuredThrough: 33,
+            },
+          });
+          assert.equal(found.status, 200);
+          assert.equal((await found.json()).evictedUnmeasured, false);
+          const recovered = await attach(page);
+          await configureShots(page, nineShots(0));
+          await recovered.connect();
+          await page.clock.runFor(1200);
+          assert.doesNotMatch(
+            await page.locator('#pose').textContent(),
+            /unmeasured/,
+          );
+          assert.equal(
+            (await cachedAim(page, 'A')).evictedUnmeasured,
+            undefined,
+          );
+        },
+        'strip-guard',
+        {
+          aimSource: JSON.stringify({
+            revision: 0,
+            issued: 33,
+            openMoves: [],
+            unmeasured: [],
+            evictedUnmeasured: true,
+          }),
+        },
+      );
+    },
+    60_000,
+  ],
+  ...['planning', 'picture confirmation'].map((when) => [
+    `Q1499: an idle peer refuses All shots when its ${when} aim read fails`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          await configureShots(page, nineShots(0));
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          await page.clock.runFor(1200);
+          await settleShotPics(page);
+          const old = await rawPics(page);
+          let release;
+          if (when === 'planning') {
+            // Another client's step reaches this tab only through GET aim.
+            assert.equal(await remoteUnmeasuredStep(request), 200);
+            client.failRead = true;
+          } else {
+            await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+            await page.locator('#keyAll').press('a');
+            await page.clock.runFor(300);
+            await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+            assert.equal(await remoteUnmeasuredStep(request), 200);
+            client.failRead = true;
+            release = () =>
+              page.evaluate(() => {
+                globalThis.probe.holdProfiled = false;
+                globalThis.probe.resumeProfiled();
+              });
+          }
+          assert.deepEqual((await read()).unmeasured, [1]);
+          await colorSnapshots(page, 'red');
+          if (release) await release();
+          else await page.locator('#keyAll').press('a');
+          const status = await surveyEnds(page);
+          assert.match(status, aimUnavailableLine);
+          await page.clock.runFor(1000);
+          assert.equal(await page.locator('#grid .fresh').count(), 0);
+          assert.equal(await page.locator('#grid .now').count(), 0);
+          await settleShotPics(page);
+          assert.equal(await rawPics(page), old);
+          assert.ok(!(await pictureColors(page)).includes('red'));
+          assert.deepEqual(client.movements, []);
+          assert.deepEqual((await read()).unmeasured, [1]);
+          // Once the bridge answers again, a retry learns the remote step.
+          client.failRead = false;
+          await refusesAllShots(page);
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Strip scan step unmeasured/,
+          );
+          await settleShotPics(page);
+          assert.equal(await rawPics(page), old);
+          assert.deepEqual(client.movements, []);
+        },
+      );
+    },
+    60_000,
+  ]),
+];
+unmeasuredPoseCases.push(...sharedAimCases);
 
 // Observe only synthetic profiled pictures; keep native bitmaps to check closure.
 async function observeStripPictures(page, failure = '', failAt = 2) {

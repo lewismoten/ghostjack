@@ -1183,3 +1183,13 @@ Codex (`gpt-6.2-astra`) fixed goto so it keeps checking for arrival after a
 failed thumbnail (Q1496) and made travel completion return a clean 400 for a
 JSON null body (Q1497). Bridge regressions cover thumbnail recovery, the
 settling deadline, and the validation response.
+
+Claude Opus (`claude-opus-5-5`) made the browser keep the bridge's
+evicted-uncertainty flag in its cached aim, with the revision that showed it,
+so a reload whose aim read fails still warns and refuses All shots; a stale
+peer's write cannot drop the flag, and only a newer bridge record that no
+longer carries it clears it (Q1498). All shots now refuses to plan when its
+shared aim read fails, and a failed read before a picture is filed rejects that
+picture and ends the run, leaving the grid, thumbnails and panorama unchanged
+until a retry (Q1499). Browser regressions cover the eviction, reload and
+outage sequence and an idle peer whose planning or picture read fails.
