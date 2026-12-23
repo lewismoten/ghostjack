@@ -101,6 +101,18 @@ globalThis.testRefreshRetention = () => ({
       await new Promise((resolve) => (globalThis.probe.releaseSurveyResult = resolve));
     }`,
       );
+    } else if (isolate === 'aim-cache-barrier') {
+      // Hold a shared-aim cache write after its read and comparison, just
+      // before it stores the record, as a debugger breakpoint would (Q1515).
+      const header = 'function writeCachedPose(state) {';
+      const write = '  store.set(state.key, JSON.stringify(record));\n';
+      assert.ok(appSource.includes(header) && appSource.includes(write));
+      appSource = appSource
+        .replace(header, 'async ' + header)
+        .replace(
+          write,
+          '  await globalThis.testAimCacheBarrier?.(state);\n' + write,
+        );
     } else if (isolate === 'frame') {
       // Isolate bridge ownership from the independent frame-order safeguards.
       assert.equal(
@@ -28411,6 +28423,296 @@ const finalStopFindCases = [
   ]),
 ];
 surveyRaceCases.push(...finalStopFindCases);
+
+// ---- Q1515-Q1517: the browser's shared aim record across tabs and runs ----
+
+// Hold page's next cache write that names a pending nudge, after it has read
+// and compared the shared record (Q1515).
+const holdPendingCacheWrite = (page) =>
+  page.evaluate(() => {
+    globalThis.testAimCacheBarrier = (state) => {
+      if (!state.pendingMoves.size || globalThis.releaseAimCache) return;
+      return new Promise((resolve) => (globalThis.releaseAimCache = resolve));
+    };
+  });
+// Recalling shot 1 at the stored pose must not mark it current while the
+// pose is unknown.
+async function shotOneRefused(p) {
+  const slot = p.locator('#keys [data-slot="1"]');
+  await slot.press('1');
+  await p.clock.runFor(1500);
+  assert.match(
+    await p.locator('#pose').textContent(),
+    /Strip scan step unmeasured/,
+  );
+  assert.equal(await slot.getAttribute('aria-current'), null);
+}
+const refuseMoves = (p) =>
+  p.route('**/A/api/move', (route) =>
+    route.fulfill({ status: 429, json: { error: 'rate limited' } }),
+  );
+const evictedSeed = {
+  revision: 0,
+  issued: 33,
+  openMoves: [],
+  unmeasured: [],
+  evictedUnmeasured: true,
+};
+const sharedRecordCases = [
+  ...['unmeasured step', 'calibration'].map((change) => [
+    `Q1515: a tab's stale cache write cannot overwrite a peer's newer ${change}`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          await client.connect();
+          const peer = await page.context().newPage();
+          await peer.goto(new URL(page.url()).origin);
+          const other = await attach(peer);
+          await configureShots(peer, nineShots(0));
+          await other.connect();
+          await settleFirstSnapshot(peer);
+          const before = await read();
+          assert.deepEqual(
+            [before.revision, before.issued],
+            change === 'calibration' ? [1, 33] : [1, 0],
+          );
+          // A reads the record and decides its warning, then stops just
+          // before storing it.
+          await holdPendingCacheWrite(page);
+          await refuseMoves(page);
+          await nudgeRight(page);
+          await page.waitForFunction(() => globalThis.releaseAimCache);
+          assert.equal(
+            (await cachedAim(page, 'A')).pendingMoves,
+            undefined,
+            'the held write has not stored the record',
+          );
+          let releaseProfiled;
+          if (change === 'calibration') {
+            const found = await replace({
+              pan: 0,
+              tilt: 0,
+              settle: {
+                revision: 1,
+                tickets: [],
+                reset: 'find',
+                measuredThrough: 33,
+              },
+            });
+            assert.equal(found.status, 200);
+            assert.equal((await found.json()).evictedUnmeasured, false);
+            // B reads revision 2 and holds its first profiled picture.
+            await peer.evaluate(() => (globalThis.probe.holdProfiled = true));
+            await peer.locator('#keyAll').evaluate((b) => b.click());
+            await peer.clock.runFor(300);
+            await peer.waitForFunction(() => globalThis.probe.resumeProfiled);
+            releaseProfiled = () =>
+              peer.evaluate(() => {
+                globalThis.probe.holdProfiled = false;
+                globalThis.probe.resumeProfiled();
+              });
+          } else {
+            assert.equal(await remoteUnmeasuredStep(request), 200);
+            await peer.locator('#keyAll').evaluate((b) => b.click());
+            assert.match(await surveyEnds(peer), /^All shots stopped/);
+          }
+          // A's held write lands, then its refusal cleanup.
+          await page.evaluate(() => globalThis.releaseAimCache());
+          await statusIs(page, /Move failed: rate limited/);
+          if (releaseProfiled) {
+            await releaseProfiled();
+            assert.match(await surveyEnds(peer), /^All shots taken/);
+          }
+          const live = await read();
+          // B sees A's stale write land and stores its newer record again.
+          await page.waitForFunction(
+            ([revision, issued]) => {
+              const key = 'gm-aim:' + location.origin + '/A';
+              const record = JSON.parse(localStorage.getItem(key));
+              return (
+                record?.warningRevision === revision &&
+                record.warningIssued === issued
+              );
+            },
+            [live.revision, live.issued],
+          );
+          const cached = await cachedAim(page, 'A');
+          assert.deepEqual(
+            [cached.warningRevision, cached.warningIssued],
+            [live.revision, live.issued],
+          );
+          assert.deepEqual(cached.sharedUnmeasured, live.unmeasured);
+          assert.equal(!!cached.evictedUnmeasured, live.evictedUnmeasured);
+          // Reload B while only GET aim fails.
+          const offline = await attach(peer);
+          offline.failRead = true;
+          await configureShots(peer, nineShots(0));
+          await offline.connect();
+          await peer.clock.runFor(1200);
+          if (change === 'calibration') {
+            assert.equal(live.evictedUnmeasured, false);
+            assert.doesNotMatch(
+              await peer.locator('#pose').textContent(),
+              /unmeasured/,
+            );
+          } else {
+            assert.deepEqual(live.unmeasured, [1]);
+            await shotOneRefused(peer);
+          }
+        },
+        'aim-cache-barrier',
+        change === 'calibration'
+          ? { aimSource: JSON.stringify(evictedSeed) }
+          : undefined,
+      );
+    },
+    60_000,
+  ]),
+  ...['unmeasured step', 'eviction mark'].map((kind) => [
+    `Q1516: a restored bridge's lower counters keep its ${kind} through a failed-read reload`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace) => {
+          for (let i = 0; i < 2; i++)
+            assert.equal((await replace({ pan: 0, tilt: 0 })).status, 200);
+          await client.connect();
+          const first = await read();
+          assert.deepEqual([first.revision, first.issued], [3, 0]);
+          // A tab still connected to the old run of the bridge.
+          const old = await page.context().newPage();
+          await old.goto(new URL(page.url()).origin);
+          const stale = await attach(old);
+          await stale.connect();
+          const cached = await cachedAim(page, 'A');
+          assert.deepEqual(
+            [
+              cached.warningRevision,
+              cached.warningIssued,
+              cached.sharedUnmeasured,
+            ],
+            [3, 0, []],
+          );
+          // The bridge comes back at the same address with fewer revisions.
+          await withAimBridge(
+            page,
+            { pan: 0, tilt: 0 },
+            async (client, attach, read, replace, home, request) => {
+              if (kind === 'unmeasured step')
+                assert.equal(await remoteUnmeasuredStep(request), 200);
+              const live = await read();
+              assert.ok(live.revision < 3);
+              assert.notEqual(live.boot, first.boot);
+              await configureShots(page, nineShots(0));
+              await client.connect();
+              await page.clock.runFor(1200);
+              assert.match(
+                await page.locator('#pose').textContent(),
+                /Strip scan step unmeasured/,
+              );
+              const restored = await cachedAim(page, 'A');
+              assert.deepEqual(
+                [
+                  restored.warningRevision,
+                  restored.warningIssued,
+                  restored.warningBoot,
+                ],
+                [live.revision, live.issued, live.boot],
+              );
+              // The old run's tab cannot write its higher counters back.
+              await refuseMoves(old);
+              await nudgeRight(old);
+              await statusIs(old, /Move failed: rate limited/);
+              const fenced = await cachedAim(page, 'A');
+              assert.deepEqual(
+                [
+                  fenced.warningRevision,
+                  fenced.warningIssued,
+                  fenced.warningBoot,
+                ],
+                [live.revision, live.issued, live.boot],
+              );
+              assert.deepEqual(fenced.sharedUnmeasured, live.unmeasured);
+              assert.equal(!!fenced.evictedUnmeasured, live.evictedUnmeasured);
+              // A second reload whose aim read fails keeps the warning.
+              const offline = await attach(page);
+              offline.failRead = true;
+              await configureShots(page, nineShots(0));
+              await offline.connect();
+              await page.clock.runFor(1200);
+              await shotOneRefused(page);
+              assert.deepEqual(offline.movements, []);
+            },
+            '',
+            kind === 'eviction mark'
+              ? { aimSource: JSON.stringify(evictedSeed) }
+              : undefined,
+          );
+        },
+      );
+    },
+    90_000,
+  ]),
+  [
+    "Q1517: an unrelated tab's refused nudge keeps a peer's accepted displacement",
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read) => {
+          await client.connect();
+          // B starts while only its GET aim fails and nudges right once.
+          const peer = await page.context().newPage();
+          await peer.goto(new URL(page.url()).origin);
+          const other = await attach(peer);
+          other.failRead = true;
+          await configureShots(peer, nineShots(0));
+          await other.connect();
+          await settleFirstSnapshot(peer);
+          await nudgeRight(peer);
+          await statusIs(peer, /^Nudged/);
+          await peer.clock.runFor(1500);
+          assert.deepEqual((await read()).openMoves, [1]);
+          const accepted = await cachedAim(peer, 'A');
+          assert.equal(accepted.pan, 10);
+          assert.deepEqual(accepted.moves, [{ dx: 10, dy: 0, ticket: 1 }]);
+          // A's next nudge is refused.
+          await refuseMoves(page);
+          await nudgeRight(page);
+          await statusIs(page, /Move failed: rate limited/);
+          const kept = await cachedAim(page, 'A');
+          assert.deepEqual(
+            [kept.pan, kept.tilt, kept.moves],
+            [10, 0, [{ dx: 10, dy: 0, ticket: 1 }]],
+          );
+          // B reloads with aim reads working and settles its own receipt.
+          const again = await attach(peer);
+          await configureShots(peer, nineShots(0));
+          await again.connect();
+          await settleFirstSnapshot(peer);
+          assert.equal(
+            await peer.locator('#pose').textContent(),
+            'Pan +10 · Tilt 0 (estimated)',
+          );
+          await peer.locator('#keyAll').press('a');
+          assert.match(await surveyEnds(peer), /^All shots taken/);
+          assert.ok(
+            again.movements.some(([path]) => path === '/api/travel'),
+            'All shots travels back from +10',
+          );
+          const settled = await read();
+          assert.deepEqual(settled.openMoves, []);
+          assert.equal(settled.pan, 0);
+        },
+      );
+    },
+    60_000,
+  ],
+];
+unmeasuredPoseCases.push(...sharedRecordCases);
 
 // Shared browser fixtures for the storage suite.
 export {

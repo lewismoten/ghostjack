@@ -1220,3 +1220,10 @@ Codex (`gpt-6.2-astra`) fixed aim settlement after a startup outage, refreshes
 from older bridges, ordering of shared Strip scan warnings across tabs, and
 motion feedback while All shots waits for a peer's trip. Browser regressions
 cover each fix (Q1506–Q1509).
+
+Claude (`claude-opus-5-5`) made each tab restore this browser's shared aim
+record when a peer's interleaved write drops a newer warning or accepted move,
+gave each bridge run a `boot` ID so a restored bridge's lower counters set a
+new baseline that older tabs cannot overwrite, and kept another tab's accepted
+nudge with its displacement until the bridge shows it settled. Browser
+regressions cover each fix (Q1515–Q1517).

@@ -150,9 +150,13 @@ function persistAim(next) {
   aim = next;
   return aim;
 }
+// A random ID for this run of the bridge. Pages compare revision and issued
+// counters only within one run: a bridge restarted with an older or restored
+// aim.json can report lower counters than a browser remembers (Q1516).
+const AIM_BOOT = randomBytes(6).toString('hex');
 // What pages see: the movement journal stays on the bridge.
 function aimView(record) {
-  const shared = { ...record };
+  const shared = { ...record, boot: AIM_BOOT };
   delete shared.journal;
   return shared;
 }

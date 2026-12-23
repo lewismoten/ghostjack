@@ -1613,10 +1613,55 @@ function restoreLocalAim(request) {
   const state = (request.pose = bridgePoses.get(key));
   ({ pan, tilt, limits, lens } = state);
 }
+// Every tab in this browser shares one record per bridge address. A write
+// reads, compares and stores synchronously, so the record is current before
+// the next nudge is sent or the page reloads (Q826, Q1227).
 function cachePose(state) {
+  writeCachedPose(state);
+}
+// Writes from separate tabs can still interleave: a tab may store a record
+// built from a copy it read before a peer's newer write. Each tab watches
+// the record and writes it again when a peer's write dropped a warning
+// counter or an accepted move that this tab knows is newer (Q1515).
+addEventListener('storage', (event) => {
+  const state = event.key && bridgePoses.get(event.key);
+  if (!state || event.newValue === null) return;
+  if (cacheRegressed(state, readCachedAim(state.key))) writeCachedPose(state);
+});
+function cacheRegressed(state, stored) {
+  if (!stored) return false;
+  const shared = state.sharedAim;
+  if (
+    Number.isSafeInteger(shared?.revision) &&
+    Number.isSafeInteger(shared.issued) &&
+    Array.isArray(shared.unmeasured) &&
+    Number.isSafeInteger(stored.warningRevision) &&
+    (shared.boot ?? null) === (stored.warningBoot ?? null) &&
+    (shared.revision > stored.warningRevision ||
+      (shared.revision === stored.warningRevision &&
+        shared.issued > stored.warningIssued))
+  )
+    return true;
+  const kept = new Set(
+    (Array.isArray(stored.moves) ? stored.moves : []).map((m) => m?.ticket),
+  );
+  return state.moves.some(
+    ({ ticket }) => Number.isSafeInteger(ticket) && !kept.has(ticket),
+  );
+}
+function writeCachedPose(state) {
+  const stored = readCachedAim(state.key);
   const { pan, tilt, limits, lens, moves, reset } = state;
   const record = { pan, tilt, limits, lens, trusted: state.trusted };
-  if (moves.length) record.moves = moves;
+  // Another tab's accepted moves stay, with their displacement in the pose,
+  // until a bridge read here shows their tickets settled. A tab whose own
+  // move was refused cannot erase them (Q1517).
+  const others = otherTabMoves(state, stored);
+  for (const move of others) {
+    if (Number.isFinite(record.pan)) record.pan += move.dx;
+    if (Number.isFinite(record.tilt)) record.tilt += move.dy;
+  }
+  if (moves.length || others.length) record.moves = [...moves, ...others];
   if (reset) record.reset = reset;
   if (state.rejected) record.rejected = state.rejected;
   if (state.travelUnconfirmed)
@@ -1625,34 +1670,47 @@ function cachePose(state) {
   // Another tab's unmeasured steps in this browser's shared copy stay there
   // until the bridge closes their tickets: a tab that never sent them cannot
   // clear them by writing its own pose (Q1460).
-  const stored = readCachedAim(state.key);
   const stripSteps = [...state.stripSteps, ...otherTabSteps(state, stored)];
   if (stripSteps.length) record.stripSteps = stripSteps;
   // Issuing a ticket advances issued without a revision bump. Settling it
   // advances revision without issuing a ticket. An empty observation counts
   // too, so a stale tab cannot undo either change with a local cache write.
   const shared = state.sharedAim;
+  // Counters compare only within one run of the bridge. A bridge restarted
+  // at this address, perhaps with a restored aim.json, can count from lower
+  // numbers: the first tab to read it sets the new baseline, and tabs still
+  // holding the old run's record cannot write over it (Q1516).
+  const fresh = state.aimFresh;
+  state.aimFresh = false;
+  const sameRun = (shared?.boot ?? null) === (stored?.warningBoot ?? null);
   const current =
     Number.isSafeInteger(shared?.revision) &&
     Number.isSafeInteger(shared.issued) &&
     Array.isArray(shared.unmeasured) &&
-    (shared.revision > (stored?.warningRevision ?? -1) ||
-      (shared.revision === stored.warningRevision &&
-        shared.issued >= stored.warningIssued));
+    (!Number.isSafeInteger(stored?.warningRevision) ||
+      (sameRun
+        ? shared.revision > stored.warningRevision ||
+          (shared.revision === stored.warningRevision &&
+            shared.issued >= stored.warningIssued)
+        : !!fresh));
   if (current) {
     record.warningRevision = shared.revision;
     record.warningIssued = shared.issued;
+    if (shared.boot !== undefined) record.warningBoot = shared.boot;
     // An older cache has no counters. Its tickets beyond this observation
     // stay pending until a bridge read can speak for them.
-    const later = Array.isArray(stored?.sharedUnmeasured)
-      ? stored.sharedUnmeasured.filter(
-          (ticket) => Number.isSafeInteger(ticket) && ticket > shared.issued,
-        )
-      : [];
+    const later =
+      sameRun && Array.isArray(stored?.sharedUnmeasured)
+        ? stored.sharedUnmeasured.filter(
+            (ticket) => Number.isSafeInteger(ticket) && ticket > shared.issued,
+          )
+        : [];
     record.sharedUnmeasured = [...shared.unmeasured, ...later].slice(-32);
   } else if (Array.isArray(stored?.sharedUnmeasured)) {
     record.warningRevision = stored.warningRevision;
     record.warningIssued = stored.warningIssued;
+    if (stored.warningBoot !== undefined)
+      record.warningBoot = stored.warningBoot;
     record.sharedUnmeasured = stored.sharedUnmeasured;
   } else if (knownUnmeasured(state).length) {
     // Caches and bridges from before the warning counters.
@@ -1662,10 +1720,17 @@ function cachePose(state) {
   // is stored with the revision that showed it: only a later revision, which
   // a successful read or write brought this page, can report it cleared. A
   // peer still holding an older record keeps it (Q1498), and a stale tab
-  // whose counters trail the stored ones cannot set it again either.
+  // whose counters trail the stored ones cannot set it again either. A new
+  // run's first read speaks for itself (Q1516).
   const stale =
     !!shared && !current && Number.isSafeInteger(stored?.warningRevision);
-  const evicted = stale ? evictedMark(stored) : cachedEvictedMark(state);
+  const evicted = stale
+    ? evictedMark(stored)
+    : current && !sameRun
+      ? shared.evictedUnmeasured
+        ? { revision: shared.revision }
+        : null
+      : cachedEvictedMark(state, stored);
   if (evicted) record.evictedUnmeasured = evicted;
   if (state.findInterrupted) record.findInterrupted = true;
   store.set(state.key, JSON.stringify(record));
@@ -1678,18 +1743,13 @@ function evictedMark(record) {
   if (!mark || typeof mark !== 'object') return null;
   return { revision: Number.isSafeInteger(mark.revision) ? mark.revision : -1 };
 }
-function cachedEvictedMark(state) {
+function cachedEvictedMark(state, record) {
   const shared = state.sharedAim;
   if (shared?.evictedUnmeasured)
     return {
       revision: Number.isSafeInteger(shared.revision) ? shared.revision : -1,
     };
-  let stored = null;
-  try {
-    stored = evictedMark(JSON.parse(store.get(state.key, 'null')));
-  } catch {
-    /* no usable copy */
-  }
+  const stored = evictedMark(record);
   // Not yet reconciled: the flag restored at load still stands.
   if (!shared) return stored ?? (state.cachedEvicted ? { revision: -1 } : null);
   if (
@@ -1706,6 +1766,19 @@ const ticketClosed = (state, ticket) =>
   ticket != null &&
   ticket <= state.sharedAim?.issued &&
   !state.sharedAim.openMoves?.includes(ticket);
+// Accepted moves another tab stored with their tickets. This tab drops one
+// only when its own bridge read shows the ticket settled (Q1517).
+function otherTabMoves(state, stored) {
+  return (Array.isArray(stored?.moves) ? stored.moves : []).filter(
+    (move) =>
+      Number.isSafeInteger(move?.ticket) &&
+      move.ticket > 0 &&
+      Number.isFinite(move.dx) &&
+      Number.isFinite(move.dy) &&
+      !state.moves.some((mine) => mine.ticket === move.ticket) &&
+      !ticketClosed(state, move.ticket),
+  );
+}
 function otherTabSteps(state, stored) {
   return (stored?.stripSteps ?? []).filter(
     (step) =>
@@ -1768,6 +1841,7 @@ function reconcileAim(request, shared) {
   const state = request.pose;
   const before = { pan: state.pan, tilt: state.tilt };
   state.sharedAim = request.sharedAim = shared;
+  state.aimFresh = true;
   // The bridge's own record now speaks for its unmeasured tickets (Q1481)
   // and for its evicted ones (Q1498).
   delete state.cachedUnmeasured;
@@ -2004,6 +2078,7 @@ async function flushAim(request) {
     } else if (r.ok) {
       if (shared) {
         state.sharedAim = request.sharedAim = shared;
+        state.aimFresh = true;
         if (state.reset && state.reset !== reset)
           state.reset.revision = shared.revision;
       }

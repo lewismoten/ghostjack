@@ -100,9 +100,13 @@ requests a new destination frame.
 The page sends `trackAim: true` with a nudge or travel request. On success the
 bridge returns the accepted displacement and a numbered `ticket`. The aim record
 includes its pose `revision`, the last ticket `issued`, and the `openMoves`
-tickets whose displacements still need to be saved. A Strip scan step also sends
-`unmeasured: true`: only a picture can measure how far it moved, so its ticket
-is listed in `unmeasured` until a write settles it (with the measured
+tickets whose displacements still need to be saved. Every aim reply also carries
+`boot`, a random ID for the bridge's current run (not saved to disk). Pages
+compare `revision` and `issued` only within one `boot`: a bridge restarted with
+a restored `aim.json` can report lower counters than a browser remembers, and
+its first fresh read replaces the browser's older copy. A Strip scan step also
+sends `unmeasured: true`: only a picture can measure how far it moved, so its
+ticket is listed in `unmeasured` until a write settles it (with the measured
 displacement, or zero after Find limits). Every browser and device reading the
 record treats the pose as unknown while a ticket it has not measured itself is
 listed there. If an unmeasured ticket leaves the 32-ticket open window, the
