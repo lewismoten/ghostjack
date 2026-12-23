@@ -72,6 +72,9 @@ cd "$(dirname "$0")" || exit 1
 previous=''
 for output do
   if test "$previous" = -t; then seconds=$output; fi
+  if test "$output" = 'scale=64:36,format=gray' && test -f fail-thumb; then
+    if test "$(cat fail-thumb)" = always || test "$(cat snapshot-request)" = 11; then exit 1; fi
+  fi
   previous=$output
 done
 case "$output" in
@@ -225,6 +228,35 @@ test('Q935 a stale arrival cannot shorten another trip', async (t) => {
   await sleep(1100);
   assert.equal((await api('move', { dx: 10 })).status, 429);
   assert.ok(second.travelId && second.travelId !== first.travelId);
+});
+
+for (const failure of ['second', 'always']) {
+  test(`Q1496 goto returns a snapshot when the thumbnail fails (${failure})`, async (t) => {
+    const f = fixture(t);
+    f.write('fail-thumb', failure);
+    const { api } = await f.bridge();
+    const pan = failure === 'second' ? 60 : 10;
+    const response = await api('goto', { pan, tilt: 0 });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'image/jpeg');
+    assert.ok((await response.arrayBuffer()).byteLength);
+    assert.equal(response.headers.get('x-gj-pan'), String(pan));
+    assert.equal(
+      response.headers.get('x-gj-settled'),
+      failure === 'second' ? '1' : '0',
+    );
+    const reads = statSync(f.path('snapshot-request')).size;
+    if (failure === 'second') assert.equal(reads, 4);
+    else assert.ok(reads >= 1);
+    assert.equal(statSync(f.path('move-request')).size, 1);
+  });
+}
+
+test('Q1497 travel/done rejects a literal JSON null', async (t) => {
+  const { api } = await fixture(t).bridge();
+  const response = await api('travel/done', 'null');
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: 'JSON object needed' });
 });
 
 for (const endpoint of ['move', 'travel']) {

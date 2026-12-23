@@ -1012,7 +1012,10 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { outcome, receipt });
     }
     if (route === 'POST /api/travel/done') {
-      const { travelId } = await readBody(req);
+      const body = await readBody(req);
+      if (!body || typeof body !== 'object' || Array.isArray(body))
+        return json(res, 400, { error: 'JSON object needed' });
+      const { travelId } = body;
       if (travelId && movement?.travelId === travelId) finishMovement(movement);
       return json(res, 200, { ok: true });
     }

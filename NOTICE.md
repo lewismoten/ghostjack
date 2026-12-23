@@ -1178,3 +1178,8 @@ leaves the stage to a Tape image viewed after the nudge started, even when the
 nudge's reply arrives later, while still refreshing the caches; a zoom asked
 for during the reply still reaches the stage (Q1491). Browser regressions cover
 each case.
+
+Codex (`gpt-6.2-astra`) fixed goto so it keeps checking for arrival after a
+failed thumbnail (Q1496) and made travel completion return a clean 400 for a
+JSON null body (Q1497). Bridge regressions cover thumbnail recovery, the
+settling deadline, and the validation response.
