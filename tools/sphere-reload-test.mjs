@@ -2489,8 +2489,8 @@ const aimReconciliationCases = [
       });
     },
   ]),
-  [
-    'Q1227: a dropped nudge reply is reconciled once by its movement ID',
+  ...[false, true].map((late) => [
+    `Q1227: a dropped nudge reply is reconciled once by its movement ID${late ? ' after the bridge guard has expired (Q1477)' : ''}`,
     async (page) => {
       await withAimBridge(
         page,
@@ -2498,6 +2498,17 @@ const aimReconciliationCases = [
         async (a, attach, read) => {
           await a.connect();
           a.dropMove = true;
+          // Q1477: on a busy machine the first reconcile can reach the bridge
+          // after its real-time movement guard, and succeed at once.
+          if (late)
+            await page.route(
+              '**/A/api/move/reconcile',
+              async (route) => {
+                await new Promise((resolve) => setTimeout(resolve, 1100));
+                await route.fallback();
+              },
+              { times: 1 },
+            );
           const first = page
             .waitForResponse('**/A/api/move/reconcile', { timeout: 3000 })
             .then(
@@ -2510,9 +2521,17 @@ const aimReconciliationCases = [
             `the page never asked about the lost nudge (status: ${await page.locator('#status').textContent()})`,
           );
           // The bridge's one-second movement guard runs in real time; the
-          // page's retry waits on its paused clock.
+          // page's retry waits on its paused clock. Advance that clock only
+          // until the bridge has answered with the receipt: the nudge's
+          // settled refresh, armed then, would replace the status line
+          // (Q1477).
           await new Promise((resolve) => setTimeout(resolve, 1100));
-          await page.clock.runFor(1100);
+          for (
+            let ms = 0;
+            ms < 1100 && !a.reconciles.some(([status]) => status === 200);
+            ms += 100
+          )
+            await page.clock.runFor(100);
           await page.waitForFunction(
             () =>
               document.getElementById('status').textContent !== 'Nudging...',
@@ -2542,7 +2561,7 @@ const aimReconciliationCases = [
         },
       );
     },
-  ],
+  ]),
   [
     'Q1251: Jack in recovers an already-counted open nudge ticket exactly once',
     async (page) => {
@@ -5739,9 +5758,11 @@ export const reloadCases = [
       await page.waitForFunction(() => globalThis.probe.snapshotResponses >= 1);
       await page.evaluate(() => {
         globalThis.probe.holdSurveyResult = true;
+        // The handler reads the click's detail (0 from the keyboard); keep
+        // its returned promise, as a pointer click would start it (Q1476).
         globalThis.probe.surveyDone = document
           .getElementById('keyAll')
-          .onclick();
+          .onclick({ detail: 1 });
       });
       await page.waitForFunction(() => globalThis.probe.releaseSurveyResult);
       await trackFrameDecodes(page);
@@ -6785,7 +6806,10 @@ export const reloadCases = [
         const probe = globalThis.probe;
         probe.holdProfiled = true;
         probe.holdSurveyResult = responseWon;
-        probe.surveyDone = document.getElementById('keyAll').onclick();
+        // A pointer click's event (Q1476): the handler reads its detail.
+        probe.surveyDone = document
+          .getElementById('keyAll')
+          .onclick({ detail: 1 });
       }, responseWon);
       await page.waitForFunction(() => globalThis.probe.resumeProfiled);
       if (responseWon) {
@@ -18823,6 +18847,159 @@ export const surveyRaceCases = [
     },
     60_000,
   ],
+  ...[
+    // [name, Rows, commanded step, opposite crop offset, measured axis]
+    ['the left wall', false, [-4, 0], [4, 0], 'pan'],
+    ['the bottom wall', true, [0, -4], [0, -4], 'tilt'],
+    ['the climb to the next row', true, [0, 4], [0, 4], 'tilt'],
+  ].map(([where, rows, target, opposite, axis]) => [
+    `Q1475: opposite image motion during ${where} leaves its bridge ticket open`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        {
+          pan: 0,
+          tilt: 0,
+          panMin: -100,
+          panMax: 100,
+          tiltMin: -20,
+          tiltMax: 20,
+        },
+        async (client, attach, read) => {
+          const commands = [];
+          let targetTicket = null;
+          page.on('request', (req) => {
+            if (req.url().endsWith('/A/api/move')) {
+              const { dx, dy } = req.postDataJSON();
+              commands.push([dx, dy]);
+            }
+          });
+          await page.evaluate(
+            (shots) => (globalThis.probe.shots = shots),
+            nineShots(0),
+          );
+          await client.connect();
+          await page.clock.resume();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          // A textured scene larger than the picture: each frame is a
+          // 160x90 crop at (x, y). Every step before the target one sees
+          // the same crop, so it is measured still and settled at zero.
+          await page.evaluate(async () => {
+            const probe = globalThis.probe;
+            const source = document.createElement('canvas');
+            source.width = 320;
+            source.height = 180;
+            const g = source.getContext('2d');
+            const img = g.createImageData(320, 180);
+            let seed = 17;
+            for (let i = 0; i < img.data.length; i += 4) {
+              seed = (seed * 16807) % 2147483647;
+              img.data.fill(30 + (seed % 190), i, i + 3);
+              img.data[i + 3] = 255;
+            }
+            g.putImageData(img, 0, 0);
+            probe.cropFrame = (x, y) => {
+              const c = document.createElement('canvas');
+              c.width = 160;
+              c.height = 90;
+              c.getContext('2d').drawImage(source, -x, -y);
+              return new Promise((r) => c.toBlob(r, 'image/png'));
+            };
+            probe.snapshotFrame = await probe.cropFrame(80, 45);
+            // Hold the move after the target one, so the scan's verdict on
+            // the target step can be read before anything else happens.
+            const fetch = window.fetch;
+            window.fetch = async (url, options) => {
+              if (String(url).endsWith('/api/move') && probe.holdNextMove) {
+                probe.holdNextMove = false;
+                probe.nextMoveHeld = true;
+                await new Promise((r) => (probe.releaseNextMove = r));
+              }
+              return fetch(url, options);
+            };
+          });
+          // When the bridge accepts the target step, the picture slides the
+          // other way: the camera seems to have moved against the command.
+          client.moved = async ({ ticket }) => {
+            const [dx, dy] = commands.at(-1);
+            if (targetTicket !== null || dx !== target[0] || dy !== target[1])
+              return;
+            targetTicket = ticket;
+            await page.evaluate(
+              async ([ox, oy, axis]) => {
+                const probe = globalThis.probe;
+                const { analyze } = await import('/strips.js');
+                const { imageShift } = await import('/limits.js');
+                const before = analyze(
+                  await createImageBitmap(probe.snapshotFrame),
+                );
+                probe.snapshotFrame = await probe.cropFrame(80 + ox, 45 + oy);
+                const after = analyze(
+                  await createImageBitmap(probe.snapshotFrame),
+                );
+                const c = imageShift(before.hi, after.hi, axis);
+                probe.oppositePixels =
+                  axis === 'pan' ? c.sx * before.w : c.sy * before.h;
+                before.bmp.close();
+                after.bmp.close();
+                probe.holdNextMove = true;
+              },
+              [...opposite, axis],
+            );
+          };
+          await page.evaluate(() => globalThis.testOpenStrips());
+          const view = page.locator('.stripview');
+          if (rows)
+            await view
+              .getByRole('checkbox', { name: 'Rows', exact: true })
+              .check();
+          await view
+            .getByRole('button', { name: /Start the strip scan/ })
+            .click();
+          await page.waitForFunction(
+            () => globalThis.probe.nextMoveHeld,
+            null,
+            { timeout: 80_000 },
+          );
+          // Flush any settlement the scan would have written.
+          await page.clock.runFor(1000);
+          // The real matcher sees a full step against the command: pan
+          // shifts are positive toward +pan, tilt shifts negative going up.
+          const pixels = await page.evaluate(
+            () => globalThis.probe.oppositePixels,
+          );
+          const against = axis === 'pan' ? -target[0] : target[1];
+          assert.ok(pixels * against > 3.9, `measured ${pixels}px`);
+          const shared = await read();
+          assert.ok(targetTicket > 0);
+          assert.equal(shared.issued, targetTicket);
+          assert.deepEqual(
+            shared.openMoves,
+            [targetTicket],
+            'the contradicted step stays open',
+          );
+          assert.deepEqual([shared.pan, shared.tilt], [0, 0]);
+          const settled = client.writes
+            .filter(([, status]) => status === 200)
+            .flatMap(([body]) => body.settle?.tickets ?? []);
+          assert.ok(
+            !settled.includes(targetTicket),
+            'no settlement closes the contradicted step',
+          );
+          assert.deepEqual(
+            settled.sort((a, b) => a - b),
+            Array.from({ length: targetTicket - 1 }, (_, i) => i + 1),
+            'every earlier still step closed once',
+          );
+          await view.getByRole('button', { name: /Stop/ }).click();
+          await page.evaluate(() => globalThis.probe.releaseNextMove());
+        },
+        'strip',
+      );
+    },
+    120_000,
+  ]),
   ...[false, true].map((from) => [
     `Q1459: the displayed still keeps its own infrared tint when a poll turns infrared ${from ? 'off' : 'on'} during its decode`,
     async (page) => {
