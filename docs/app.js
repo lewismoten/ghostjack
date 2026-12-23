@@ -2592,7 +2592,8 @@ async function travel(
       request.pose.travelUnconfirmed = attempt;
       cachePose(request.pose);
       showUnconfirmed(request, e.message);
-    } else if (current()) {
+    } else if (current() && !extendSurvey) {
+      // A survey reports the failed slots with its own bounded detail.
       setStatus(`Lost the angle. Move failed: ${e.message}`, true);
     }
     return { reached: false, error: e.message };
@@ -3137,18 +3138,30 @@ function closeGrid() {
 // switches bridges invalidates it, and its pending reads are aborted (Q757).
 let surveyGeneration = 0,
   surveyController = null;
+// The same short detail goes in the visible status and its live announcement.
+function surveyErrorDetail(message) {
+  const detail = message?.trim().replace(/\s+/g, ' ') || 'no detail available';
+  return detail.length > 96 ? detail.slice(0, 95) + '…' : detail;
+}
+function failedShots(slots, reason) {
+  return `Shot${slots.length > 1 ? 's' : ''} ${slots.join(', ')} failed: ${reason}.`;
+}
 function stopSurvey() {
-  // A canceled survey's progress is no longer news (Q1381). A caller with
-  // its own status (Grid closed, a nudge, a shot) replaces this line. The
-  // survey's last line may be a stop's failure rather than progress (Q1396):
-  // keep the failure, but say the rest of the route was abandoned.
-  const last = surveyController?.status;
-  if (last && $('status').textContent === last)
-    setStatus(
-      last.startsWith('All shots: ')
-        ? 'All shots stopped.'
-        : `All shots stopped. ${last.replace(/^Lost the angle\. /, '')}`,
-    );
+  const ctl = surveyController;
+  if (ctl?.status && $('status').textContent === ctl.status) {
+    let result = ctl.result;
+    if (!result) {
+      result = 'All shots stopped.';
+      if (ctl.failed.length)
+        result +=
+          ' ' +
+          failedShots(
+            ctl.failed.sort((a, b) => a - b),
+            ctl.lastWhy,
+          );
+    }
+    setStatus(result);
+  }
   surveyGeneration++;
   surveyController?.abort();
   if (surveyController?.scanOwner)
@@ -3245,6 +3258,7 @@ async function survey(keyboard) {
   holdStop();
   ctl.scanOwner = scanTakesCamera();
   ctl.request = bridgeRequest;
+  ctl.failed = [];
   // The last line this survey wrote, so a cancel can retire it (Q1396).
   const tell = (text, bad) => setStatus((ctl.status = text), bad);
   const request = bridgeRequest,
@@ -3309,9 +3323,8 @@ async function survey(keyboard) {
   // What really happened at each stop: only a stop the camera reached and
   // answered with a readable picture counts as taken.
   const taken = [],
-    failed = [];
+    failed = ctl.failed;
   let painted = false,
-    lastWhy = '',
     lastReached = null;
   for (const [k, st] of route.entries()) {
     if (!current()) return;
@@ -3394,11 +3407,8 @@ async function survey(keyboard) {
     for (const n of st.slots) gridCell(n).classList.remove('now');
     if (stopFailed) {
       failed.push(...st.slots);
-      lastWhy = why;
-      tell(
-        `Lost the angle. Shot${st.slots.length > 1 ? 's' : ''} ${st.slots.join(', ')} failed: ${why}.`,
-        true,
-      );
+      ctl.lastWhy = surveyErrorDetail(why);
+      tell(`Lost the angle. ${failedShots(st.slots, ctl.lastWhy)}`, true);
     } else {
       taken.push(...st.slots);
       tell(`All shots: ${k + 1} of ${route.length}.`);
@@ -3407,24 +3417,27 @@ async function survey(keyboard) {
   for (const st of stops)
     if (st.beyond) {
       failed.push(...st.slots);
-      lastWhy = 'the shot is beyond the measured limits';
+      ctl.lastWhy = 'the shot is beyond the measured limits';
     }
   if (current()) {
-    // The keeper freezes this connection's pixels and storage key together.
-    const saved = painted ? await sphereKeep.checkpoint() : undefined;
-    if (!current()) return;
     atSlot =
       lastReached?.pan === pan && lastReached.tilt === tilt
         ? lastReached.slots[0]
         : 0;
     renderKeys();
-    const result = failed.length
-      ? `${taken.length ? `Only ${taken.length} of 9 shots taken` : 'No shots taken'}. ${failed.length} failed (shot${failed.length > 1 ? 's' : ''} ${failed.sort((x, y) => x - y).join(', ')}): ${lastWhy}.`
+    ctl.result = failed.length
+      ? `${taken.length ? `Only ${taken.length} of 9 shots taken` : 'No shots taken'}. ${failed.length} failed (shot${failed.length > 1 ? 's' : ''} ${failed.sort((x, y) => x - y).join(', ')}): ${ctl.lastWhy}.`
       : 'All shots taken. Press one to go there.';
-    setStatus(
-      saved === false ? `${result} Panorama could not be saved.` : result,
-      failed.length > 0 || saved === false,
-    );
+    // All slots are accounted for even while this connection saves its pixels.
+    const saved = painted ? await sphereKeep.checkpoint() : undefined;
+    if (!current()) return;
+    if ($('status').textContent === ctl.status)
+      setStatus(
+        saved === false
+          ? `${ctl.result} Panorama could not be saved.`
+          : ctl.result,
+        failed.length > 0 || saved === false,
+      );
     surveyController = null;
     scanReleasesCamera(request, ctl.scanOwner);
   }
@@ -5356,6 +5369,14 @@ async function openSphere(keyboard = false) {
   // The request alone ends a model drag: Sphere's module may arrive after the
   // pointer is released, and that release must not move the camera (Q1379).
   dropModelDrag();
+  // Retire the route at the request. A trip already sent keeps its own guard.
+  if (surveyController) {
+    aimRun++;
+    stopSurvey();
+    closeGrid();
+    if ($('grid').contains(request.opener))
+      request.opener = document.activeElement;
+  }
   try {
     sphereLoading ??= loadSphereView();
     sphereView = await sphereLoading;
@@ -5381,15 +5402,6 @@ async function openSphere(keyboard = false) {
   }
   sphereView.setPreview(findRun?.sphere);
   sphereOpener = request.opener;
-  // A survey still running must not travel behind the panorama: end it and
-  // close its grid before covering the stage. A trip the bridge already
-  // accepted still finishes under its own guard (Q1363).
-  if (surveyController) {
-    aimRun++;
-    stopSurvey();
-    closeGrid();
-    if ($('grid').contains(sphereOpener)) sphereOpener = document.activeElement;
-  }
   restoreCameraInput = !$('cameraStage').inert;
   $('cameraStage').inert = true;
   // A pad or arrow key still held from before must not keep stepping the

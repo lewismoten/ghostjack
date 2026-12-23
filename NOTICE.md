@@ -1017,3 +1017,9 @@ control rather than the page (Q1401). It made the O, A and S shortcuts follow
 the letter typed rather than the physical key, so they match their labels on
 any keyboard layout (Q1403), and added the Codex credit above (Q1404). Browser
 regressions cover each case.
+
+OpenAI Codex fixed All shots cancellation during the first Sphere load, kept
+completed capture results during the final panorama save, and preserved failed
+slots and a bounded explanation across later stops (Q1405–Q1407, Q1410). It
+added browser coverage for those cases and strengthened the old-finger capture
+and canceled-shot reason assertions (Q1408–Q1409).
