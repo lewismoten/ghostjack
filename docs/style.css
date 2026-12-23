@@ -670,7 +670,10 @@ code {
 .demoline[hidden] {
   display: none;
 }
-#status {
+/* The frame notice sits beside the status and can carry a long camera error:
+   it shrinks and wraps unbroken text the same way (Q1442). */
+#status,
+#frameNotice {
   overflow-wrap: anywhere;
   flex: 1 1 240px;
   min-width: 0;

@@ -1064,3 +1064,15 @@ release (Q1434), and the Sphere variant renders the real scene to confirm the
 model's moving color settles with its pose (Q1437). A second Forget from a
 nonempty generation now has its own frame-age case (Q1436), and those age
 checks require the age to be visible beside the restored picture (Q1438).
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made All shots classify and
+clamp its stops against the limits only after an earlier nudge has settled, so
+a nudge reply that shifts the measured range cannot send a trip to an excluded
+shot (Q1439). Strip scan steps now join the same movement wait, and a step
+stopped before it was measured stops the survey instead of picturing a stop
+beside its shot (Q1440). The refresh an earlier nudge still owes updates the
+frame without replacing a later survey result (Q1441). The frame notice wraps
+long unbroken text on phones like the status line (Q1442). Survey and snapshot
+frames keep the infrared state seen when their bytes arrived, not one polled
+during their decode (Q1443). The Q1422 cases now hold the transit picture until
+1 ms before the settling deadline (Q1444). Browser regressions cover each case.

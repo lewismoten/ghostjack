@@ -754,10 +754,12 @@ async function snapshot(
   const generation = showOnStage ? ++displayGeneration : null;
   // A startup frame owed behind a survey never replaces its result, nor any
   // newer line that replaced that result before this frame finished (Q1423).
+  // Neither does the settled refresh an earlier nudge still owes: it updates
+  // the frame and caches but leaves a survey's line in place (Q1441).
   const behindSurvey = () =>
     auto &&
-    request.initialSnapshotPending &&
-    (request.initialSnapshotBehindSurvey || surveyOwnsStatus());
+    ((request.initialSnapshotPending && request.initialSnapshotBehindSurvey) ||
+      surveyOwnsStatus());
   // A frame asked for while a nudge is still traveling may be shown, but it
   // cannot supply a preset, and the settled refresh stays owed (Q1232).
   const settleLeft = nudgeRemaining(request);
@@ -814,6 +816,9 @@ async function snapshot(
     const blob = afterArrival
       ? await ownedRead(signal, readFrame, RECALL_FRAME_TIMEOUT_MS)
       : await readFrame(signal);
+    // This frame's own infrared state, bound when it arrived: a poll during
+    // the decode below cannot relabel it (Q1426, Q1443).
+    const seenIr = ir;
     if (request !== bridgeRequest) return;
     // A scan took the camera while this was in flight: it may have moved
     // since, so keep the frame out of shot slots, the sphere, the last
@@ -825,7 +830,7 @@ async function snapshot(
     const bitmap = await createImageBitmap(blob);
     bitmap.close();
     if (!captureCurrent()) return false;
-    capture.ir = ir; // this frame's own infrared state (Q1426)
+    capture.ir = seenIr;
     const frame = {
       at: capture.takenAt,
       id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
@@ -875,7 +880,9 @@ async function snapshot(
       : `Lost the angle. Snapshot failed: ${e.message}`;
     // Behind a survey result, both failures stay visible (Q1423).
     if (behindSurvey())
-      setFrameNotice(`First frame failed: ${surveyErrorDetail(e.message)}.`);
+      setFrameNotice(
+        `${request.initialSnapshotPending ? 'First frame' : 'Frame refresh'} failed: ${surveyErrorDetail(e.message)}.`,
+      );
     else setStatus(failure, true);
     foley.staticBurst();
     return { current: true, captured: false };
@@ -3292,13 +3299,16 @@ async function surveyPicture(
           throw new Error(message || `HTTP ${r.status}`);
         }
         const blob = await r.blob();
+        // The infrared state when these bytes arrived labels them; a poll
+        // during the decode below cannot relabel them (Q1443).
+        const seenIr = ir;
         check();
         if (!blob.size) throw new Error('empty picture');
         // Only a picture the browser can read counts as taken.
         const bmp = await createImageBitmap(blob);
         try {
           check();
-          return read(bmp, blob);
+          return read(bmp, blob, seenIr);
         } finally {
           bmp.close();
         }
@@ -3359,8 +3369,62 @@ async function survey(keyboard) {
       request === bridgeRequest &&
       scanAt === scanGeneration;
   closeGrid();
-  // distinct stops, each with the slots that share it
   const targets = shots.map((_, i) => shotPicTarget(i + 1));
+  for (let n = 1; n <= 9; n++) {
+    const b = gridCell(n);
+    b.querySelector('span').textContent =
+      `${n} ${shots[n - 1]?.name ?? 'center'}`;
+    b.setAttribute(
+      'aria-label',
+      `Go to shot ${n}: ${shots[n - 1]?.name ?? 'center'}`,
+    );
+  }
+  for (let n = 1; n <= 9; n++) {
+    const pic = shotPics[n],
+      img = gridCell(n).querySelector('img');
+    if (pic?.u) {
+      img.src = pic.u;
+      img.hidden = false;
+    }
+  }
+  showGrid(keyboard);
+  // A trip, or a nudge or Strip scan step whose reply, measurement or
+  // settling time is still outstanding, leaves the estimate or the camera in
+  // motion. Planning from it, or taking the first picture during it, would
+  // file a transit frame as a shot (Q1422, Q1440).
+  let unmeasured = false;
+  for (;;) {
+    const nudges = [...(request.pose?.nudges ?? [])];
+    const settling = nudgeSettling(request);
+    if (!request.trip && !nudges.length && settling <= 0) break;
+    tell('All shots: waiting for the previous move.');
+    if (request.trip) await request.trip.finished;
+    else if (nudges.length)
+      await Promise.race([
+        Promise.all(nudges).then((done) => {
+          // A Strip scan step stopped before its picture measured it.
+          if (done.includes(false)) unmeasured = true;
+        }),
+        new Promise((resolve) =>
+          ctl.signal.addEventListener('abort', resolve, { once: true }),
+        ),
+      ]);
+    else await surveyPause(settling, ctl.signal);
+    if (!current()) return;
+  }
+  // A stopped Strip scan step moved the camera by an unmeasured amount: every
+  // picture could land beside its shot (Q1440).
+  if (unmeasured || poseLost(request)) {
+    ctl.result = unmeasured
+      ? 'All shots stopped. A Strip scan step ended unmeasured, so the camera may be a step off its shots. Press All shots again to take them anyway.'
+      : 'Position unknown. Run Find limits before All shots, so each picture lands on its shot.';
+    tell(ctl.result, true);
+    stopSurvey();
+    return;
+  }
+  // Distinct stops, each with the slots that share it, classified against
+  // the limits as they stand once every earlier move has settled: a nudge
+  // reply can shift the measured range (Q1439).
   const stops = [];
   for (let n = 1; n <= 9; n++) {
     let s = shots[n - 1] ?? CENTER;
@@ -3382,41 +3446,6 @@ async function survey(keyboard) {
     const have = stops.find((x) => x.key === key);
     if (have) have.slots.push(n);
     else stops.push({ ...s, key, beyond, slots: [n] });
-    const b = gridCell(n);
-    b.querySelector('span').textContent =
-      `${n} ${shots[n - 1]?.name ?? 'center'}`;
-    b.setAttribute(
-      'aria-label',
-      `Go to shot ${n}: ${shots[n - 1]?.name ?? 'center'}`,
-    );
-  }
-  for (let n = 1; n <= 9; n++) {
-    const pic = shotPics[n],
-      img = gridCell(n).querySelector('img');
-    if (pic?.u) {
-      img.src = pic.u;
-      img.hidden = false;
-    }
-  }
-  showGrid(keyboard);
-  // A trip, or a nudge whose reply or settling time is still outstanding,
-  // leaves the estimate or the camera in motion. Planning from it, or taking
-  // the first picture during it, would file a transit frame as a shot (Q1422).
-  for (;;) {
-    const nudges = [...(request.pose?.nudges ?? [])];
-    const settling = nudgeSettling(request);
-    if (!request.trip && !nudges.length && settling <= 0) break;
-    tell('All shots: waiting for the previous move.');
-    if (request.trip) await request.trip.finished;
-    else if (nudges.length)
-      await Promise.race([
-        Promise.all(nudges),
-        new Promise((resolve) =>
-          ctl.signal.addEventListener('abort', resolve, { once: true }),
-        ),
-      ]);
-    else await surveyPause(settling, ctl.signal);
-    if (!current()) return;
   }
   const route = shortestRoute(
     { pan, tilt },
@@ -3474,13 +3503,14 @@ async function survey(keyboard) {
           ctl.signal,
           expires,
           current,
-          (bmp, blob) => {
+          (bmp, blob, seenIr) => {
             // Paint the validated bitmap at this stop, before its read releases it.
             if (!st.crop && canPaintFrame(request))
               painted = paintFrame(bmp, cap) || painted;
-            // The infrared state seen with this frame labels its grid cell
-            // and its stored thumbnail alike; a later poll cannot (Q1426).
-            capture.ir = ir;
+            // The infrared state seen when this frame arrived labels its grid
+            // cell and its stored thumbnail alike; a later poll cannot
+            // (Q1426, Q1443).
+            capture.ir = seenIr;
             return blob;
           },
         );
@@ -5784,9 +5814,33 @@ async function stripScan(st, o) {
   const painted = new Map(); // row -> strips already on the sphere
   let lastRows = [];
   let stripTicket;
+  // All shots waits on each step from its request until its picture measured
+  // it. It resolves false when the step was retired unmeasured, so a survey
+  // knows the camera may be off its estimate (Q1440).
+  let stripGuard;
+  function guardStep() {
+    let done;
+    stripGuard = new Promise((resolve) => (done = resolve));
+    stripGuard.done = done;
+    (request.pose.nudges ??= new Set()).add(stripGuard);
+  }
+  function releaseStep(measured) {
+    if (!stripGuard) return;
+    request.pose.nudges.delete(stripGuard);
+    // An unmeasured step may still be traveling.
+    if (!measured)
+      request.pose.settlesAt = Math.max(
+        request.pose.settlesAt ?? 0,
+        performance.now() + TRAVEL_MS,
+      );
+    stripGuard.done(measured);
+    stripGuard = undefined;
+  }
   // Keep the receipt private while measuring. Another tab may already be
   // flushing the shared cache and must not settle this step as a wall.
   function retireUnmeasuredStep() {
+    // A step still guarded here was never measured, with or without a ticket.
+    releaseStep(false);
     if (!stripTicket) return;
     request.pose.moves.push({ dx: 0, dy: 0, ticket: stripTicket });
     stripTicket = undefined;
@@ -5826,13 +5880,22 @@ async function stripScan(st, o) {
         step: async (dx, dy) => {
           if (!current()) throw new DOMException('Stopped', 'AbortError');
           retireUnmeasuredStep();
-          stripTicket = await sendMove(dx, dy, controller.signal, current);
+          guardStep();
+          try {
+            stripTicket = await sendMove(dx, dy, controller.signal, current);
+          } catch (e) {
+            // A refused or stopped request never moved; a lost reply leaves
+            // the pose to the unconfirmed-move path.
+            releaseStep(!(e instanceof UnconfirmedMove));
+            throw e;
+          }
         },
         pose: () => ({ pan, tilt }),
         moved: (dx, dy) => {
           if (!current()) return;
           acceptMovement(request, dx, dy, stripTicket);
           stripTicket = undefined;
+          releaseStep(true);
           showPose();
         },
         travelBy: async (dx) => {

@@ -3260,9 +3260,9 @@ const aimReconciliationCases = [
   ],
 ];
 
-async function checkNoticeAccessibility(page) {
+async function checkNoticeAccessibility(page, widths = [1440, 390]) {
   await page.addScriptTag({ content: axe.source });
-  for (const width of [1440, 390]) {
+  for (const width of widths) {
     await page.setViewportSize({ width, height: 900 });
     for (const theme of ['dark', 'light']) {
       await page.evaluate((theme) => {
@@ -3284,6 +3284,7 @@ async function checkNoticeAccessibility(page) {
         await page.evaluate(
           () => document.documentElement.scrollWidth <= innerWidth,
         ),
+        `no horizontal scroll at ${width} px, ${theme}`,
       );
     }
   }
@@ -16997,22 +16998,18 @@ export const surveyRaceCases = [
     `Q1422: All shots waits out a nudge (${phase}) before it pictures the first stop`,
     async (page) => {
       const held = phase === 'held reply';
-      // Acknowledged: slot 1 is the nudge's destination, so its stop needs no
-      // trip. Held reply: every slot is at the start pose, which the nudge's
-      // acknowledgment then moves the estimate off.
+      // Slot 1 is the nudge's destination, so the first stop needs no trip
+      // and travel pacing cannot hide an early picture (Q1444). Acknowledged:
+      // the other slots are a trip away. Held reply: every slot is there.
       await surveyApp(page, {
-        shots: nineShots((n) => (held ? 0 : n === 1 ? 10 : 30)),
+        shots: nineShots((n) => (held || n === 1 ? 10 : 30)),
         aimPan: 0,
         paused: true,
       });
       await settleFirstSnapshot(page);
       await statusIs(page, /^Fresh frame/);
-      // Only a slot at the start pose has a thumbnail from the first frame.
-      if (held)
-        await page.waitForFunction(() =>
-          localStorage.getItem('gm-shotpics:' + location.origin + '/A:slot:1'),
-        );
       const old = await rawPics(page);
+      // The camera shows its transit color until the settling deadline.
       await colorSnapshots(page, 'red');
       const profiled = () =>
         page.evaluate(
@@ -17032,9 +17029,9 @@ export const surveyRaceCases = [
       await page.locator('#keyAll').press('a');
       await statusIs(page, /^All shots: waiting for the previous move\.$/);
       assert.equal(await profiled(), 0, 'no picture while the nudge is out');
-      // The camera reaches its destination: every later frame is blue.
-      await colorSnapshots(page, 'blue');
       if (held) {
+        // The paused clock has not moved: the reply arrives now, and its
+        // 700 ms settling time starts with it.
         await page.evaluate(() => {
           globalThis.probe.holdMove = false;
           globalThis.probe.resumeMove();
@@ -17044,14 +17041,26 @@ export const surveyRaceCases = [
             document.getElementById('pose').textContent ===
             'Pan +10 · Tilt 0 (estimated)',
         );
-        await page.clock.runFor(100);
-        assert.equal(await profiled(), 0, 'no picture while settling');
-        assert.equal(
-          await page.locator('#status').textContent(),
-          'All shots: waiting for the previous move.',
-        );
       }
-      await page.clock.runFor(700);
+      // 1 ms before the deadline, still in transit: no picture yet.
+      await page.clock.runFor(699);
+      assert.equal(await profiled(), 0, 'no picture while settling');
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'All shots: waiting for the previous move.',
+      );
+      // The camera reaches its destination: every later frame is blue.
+      await colorSnapshots(page, 'blue');
+      await page.clock.runFor(1);
+      for (let i = 0; i < 40; i++) {
+        if (
+          await page
+            .locator('#grid [data-cell="1"]')
+            .evaluate((b) => b.matches('.fresh'))
+        )
+          break;
+        await page.clock.runFor(50);
+      }
       if (held)
         for (let i = 0; i < 40; i++) {
           if (
@@ -17064,6 +17073,7 @@ export const surveyRaceCases = [
         document.querySelector('#grid [data-cell="1"]').matches('.fresh'),
       );
       assert.equal(await stageColor(page, '#grid [data-cell="1"] img'), 'blue');
+      const slots = held ? [1, 2, 3, 4, 5, 6, 7, 8, 9] : [1];
       await page.waitForFunction(
         ([old, slots]) => {
           const raw = globalThis.testStoredPictures(
@@ -17073,25 +17083,24 @@ export const surveyRaceCases = [
           const now = JSON.parse(raw || '{}');
           return slots.every((n) => now[n]?.u && now[n].u !== before[n]?.u);
         },
-        [old, held ? [1, 2, 3, 4, 5, 6, 7, 8, 9] : [1]],
+        [old, slots],
       );
       const records = (await shotPicRecords(page)).A;
       const blue = (rgb) => {
         const [r, g, b] = String(rgb).split(',').map(Number);
         return r < 60 && g < 60 && b > 200;
       };
-      for (const n of held ? [1, 2, 3, 4, 5, 6, 7, 8, 9] : [1])
+      for (const n of slots)
         assert.ok(blue(records[n]), `slot ${n} holds the arrival frame`);
       if (held) {
         assert.equal(
           await page.locator('#status').textContent(),
           'All shots taken. Press one to go there.',
         );
+        assert.equal(await profiled(), 1);
         assert.deepEqual(
-          await page.evaluate(() =>
-            globalThis.probe.travelRequests.map((t) => t.dx),
-          ),
-          [-10],
+          await page.evaluate(() => globalThis.probe.travelRequests),
+          [],
         );
       } else {
         assert.equal(await profiled(), 1);
@@ -17103,79 +17112,92 @@ export const surveyRaceCases = [
     },
     30_000,
   ]),
-  ...['closed early', 'open', 'newer line'].map((order) => [
-    `Q1423: a deferred startup frame (Sphere ${order}) keeps the survey result and a failed panorama save visible`,
-    async (page) => {
-      const shots = nineShots(0);
-      for (const shot of shots.slice(1)) shot.crop = [0, 0, 0.5, 0.5];
-      await surveyApp(page, { calibrated: true, shots, paused: true });
-      await page.evaluate(() => (globalThis.probe.failProfiledFrom = 1));
-      await startHeldSurvey(
-        page,
-        'Lost the angle. Shots 2, 3, 4, 5, 6, 7, 8, 9 failed: failed.',
-      );
-      await page.keyboard.press('o');
-      await page.locator('.sphereview').waitFor();
-      const result =
-        'Only 1 of 9 shots taken. 8 failed (shots 2, 3, 4, 5, 6, 7, 8, 9): failed.';
-      const status = page.locator('#status');
-      assert.equal(await status.textContent(), result);
-      if (order !== 'open') {
-        await page.locator('.sphereview').press('Escape');
-        await page.locator('.sphereview').waitFor({ state: 'hidden' });
-      }
-      if (order === 'newer line') await chooseFineAim(page);
-      const shown =
-        order === 'newer line' ? 'Aim speed: fine (4 a step).' : result;
-      if (order === 'open')
-        await page.evaluate(() => {
-          globalThis.probe.snapshotResponse = Response.json(
-            { error: 'failed' },
-            { status: 500 },
+  ...['closed early', 'open', 'open, long detail', 'newer line'].map(
+    (order) => [
+      `Q1423: a deferred startup frame (Sphere ${order}) keeps the survey result and a failed panorama save visible`,
+      async (page) => {
+        // Q1442: a long unbroken detail must wrap on a phone, not scroll.
+        const long = order === 'open, long detail';
+        const open = order === 'open' || long;
+        const detail = long ? 'W'.repeat(1024) : 'failed';
+        const shots = nineShots(0);
+        for (const shot of shots.slice(1)) shot.crop = [0, 0, 0.5, 0.5];
+        await surveyApp(page, { calibrated: true, shots, paused: true });
+        await page.evaluate(() => (globalThis.probe.failProfiledFrom = 1));
+        await startHeldSurvey(
+          page,
+          'Lost the angle. Shots 2, 3, 4, 5, 6, 7, 8, 9 failed: failed.',
+        );
+        await page.keyboard.press('o');
+        await page.locator('.sphereview').waitFor();
+        const result =
+          'Only 1 of 9 shots taken. 8 failed (shots 2, 3, 4, 5, 6, 7, 8, 9): failed.';
+        const status = page.locator('#status');
+        assert.equal(await status.textContent(), result);
+        if (!open) {
+          await page.locator('.sphereview').press('Escape');
+          await page.locator('.sphereview').waitFor({ state: 'hidden' });
+        }
+        if (order === 'newer line') await chooseFineAim(page);
+        const shown =
+          order === 'newer line' ? 'Aim speed: fine (4 a step).' : result;
+        if (open)
+          await page.evaluate((detail) => {
+            globalThis.probe.snapshotResponse = Response.json(
+              { error: detail },
+              { status: 500 },
+            );
+          }, detail);
+        else await colorSnapshots(page, 'red');
+        await page.clock.fastForward(500);
+        await page.waitForFunction(() =>
+          globalThis.probe.snapshotUrls.includes('full'),
+        );
+        if (open)
+          await page.waitForFunction(
+            () => !document.getElementById('frameNotice').hidden,
           );
+        else
+          await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.snapshotUrls),
+          ['profiled', 'profiled', 'full'],
+        );
+        assert.equal(await status.textContent(), shown);
+        await page.evaluate(() => {
+          globalThis.probe.releasePanorama(true);
+          return globalThis.probe.surveyDone;
         });
-      else await colorSnapshots(page, 'red');
-      await page.clock.fastForward(500);
-      await page.waitForFunction(() =>
-        globalThis.probe.snapshotUrls.includes('full'),
-      );
-      if (order === 'open')
-        await page.waitForFunction(
-          () => !document.getElementById('frameNotice').hidden,
-        );
-      else await page.waitForFunction(() => localStorage.getItem('lastFrame'));
-      assert.deepEqual(
-        await page.evaluate(() => globalThis.probe.snapshotUrls),
-        ['profiled', 'profiled', 'full'],
-      );
-      assert.equal(await status.textContent(), shown);
-      await page.evaluate(() => {
-        globalThis.probe.releasePanorama(true);
-        return globalThis.probe.surveyDone;
-      });
-      assert.equal(
-        await status.textContent(),
-        order === 'newer line'
-          ? shown
-          : result + ' Panorama could not be saved.',
-      );
-      if (order === 'open') {
         assert.equal(
-          await page.locator('#frameNotice').textContent(),
-          'First frame failed: failed.',
+          await status.textContent(),
+          order === 'newer line'
+            ? shown
+            : result + ' Panorama could not be saved.',
         );
-        await page.locator('.sphereview').press('Escape');
-        await page.locator('.sphereview').waitFor({ state: 'hidden' });
-        // axe schedules its own timers.
-        await page.clock.resume();
-        await checkNoticeAccessibility(page);
-      } else {
-        assert.ok(await page.locator('#frameNotice').isHidden());
-        assert.equal(await lastFrameColor(page), 'red');
-      }
-    },
-    30_000,
-  ]),
+        if (open) {
+          assert.equal(
+            await page.locator('#frameNotice').textContent(),
+            long
+              ? `First frame failed: ${'W'.repeat(95)}….`
+              : 'First frame failed: failed.',
+          );
+          await page.locator('.sphereview').press('Escape');
+          await page.locator('.sphereview').waitFor({ state: 'hidden' });
+          // axe schedules its own timers.
+          await page.clock.resume();
+          await checkNoticeAccessibility(
+            page,
+            long ? [1440, 390, 320] : undefined,
+          );
+          assert.ok(await page.locator('#frameNotice').isVisible());
+        } else {
+          assert.ok(await page.locator('#frameNotice').isHidden());
+          assert.equal(await lastFrameColor(page), 'red');
+        }
+      },
+      30_000,
+    ],
+  ),
   ...[
     ['Q1424 mixed short and long', 'busy', 'z'.repeat(1024), false],
     ['Q1424 mixed, failed save', 'busy', 'z'.repeat(1024), true],
@@ -17341,6 +17363,302 @@ export const surveyRaceCases = [
     },
     30_000,
   ]),
+  ...[
+    ['excluded once it settles', -100],
+    ['reachable only once it settles', 110],
+  ].map(([name, shotPan]) => [
+    `Q1439: All shots classifies its stops against the limits a held nudge leaves (${name})`,
+    async (page) => {
+      // At the +100 end of a -100..+100 range, a +10 nudge shifts the
+      // measured range to -90..+110 when its reply arrives.
+      await surveyApp(page, {
+        shots: nineShots(shotPan),
+        aimPan: 100,
+        panLimit: 100,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => (globalThis.probe.holdMove = true));
+      await nudgeRight(page);
+      await page.waitForFunction(() => globalThis.probe.resumeMove);
+      await page.locator('#keyAll').press('a');
+      await statusIs(page, /^All shots: waiting for the previous move\.$/);
+      await page.evaluate(() => {
+        globalThis.probe.holdMove = false;
+        globalThis.probe.resumeMove();
+      });
+      await page.waitForFunction(
+        () =>
+          document.getElementById('pose').textContent ===
+          'Pan +110 · Tilt 0 (estimated)',
+      );
+      const final = shotPan < 0 ? /^No shots taken/ : /^All shots taken/;
+      for (let i = 0; i < 40; i++) {
+        if (final.test(await page.locator('#status').textContent())) break;
+        await page.clock.runFor(250);
+      }
+      // Every shot is either beyond the settled range or already in view:
+      // nothing may travel.
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travelRequests),
+        [],
+      );
+      const status = await page.locator('#status').textContent();
+      if (shotPan < 0) {
+        assert.equal(
+          status,
+          'No shots taken. 9 failed (shots 1, 2, 3, 4, 5, 6, 7, 8, 9): the shot is beyond the measured limits.',
+        );
+        assert.equal(await page.locator('#grid .fresh').count(), 0);
+        assert.ok(
+          !(await page.evaluate(() => globalThis.probe.snapshotUrls)).includes(
+            'profiled',
+          ),
+        );
+      } else {
+        assert.equal(status, 'All shots taken. Press one to go there.');
+        assert.equal(await page.locator('#grid .fresh').count(), 9);
+        await page.waitForFunction(() => {
+          const now = JSON.parse(
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ) || '{}',
+          );
+          return [1, 2, 3, 4, 5, 6, 7, 8, 9].every((n) => now[n]?.u);
+        });
+        const records = (await shotPicRecords(page)).A;
+        for (const n of [1, 2, 3, 4, 5, 6, 7, 8, 9])
+          assert.equal(records[n], 'red', `slot ${n} pictured at +110`);
+      }
+    },
+    30_000,
+  ]),
+  [
+    'Q1440: a held Strip scan step keeps All shots from picturing or saving a stop',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(0),
+        aimPan: 0,
+        isolate: 'strip',
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.waitForFunction(() =>
+        localStorage.getItem('gm-shotpics:' + location.origin + '/A:slot:9'),
+      );
+      await settleShotPics(page);
+      const old = await rawPics(page);
+      await page.keyboard.press('o');
+      await page.locator('.sphereview').waitFor();
+      await page.evaluate(async () => {
+        globalThis.probe.holdMove = true;
+        await globalThis.testOpenStrips();
+      });
+      await page.getByRole('button', { name: /Start the strip scan/ }).click();
+      await page.waitForFunction(() => globalThis.probe.resumeMove, null, {
+        timeout: 20_000,
+      });
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.moveRequests.map(([, b]) => [b.dx, b.dy]),
+        ),
+        [[-4, 0]],
+      );
+      await colorSnapshots(page, 'red');
+      const profiled = () =>
+        page.evaluate(
+          () =>
+            globalThis.probe.snapshotUrls.filter((s) => s === 'profiled')
+              .length,
+        );
+      const before = await profiled();
+      // Stop real time while the reply is held: the page's 5 s move-reply
+      // timeout would otherwise end the hold, and the fixture's
+      // reconciliation would report a move that never reached the camera.
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 500));
+      await page.locator('#keyAll').press('a');
+      await statusIs(page, /^All shots: waiting for the previous move\.$/);
+      await page.clock.runFor(2000);
+      assert.equal(
+        await page.locator('#grid .fresh').count(),
+        0,
+        'no fresh cell while the step is out',
+      );
+      assert.equal(
+        await profiled(),
+        before,
+        'no picture while the step is out',
+      );
+      assert.equal(await rawPics(page), old);
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'All shots: waiting for the previous move.',
+      );
+      // The reply arrives after Strip scan stopped, so no picture measured
+      // the step: the survey stops instead of picturing a stop beside it.
+      await page.evaluate(() => {
+        globalThis.probe.holdMove = false;
+        globalThis.probe.resumeMove();
+      });
+      // The stopped scan's next picture wait ends it; the guard follows.
+      for (let i = 0; i < 40; i++) {
+        const line = await page.locator('#status').textContent();
+        if (/^All shots stopped\. A Strip scan step/.test(line)) break;
+        await page.clock.runFor(250);
+      }
+      await statusIs(page, /^All shots stopped\. A Strip scan step/);
+      await page.clock.runFor(3000);
+      await settleShotPics(page);
+      assert.equal(
+        await page.locator('#grid .fresh').count(),
+        0,
+        'no fresh cell after the stop',
+      );
+      assert.equal(await profiled(), before);
+      assert.equal(await rawPics(page), old);
+      assert.ok(
+        !Object.values((await shotPicRecords(page)).A).includes('red'),
+        'no red thumbnail saved',
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travelRequests),
+        [],
+      );
+    },
+    40_000,
+  ],
+  [
+    'Q1441: the refresh a held nudge still owes keeps a later failed survey result',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(10),
+        aimPan: 0,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const fulls = () =>
+        page.evaluate(
+          () =>
+            globalThis.probe.snapshotUrls.filter((s) => s === 'full').length,
+        );
+      const fullBefore = await fulls();
+      await page.evaluate(() => {
+        globalThis.probe.holdMove = true;
+        globalThis.probe.failProfiledFrom = 0;
+      });
+      await nudgeRight(page);
+      await page.waitForFunction(() => globalThis.probe.resumeMove);
+      await page.locator('#keyAll').press('a');
+      await statusIs(page, /^All shots: waiting for the previous move\.$/);
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => {
+        globalThis.probe.holdMove = false;
+        globalThis.probe.resumeMove();
+      });
+      await page.waitForFunction(
+        () =>
+          document.getElementById('pose').textContent ===
+          'Pan +10 · Tilt 0 (estimated)',
+      );
+      const result =
+        'No shots taken. 9 failed (shots 1, 2, 3, 4, 5, 6, 7, 8, 9): failed.';
+      await page.clock.runFor(700);
+      await statusIs(page, /^No shots taken/);
+      const status = page.locator('#status');
+      assert.equal(await status.textContent(), result);
+      assert.equal(await fulls(), fullBefore, 'the refresh is still owed');
+      // Cross the owed refresh's deadline (1,000 ms after the reply).
+      for (let i = 0; i < 40; i++) {
+        if ((await lastFrameColor(page)) === 'red') break;
+        await page.clock.runFor(100);
+      }
+      assert.equal(await fulls(), fullBefore + 1);
+      assert.equal(await lastFrameColor(page), 'red', 'the frame refreshed');
+      await page.clock.runFor(2000);
+      assert.equal(await status.textContent(), result);
+      assert.ok(await page.locator('#grid').isVisible());
+      assert.ok(await page.locator('#frameNotice').isHidden());
+    },
+    30_000,
+  ],
+  ...['survey', 'snapshot'].flatMap((path) =>
+    [false, true].map((from) => [
+      `Q1443: a ${path} frame keeps the infrared flag it arrived with when a poll turns infrared ${from ? 'off' : 'on'} during its decode`,
+      async (page) => {
+        await surveyApp(page, {
+          shots: nineShots(0),
+          aimPan: 0,
+          isolate: 'ir-poll',
+        });
+        await settleFirstSnapshot(page);
+        await statusIs(page, /^Fresh frame/);
+        await page.waitForFunction(() =>
+          localStorage.getItem('gm-shotpics:' + location.origin + '/A:slot:1'),
+        );
+        await settleShotPics(page);
+        const old = (await storedPics(page))[1].u;
+        const poll = async (on) => {
+          await page.evaluate((on) => {
+            globalThis.probe.statusBody = JSON.stringify({
+              night: 'auto',
+              inNightVision: on,
+            });
+            return globalThis.testPollIR();
+          }, on);
+          await page.waitForFunction(
+            (on) =>
+              document.getElementById('stage').classList.contains('ir') === on,
+            on,
+          );
+        };
+        if (from) await poll(true);
+        await colorSnapshots(page, 'red');
+        // Hold the first decode: the one that validates the received bytes.
+        await holdDecodes(page, false, { profiledOnly: path === 'survey' });
+        if (path === 'survey') await page.locator('#keyAll').press('a');
+        else await page.locator('#shot').click();
+        await page.waitForFunction(() => globalThis.probe.heldDecodes >= 1);
+        await poll(!from);
+        await page.evaluate(async () => {
+          globalThis.probe.restoreDecodes();
+          globalThis.probe.releaseDecodes();
+          await Promise.all(globalThis.probe.decodes);
+        });
+        await page.waitForFunction(
+          (old) =>
+            JSON.parse(
+              globalThis.testStoredPictures(
+                'gm-shotpics:' + location.origin + '/A',
+              ) || '{}',
+            )[1]?.u !== old,
+          old,
+        );
+        await settleShotPics(page);
+        assert.equal((await shotPicRecords(page)).A[1], 'red');
+        const pics = await storedPics(page);
+        for (const n of [1, 2, 3, 4, 5, 6, 7, 8, 9])
+          assert.equal(pics[n].ir, from, `slot ${n} keeps the received flag`);
+        if (path === 'survey') {
+          await statusIs(page, /^All shots taken/);
+          assert.deepEqual(
+            await page
+              .locator('#grid [data-cell]')
+              .evaluateAll((cells) =>
+                cells.map(
+                  (b) =>
+                    b.classList.contains('fresh') && b.classList.contains('ir'),
+                ),
+              ),
+            Array(9).fill(from),
+          );
+        }
+      },
+      30_000,
+    ]),
+  ),
   ...[false, true].map((failed) => [
     `Q1406: Sphere keeps a completed survey result during the final save after a ${failed ? 'failed' : 'successful'} last stop`,
     async (page) => {
