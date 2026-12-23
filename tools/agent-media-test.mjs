@@ -276,12 +276,12 @@ for (const failure of ['first', 'second', 'always']) {
   });
 }
 
-test('Q1510 repeating an unconfirmed goto stays unsettled until two pictures match', async (t) => {
+test('Q1510/Q1522 repeating an unconfirmed goto stays unsettled until two pictures match', async (t) => {
   const f = fixture(t);
   f.write('fail-thumb', 'always');
-  const { api } = await f.bridge();
+  let bridge = await f.bridge();
   const goto = async () => {
-    const response = await api('goto', { pan: 10, tilt: 0, width: 320 });
+    const response = await bridge.api('goto', { pan: 10, tilt: 0, width: 320 });
     assert.equal(response.status, 200);
     assert.ok((await response.arrayBuffer()).byteLength);
     assert.equal(response.headers.get('x-gj-pan'), '10');
@@ -289,16 +289,58 @@ test('Q1510 repeating an unconfirmed goto stays unsettled until two pictures mat
   };
   assert.equal(await goto(), '0');
   const previews = statSync(f.path('snapshot-request')).size;
+  await bridge.stop();
+  bridge = await f.bridge();
   // Same target, nothing to move: the earlier timeout must still stand.
   assert.equal(await goto(), '0');
   assert.ok(statSync(f.path('snapshot-request')).size > previews);
   assert.equal(statSync(f.path('move-request')).size, 1);
   // Fresh matching pictures for this pose confirm it, still without a move.
   rmSync(f.path('fail-thumb'));
+  const beforeMatch = count(f, 'snapshot-request');
   assert.equal(await goto(), '1');
+  const confirmed = count(f, 'snapshot-request');
+  assert.ok(confirmed >= beforeMatch + 2);
+  await bridge.stop();
+  bridge = await f.bridge();
   assert.equal(await goto(), '1');
+  assert.equal(count(f, 'snapshot-request'), confirmed);
   assert.equal(statSync(f.path('move-request')).size, 1);
 });
+
+for (const stage of ['preview', 'final snapshot']) {
+  test(`Q1523 a peer re-center during the ${stage} invalidates a same-target confirmation`, async (t) => {
+    const f = fixture(t);
+    f.write('fail-thumb', 'always');
+    const { api } = await f.bridge();
+    const target = { pan: 10, tilt: 0 };
+    const first = await api('goto', target);
+    assert.equal(first.headers.get('x-gj-settled'), '0');
+    const { revision } = await (await api('aim')).json();
+    const preview = stage === 'preview';
+    const request = preview ? 'snapshot-request' : 'full-snapshot-request';
+    const before = count(f, request);
+    rmSync(f.path('fail-thumb'));
+    f.write(preview ? 'snapshot-delay' : 'full-snapshot-delay', '220');
+    const retry = api('goto', target);
+    await until(() => count(f, request) > before);
+    const reset = await api('aim', {
+      pan: 0,
+      tilt: 0,
+      settle: { revision, tickets: [], reset: 'peer-center' },
+    });
+    assert.equal(reset.status, 200);
+    const response = await retry;
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-gj-settled'), '0');
+    assert.equal((await (await api('aim')).json()).pan, 0);
+    const samples = count(f, 'snapshot-request');
+    const centered = await api('goto', { pan: 0, tilt: 0 });
+    assert.equal(centered.headers.get('x-gj-settled'), '1');
+    assert.ok(count(f, 'snapshot-request') >= samples + 2);
+    assert.equal(count(f, 'move-request'), 1);
+  });
+}
 
 test('Q1511 a goto whose requester leaves stops taking previews but keeps the movement guard', async (t) => {
   const f = fixture(t);

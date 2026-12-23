@@ -26768,8 +26768,10 @@ unmeasuredPoseCases.push(...lostPoseCases);
 const aimUnavailableLine =
   /^All shots stopped\. The bridge's shared aim could not be read/;
 const sharedAimCases = [
-  [
-    'Q1498/Q1518: evicted uncertainty survives a reload whose aim read fails',
+  ...['reload', 'reconnect'].map((action) => [
+    action === 'reload'
+      ? 'Q1498/Q1518: evicted uncertainty survives a reload whose aim read fails'
+      : 'Q1524: a same-page reconnect shows the peer clearance after a refused nudge',
     async (page) => {
       await withAimBridge(
         page,
@@ -26800,8 +26802,8 @@ const sharedAimCases = [
           await configureShots(peer, nineShots(0));
           await other.connect();
           await settleFirstSnapshot(peer);
-          // Reload with the same storage while only GET aim fails.
-          const device = await attach(page);
+          // Both paths share storage. Reconnecting also retains the live pose.
+          const device = action === 'reload' ? await attach(page) : client;
           device.failRead = true;
           await configureShots(page, nineShots(0));
           await colorSnapshots(page, 'red');
@@ -26863,6 +26865,7 @@ const sharedAimCases = [
           );
           assert.equal(afterRefusal.evictedUnmeasured, undefined);
           assert.equal((await read()).evictedUnmeasured, false);
+          if (action === 'reconnect') await assertAim(page, 0, 0);
           const offline = await attach(page);
           offline.failRead = true;
           await offline.connect();
@@ -26894,7 +26897,7 @@ const sharedAimCases = [
       );
     },
     60_000,
-  ],
+  ]),
   ...['planning', 'picture confirmation'].map((when) => [
     `Q1499: an idle peer refuses All shots when its ${when} aim read fails`,
     async (page) => {
@@ -27121,19 +27124,19 @@ const refreshedAimCases = [
     30_000,
   ]),
   [
-    'Q1509/Q1519: All shots shows motion and disables arrows until a peer trip is released',
+    'Q1509/Q1519/Q1525: All shots shows motion and disables arrows until a peer trip is released',
     async (page) => {
       await withAimBridge(
         page,
         { pan: 0, tilt: 0 },
         async (client, attach, read, replace, home, request) => {
-          await configureShots(page, nineShots(10));
+          await configureShots(page, nineShots(200));
           await client.connect();
           await settleFirstSnapshot(page);
           await statusIs(page, /^Fresh frame/);
           const post = request('/api/travel', {
             method: 'POST',
-            body: JSON.stringify({ dx: 10, dy: 0, trackAim: true }),
+            body: JSON.stringify({ dx: 200, dy: 0, trackAim: true }),
           });
           let pending, trip;
           try {
@@ -27151,7 +27154,7 @@ const refreshedAimCases = [
             trip = await post;
           }
           assert.equal(trip.status, 200);
-          const { travelId, ms } = await trip.json();
+          const { travelId } = await trip.json();
           assert.equal(travelId, pending.travelId);
           const poll = page.waitForResponse(
             (r) =>
@@ -27160,9 +27163,9 @@ const refreshedAimCases = [
           await page.clock.runFor(260);
           const polled = await (await poll).json();
           assert.equal(polled.trip.travelId, travelId);
-          assert.equal(polled.pan, 10);
+          assert.equal(polled.pan, 200);
           await page.clock.runFor(60);
-          await assertAim(page, 10, 0, true);
+          await assertAim(page, 200, 0, true);
           await assertArrowsDisabled(page);
           assert.equal((await read()).trip.travelId, travelId);
           assert.equal(
@@ -27174,10 +27177,22 @@ const refreshedAimCases = [
             ).status,
             200,
           );
-          await page.clock.runFor(ms + 10);
+          // The bridge uses real time. Keep the page clock well inside the
+          // original estimate and release only when the bridge observes arrival.
+          assert.equal((await read()).trip.travelId, travelId);
+          await assertArrowsDisabled(page);
+          const observed = await page.evaluate(() => Date.now());
+          await new Promise((resolve) => setTimeout(resolve, 1100));
+          assert.equal((await read()).trip, null);
+          await page.clock.runFor(1200);
+          await assertAim(page, 200, 0);
           assert.match(await surveyEnds(page), /^All shots taken/);
-          await assertAim(page, 10, 0);
+          await assertAim(page, 200, 0);
           assert.equal(await page.locator('.pad button:enabled').count(), 4);
+          assert.ok(
+            (await page.evaluate(() => Date.now())) - observed <
+              polled.trip.remainingMs - 60,
+          );
           assert.deepEqual(client.movements, []);
         },
         undefined,

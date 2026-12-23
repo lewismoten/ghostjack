@@ -1239,3 +1239,7 @@ and tested that an empty object or a stale trip ID preserves the movement guard
 (Q1514).
 
 Codex (`gpt-6.2-astra`) fixed eviction clears and peer-trip aim (Q1518, Q1519).
+
+OpenAI Codex (gpt-6.2-astra) fixed goto confirmation across bridge restarts and
+peer re-centers, the reconnect pose warning, and All shots recovery after a
+peer trip finishes early (Q1522–Q1525). Regression tests cover all four.

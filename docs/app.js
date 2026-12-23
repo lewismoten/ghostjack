@@ -96,26 +96,22 @@ const moveReplyPending = (request) => !!request?.pose?.moveReplies?.size;
 const aimSessionReady = () =>
   connected && bridgeRequest?.ready && !bridgeRequest.trip;
 const aimReady = () => aimSessionReady() && !moveReplyPending(bridgeRequest);
-// Strip scan steps the bridge lists as unmeasured. Until this page has read
-// or written the bridge's record, the copy this browser last saw stands in:
-// only a successful reconciliation clears it, not a page load (Q1481).
-const knownUnmeasured = (state) =>
-  (state?.sharedAim ? state.sharedAim.unmeasured : state?.cachedUnmeasured) ??
-  [];
 // Strip scan steps the bridge still lists as unmeasured, whichever tab or
 // device sent them, less any this page has since measured and not yet
 // settled (Q1460).
 const sharedUnmeasured = (state) =>
-  knownUnmeasured(state).filter(
-    (ticket) => !state.moves.some((move) => move.ticket === ticket),
-  );
+  (
+    state?.cachedWarnings?.sharedUnmeasured ??
+    state?.sharedAim?.unmeasured ??
+    []
+  ).filter((ticket) => !state.moves.some((move) => move.ticket === ticket));
 // A Strip scan step moved the camera by an amount no picture has measured.
 const stripUnmeasured = (state) =>
   !!(
     state?.stripSteps.length ||
-    (state?.sharedAim
-      ? state.sharedAim.evictedUnmeasured
-      : state?.cachedEvicted) ||
+    (state?.cachedWarnings
+      ? state.cachedWarnings.evictedUnmeasured
+      : state?.sharedAim?.evictedUnmeasured) ||
     sharedUnmeasured(state).length
   );
 // Find limits and Strip scan both need pictures to establish where the neck is.
@@ -1598,12 +1594,12 @@ function restoreLocalAim(request) {
             : [],
       ),
       stripSteps: Array.isArray(mine?.stripSteps) ? mine.stripSteps : [],
-      // The bridge's unmeasured tickets as last seen here (Q1481).
-      cachedUnmeasured: Array.isArray(mine?.sharedUnmeasured)
-        ? mine.sharedUnmeasured.filter(Number.isInteger)
-        : [],
-      // The bridge's evicted-uncertainty flag as last seen here (Q1498).
-      cachedEvicted: evictedMark(mine),
+      cachedWarnings: {
+        sharedUnmeasured: Array.isArray(mine?.sharedUnmeasured)
+          ? mine.sharedUnmeasured.filter(Number.isInteger)
+          : [],
+        evictedUnmeasured: evictedMark(mine),
+      },
       findInterrupted: mine?.findInterrupted === true || undefined,
     });
     // This tab now holds the restored steps and clears them itself (Q1460).
@@ -1628,6 +1624,15 @@ function cachePose(state) {
   const stored = readCachedAim(state.key);
   const stripSteps = [...state.stripSteps, ...otherTabSteps(state, stored)];
   if (stripSteps.length) record.stripSteps = stripSteps;
+  const warnings = aimWarnings(state, stored);
+  if (state.cachedWarnings) state.cachedWarnings = warnings;
+  Object.assign(record, warnings);
+  if (state.findInterrupted) record.findInterrupted = true;
+  store.set(state.key, JSON.stringify(record));
+}
+// Resolve the warning fields independently of the coordinates and movement tickets.
+function aimWarnings(state, stored) {
+  const record = {};
   // Issuing a ticket advances issued without a revision bump. Settling it
   // advances revision without issuing a ticket. An empty observation counts
   // too, so a stale tab cannot undo either change with a local cache write.
@@ -1654,17 +1659,30 @@ function cachePose(state) {
     record.warningRevision = stored.warningRevision;
     record.warningIssued = stored.warningIssued;
     record.sharedUnmeasured = stored.sharedUnmeasured;
-  } else if (knownUnmeasured(state).length) {
+  } else {
     // Caches and bridges from before the warning counters.
-    record.sharedUnmeasured = knownUnmeasured(state);
+    const legacy = shared
+      ? shared.unmeasured
+      : state.cachedWarnings?.sharedUnmeasured;
+    if (legacy?.length) record.sharedUnmeasured = legacy;
   }
   // An evicted ticket's warning carries the revision that showed it. A
   // later calibration seen by any tab can clear it (Q1498, Q1518).
   const evicted = cachedEvictedMark(state, stored, current);
   if (evicted) record.evictedUnmeasured = evicted;
-  if (state.findInterrupted) record.findInterrupted = true;
-  store.set(state.key, JSON.stringify(record));
+  return record;
 }
+addEventListener('storage', (event) => {
+  const state = bridgeRequest?.pose;
+  if (
+    bridgeRequest?.aimUnknown &&
+    bridgeRequest.ready &&
+    event.key === state.key
+  ) {
+    state.cachedWarnings = aimWarnings(state, readCachedAim(state.key));
+    if (!moveReplyPending(bridgeRequest)) showPoseLabel();
+  }
+});
 // A stored evicted-uncertainty mark: { revision } of the bridge record that
 // showed it, or null.
 function evictedMark(record) {
@@ -1683,10 +1701,11 @@ function cachedEvictedMark(state, record, current) {
       stored ||
       (Number.isSafeInteger(record?.warningRevision) &&
         Number.isSafeInteger(record.warningIssued) &&
-        record.warningRevision > (state.cachedEvicted?.revision ?? -1))
+        record.warningRevision >
+          (state.cachedWarnings?.evictedUnmeasured?.revision ?? -1))
     )
-      state.cachedEvicted = stored;
-    return state.cachedEvicted;
+      return stored;
+    return state.cachedWarnings?.evictedUnmeasured;
   }
   if (!current && Number.isSafeInteger(record?.warningRevision)) return stored;
   if (shared.evictedUnmeasured)
@@ -1769,10 +1788,7 @@ function reconcileAim(request, shared) {
   const state = request.pose;
   const before = { pan: state.pan, tilt: state.tilt };
   state.sharedAim = request.sharedAim = shared;
-  // The bridge's own record now speaks for its unmeasured tickets (Q1481)
-  // and for its evicted ones (Q1498).
-  delete state.cachedUnmeasured;
-  delete state.cachedEvicted;
+  delete state.cachedWarnings;
   const origin = movementOrigin(state);
   if (
     state.rejected &&
@@ -2084,6 +2100,9 @@ async function loadAim(request, current) {
   if (theirs) {
     reconcileAim(request, theirs);
     if (theirs.trip) resumeTrip(request, theirs.trip);
+  } else {
+    const state = request.pose;
+    state.cachedWarnings = aimWarnings(state, readCachedAim(state.key));
   }
   try {
     const sp = sphereNow();
@@ -2682,7 +2701,10 @@ function closeMove(state, attempt, receipt) {
   }
   if (state.pendingMoves.delete(attempt)) cachePose(state);
   state.moveReplies?.delete(attempt);
-  if (bridgeRequest?.pose === state) updateAimControls();
+  if (bridgeRequest?.pose === state) {
+    updateAimControls();
+    if (bridgeRequest.ready && bridgeRequest.aimUnknown) showPoseLabel();
+  }
   return strip;
 }
 // Q1227: every tracked nudge carries a movement ID that the bridge journals
@@ -2893,7 +2915,7 @@ function resumeTrip(request, active) {
     finishTrip();
   });
   const wait = (remainingMs) => {
-    timer = setTimeout(check, remainingMs ?? 250);
+    timer = setTimeout(check, Math.min(remainingMs ?? 250, 1000));
   };
   const check = async () => {
     if (!current()) return;

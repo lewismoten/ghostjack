@@ -154,6 +154,7 @@ function persistAim(next) {
 function aimView(record) {
   const shared = { ...record };
   delete shared.journal;
+  delete shared.unconfirmedArrival;
   return shared;
 }
 // A movement receipt describes a move the camera has already accepted. If the
@@ -236,7 +237,7 @@ function movementReceipt(b, accepted, travel) {
   return { ticket };
 }
 const MAX_RESETS = 32;
-function setAim(b) {
+function setAim(b, awaitingArrival = false) {
   const { settle } = b;
   if (
     settle &&
@@ -261,6 +262,7 @@ function setAim(b) {
     updated: Date.now(),
     revision: aim.revision + 1,
     issued: aim.issued,
+    unconfirmedArrival: awaitingArrival || aim.unconfirmedArrival,
     ...(settle?.writer && { writer: settle.writer }),
     openMoves: aim.openMoves.filter((id) => !tickets.has(id)),
     unmeasured: aim.unmeasured.filter((id) => !tickets.has(id)),
@@ -296,7 +298,7 @@ function setAim(b) {
       });
     n[k] = Math.round(v * 100) / 100;
   }
-  return persistAim(n);
+  return awaitingArrival ? commitAim(n) : persistAim(n);
 }
 
 // Saved shots: nine numbered slots of pan, tilt and zoom, like the preset
@@ -702,9 +704,6 @@ function responseSignal(res) {
   return { signal: client.signal, release: () => res.off('close', abort) };
 }
 
-// The last goto target whose arrival no matching pictures confirmed (null once one did).
-let unconfirmedPose = null;
-const samePose = (a, b) => !!a && a.pan === b.pan && a.tilt === b.tilt;
 // A same-target retry looks for two matching pictures for at most this long.
 const CONFIRM_MS = 1500;
 
@@ -747,31 +746,35 @@ async function goto(req, res) {
   // movement guard either way.
   const { signal, release } = responseSignal(res);
   try {
-    let settled = true;
+    let owner;
     if (dx || dy) {
-      const owner = await dispatchMove(dx, dy, 100, ms);
-      setAim({ ...aim, ...pose });
-      unconfirmedPose = pose;
-      settled = await media.waitSettled(ms, { signal });
-      if (settled) finishMovement(owner);
-    } else {
-      checkMovement();
-      // Repeating a goto whose arrival was never confirmed moves nothing, so the
-      // earlier timeout still stands until two fresh pictures match here.
-      if (samePose(unconfirmedPose, pose)) {
-        const since = lastDispatch;
-        settled =
-          (await media.waitSettled(CONFIRM_MS, { signal, startMs: 0 })) &&
-          lastDispatch === since;
-      }
+      owner = await dispatchMove(dx, dy, 100, ms);
+      // The endpoint is only an estimate until two previews match. A restart
+      // must recover both facts from the same movement receipt.
+      setAim({ ...aim, ...pose }, true);
+    } else checkMovement();
+    const revision = aim.revision;
+    const dispatch = lastDispatch;
+    const sameOrigin = () =>
+      aim.revision === revision && lastDispatch === dispatch;
+    let settled = true;
+    if (aim.unconfirmedArrival) {
+      settled = await media.waitSettled(owner ? ms : CONFIRM_MS, {
+        signal,
+        startMs: owner ? undefined : 0,
+      });
+      if (settled && sameOrigin()) finishMovement(owner);
     }
-    if (samePose(unconfirmedPose, pose) && settled) unconfirmedPose = null;
     signal.throwIfAborted();
     const jpg = await media.reshapeJpeg(
       await camera.snapshot('p0', { signal }),
       { crop, width, signal },
     );
     signal.throwIfAborted();
+    // A peer can re-center without moving, even during the final snapshot.
+    settled = settled && sameOrigin();
+    if (settled && aim.unconfirmedArrival)
+      commitAim({ ...aim, unconfirmedArrival: undefined });
     respondGoto(res, jpg, pose, settled);
   } finally {
     release();
