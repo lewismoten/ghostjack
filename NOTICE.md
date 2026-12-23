@@ -1036,3 +1036,7 @@ made the letter shortcut regressions count activations directly and wait for
 Sphere to open instead of sampling after a fixed delay, and added a remapped A
 and another letter on physical KeyA (Q1414). Browser regressions cover each
 case.
+
+OpenAI Codex fixed late survey thumbnail saves, panorama checkpoint and
+startup-frame announcements, and the attribution and truncation of shot
+failures. It added browser regressions for Q1415–Q1421.

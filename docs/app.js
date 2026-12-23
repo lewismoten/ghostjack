@@ -110,7 +110,9 @@ const controls = [
 ];
 const pads = [...document.querySelectorAll('.pad button')];
 
-function setStatus(t, bad) {
+let statusOwner;
+function setStatus(t, bad, owner) {
+  statusOwner = owner;
   $('status').textContent = t;
   if (bad) snd.sfx.error();
 }
@@ -823,13 +825,14 @@ async function snapshot(
     // the display. Only the current display owner may show it or report success.
     if (!isCurrent()) return false;
     showImage(blob, snapshotAlt, sourceCrop, frame);
-    setStatus(
-      auto
-        ? 'Fresh frame.'
-        : crop
-          ? 'Hold that frame. Zoomed snapshot taken.'
-          : 'Hold that frame. Snapshot taken.',
-    );
+    if (!(auto && request.initialSnapshotPending && sphereWanted))
+      setStatus(
+        auto
+          ? 'Fresh frame.'
+          : crop
+            ? 'Hold that frame. Zoomed snapshot taken.'
+            : 'Hold that frame. Snapshot taken.',
+      );
     return { current: true, captured: true };
   } catch (e) {
     if (signal.aborted || !isCurrent() || scanAt !== scanGeneration)
@@ -3141,26 +3144,36 @@ let surveyGeneration = 0,
 // The same short detail goes in the visible status and its live announcement.
 function surveyErrorDetail(message) {
   const detail = message?.trim().replace(/\s+/g, ' ') || 'no detail available';
-  return detail.length > 96 ? detail.slice(0, 95) + '…' : detail;
+  if (detail.length <= 96) return detail;
+  // Leave room for the ellipsis and keep a surrogate pair together.
+  const end = detail.codePointAt(94) > 0xffff ? 94 : 95;
+  return detail.slice(0, end) + '…';
+}
+function shotList(slots, label = 'Shot') {
+  return `${label}${slots.length > 1 ? 's' : ''} ${slots.join(', ')}`;
 }
 function failedShots(slots, reason) {
-  return `Shot${slots.length > 1 ? 's' : ''} ${slots.join(', ')} failed: ${reason}.`;
+  return `${shotList(slots)} failed: ${reason}.`;
+}
+function failureSummary(ctl, completed) {
+  const slots = [...ctl.failures.keys()].sort((a, b) => a - b);
+  const sameReason = slots.filter((n) => ctl.failures.get(n) === ctl.lastWhy);
+  const summary = completed
+    ? `${slots.length} failed (${shotList(slots, 'shot')})`
+    : `${shotList(slots)} failed`;
+  return sameReason.length === slots.length
+    ? `${summary}: ${ctl.lastWhy}.`
+    : `${summary}. ${failedShots(sameReason, ctl.lastWhy)}`;
 }
 function stopSurvey() {
   const ctl = surveyController;
-  if (ctl?.status && $('status').textContent === ctl.status) {
+  if (ctl && statusOwner === ctl.statusOwner) {
     let result = ctl.result;
     if (!result) {
       result = 'All shots stopped.';
-      if (ctl.failed.length)
-        result +=
-          ' ' +
-          failedShots(
-            ctl.failed.sort((a, b) => a - b),
-            ctl.lastWhy,
-          );
+      if (ctl.failures.size) result += ' ' + failureSummary(ctl, false);
     }
-    setStatus(result);
+    setStatus(result, false, ctl.statusOwner);
   }
   surveyGeneration++;
   surveyController?.abort();
@@ -3258,9 +3271,13 @@ async function survey(keyboard) {
   holdStop();
   ctl.scanOwner = scanTakesCamera();
   ctl.request = bridgeRequest;
-  ctl.failed = [];
-  // The last line this survey wrote, so a cancel can retire it (Q1396).
-  const tell = (text, bad) => setStatus((ctl.status = text), bad);
+  ctl.failures = new Map();
+  ctl.statusOwner = Symbol('survey');
+  const tell = (text, bad) => setStatus(text, bad, ctl.statusOwner);
+  const recordFailure = (slots, why) => {
+    ctl.lastWhy = surveyErrorDetail(why);
+    for (const n of slots) ctl.failures.set(n, ctl.lastWhy);
+  };
   const request = bridgeRequest,
     scanAt = scanGeneration,
     current = () =>
@@ -3322,8 +3339,7 @@ async function survey(keyboard) {
   tell(`All shots: ${route.length} stops on the shortest route.`);
   // What really happened at each stop: only a stop the camera reached and
   // answered with a readable picture counts as taken.
-  const taken = [],
-    failed = ctl.failed;
+  const taken = [];
   let painted = false,
     lastReached = null;
   for (const [k, st] of route.entries()) {
@@ -3406,8 +3422,7 @@ async function survey(keyboard) {
     if (!current()) return;
     for (const n of st.slots) gridCell(n).classList.remove('now');
     if (stopFailed) {
-      failed.push(...st.slots);
-      ctl.lastWhy = surveyErrorDetail(why);
+      recordFailure(st.slots, why);
       tell(`Lost the angle. ${failedShots(st.slots, ctl.lastWhy)}`, true);
     } else {
       taken.push(...st.slots);
@@ -3415,29 +3430,32 @@ async function survey(keyboard) {
     }
   }
   for (const st of stops)
-    if (st.beyond) {
-      failed.push(...st.slots);
-      ctl.lastWhy = 'the shot is beyond the measured limits';
-    }
+    if (st.beyond)
+      recordFailure(st.slots, 'the shot is beyond the measured limits');
   if (current()) {
     atSlot =
       lastReached?.pan === pan && lastReached.tilt === tilt
         ? lastReached.slots[0]
         : 0;
     renderKeys();
-    ctl.result = failed.length
-      ? `${taken.length ? `Only ${taken.length} of 9 shots taken` : 'No shots taken'}. ${failed.length} failed (shot${failed.length > 1 ? 's' : ''} ${failed.sort((x, y) => x - y).join(', ')}): ${ctl.lastWhy}.`
+    ctl.result = ctl.failures.size
+      ? `${taken.length ? `Only ${taken.length} of 9 shots taken` : 'No shots taken'}. ${failureSummary(ctl, true)}`
       : 'All shots taken. Press one to go there.';
     // All slots are accounted for even while this connection saves its pixels.
     const saved = painted ? await sphereKeep.checkpoint() : undefined;
-    if (!current()) return;
-    if ($('status').textContent === ctl.status)
-      setStatus(
+    // Cancellation can publish the count before the final save settles.
+    if (
+      request === bridgeRequest &&
+      statusOwner === ctl.statusOwner &&
+      (current() || saved === false)
+    )
+      tell(
         saved === false
           ? `${ctl.result} Panorama could not be saved.`
           : ctl.result,
-        failed.length > 0 || saved === false,
+        ctl.failures.size > 0 || saved === false,
       );
+    if (!current()) return;
     surveyController = null;
     scanReleasesCamera(request, ctl.scanOwner);
   }
@@ -3963,7 +3981,7 @@ async function rememberShotPic(
     if (request.trip) return;
     const { cap, takenAt } = capture;
     const [u, order] = await Promise.all([thumbOf(blob, 320), capture.order]);
-    if (request !== bridgeRequest || request.trip || !current()) return;
+    if (request !== bridgeRequest || !current()) return;
     const pic = { u, at: captureStamp(), cap, takenAt, order, ir };
     for (const { n, pose, edit } of targets) {
       if (
@@ -4393,7 +4411,7 @@ function storeShot(n, shot) {
         frame.blob,
         request,
         frame,
-        current,
+        () => !request.trip && current(),
       );
     } else {
       if (shot && candidate) stageShotPic(n, candidate);
