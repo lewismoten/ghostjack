@@ -1065,6 +1065,13 @@ model's moving color settles with its pose (Q1437). A second Forget from a
 nonempty generation now has its own frame-age case (Q1436), and those age
 checks require the age to be visible beside the restored picture (Q1438).
 
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) tightened the Q1415 browser
+regressions so both wait for slot 1's stored thumbnail to change before
+checking its color, since the writer also waits for a separate capture-order
+transaction (Q1427). A new case starts a second survey on the same bridge while
+the first survey's final save is still pending, and confirms the first survey's
+late failure leaves the second survey's progress in place (Q1428).
+
 Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made All shots classify and
 clamp its stops against the limits only after an earlier nudge has settled, so
 a nudge reply that shifts the measured range cannot send a trip to an excluded
