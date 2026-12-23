@@ -47,12 +47,23 @@ rememberShotPic = (...args) => (globalThis.testStripPicWrite = saveStripPic(...a
         appSource +=
           '\nglobalThis.testSphere = sphereNow; globalThis.testSaveSphere = () => sphereKeep.save();\n';
       }
+    } else if (isolate === 'refresh-retention') {
+      // Boolean-only observer: never expose connection data or credentials.
+      appSource += `
+globalThis.testRefreshRetention = () => ({
+  timer: !!autoSnapTimer,
+  armed: !!autoSnapArmed,
+  discarded: !!autoSnapArmed && autoSnapArmed.request !== poseRequest,
+  disconnected: !connected,
+});
+`;
     } else if (isolate === 'ir-poll') {
       // Run the page's own infrared status poll on demand (Q1426).
       appSource += '\nglobalThis.testPollIR = () => pollIR();\n';
       // The camera's latest reported state, which a displayed still no
       // longer follows (Q1459).
-      appSource += '\nglobalThis.testIR = () => ir;\n';
+      appSource +=
+        '\nglobalThis.testIR = () => ir; globalThis.testRenderTape = renderTape;\n';
     } else if (isolate === 'say-jobs') {
       // A read-only observer on the speech job records (Q1291).
       appSource +=
@@ -624,6 +635,7 @@ async function holdDecodes(
       probe.heldDecodes = 0;
       probe.passedDecodes = 0;
       probe.decodes = [];
+      probe.decodedBitmaps = [];
       if (profiledOnly)
         window.fetch = async (url, options) => {
           const response = await fetch(url, options);
@@ -646,7 +658,12 @@ async function holdDecodes(
           return decode(...args);
         }
         probe.heldDecodes++;
-        const p = gate.then(() => decode(...args));
+        const p = gate
+          .then(() => decode(...args))
+          .then((bmp) => {
+            probe.decodedBitmaps.push(bmp);
+            return bmp;
+          });
         probe.decodes.push(p.catch(() => {}));
         return p;
       };
@@ -17536,8 +17553,8 @@ export const surveyRaceCases = [
     },
     30_000,
   ]),
-  ...['held picture', 'travel pacing'].map((when) => [
-    `Q1451: All shots honors a conflicting shared range during ${when}`,
+  ...['held picture', 'travel pacing', 'expanded range'].map((when) => [
+    `${when === 'expanded range' ? 'Q1467' : 'Q1451'}: All shots honors a conflicting shared range during ${when}`,
     async (page) => {
       const start = {
         pan: 90,
@@ -17553,7 +17570,9 @@ export const surveyRaceCases = [
         async (client, attach, read, replace) => {
           await page.evaluate(
             (s) => (globalThis.probe.shots = s),
-            nineShots((n) => (n === 1 ? 100 : -100)),
+            nineShots((n) =>
+              n === 1 ? 100 : when === 'expanded range' ? 110 : -100,
+            ),
           );
           await client.connect();
           await settleFirstSnapshot(page);
@@ -17609,7 +17628,7 @@ export const surveyRaceCases = [
           );
           // The production bridge's movement guard runs on real time.
           await new Promise((resolve) => setTimeout(resolve, 1200));
-          if (when === 'held picture') {
+          if (when !== 'travel pacing') {
             await page.clock.runFor(800);
             await page.waitForFunction(
               () =>
@@ -17631,6 +17650,31 @@ export const surveyRaceCases = [
             )
               break;
             await page.clock.runFor(100);
+          }
+          if (when === 'expanded range') {
+            for (let i = 0; i < 60; i++) {
+              if (
+                /^All shots taken/.test(
+                  await page.locator('#status').textContent(),
+                )
+              )
+                break;
+              await page.clock.runFor(100);
+            }
+            assert.deepEqual(
+              client.movements,
+              [
+                ['/api/move', 200],
+                ['/api/travel', 200],
+              ],
+              `latest shared range includes all nine slots; fresh=${await page.locator('#grid .fresh').count()}`,
+            );
+            await statusIs(page, /^All shots taken/);
+            assert.equal(await page.locator('#grid .fresh').count(), 9);
+            await settleShotPics(page);
+            assert.equal(Object.keys(await storedPics(page)).length, 9);
+            assert.equal((await read()).panMax, 110);
+            return;
           }
           assert.deepEqual(
             client.movements,
@@ -18223,6 +18267,17 @@ export const surveyRaceCases = [
           ),
           [[-4, 0]],
         );
+        await page.evaluate(async () => {
+          globalThis.probe.restoreDecodes();
+          globalThis.probe.releaseDecodes();
+          await Promise.all(globalThis.probe.decodes);
+        });
+        assert.deepEqual(
+          await page.evaluate(() =>
+            globalThis.probe.decodedBitmaps.map((b) => [b.width, b.height]),
+          ),
+          Array.from({ length: 4 }, () => [0, 0]),
+        );
         return;
       }
       const before = await profiled();
@@ -18243,6 +18298,12 @@ export const surveyRaceCases = [
         globalThis.probe.releaseDecodes();
         await Promise.all(globalThis.probe.decodes);
       });
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.decodedBitmaps.map((b) => [b.width, b.height]),
+        ),
+        [[0, 0]],
+      );
       await page.clock.runFor(3000);
       await settleShotPics(page);
       assert.equal(await page.locator('#grid .fresh').count(), 0);
@@ -25300,6 +25361,321 @@ export const surveyRaceCases = [
     },
   ],
 ];
+
+// Observe only synthetic profiled pictures; keep native bitmaps to check closure.
+async function observeStripPictures(page, failure = '', failAt = 2) {
+  await page.evaluate(
+    ({ failure, failAt }) => {
+      const probe = globalThis.probe;
+      const fetch = window.fetch;
+      const decode = window.createImageBitmap;
+      const pictures = new WeakMap();
+      let count = 0;
+      probe.stripBitmaps = [];
+      probe.lateStripBitmaps = [];
+      probe.stripDecodes = [];
+      const gate = new Promise(
+        (resolve) => (probe.releaseStripDecodes = resolve),
+      );
+      window.fetch = async (url, options) => {
+        const response = await fetch(url, options);
+        if (!/\/api\/snapshot\.jpg\?profile=/.test(url)) return response;
+        const index = ++count;
+        const blob = response.blob.bind(response);
+        response.blob = async () => {
+          const body =
+            failure === 'decode error' && index >= failAt
+              ? new Blob([])
+              : await blob();
+          pictures.set(body, index);
+          return body;
+        };
+        return response;
+      };
+      window.createImageBitmap = (...args) => {
+        const index = pictures.get(args[0]);
+        if (!index) return decode(...args);
+        const late = failure === 'timeout' && index >= failAt;
+        const result = (late ? gate : Promise.resolve())
+          .then(() => decode(...args))
+          .then((bmp) => {
+            (late ? probe.lateStripBitmaps : probe.stripBitmaps).push(bmp);
+            return bmp;
+          });
+        probe.stripDecodes.push(result.catch(() => {}));
+        return result;
+      };
+    },
+    { failure, failAt },
+  );
+}
+
+async function openTestStrips(page) {
+  await page.keyboard.press('o');
+  await page.locator('.sphereview').waitFor();
+  await page.evaluate(() => globalThis.testOpenStrips());
+}
+
+const mediumReviewCases = [
+  [
+    'Q1468: twelve blank scan attempts and reload cannot grow unresolved receipts past the bridge window',
+    async (page) => {
+      await surveyApp(page, { aimPan: 0, isolate: 'strip', paused: true });
+      await settleFirstSnapshot(page);
+      await openTestStrips(page);
+      await page.evaluate(() => {
+        const fetch = window.fetch;
+        const probe = globalThis.probe;
+        probe.issuedTickets = [];
+        probe.openTickets = [];
+        window.fetch = async (url, options) => {
+          const response = await fetch(url, options);
+          if (!url.endsWith('/api/move')) return response;
+          const ticket = probe.issuedTickets.length + 1;
+          probe.issuedTickets.push(ticket);
+          probe.openTickets.push(ticket);
+          probe.openTickets = probe.openTickets.slice(-32);
+          return Response.json({ ...(await response.json()), ticket });
+        };
+      });
+      const sizes = [];
+      const start = page.locator('.stripbar button').first();
+      for (let attempt = 0; attempt < 12; attempt++) {
+        await start.click();
+        for (let tick = 0; tick < 80; tick++) {
+          const note = await page.locator('.stripnote').textContent();
+          if (
+            /Too little image detail|Run Find limits/.test(note) &&
+            (await start.textContent()) === 'Start'
+          )
+            break;
+          await page.clock.fastForward(250);
+          await page.clock.runFor(1);
+        }
+        const aim = await cachedAim(page, 'A');
+        sizes.push(aim.stripSteps.length);
+      }
+      console.log(
+        `Q1468 twelve attempts: unresolved counts ${sizes.join(', ')}`,
+      );
+      assert.deepEqual(sizes, Array(12).fill(3));
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.issuedTickets),
+        [1, 2, 3],
+      );
+      assert.deepEqual(
+        (await cachedAim(page, 'A')).stripSteps.map((s) => s.ticket),
+        [1, 2, 3],
+      );
+      await page.reload();
+      const connect = await openApp(page, false, false, 'strip');
+      await connect('A');
+      await aimReady(page);
+      await openTestStrips(page);
+      await page.getByRole('button', { name: /Start the strip scan/ }).click();
+      assert.match(
+        await page.locator('.stripnote').textContent(),
+        /Run Find limits/,
+      );
+      assert.equal((await cachedAim(page, 'A')).stripSteps.length, 3);
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+    },
+    180_000,
+  ],
+  ...[false, true, 'legacy'].map((captured) => [
+    `Q1469: Tape restores ${captured} infrared metadata independently of opposite live polls`,
+    async (page) => {
+      await surveyApp(page, { aimPan: 0, isolate: 'ir-poll' });
+      await settleFirstSnapshot(page);
+      const poll = (on) =>
+        page.evaluate((on) => {
+          globalThis.probe.statusBody = JSON.stringify({
+            night: 'auto',
+            inNightVision: on,
+          });
+          return globalThis.testPollIR();
+        }, on);
+      const from = captured === true;
+      await poll(from);
+      await colorSnapshots(page, 'rgb(128, 128, 128)');
+      await page.locator('#shot').click();
+      await statusIs(page, /^Hold that frame/);
+      if (captured === 'legacy') {
+        await page.evaluate(async () => {
+          const tape = await import('/tape.js');
+          await tape.add({
+            kind: 'image',
+            blob: globalThis.probe.snapshotFrame,
+            name: 'legacy.jpg',
+          });
+        });
+        await page.evaluate(() => globalThis.testRenderTape());
+      } else {
+        await page.locator('#shotSave').click();
+        await statusIs(page, /^Saved to the Tape/);
+      }
+      await poll(!from);
+      await page.locator('#tab-tape').click();
+      await page
+        .locator('#tapeList')
+        .getByRole('button', { name: 'View', exact: true })
+        .click();
+      const check = async () => {
+        const pixel = await stagePixel(page);
+        assert.ok(
+          from
+            ? pixel[0] - pixel[1] > 60
+            : Math.max(...pixel) - Math.min(...pixel) <= 6,
+          `Tape capture ${captured}: ${pixel}`,
+        );
+        assert.equal(await page.locator('#lastBar').isHidden(), true);
+        assert.match(
+          await page.locator('#snap').getAttribute('alt'),
+          /^Saved Tape snapshot/,
+        );
+      };
+      await check();
+      await poll(from);
+      await poll(!from);
+      await check();
+      // Re-saving a Tape view also keeps its capture metadata.
+      await page.locator('#shotSave').click();
+      await statusIs(page, /^Saved to the Tape/);
+      assert.equal(
+        await page.evaluate(
+          async () => (await (await import('/tape.js')).list())[0].ir,
+        ),
+        from,
+      );
+    },
+    30_000,
+  ]),
+  ...['timeout', 'decode error'].map((failure) => [
+    `Q1470: calibration closes its first native bitmap after second-picture ${failure}`,
+    async (page) => {
+      await surveyApp(page, { aimPan: 0, isolate: 'strip', paused: true });
+      await settleFirstSnapshot(page);
+      await openTestStrips(page);
+      await observeStripPictures(page, failure);
+      await page.getByRole('button', { name: /Start the strip scan/ }).click();
+      await page.waitForFunction(
+        () => globalThis.probe.stripBitmaps.length === 1,
+      );
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.stripBitmaps.map((b) => [b.width, b.height]),
+        ),
+        [[300, 150]],
+      );
+      for (let i = 0; i < 60; i++) {
+        if (
+          /^Strip scan failed/.test(
+            await page.locator('.stripnote').textContent(),
+          )
+        )
+          break;
+        await page.clock.fastForward(1200);
+        await page.clock.runFor(50);
+      }
+      assert.match(
+        await page.locator('.stripnote').textContent(),
+        /^Strip scan failed/,
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.stripDecodes.length),
+        5,
+      );
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.stripBitmaps.map((b) => [b.width, b.height]),
+        ),
+        [[0, 0]],
+        'first calibration bitmap must be explicitly closed',
+      );
+      if (failure === 'timeout') {
+        await page.evaluate(async () => {
+          globalThis.probe.releaseStripDecodes();
+          await Promise.all(globalThis.probe.stripDecodes);
+        });
+        assert.deepEqual(
+          await page.evaluate(() =>
+            globalThis.probe.lateStripBitmaps.map((b) => [b.width, b.height]),
+          ),
+          Array.from({ length: 4 }, () => [0, 0]),
+        );
+      }
+    },
+    40_000,
+  ]),
+  [
+    'Q1471: keyboard Stop during the first calibration pause announces cancellation in the panel',
+    async (page) => {
+      await surveyApp(page, { aimPan: 0, isolate: 'strip', paused: true });
+      await settleFirstSnapshot(page);
+      await openTestStrips(page);
+      await observeStripPictures(page);
+      const start = page.getByRole('button', { name: /Start the strip scan/ });
+      await start.click();
+      await page.waitForFunction(
+        () => globalThis.probe.stripBitmaps.length === 1,
+      );
+      await page.keyboard.press('Escape');
+      await page.clock.runFor(1600);
+      assert.equal(await start.textContent(), 'Start');
+      assert.equal(
+        await page.locator('.stripnote').textContent(),
+        'Strip scan stopped. Partial coverage.',
+      );
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'Strip scan stopped. Partial coverage.',
+      );
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.stripBitmaps.map((b) => [b.width, b.height]),
+        ),
+        [[0, 0]],
+      );
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+    },
+    30_000,
+  ],
+  [
+    'Q1472: a failed connection switch followed by Forget retires the armed descriptor',
+    async (page) => {
+      const connect = await surveyApp(page, {
+        aimPan: 0,
+        isolate: 'refresh-retention',
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await nudgeRight(page);
+      await page.waitForFunction(() => globalThis.testRefreshRetention().armed);
+      await page.evaluate(() => {
+        const fetch = window.fetch;
+        window.fetch = (url, options) =>
+          url.endsWith('/B/api/hello')
+            ? Promise.reject(new TypeError('fixture connection unavailable'))
+            : fetch(url, options);
+      });
+      await connect('B');
+      await statusIs(page, /Nothing answered/);
+      await page.locator('#forgetIce').evaluate((button) => button.click());
+      await page.clock.fastForward(60_000);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.testRefreshRetention()),
+        {
+          timer: false,
+          armed: false,
+          discarded: false,
+          disconnected: true,
+        },
+      );
+    },
+    30_000,
+  ],
+];
+surveyRaceCases.push(...mediumReviewCases);
 
 // Shared browser fixtures for the storage suite.
 export {

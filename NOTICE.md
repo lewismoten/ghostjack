@@ -1104,3 +1104,8 @@ unmeasured (Q1457). An owed refresh keeps any line written after a survey spoke
 and reports its failure in the frame notice (Q1458). A displayed still keeps
 the infrared tint of the moment its bytes arrived, while live video follows the
 camera (Q1459). Browser regressions cover each case.
+
+Codex fixed expanding-range All shots routing, bounded unresolved Strip scan
+retries, preserved Tape still infrared metadata, closed scan bitmaps on failed
+captures, announced calibration cancellation and released retired refresh
+connection descriptors (Q1467–Q1472). Browser regressions cover all six cases.

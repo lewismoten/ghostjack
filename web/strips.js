@@ -352,6 +352,30 @@ export function paintStrips(rows, step, done, sp, calib) {
 // Rows never use the lens or limits: walls are found from measured shifts and rows are placed by them.
 // Resolves { rows, steps, cancelled, partial, approximate }.
 export async function stripScan(d, plan) {
+  // A failed picture can leave a previous frame in settling or a wall search.
+  // Own every open bitmap until the scan exits. Prune closed frames on each
+  // capture so this recovery detail stays bounded during long scans.
+  const pictures = new Set();
+  try {
+    return await scanPictures(
+      {
+        ...d,
+        snap: async () => {
+          const bmp = await d.snap();
+          for (const previous of pictures)
+            if (!previous.width) pictures.delete(previous);
+          pictures.add(bmp);
+          return bmp;
+        },
+      },
+      plan,
+    );
+  } finally {
+    for (const bmp of pictures) bmp.close();
+  }
+}
+
+async function scanPictures(d, plan) {
   const wait = plan.waitMs ?? STRIP_WAIT_MS,
     state = { rows: [], steps: 0, note: '' };
   const say = (t) => {
@@ -361,17 +385,19 @@ export async function stripScan(d, plan) {
   };
   const over = () => d.cancelled();
   const first = analyze(await d.snap());
-  await sleep(1200);
   let noise = 0;
-  {
-    if (over()) {
-      first.bmp.close();
+  try {
+    await sleep(1200);
+    if (over())
       return { rows: state.rows, steps: 0, cancelled: true, partial: true };
-    }
     const b = analyze(await d.snap());
-    noise = lim.diff(first.small, b.small);
+    try {
+      noise = lim.diff(first.small, b.small);
+    } finally {
+      b.bmp.close();
+    }
+  } finally {
     first.bmp.close();
-    b.bmp.close();
   }
   // a picture once the neck has settled: two consecutive small grays that match
   async function settle() {
