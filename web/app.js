@@ -109,6 +109,14 @@ const sharedUnmeasured = (state) =>
   knownUnmeasured(state).filter(
     (ticket) => !state.moves.some((move) => move.ticket === ticket),
   );
+// A peer's ordinary nudge has moved the camera, but shared coordinates
+// still omit its displacement until the sender settles the ticket.
+const hasPeerMove = (state) =>
+  state.sharedAim?.openMoves?.some(
+    (ticket) => !state.moves.some((move) => move.ticket === ticket),
+  );
+const peerMoveReason =
+  'Another move is awaiting settlement. Retry All shots after it settles.';
 // A Strip scan step moved the camera by an amount no picture has measured.
 const stripUnmeasured = (state) =>
   !!(
@@ -1577,6 +1585,7 @@ function restoreLocalAim(request) {
     // remain a fallback for axes missing from the shared record.
     bridgePoses.set(key, {
       key,
+      aimGeneration: 0,
       // Older caches could have saved the reset zero after a failed read.
       trusted:
         mine?.trusted === true &&
@@ -1767,6 +1776,7 @@ function movementOrigin(state) {
 }
 function reconcileAim(request, shared) {
   const state = request.pose;
+  state.aimGeneration++;
   const before = { pan: state.pan, tilt: state.tilt };
   state.sharedAim = request.sharedAim = shared;
   // The bridge's own record now speaks for its unmeasured tickets (Q1481)
@@ -1873,6 +1883,8 @@ async function refreshSharedAim(request, current) {
     if (request.pose.writing) await request.pose.writing;
     if (!current()) return false;
     const known = request.sharedAim;
+    // A write can start and finish before this response arrives (Q1503).
+    const observed = request.pose.aimGeneration;
     let shared;
     try {
       shared = await bridgeJson('/api/aim', undefined, 5000);
@@ -1883,7 +1895,12 @@ async function refreshSharedAim(request, current) {
     if (!shared || typeof shared !== 'object' || Array.isArray(shared))
       return false;
     // A write that began during the read settles first; then read again.
-    if (request.pose.writing || known !== request.sharedAim) continue;
+    if (
+      request.pose.writing ||
+      known !== request.sharedAim ||
+      observed !== request.pose.aimGeneration
+    )
+      continue;
     const legacy = shared.revision === undefined && shared.issued === undefined;
     if (
       [shared.revision, shared.issued].some(
@@ -1973,6 +1990,7 @@ async function flushAim(request) {
   // A Find finishing during an older write waits for its queued calibration
   // to reach the bridge before offering the automatic sweep.
   let finish;
+  state.aimGeneration++;
   state.writing = new Promise((resolve) => (finish = resolve));
   let saved = false;
   try {
@@ -2843,10 +2861,10 @@ const validTravelReceipt = (receipt) =>
   Number.isFinite(receipt.dy) &&
   Number.isFinite(receipt.ms) &&
   receipt.ms >= 0;
-async function travelReply(dx, dy, attempt, expires) {
+async function travelReply(dx, dy, attempt, expires, expectedAim) {
   const { pose, sharedAim } = bridgeRequest;
   const origin = movementOrigin(pose);
-  const body = { dx, dy, trackAim: true, attempt };
+  const body = { dx, dy, trackAim: true, attempt, expectedAim };
   if (
     (sharedAim?.pan == null && origin.pan) ||
     (sharedAim?.tilt == null && origin.tilt)
@@ -2969,7 +2987,9 @@ async function travel(
   // a travel from it would land off the shot (Q1478).
   if (surveyStop && poseLost(request))
     return { reached: false, error: 'the position is unmeasured' };
+  let expectedAim;
   if (surveyStop) {
+    if (hasPeerMove(request.pose)) return { reached: false, conflict: true };
     // A conflicting aim save may have changed the range or the origin
     // while this stop waited for the previous move's pacing interval.
     if (beyondLimits(targetPan, targetTilt))
@@ -2977,6 +2997,11 @@ async function travel(
     dx = Math.round(targetPan - pan);
     dy = Math.round(targetTilt - tilt);
     if (!dx && !dy) return { reached: true };
+    expectedAim = {
+      revision: request.sharedAim?.revision,
+      issued: request.sharedAim?.issued,
+      accountedMoves: request.sharedAim?.openMoves ?? [],
+    };
   }
   // The bridge that took the trip owns its displacement even if the run that
   // asked for it is cancelled (a survey whose grid was closed): a trip the
@@ -3027,7 +3052,7 @@ async function travel(
       ticket,
       travelId,
       aim: shared,
-    } = await travelReply(dx, dy, attempt, expires);
+    } = await travelReply(dx, dy, attempt, expires, expectedAim);
     acceptMovement(request, acceptedDx, acceptedDy, ticket, shared);
     // An accepted trip moves the camera even when the run that asked for it
     // was canceled: a shot it left is no longer current (Q1381).
@@ -3131,7 +3156,7 @@ async function travel(
       // A survey reports the failed slots with its own bounded detail.
       setStatus(`Lost the angle. Move failed: ${e.message}`, true);
     }
-    return { reached: false, error: e.message };
+    return { reached: false, error: e.message, conflict: e.status === 409 };
   } finally {
     signal?.removeEventListener('abort', stop);
     if (!accepted) release();
@@ -3968,16 +3993,24 @@ async function survey(keyboard) {
   // failed read keeps any warning this browser already knows of (Q1479), and
   // no plan is made without it: another device's step may be missing from
   // the estimate (Q1499).
-  const endUnavailable = () => {
+  const endSurvey = (reason) => {
     const done = taken.length
       ? `Only ${taken.length} of 9 shots taken. `
       : 'All shots stopped. ';
-    ctl.result = `${done}The bridge's shared aim could not be read, so another device's move may be missing. Try All shots again once the bridge answers.`;
+    ctl.result = done + reason;
     for (let n = 1; n <= 9; n++) gridCell(n).classList.remove('now');
     tell(ctl.result, true);
+    // Pixels painted at stops reached before the survey ended are still saved.
     if (painted) sphereKeep.checkpoint();
     stopSurvey();
   };
+  // A failed read and a peer's open nudge are separate refusals: when both
+  // hold, the message names both, so neither retry condition is hidden.
+  const endUnavailable = () =>
+    endSurvey(
+      "The bridge's shared aim could not be read, so another device's move may be missing. Try All shots again once the bridge answers." +
+        (hasPeerMove(request.pose) ? ` ${peerMoveReason}` : ''),
+    );
   const taken = [];
   let painted = false,
     lastReached = null;
@@ -3991,22 +4024,16 @@ async function survey(keyboard) {
   // A stopped Strip scan step moved the camera by an unmeasured amount: every
   // picture could land beside its shot (Q1440). The same holds once the pose
   // is lost during the run: no further travel starts from it (Q1478).
-  const endLost = () => {
-    const done = taken.length
-      ? `Only ${taken.length} of 9 shots taken. `
-      : 'All shots stopped. ';
-    ctl.result = stripUnmeasured(request.pose)
-      ? `${done}A Strip scan step ended unmeasured, so the camera may be a step off its shots. Run Find limits before taking the shots.`
-      : `${done}Position unknown. Run Find limits before All shots, so each picture lands on its shot.`;
-    for (let n = 1; n <= 9; n++) gridCell(n).classList.remove('now');
-    tell(ctl.result, true);
-    // Pixels painted at stops reached before the loss are still saved.
-    if (painted) sphereKeep.checkpoint();
-    stopSurvey();
-  };
+  const endLost = () =>
+    endSurvey(
+      stripUnmeasured(request.pose)
+        ? 'A Strip scan step ended unmeasured, so the camera may be a step off its shots. Run Find limits before taking the shots.'
+        : 'Position unknown. Run Find limits before All shots, so each picture lands on its shot.',
+    );
   // A warning this browser already knows of outranks the failed read.
   if (poseLost(request)) return endLost();
   if (!aimRead) return endUnavailable();
+  if (hasPeerMove(request.pose)) return endSurvey(peerMoveReason);
   // Distinct stops, each with the slots that share it, classified against
   // the limits as they stand once every earlier move has settled: a nudge
   // reply can shift the measured range (Q1439).
@@ -4037,6 +4064,7 @@ async function survey(keyboard) {
     if (!current()) return;
     // A rejected picture can mean the pose was lost under this run (Q1478).
     if (poseLost(request)) return endLost();
+    if (hasPeerMove(request.pose)) return endSurvey(peerMoveReason);
     // Retain unvisited stops: shared limits can expand while a picture is held.
     const route = shortestRoute({ pan, tilt }, reachableStops());
     const st = route[0];
@@ -4049,7 +4077,7 @@ async function survey(keyboard) {
     let stopFailed = !!request.trip;
     let why = stopFailed ? 'the camera is still moving' : '';
     if (!stopFailed && (dx || dy)) {
-      const { reached, error } = await travel(
+      const { reached, error, conflict } = await travel(
         dx,
         dy,
         me,
@@ -4064,6 +4092,18 @@ async function survey(keyboard) {
         },
       );
       if (!current()) return;
+      if (conflict) {
+        const reread = await refreshSharedAim(request, current);
+        if (!current()) return;
+        if (poseLost(request)) return endLost();
+        // Without the read, the refusal cannot be explained or ruled a peer's.
+        if (!reread) return endUnavailable();
+        return endSurvey(
+          hasPeerMove(request.pose)
+            ? peerMoveReason
+            : 'The shared position changed. Retry All shots.',
+        );
+      }
       if (!reached && poseLost(request)) return endLost();
       if (!reached) {
         stopFailed = true;
@@ -4083,11 +4123,18 @@ async function survey(keyboard) {
       // limits still reach it. A travel receipt or shared aim read can move
       // the estimate or the range before or while the read is out: check
       // before asking and again before it is painted, shown or saved (Q1461).
-      const issued = { pan, tilt, generation: request.poseGeneration };
+      const issued = {
+        pan,
+        tilt,
+        generation: request.poseGeneration,
+        ticket: request.sharedAim?.issued,
+      };
       const atStop = () =>
         current() &&
         !request.trip &&
         !poseLost(request) &&
+        !hasPeerMove(request.pose) &&
+        request.sharedAim?.issued === issued.ticket &&
         pan === issued.pan &&
         tilt === issued.tilt &&
         request.poseGeneration === issued.generation &&
@@ -4147,12 +4194,14 @@ async function survey(keyboard) {
         stopFailed = true;
         why = atStop() ? e.message || 'picture failed' : leftStop;
         // No further stop is planned from an estimate the bridge could not
-        // confirm (Q1499).
+        // confirm (Q1499). endUnavailable also names an open peer nudge.
         if (e.aimUnavailable) {
           for (const n of st.slots) gridCell(n).classList.remove('now');
           recordFailure(st.slots, why);
           return endUnavailable();
         }
+        if (hasPeerMove(request.pose) && !poseLost(request))
+          return endSurvey(peerMoveReason);
       }
     }
     if (!current()) return;

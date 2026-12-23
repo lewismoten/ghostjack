@@ -1088,6 +1088,20 @@ const server = createServer(async (req, res) => {
         return json(res, 409, { error: 'travel attempt already closed' });
       const ms = travelMs(dx, dy);
       const travelId = randomBytes(6).toString('hex');
+      // A survey's relative step is valid only at the origin it planned from.
+      // Keep this check and the motor dispatch in the same synchronous turn.
+      if (b.expectedAim !== undefined) {
+        const expected = b.expectedAim;
+        if (
+          expected?.revision !== aim.revision ||
+          expected.issued !== aim.issued ||
+          aim.evictedUnmeasured ||
+          aim.unmeasured.length ||
+          !Array.isArray(expected.accountedMoves) ||
+          aim.openMoves.some((id) => !expected.accountedMoves.includes(id))
+        )
+          return json(res, 409, { error: 'the shared position changed' });
+      }
       await dispatchMove(dx, dy, 100, ms, travelId, b.attempt);
       const receipt = {
         ok: true,
