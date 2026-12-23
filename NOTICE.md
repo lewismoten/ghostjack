@@ -1128,3 +1128,8 @@ as a failed stop (Q1461). Shot keys and SET refuse an unmeasured pose, with no
 current-location mark, while clearing a slot still works (Q1462). Browser
 regressions cover two tabs, a fresh browser, the current and next survey stops,
 and the shot keys.
+
+Codex fixed expanding-range All shots routing, bounded unresolved Strip scan
+retries, preserved Tape still infrared metadata, closed scan bitmaps on failed
+captures, announced calibration cancellation and released retired refresh
+connection descriptors (Q1467–Q1472). Browser regressions cover all six cases.

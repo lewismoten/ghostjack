@@ -232,6 +232,7 @@ function setConnectionState(state, first = false) {
     showLastFrame();
     clearTimeout(autoSnapTimer);
     autoSnapTimer = 0;
+    autoSnapArmed = null;
     $('shot').disabled = true;
     stopLive();
     setEye('Nobody');
@@ -406,6 +407,7 @@ async function connect(e) {
   lastFrameRestore++;
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;
+  autoSnapArmed = null;
   const current = () => request === bridgeRequest;
   $('shot').disabled = true;
   base = $('addr').value.trim().replace(/\/+$/, '');
@@ -599,8 +601,7 @@ function setIR(on) {
 // tint (or untint) a picture that was taken the other way (Q1459).
 function updateTint() {
   const still = !liveOn && !$('snap').hidden;
-  const flag =
-    still && typeof displayedCamera?.ir === 'boolean' ? displayedCamera.ir : ir;
+  const flag = still ? (displayedIR ?? ir) : ir;
   $('stage').classList.toggle('ir', flag);
 }
 // One poll at a time per connection, each bounded through its body (Q1280).
@@ -636,6 +637,8 @@ const pendingFrameAlt =
   'Previous camera frame, shown while the arrival frame loads';
 let displayedShot = null;
 let displayedCrop = null;
+// Image metadata is independent of the live camera capture and its age caption.
+let displayedIR = null;
 // A camera picture has an identity even when its cached timestamp is missing
 // or unusable. Tape and an empty stage have no camera capture (Q1337).
 // Its `forget` is the Forget generation it belongs to: the stored record's for
@@ -672,6 +675,7 @@ function noteFrameClock(now = Date.now()) {
 }
 function setDisplayedCamera(capture) {
   displayedCamera = capture;
+  displayedIR = capture?.ir ?? null;
   updateTint();
   if (
     capture &&
@@ -708,10 +712,17 @@ function clearDisplayedShot() {
   $('placeholder').removeAttribute('hidden');
   updateTint();
 }
-function showImage(blob, description, sourceCrop, capture = null) {
+function showImage(
+  blob,
+  description,
+  sourceCrop,
+  capture = null,
+  imageIR = capture?.ir,
+) {
   discardDrag();
   displayedCrop = sourceCrop ?? null;
   setDisplayedCamera(capture);
+  displayedIR = typeof imageIR === 'boolean' ? imageIR : null;
   $('lastBar').hidden = true;
   const src = URL.createObjectURL(blob);
   const old = $('snap').dataset.url;
@@ -1200,6 +1211,7 @@ $('shotSave').onclick = async () => {
       kind: 'image',
       blob,
       crop: displayedCrop,
+      ...(typeof displayedIR === 'boolean' ? { ir: displayedIR } : {}),
       name: tape.stamp('jpg'),
     });
     setStatus(
@@ -1366,7 +1378,14 @@ async function renderTape() {
           if (it.kind === 'image') {
             stopLive();
             displayGeneration++;
-            showImage(it.blob, `Saved Tape snapshot ${it.name}`, it.crop);
+            // Older Tape images have no IR metadata: show their original colors.
+            showImage(
+              it.blob,
+              `Saved Tape snapshot ${it.name}`,
+              it.crop,
+              null,
+              it.ir === true,
+            );
           } else media.requestFullscreen?.().catch(() => media.play());
         }),
         mk('Download', () => tape.download(it.blob, it.name)),
@@ -3658,28 +3677,35 @@ async function survey(keyboard) {
   const stops = [];
   for (let n = 1; n <= 9; n++) {
     const s = shots[n - 1] ?? CENTER;
-    const beyond = beyondLimits(s.pan, s.tilt);
     const key = `${s.pan},${s.tilt},${s.crop ?? ''}`;
     const have = stops.find((x) => x.key === key);
     if (have) have.slots.push(n);
-    else stops.push({ ...s, key, beyond, slots: [n] });
+    else stops.push({ ...s, key, slots: [n] });
   }
-  const route = shortestRoute(
-    { pan, tilt },
-    stops.filter((st) => !st.beyond),
-  );
+  const pending = new Set(stops);
+  const nextRoute = () =>
+    shortestRoute(
+      { pan, tilt },
+      [...pending].filter((st) => !beyondLimits(st.pan, st.tilt)),
+    );
+  let route = nextRoute();
   tell(`All shots: ${route.length} stops on the shortest route.`);
   // What really happened at each stop: only a stop the camera reached and
   // answered with a readable picture counts as taken.
   const taken = [];
   let painted = false,
     lastReached = null;
-  for (const [k, st] of route.entries()) {
+  for (let k = 0; k < stops.length; k++) {
     if (!current()) return;
     // A failed probe does not stop the physical move. Resume the route only
     // after that move's guard has settled, using its accepted pose.
     if (request.trip) await request.trip.finished;
     if (!current()) return;
+    // Retain unvisited stops: shared limits can expand while a picture is held.
+    route = nextRoute();
+    const st = route[0];
+    if (!st) break;
+    pending.delete(st);
     if (beyondLimits(st.pan, st.tilt)) {
       recordFailure(st.slots, excludedShot);
       continue;
@@ -3787,10 +3813,11 @@ async function survey(keyboard) {
       tell(`Lost the angle. ${failedShots(st.slots, ctl.lastWhy)}`, true);
     } else {
       taken.push(...st.slots);
-      tell(`All shots: ${k + 1} of ${route.length}.`);
+      tell(`All shots: ${k + 1} of ${k + route.length}.`);
     }
   }
-  for (const st of stops) if (st.beyond) recordFailure(st.slots, excludedShot);
+  for (const st of pending)
+    if (beyondLimits(st.pan, st.tilt)) recordFailure(st.slots, excludedShot);
   if (current()) {
     atSlot =
       lastReached?.pan === pan && lastReached.tilt === tilt
@@ -6076,6 +6103,13 @@ function decodeStripPicture(blob, signal) {
 }
 async function stripScan(st, o) {
   if (!aimReady() || finding || sweeping || stripping) return;
+  if (bridgeRequest.pose.stripSteps.length) {
+    const message =
+      'Position unknown. Run Find limits before another Strip scan.';
+    stripView.note(message);
+    setStatus(message, true);
+    return;
+  }
   const calib = calibNow(); // only for painting the sphere
   const me = ++aimRun;
   stripping = true;
@@ -6201,6 +6235,11 @@ async function stripScan(st, o) {
             : null,
       },
     );
+    if (res.cancelled) {
+      const message = 'Strip scan stopped. Partial coverage.';
+      stripView.note(message);
+      if (current() || statusWrites === lastWrite) setStatus(message);
+    }
     stripView.update(res.rows, true, res.partial);
   } catch (e) {
     const message = current()
