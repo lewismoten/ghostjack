@@ -1183,3 +1183,15 @@ Codex (`gpt-6.2-astra`) fixed goto so it keeps checking for arrival after a
 failed thumbnail (Q1496) and made travel completion return a clean 400 for a
 JSON null body (Q1497). Bridge regressions cover thumbnail recovery, the
 settling deadline, and the validation response.
+
+Claude Opus (Anthropic, `claude-opus-5-5`) gave every camera snapshot a
+30-second deadline covering its request and body, so a held or partial JPEG
+times out, keeps the last good picture and lets Stills retry (Q1492). Tape
+images saved before crops were recorded keep View, Download and Save but refuse
+box zoom until a fresh camera frame, and their copies stay unmarked instead of
+claiming a full-sensor crop (Q1493). Four zoomed-area buttons move the digital
+crop by keyboard or click without moving the camera, and the zoom range keeps
+the chosen center (Q1494). A saved shot whose crop lies beyond or between the
+range's zoom steps is recalled at the nearest step around the same center, with
+a status line saying so, so the request, the readout and the range agree; the
+stored shot is unchanged (Q1495).

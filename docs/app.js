@@ -167,6 +167,7 @@ function setConnectionState(state, first = false) {
   const label = on ? 'Jacked in' : offline ? 'Flatline' : 'Connecting';
   if (!on) clearRig();
   for (const id of controls) $(id).disabled = !on;
+  syncZoomPan();
   if (on) {
     // Reconciliation may have waited since restoreSay read the tab receipt.
     connected.sayJob = pendingSays.get(connected.sayIdentity);
@@ -641,12 +642,19 @@ setInterval(() => {
 }, 1000);
 
 const RECALL_FRAME_TIMEOUT_MS = 30_000;
+// Any other camera snapshot, cropped or not: request and body together.
+const SNAPSHOT_TIMEOUT_MS = 30_000;
 const snapshotAlt = 'Latest camera snapshot';
 const offlineFrameAlt = 'Last known camera frame, shown while not connected';
 const pendingFrameAlt =
   'Previous camera frame, shown while the arrival frame loads';
 let displayedShot = null;
 let displayedCrop = null;
+// Tape records from before crops were kept have no crop field. Their framing
+// is unknown, so box zoom needs a fresh camera frame (Q1493).
+let displayedCropKnown = true;
+const legacyFramingLine =
+  'This saved snapshot predates zoom records, so its framing is unknown. Take a fresh frame to box zoom.';
 // Image metadata is independent of the live camera capture and its age caption.
 let displayedIR = null;
 // A camera picture has an identity even when its cached timestamp is missing
@@ -709,6 +717,7 @@ function showLastAge() {
 function clearDisplayedShot() {
   discardDrag();
   displayedCrop = null;
+  displayedCropKnown = true;
   setDisplayedCamera(null);
   const snap = $('snap');
   if (snap.dataset.url) URL.revokeObjectURL(snap.dataset.url);
@@ -728,6 +737,7 @@ function showImage(
   sourceCrop,
   capture = null,
   imageIR = capture?.ir,
+  cropKnown = true,
 ) {
   // A camera frame that lands while a box selection is held waits for the
   // pointer to lift, so the box keeps the picture it was drawn on (Q1490).
@@ -742,6 +752,7 @@ function showImage(
   }
   discardDrag();
   displayedCrop = sourceCrop ?? null;
+  displayedCropKnown = cropKnown;
   setDisplayedCamera(capture);
   displayedIR = typeof imageIR === 'boolean' ? imageIR : null;
   $('lastBar').hidden = true;
@@ -924,9 +935,14 @@ async function snapshot(
       if (!r.ok) throw new Error((await r.json()).error);
       return r.blob();
     };
-    const blob = afterArrival
-      ? await ownedRead(signal, readFrame, RECALL_FRAME_TIMEOUT_MS)
-      : await readFrame(signal);
+    // Headers and body share one deadline, so a held or partial JPEG cannot
+    // stall Stills: the timeout keeps the last good picture and the next tick
+    // retries. Jack out or a newer capture still closes it at once (Q1492).
+    const blob = await ownedRead(
+      signal,
+      readFrame,
+      afterArrival ? RECALL_FRAME_TIMEOUT_MS : SNAPSHOT_TIMEOUT_MS,
+    );
     // This frame's own infrared state, bound when it arrived: a poll during
     // the decode below cannot relabel it (Q1426, Q1443).
     const seenIr = ir;
@@ -1234,7 +1250,8 @@ $('shotSave').onclick = async () => {
     await tape.add({
       kind: 'image',
       blob,
-      crop: displayedCrop,
+      // Unknown legacy framing stays unknown in its copy (Q1493).
+      ...(displayedCropKnown ? { crop: displayedCrop } : {}),
       ...(typeof displayedIR === 'boolean' ? { ir: displayedIR } : {}),
       name: tape.stamp('jpg'),
     });
@@ -1403,13 +1420,17 @@ async function renderTape() {
             stopLive();
             tapeViewGeneration = ++displayGeneration;
             // Older Tape images have no IR metadata: show their original colors.
+            // Older ones still have no crop field either; null means uncropped.
+            const known = it.crop !== undefined;
             showImage(
               it.blob,
               `Saved Tape snapshot ${it.name}`,
               it.crop,
               null,
               it.ir === true,
+              known,
             );
+            if (!known) setStatus(legacyFramingLine);
           } else media.requestFullscreen?.().catch(() => media.play());
         }),
         mk('Download', () => tape.download(it.blob, it.name)),
@@ -3384,13 +3405,30 @@ function setMode(on) {
 }
 const sameCrop = (a, b) =>
   (!a && !b) || (a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.002));
+// The crop a saved shot is recalled with. A width today's zoom range can
+// hold is used as saved; an older one outside its limits or between its
+// steps takes the range's nearest zoom around the same center, so the
+// request, the readout and the range agree. The stored shot is unchanged
+// (Q1495).
+function shotCrop(s) {
+  if (!s.crop) return null;
+  const saved = 1 / s.crop[2];
+  const zoom = rangeZoom(saved);
+  if (Math.abs(1 / zoom - s.crop[2]) < 0.002)
+    return { crop: s.crop, zoom, saved };
+  if (zoom === 1) return { crop: null, zoom, saved };
+  const size = 1 / zoom;
+  const origin = (center) => Math.min(1 - size, Math.max(0, center - size / 2));
+  const [cx, cy] = cropCenter(s.crop);
+  return { crop: [origin(cx), origin(cy), size, size], zoom, saved };
+}
 // An unmeasured pose is at no shot, whatever its last estimate says (Q1462).
 function atShotLocation(s) {
   return (
     !poseLost(poseRequest) &&
     Math.abs(s.pan - pan) < 2 &&
     Math.abs(s.tilt - tilt) < 2 &&
-    sameCrop(s.crop, crop)
+    sameCrop(shotCrop(s)?.crop, crop)
   );
 }
 // A readback decodes fresh objects, including untouched slots. Compare the
@@ -3449,16 +3487,26 @@ async function pressSlot(n) {
   const s = shots[n - 1] ?? CENTER;
   // zoom first, so the snapshot after the move is already framed
   renewSnapshotController(bridgeRequest);
-  if (s.crop) {
-    crop = s.crop;
-    $('zoom').value = 1 / s.crop[2];
-    $('zoomOut').textContent = `${Number((1 / s.crop[2]).toFixed(2))}x`;
+  const framing = shotCrop(s);
+  let adjusted = '';
+  if (framing) {
+    crop = framing.crop;
+    $('zoom').value = framing.zoom;
+    $('zoomOut').textContent = `${framing.zoom}x`;
+    syncZoomPan();
+    if (framing.crop !== s.crop) {
+      const max = Number($('zoom').max);
+      adjusted =
+        framing.saved > max
+          ? ` It was saved at ${Number(framing.saved.toFixed(2))}x; zoom stops at ${max}x, so it opens at ${framing.zoom}x.`
+          : ` It was saved at ${Number(framing.saved.toFixed(2))}x and opens at the nearest zoom step, ${framing.zoom}x.`;
+    }
   } else {
     setZoom(1);
   }
   atSlot = atShotLocation(s) ? n : 0;
   renderKeys();
-  setStatus(`Shot ${n}: ${s.name}.`);
+  setStatus(`Shot ${n}: ${s.name}.${adjusted}`);
   if (atSlot) {
     if (!liveOn) snapshot(true, true, { afterArrival: true });
     return;
@@ -3848,10 +3896,12 @@ async function survey(keyboard) {
   const stops = [];
   for (let n = 1; n <= 9; n++) {
     const s = shots[n - 1] ?? CENTER;
-    const key = `${s.pan},${s.tilt},${s.crop ?? ''}`;
+    // Each stop is framed as its recall would frame it (Q1495).
+    const crop = shotCrop(s)?.crop ?? null;
+    const key = `${s.pan},${s.tilt},${crop ?? ''}`;
     const have = stops.find((x) => x.key === key);
     if (have) have.slots.push(n);
-    else stops.push({ ...s, key, slots: [n] });
+    else stops.push({ ...s, crop, key, slots: [n] });
   }
   const pending = new Set(stops);
   const reachableStops = () =>
@@ -5263,6 +5313,15 @@ function queueZoomSnapshot() {
   displayGeneration++;
   scheduleSnapshot(150, false);
 }
+// The zoom the range would hold for a value: its own min, max and step.
+function rangeZoom(value) {
+  const range = $('zoom').cloneNode();
+  range.value = value;
+  return range.valueAsNumber;
+}
+// The middle of the requested crop, or of the whole picture.
+const cropCenter = (c = crop) =>
+  c ? [c[0] + c[2] / 2, c[1] + c[3] / 2] : [0.5, 0.5];
 function setZoom(value, cx = 0.5, cy = 0.5) {
   // The range applies its own min, max and step to slider and box selections.
   const slider = $('zoom');
@@ -5272,9 +5331,40 @@ function setZoom(value, cx = 0.5, cy = 0.5) {
   const origin = (center) => Math.min(1 - size, Math.max(0, center - size / 2));
   crop = zoom === 1 ? null : [origin(cx), origin(cy), size, size];
   $('zoomOut').textContent = `${zoom}x`;
+  syncZoomPan();
 }
+// The zoomed area moves only while there is one, and never moves the camera.
+function syncZoomPan() {
+  for (const b of $('zoomPan').querySelectorAll('button'))
+    b.disabled = !connected || !crop;
+}
+// One keyboard or click step shifts the crop by a twentieth of the picture,
+// so any center a box could pick is reachable without a pointer (Q1494).
+const ZOOM_PAN_STEP = 0.05;
+for (const b of $('zoomPan').querySelectorAll('button'))
+  b.onclick = () => {
+    if (!crop || !connected) return;
+    const [x, y, w, h] = crop;
+    const shift = (v, d, size) =>
+      Math.round(
+        Math.min(1 - size, Math.max(0, v + d * ZOOM_PAN_STEP)) * 10000,
+      ) / 10000;
+    const next = [
+      shift(x, Number(b.dataset.dx), w),
+      shift(y, Number(b.dataset.dy), h),
+      w,
+      h,
+    ];
+    if (next[0] === x && next[1] === y) {
+      setStatus('The zoomed area is already at that edge of the picture.');
+      return;
+    }
+    crop = next;
+    queueZoomSnapshot();
+  };
 $('zoom').oninput = () => {
-  setZoom($('zoom').valueAsNumber);
+  // A new zoom level keeps the area chosen by a box or the arrows (Q1494).
+  setZoom($('zoom').valueAsNumber, ...cropCenter());
   queueZoomSnapshot();
 };
 $('zoomReset').onclick = () => {
@@ -5316,6 +5406,12 @@ stage.addEventListener('pointerdown', (e) => {
   if (drag || !connected || snap.hidden || !snap.naturalWidth) return;
   // Controls over the picture (grid tiles, questions, arrows) keep their clicks.
   if (e.target.closest('button, input, form, .shotgrid, .stripview')) return;
+  // A legacy Tape image could already be zoomed: mapping a box through the
+  // full sensor could zoom out (Q1493).
+  if (!displayedCropKnown) {
+    setStatus(legacyFramingLine, true);
+    return;
+  }
   // object-fit: contain centers the picture inside the image element.
   const rect = snap.getBoundingClientRect();
   const scale = Math.min(

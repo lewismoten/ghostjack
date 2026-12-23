@@ -27518,6 +27518,346 @@ const crossFrameCases = [
 ];
 surveyRaceCases.push(...crossFrameCases);
 
+// Q1492-Q1495: snapshot deadlines and digital zoom framing.
+const zoomFramingCases = [
+  [
+    'Q1492: a held JPEG body times out, keeps the last picture, and Stills recovers',
+    async (page) => {
+      const reads = [];
+      let blueJpeg = null;
+      const server = createServer((req, res) => {
+        const crop = new URL(req.url, 'http://localhost').searchParams.get(
+          'crop',
+        );
+        if (!crop) return res.end('<title>Stalled body test</title>');
+        const read = { crop, closed: false };
+        res.once('close', () => (read.closed = true));
+        reads.push(read);
+        res.writeHead(200, { 'Content-Type': 'image/jpeg' });
+        if (reads.length === 1) {
+          res.write(Buffer.from([0xff, 0xd8])); // hold the body open
+          server.emit('held', res);
+        } else res.end(blueJpeg);
+      });
+      try {
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        await page.goto(`http://127.0.0.1:${server.address().port}`);
+        const connect = await openApp(page, false, false);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+        blueJpeg = Buffer.from(
+          await page.evaluate(async () => {
+            const canvas = document.createElement('canvas');
+            const g = canvas.getContext('2d');
+            g.fillStyle = 'blue';
+            g.fillRect(0, 0, canvas.width, canvas.height);
+            const blob = await new Promise((r) =>
+              canvas.toBlob(r, 'image/jpeg', 1),
+            );
+            return Array.from(new Uint8Array(await blob.arrayBuffer()));
+          }),
+        );
+        await colorSnapshots(page, 'red', 'image/jpeg');
+        await connect('A');
+        await aimReady(page);
+        await settleFirstSnapshot(page);
+        assert.equal(await stageColor(page), 'red');
+        await page.route('**/A/api/snapshot.jpg?crop=*', (r) => r.continue());
+        await page.evaluate(() => (globalThis.probe.nativeZoom = true));
+        // End on Zoom, then 1-second Stills during its debounce.
+        const [[held]] = await Promise.all([
+          once(server, 'held', { signal: AbortSignal.timeout(2000) }),
+          (async () => {
+            await page.locator('#zoom').press('End');
+            await page.locator('#stills').selectOption('1');
+          })(),
+        ]);
+        assert.deepEqual(
+          reads.map((r) => r.crop),
+          ['0.3750,0.3750,0.2500,0.2500'],
+        );
+        // One millisecond before the deadline the body is still open.
+        await page.clock.runFor(29_000);
+        assert.equal(reads[0].closed, false);
+        await Promise.all([
+          once(held, 'close', { signal: AbortSignal.timeout(2000) }),
+          page.clock.runFor(1_100),
+        ]);
+        await statusIs(page, /did not answer in time/);
+        // The last good picture stays on stage.
+        assert.equal(await stageColor(page), 'red');
+        // Stills retries on its next tick and shows one complete JPEG.
+        for (let i = 0; i < 40 && reads.length < 2; i++)
+          await page.clock.runFor(100);
+        assert.equal(reads.length, 2);
+        assert.equal(reads[1].crop, '0.3750,0.3750,0.2500,0.2500');
+        await statusIs(page, /^Stills every 1 s\. Frame 1\./);
+        assert.equal(await stageColor(page), 'blue');
+      } finally {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      }
+    },
+    30_000,
+  ],
+  [
+    'Q1493: a first-parent Tape record keeps View and Download but refuses box zoom',
+    async (page) => {
+      // The Tape record exactly as the first parent of 6f17560 wrote it:
+      // tape.js fields with no crop field at all.
+      await page.evaluate(async () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 320;
+        canvas.height = 160;
+        const g = canvas.getContext('2d');
+        g.fillStyle = 'blue';
+        g.fillRect(0, 0, canvas.width, canvas.height);
+        const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg'));
+        const db = await new Promise((resolve, reject) => {
+          const r = indexedDB.open('ghostjack-tape', 1);
+          r.onupgradeneeded = () =>
+            r.result.createObjectStore('items', {
+              keyPath: 'id',
+              autoIncrement: true,
+            });
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction('items', 'readwrite');
+          tx.objectStore('items').add({
+            kind: 'image',
+            blob,
+            name: 'ghostjack-20261215-120000.jpg',
+            type: blob.type,
+            size: blob.size,
+            created: Date.now(),
+          });
+          tx.oncomplete = resolve;
+          tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+      });
+      await openRedSnapshot(page);
+      await page.locator('#tab-tape').press('Enter');
+      await page
+        .locator('#tapeList')
+        .getByRole('button', { name: 'View' })
+        .press('Enter');
+      await statusIs(page, /predates zoom records/);
+      assert.equal(await stageColor(page), 'blue');
+      assert.equal(await page.locator('#shotDl').isDisabled(), false);
+      assert.equal(await page.locator('#shotSave').isDisabled(), false);
+      const before = await page.evaluate(() => globalThis.probe.snapshots);
+      const snap = page.locator('#snap');
+      await snap.scrollIntoViewIfNeeded();
+      const rect = await snap.boundingBox();
+      await page.mouse.move(
+        rect.x + rect.width * 0.25,
+        rect.y + rect.height * 0.25,
+      );
+      await page.mouse.down();
+      await page.mouse.move(
+        rect.x + rect.width * 0.75,
+        rect.y + rect.height * 0.75,
+      );
+      await page.mouse.up();
+      await page.clock.runFor(1000);
+      assert.equal(await page.locator('#box').isHidden(), true);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshots),
+        before,
+      );
+      assert.equal(await page.locator('#zoom').inputValue(), '1');
+      await statusIs(page, /Take a fresh frame to box zoom/);
+      assert.equal(
+        await page.locator('#snap').getAttribute('alt'),
+        'Saved Tape snapshot ghostjack-20261215-120000.jpg',
+      );
+      // Its copy stays a legacy record: unknown framing is never recorded
+      // as an uncropped full-sensor picture.
+      await page.locator('#shotSave').evaluate((button) => button.onclick());
+      await page.waitForFunction(
+        () => document.querySelectorAll('#tapeList li').length === 2,
+      );
+      assert.deepEqual(
+        await page.evaluate(async () =>
+          (await (await import('/tape.js')).list()).map((it) => 'crop' in it),
+        ),
+        [false, false],
+      );
+      // A fresh camera frame has known framing again.
+      await page.locator('#shot').press('Enter');
+      await statusIs(page, /^Hold that frame\. Snapshot taken\./);
+      const src = await snap.getAttribute('src');
+      await page.mouse.move(
+        rect.x + rect.width * 0.25,
+        rect.y + rect.height * 0.25,
+      );
+      await page.mouse.down();
+      await page.mouse.move(
+        rect.x + rect.width * 0.75,
+        rect.y + rect.height * 0.75,
+      );
+      await page.mouse.up();
+      await page.waitForFunction(
+        (old) => document.getElementById('snap').src !== old,
+        src,
+      );
+      assert.ok(Number(await page.locator('#zoom').inputValue()) > 1);
+    },
+  ],
+  [
+    'Q1494: keyboard alone frames an off-center digital zoom with no camera move',
+    async (page) => {
+      await openRedSnapshot(page);
+      const arrows = page.locator('#zoomPan button');
+      assert.equal(await arrows.count(), 4);
+      for (const b of await arrows.all())
+        assert.equal(await b.isDisabled(), true);
+      const crop = () =>
+        page.evaluate(() =>
+          globalThis.probe.snapshotCrop.split(',').map(Number),
+        );
+      const settle = async (expected) => {
+        await page.waitForFunction(
+          (want) => globalThis.probe.snapshotCrop === want,
+          expected,
+        );
+        await statusIs(page, /^Hold that frame\. Zoomed snapshot taken\./);
+      };
+      for (let i = 0; i < 4; i++)
+        await page.locator('#zoom').press('ArrowRight');
+      await settle('0.2500,0.2500,0.5000,0.5000');
+      for (const b of await arrows.all())
+        assert.equal(await b.isDisabled(), false);
+      // Tab reaches the zoomed-area buttons from the range.
+      await page.locator('#zoom').focus();
+      await page.keyboard.press('Tab'); // Reset zoom
+      await page.keyboard.press('Tab');
+      assert.equal(
+        await page.evaluate(() => document.activeElement.id),
+        'zoomLeft',
+      );
+      for (let i = 0; i < 3; i++) await page.keyboard.press('Enter');
+      await page.keyboard.press('Tab');
+      for (let i = 0; i < 3; i++) await page.keyboard.press('Enter');
+      await settle('0.1000,0.1000,0.5000,0.5000');
+      assert.equal(await page.locator('#zoom').inputValue(), '2');
+      assert.equal(await page.locator('#zoomOut').textContent(), '2x');
+      // A further zoom step keeps the chosen center.
+      await page.locator('#zoom').press('ArrowRight');
+      const expected = [0.35 - 1 / 4.5, 0.35 - 1 / 4.5, 1 / 2.25, 1 / 2.25];
+      await page.waitForFunction(() =>
+        globalThis.probe.snapshotCrop?.endsWith('0.4444,0.4444'),
+      );
+      (await crop()).forEach((v, i) =>
+        assert.ok(Math.abs(v - expected[i]) < 0.0002, String(v)),
+      );
+      // The edge stops the area; the physical camera never moved.
+      for (let i = 0; i < 3; i++)
+        await page.locator('#zoomLeft').press('Enter');
+      await page.waitForFunction(() =>
+        globalThis.probe.snapshotCrop?.startsWith('0.0000,0.1278,'),
+      );
+      await page.locator('#zoomLeft').press('Enter');
+      await statusIs(page, /already at that edge/);
+      assert.deepEqual(
+        await page.evaluate(() => [
+          globalThis.probe.moves,
+          globalThis.probe.travelRequests.length,
+        ]),
+        [0, 0],
+      );
+      // The enabled area controls pass axe and keep the page unscrolled.
+      await checkNoticeAccessibility(page);
+      // Reset zoom puts the area controls away again.
+      await page.locator('#zoomReset').press('Enter');
+      for (const b of await arrows.all())
+        assert.equal(await b.isDisabled(), true);
+    },
+    30_000,
+  ],
+  [
+    'Q1495: a legacy saved-shot crop beyond 4x recalls with one agreed zoom',
+    async (page) => {
+      const legacy = [0.4, 0.45, 0.1, 0.056];
+      const connect = await openApp(page, false, false);
+      await page.evaluate((crop) => {
+        globalThis.probe.shots = [{ name: 'Legacy', pan: 0, tilt: 0, crop }];
+        globalThis.probe.aimResponses = {
+          A: {
+            panMin: -100,
+            panMax: 100,
+            tiltMin: -20,
+            tiltMax: 20,
+            pan: 0,
+            tilt: 0,
+          },
+        };
+      }, legacy);
+      await connect('A');
+      await aimReady(page);
+      await page.waitForFunction(() => globalThis.probe.snapshotResponses >= 1);
+      const slot = page.locator('#keys [data-slot="1"]');
+      await page.waitForFunction(
+        () => !document.querySelector('#keys [data-slot="1"]').disabled,
+      );
+      await page.waitForFunction(
+        () => document.getElementById('status').textContent === 'Fresh frame.',
+      );
+      // Record every status line: the arrival frame's own line follows.
+      await page.evaluate(() => {
+        const status = document.getElementById('status');
+        globalThis.probe.statusLines = [];
+        new MutationObserver(() =>
+          globalThis.probe.statusLines.push(status.textContent),
+        ).observe(status, {
+          childList: true,
+          characterData: true,
+          subtree: true,
+        });
+      });
+      await slot.press('Enter');
+      // Centered where the saved crop was, at the range's 4x limit.
+      await page.waitForFunction(
+        () => globalThis.probe.snapshotCrop === '0.3250,0.3530,0.2500,0.2500',
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.statusLines[0]),
+        'Shot 1: Legacy. It was saved at 10x; zoom stops at 4x, so it opens at 4x.',
+      );
+      const zoom = page.locator('#zoom');
+      assert.equal(await zoom.inputValue(), '4');
+      assert.equal(await zoom.evaluate((r) => r.valueAsNumber), 4);
+      assert.equal(await page.locator('#zoomOut').textContent(), '4x');
+      assert.equal(await slot.getAttribute('aria-current'), 'location');
+      // The first keyboard step goes down from 4x around the same center.
+      await zoom.press('ArrowLeft');
+      const size = 1 / 3.75;
+      const expected = [0.45 - size / 2, 0.478 - size / 2, size, size]
+        .map((v) => v.toFixed(4))
+        .join(',');
+      await page.waitForFunction(
+        (want) => globalThis.probe.snapshotCrop === want,
+        expected,
+      );
+      assert.equal(await zoom.inputValue(), '3.75');
+      assert.equal(await page.locator('#zoomOut').textContent(), '3.75x');
+      // The stored shot itself is unchanged, and nothing moved the camera.
+      assert.deepEqual(
+        await page.evaluate(() => [
+          globalThis.probe.shots[0].crop,
+          globalThis.probe.shotPosts.length,
+          globalThis.probe.moves,
+          globalThis.probe.travelRequests.length,
+        ]),
+        [legacy, 0, 0, 0],
+      );
+    },
+  ],
+];
+surveyRaceCases.push(...zoomFramingCases);
+
 // Shared browser fixtures for the storage suite.
 export {
   openApp,

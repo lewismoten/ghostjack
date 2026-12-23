@@ -392,6 +392,54 @@
               <output id="zoomOut">1x</output></label
             >
             <button id="zoomReset" type="button" disabled>Reset zoom</button>
+            <div
+              id="zoomPan"
+              class="zoompan"
+              role="group"
+              aria-label="Zoomed area (digital: the camera stays still)"
+              title="Move the zoomed area. The camera stays still."
+            >
+              <button
+                id="zoomLeft"
+                type="button"
+                data-dx="-1"
+                data-dy="0"
+                aria-label="Move the zoomed area left"
+                disabled
+              >
+                &#9664;
+              </button>
+              <button
+                id="zoomUp"
+                type="button"
+                data-dx="0"
+                data-dy="-1"
+                aria-label="Move the zoomed area up"
+                disabled
+              >
+                &#9650;
+              </button>
+              <button
+                id="zoomDown"
+                type="button"
+                data-dx="0"
+                data-dy="1"
+                aria-label="Move the zoomed area down"
+                disabled
+              >
+                &#9660;
+              </button>
+              <button
+                id="zoomRight"
+                type="button"
+                data-dx="1"
+                data-dy="0"
+                aria-label="Move the zoomed area right"
+                disabled
+              >
+                &#9654;
+              </button>
+            </div>
           </div>
           <p id="liveNotice" class="hint" role="status" hidden></p>
           <form

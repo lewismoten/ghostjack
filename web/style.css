@@ -829,6 +829,13 @@ code {
 .controls .zoom input {
   width: 120px;
 }
+.zoompan {
+  display: flex;
+  gap: 4px;
+}
+.zoompan button {
+  padding: 2px 8px;
+}
 .saybar {
   gap: 6px;
   margin: 2px auto 0;
