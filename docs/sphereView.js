@@ -12,7 +12,7 @@ const DARK = '#0b0f14';
 
 // host: the element to fill (the picture area). ctl: { sphere, pose(): {yaw, pitch, fovH, fovV} | null (degrees,
 // where the camera points), range(): {yaw0, yaw1, pitch0, pitch1} | null, goto(yaw, pitch), reduced,
-// sweep(), stopSweep(), exportJpg(full), close() }.
+// sweep(), stopSweep(), stopFind(), exportJpg(full), close() }.
 export async function createView(host, ctl) {
   const root = document.createElement('div');
   root.className = 'sphereview';
@@ -37,6 +37,16 @@ export async function createView(host, ctl) {
     bar.append(b);
     return b;
   };
+  // While Find limits paints this preview, its own Cancel stays reachable
+  // here: on a phone the Dials one can sit offscreen below the sphere (Q1399).
+  const findStop = document.createElement('button');
+  findStop.type = 'button';
+  findStop.className = 'spherefind';
+  findStop.textContent = 'Cancel Find limits';
+  findStop.title = findStop.ariaLabel =
+    'Cancel Find limits: stop measuring the range';
+  findStop.onclick = () => ctl.stopFind?.();
+  findStop.hidden = true;
   const sweepBtn = btn(
     'Sweep',
     'Sweep: fill the sphere. The camera visits every angle of its range and takes a small picture at each',
@@ -59,7 +69,7 @@ export async function createView(host, ctl) {
   const note = document.createElement('p');
   note.className = 'spherenote';
   note.setAttribute('role', 'status');
-  root.append(overlay, bar, note);
+  root.append(overlay, bar, note, findStop);
 
   const viewCanvas = document.createElement('canvas');
   viewCanvas.width = W;
@@ -431,6 +441,34 @@ export async function createView(host, ctl) {
     });
   }
 
+  // The part of the page on screen, in the same coordinates as
+  // getBoundingClientRect.
+  const visible = () => {
+    const vv = window.visualViewport;
+    const left = vv ? vv.offsetLeft : 0,
+      top = vv ? vv.offsetTop : 0;
+    return {
+      left,
+      top,
+      right: left + (vv ? vv.width : window.innerWidth),
+      bottom: top + (vv ? vv.height : window.innerHeight),
+    };
+  };
+  // Usable: as much of the view as fits is on screen, from its top (the
+  // toolbar) down and from its right edge (where the toolbar ends) across.
+  const usable = () => {
+    const r = root.getBoundingClientRect(),
+      v = visible(),
+      w = Math.min(r.width, v.right - v.left),
+      h = Math.min(r.height, v.bottom - v.top);
+    return (
+      r.top >= v.top - 1 &&
+      r.top + h <= v.bottom + 1 &&
+      r.right <= v.right + 1 &&
+      r.right - w >= v.left - 1
+    );
+  };
+
   try {
     await boot();
   } catch {
@@ -461,16 +499,31 @@ export async function createView(host, ctl) {
       lastHand = 0;
       compose();
       if (!raf) raf = requestAnimationFrame(frame);
+      this.reveal(keyboard);
+    },
+    // Focus the open view and bring its toolbar and a usable part of the
+    // panorama into what the person actually sees: the visual viewport, which
+    // a pinch zoom shrinks and shifts inside the page (Q1390, Q1400, Q1401).
+    reveal(keyboard) {
+      if (!open) return;
       root.focus({ preventScroll: !keyboard });
-      if (!keyboard) {
-        const { top, bottom } = root.getBoundingClientRect();
-        if (bottom <= 0 || top >= window.innerHeight)
-          root.scrollIntoView({ block: 'nearest' });
+      if (!usable()) {
+        const r = root.getBoundingClientRect(),
+          v = visible();
+        root.scrollIntoView({
+          block: r.height > v.bottom - v.top ? 'start' : 'nearest',
+          inline: r.width > v.right - v.left ? 'end' : 'nearest',
+        });
       }
     },
     hide() {
       open = false;
       root.hidden = true;
+    },
+    setFinding(on) {
+      const had = document.activeElement === findStop;
+      findStop.hidden = !on;
+      if (had && !on && open) root.focus({ preventScroll: true });
     },
     setSweeping(on) {
       sweeping = on;
