@@ -1040,3 +1040,14 @@ case.
 OpenAI Codex fixed late survey thumbnail saves, panorama checkpoint and
 startup-frame announcements, and the attribution and truncation of shot
 failures. It added browser regressions for Q1415–Q1421.
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) made All shots wait for an
+outstanding nudge reply and its settling time before it plans its route or
+takes its first picture (Q1422). A startup frame owed behind a survey no longer
+replaces the survey result or a newer line, and its own failure goes to a
+separate frame notice, so a failed panorama save still shows (Q1423). Survey
+announcements fit the slot lists and any save warning before the latest reason
+and keep surrogate pairs whole (Q1424); slots are grouped by their full
+reasons, not shortened copies (Q1425). Each validated frame keeps the infrared
+state seen with it for its grid cell and stored thumbnail (Q1426). Browser
+regressions cover each case.
