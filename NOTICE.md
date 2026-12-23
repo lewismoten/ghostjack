@@ -1023,3 +1023,7 @@ completed capture results during the final panorama save, and preserved failed
 slots and a bounded explanation across later stops (Q1405–Q1407, Q1410). It
 added browser coverage for those cases and strengthened the old-finger capture
 and canceled-shot reason assertions (Q1408–Q1409).
+
+OpenAI Codex fixed late survey thumbnail saves, panorama checkpoint and
+startup-frame announcements, and the attribution and truncation of shot
+failures. It added browser regressions for Q1415–Q1421.
