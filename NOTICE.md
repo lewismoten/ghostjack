@@ -1104,3 +1104,8 @@ unmeasured (Q1457). An owed refresh keeps any line written after a survey spoke
 and reports its failure in the frame notice (Q1458). A displayed still keeps
 the infrared tint of the moment its bytes arrived, while live video follows the
 camera (Q1459). Browser regressions cover each case.
+
+Codex fixed Strip scan's treatment of significant reverse image shifts so
+uncertain movement cannot settle as zero or confirm a wall (Q1466), removed the
+unreachable still callback (Q1473), and added signed-shift regressions and real
+bridge ticket settlement checks for stationary steps (Q1474).

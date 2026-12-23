@@ -6007,18 +6007,6 @@ async function stripScan(st, o) {
           releaseStep();
           showPose();
         },
-        // Two settled pictures matched with no shift: the step was measured
-        // and moved nothing (a wall). Settle its ticket at zero (Q1457).
-        // moved(0, 0) above already settles the usual case; this only
-        // matters if still() is ever reached with the step not yet cleared.
-        still: () => {
-          if (!current() || !stripStep) return;
-          request.pose.stripSteps = request.pose.stripSteps.filter(
-            (step) => step !== stripStep,
-          );
-          acceptMovement(request, 0, 0, stripStep.ticket);
-          releaseStep();
-        },
         travelBy: async (dx) => {
           if (!current()) return false;
           const result = await travel(
