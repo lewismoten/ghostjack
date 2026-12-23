@@ -18154,6 +18154,228 @@ export const surveyRaceCases = [
     },
     30_000,
   ],
+  [
+    'Q1463: a nudge refresh in flight when All shots starts is owed again once the grid closes',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(10),
+        aimPan: 0,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const startup = await lastFrameColor(page);
+      assert.notEqual(startup, 'red');
+      const trace = () => page.evaluate(() => globalThis.probe.snapshotUrls);
+      const before = (await trace()).length;
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => (globalThis.probe.holdSnapshot = true));
+      await nudgeRight(page);
+      await page.waitForFunction(
+        () =>
+          document.getElementById('pose').textContent ===
+          'Pan +10 · Tilt 0 (estimated)',
+      );
+      // The settled refresh's timer fires and its full read is held.
+      await page.clock.runFor(1001);
+      await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
+      assert.deepEqual((await trace()).slice(before), ['full']);
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        probe.releaseHeldFull = probe.resumeSnapshot;
+        probe.holdSnapshot = false;
+        probe.failProfiledFrom = 0;
+      });
+      await page.locator('#keyAll').press('a');
+      await statusIs(page, /^No shots taken/);
+      // The survey aborted the read; its late answer is superseded.
+      await page.evaluate(() => globalThis.probe.releaseHeldFull());
+      await page.clock.runFor(100);
+      assert.notEqual(await stageColor(page), 'red');
+      await page.evaluate(() => document.getElementById('gridClose').click());
+      await statusIs(page, /^Grid closed\.$/);
+      for (let i = 0; i < 40; i++) {
+        if ((await lastFrameColor(page)) === 'red') break;
+        await page.clock.runFor(100);
+      }
+      assert.deepEqual((await trace()).slice(before), [
+        'full',
+        'profiled',
+        'full',
+      ]);
+      assert.equal(await lastFrameColor(page), 'red', 'the cache refreshed');
+      assert.equal(await stageColor(page), 'red', 'the stage refreshed');
+      assert.equal(
+        await page.locator('#snap').getAttribute('alt'),
+        'Latest camera snapshot',
+      );
+      assert.equal(
+        await page.locator('#pose').textContent(),
+        'Pan +10 · Tilt 0 (estimated)',
+      );
+      await page.clock.runFor(2000);
+      // Paid once: no further reads, and the survey's line keeps the status.
+      assert.deepEqual((await trace()).slice(before), [
+        'full',
+        'profiled',
+        'full',
+      ]);
+      assert.equal(await page.locator('#status').textContent(), 'Grid closed.');
+      assert.ok(await page.locator('#frameNotice').isHidden());
+    },
+    30_000,
+  ],
+  [
+    'Q1464: a refresh owed across All shots updates caches but leaves the Tape image on stage',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(10),
+        aimPan: 0,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      assert.notEqual(await lastFrameColor(page), 'red');
+      await page.locator('#shotSave').evaluate((button) => button.click());
+      await page.waitForFunction(
+        () => document.querySelectorAll('#tapeList li').length === 1,
+      );
+      const tapeBytes = (index) =>
+        page.evaluate(async (index) => {
+          const item = (await (await import('/tape.js')).list())[index];
+          return Array.from(new Uint8Array(await item.blob.arrayBuffer()));
+        }, index);
+      const saved = await tapeBytes(0);
+      const name = `Saved Tape snapshot ${await page.evaluate(
+        async () => (await (await import('/tape.js')).list())[0].name,
+      )}`;
+      const assertTapeStage = async (label) => {
+        assert.notEqual(await stageColor(page), 'red', label);
+        assert.equal(
+          await page
+            .locator('#snap')
+            .and(page.getByRole('img', { name, exact: true }))
+            .count(),
+          1,
+          label,
+        );
+      };
+      const trace = () => page.evaluate(() => globalThis.probe.snapshotUrls);
+      const before = (await trace()).length;
+      await colorSnapshots(page, 'red');
+      await page.evaluate(() => (globalThis.probe.failProfiledFrom = 0));
+      await nudgeRight(page);
+      await page.waitForFunction(
+        () =>
+          document.getElementById('pose').textContent ===
+          'Pan +10 · Tilt 0 (estimated)',
+      );
+      // Tape View takes the stage before the settled refresh's timer fires.
+      await page
+        .locator('#tapeList button', { hasText: 'View' })
+        .evaluate((button) => button.click());
+      await assertTapeStage('View shows the Tape image');
+      await page.locator('#keyAll').press('a');
+      await page.clock.runFor(700);
+      await statusIs(page, /^No shots taken/);
+      assert.deepEqual((await trace()).slice(before), ['profiled']);
+      await page.evaluate(() => document.getElementById('gridClose').click());
+      await statusIs(page, /^Grid closed\.$/);
+      for (let i = 0; i < 40; i++) {
+        if ((await lastFrameColor(page)) === 'red') break;
+        await page.clock.runFor(100);
+      }
+      assert.deepEqual((await trace()).slice(before), ['profiled', 'full']);
+      assert.equal(await lastFrameColor(page), 'red', 'the cache refreshed');
+      await page.clock.runFor(2000);
+      await assertTapeStage('the Tape image keeps the stage');
+      assert.equal(await page.locator('#status').textContent(), 'Grid closed.');
+      // Save and Download still target the selected Tape item.
+      await page.locator('#shotSave').evaluate((button) => button.click());
+      await page.waitForFunction(
+        () => document.querySelectorAll('#tapeList li').length === 2,
+      );
+      assert.deepEqual(await tapeBytes(0), saved, 'Save keeps the Tape image');
+      const downloading = page.waitForEvent('download');
+      await page.locator('#shotDl').evaluate((button) => button.click());
+      const downloaded = await readFile(await (await downloading).path());
+      assert.deepEqual(Array.from(downloaded), saved, 'Download too');
+    },
+    30_000,
+  ],
+  [
+    'Q1465: an arrival refresh owed across All shots keeps its deadline and stale label',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots(10),
+        aimPan: 0,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      const slot = page.locator('#keys [data-slot="1"]');
+      const image = page.locator('#snap');
+      const previous = await image.getAttribute('src');
+      assert.ok(previous);
+      assert.equal(await image.getAttribute('alt'), 'Latest camera snapshot');
+      await page.route('**/partial-recall.jpg', (route) => route.continue());
+      await page.evaluate(() => {
+        globalThis.probe.nativeFull = '/partial-recall.jpg';
+        globalThis.probe.failProfiledFrom = 0;
+      });
+      const fulls = () =>
+        page.evaluate(() => globalThis.probe.fullSignals.length);
+      const startupFulls = await fulls();
+      await slot.press('1');
+      await page.waitForFunction(
+        () =>
+          document.getElementById('pose').textContent ===
+          'Pan +10 · Tilt 0 (estimated, moving)',
+      );
+      await page.clock.fastForward(700);
+      assert.equal(await slot.getAttribute('aria-current'), 'location');
+      // All shots takes the camera before the 1,000 ms arrival refresh.
+      await page.locator('#keyAll').press('a');
+      await statusIs(page, /^No shots taken/);
+      assert.equal(await fulls(), startupFulls, 'the arrival read was owed');
+      await page.evaluate(() => document.getElementById('gridClose').click());
+      await statusIs(page, /^Grid closed\.$/);
+      await page.clock.fastForward(300);
+      await page.waitForFunction(() => globalThis.probe.fullRead?.bodyStarted);
+      assert.equal(await fulls(), startupFulls + 1);
+      await page.clock.fastForward(29_999);
+      assert.deepEqual(
+        await page.evaluate(() => [
+          globalThis.probe.fullRead.bodySettled,
+          globalThis.probe.fullSignals.at(-1).aborted,
+        ]),
+        [false, false],
+      );
+      await page.clock.fastForward(1);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.fullSignals.at(-1).aborted),
+        true,
+      );
+      await page.waitForFunction(() => globalThis.probe.fullRead.bodySettled);
+      await page
+        .locator('#frameNotice')
+        .waitFor({ state: 'visible', timeout: 5000 });
+      assert.equal(
+        await page.locator('#frameNotice').textContent(),
+        'Frame refresh failed: the bridge did not answer in time.',
+      );
+      assert.equal(await page.locator('#status').textContent(), 'Grid closed.');
+      assert.equal(await image.getAttribute('src'), previous);
+      assert.ok(await image.isVisible());
+      assert.equal(
+        await image.getAttribute('alt'),
+        'Previous camera frame, shown after a failed refresh',
+      );
+      assert.ok(await page.locator('#lastBar').isVisible());
+      assert.match(await page.locator('#lastBar').innerText(), /stale/i);
+    },
+    60_000,
+  ],
   ...[
     ['cancellation', false],
     ['its deadline', true],

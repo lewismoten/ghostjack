@@ -1104,3 +1104,11 @@ unmeasured (Q1457). An owed refresh keeps any line written after a survey spoke
 and reports its failure in the frame notice (Q1458). A displayed still keeps
 the infrared tint of the moment its bytes arrived, while live video follows the
 camera (Q1459). Browser regressions cover each case.
+
+Claude Opus (Claude Code, `claude-opus-5-5`) kept a settled refresh owed while
+its read is in flight, so a survey that aborts it runs it again once the grid
+closes (Q1463). An owed refresh carries the stage permission that armed it: a
+Tape image viewed since then keeps the stage, and the refresh updates only the
+caches (Q1464). An owed arrival refresh keeps its 30-second deadline and marks
+the retained picture stale, reporting the failure in the frame notice (Q1465).
+Browser regressions cover each case.
