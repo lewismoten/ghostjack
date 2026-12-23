@@ -758,14 +758,23 @@ function scheduleInitialSnapshot() {
     return;
   // An early nudge's settled refresh also satisfies the initial obligation.
   // Keep its later deadline when aim loading or live view finishes (Q742).
-  // An owed refresh keeps the status generation it was armed with (Q1458).
-  if (!autoSnapTimer)
-    scheduleSnapshot(
-      300,
-      true,
-      owed ? true : $('snap').hidden,
-      owed?.surveyWrites,
-    );
+  // An owed refresh keeps the status generation it was armed with (Q1458),
+  // the stage permission and display generation that authorized it, so a
+  // Tape View since then keeps the stage (Q1464), and an arrival's bounded
+  // read with its stale-picture handling (Q1465).
+  if (autoSnapTimer) return;
+  if (!owed) {
+    scheduleSnapshot(300, true, $('snap').hidden);
+    return;
+  }
+  request.arrivalRefreshSignal = owed.afterArrival ? signal : null;
+  scheduleSnapshot(
+    300,
+    true,
+    owed.showOnStage,
+    owed.surveyWrites,
+    owed.generation,
+  );
 }
 // auto: a quiet refresh (after jacking in or a move while not live): no voice
 // line or shutter sound, just a fresh frame.
@@ -810,6 +819,18 @@ async function snapshot(
       armedSurveyWrites ?? surveyStatusWrites,
     );
   else delete request.arrivalRefreshSignal;
+  // A settled automatic refresh stays owed while its read is out: a scan
+  // that takes the camera now owes it again after release (Q1463).
+  const attempt =
+    auto && !settling
+      ? (request.refreshAttempt = {
+          signal,
+          surveyWrites: armedSurveyWrites ?? surveyStatusWrites,
+          showOnStage,
+          generation: generation ?? displayGeneration,
+          afterArrival,
+        })
+      : null;
   const scanAt = scanGeneration;
   const capture = shotCapture();
   const { cap } = capture;
@@ -934,6 +955,8 @@ async function snapshot(
     foley.staticBurst();
     return { current: true, captured: false };
   } finally {
+    if (attempt && request.refreshAttempt === attempt)
+      delete request.refreshAttempt;
     // A superseding zoom still owes the first capture if it aborted this one.
     if (!signal.aborted) {
       // A settled attempt ran: the refresh a scan held back is paid (Q1454).
@@ -1008,7 +1031,15 @@ function scanTakesCamera() {
   if (liveOn && $('snap').hidden) request.initialSnapshotPending = true;
   // A settled refresh still waiting on its timer is owed after the scan.
   if (autoSnapTimer && autoSnapArmed?.request === request)
-    oweRefresh(request, autoSnapArmed.surveyWrites);
+    oweRefresh(request, armedPolicy(autoSnapArmed));
+  // So is one whose read this scan is about to abort (Q1463).
+  const attempt = request.refreshAttempt;
+  if (
+    attempt?.signal === request.snapshotController.signal &&
+    !attempt.signal.aborted
+  )
+    oweRefresh(request, attempt);
+  delete request.refreshAttempt;
   renewSnapshotController(request);
   clearTimeout(autoSnapTimer);
   autoSnapTimer = 0;
@@ -1903,28 +1934,48 @@ function nudgeRemaining(request) {
 // An automatic refresh remembers how many survey lines existed when it was
 // armed, so its completion knows whether a survey spoke since (Q1458).
 let autoSnapArmed = null;
-function oweRefresh(request, surveyWrites) {
-  // The earliest arming wins: a survey since then still counts.
-  request.owedRefresh ??= { surveyWrites };
+// What an owed refresh carries across a scan: the survey line count, the
+// stage permission with the display generation that granted it (Q1464), and
+// whether it is a recall's arrival read with its deadline (Q1465).
+const armedPolicy = (armed) => ({
+  surveyWrites: armed.surveyWrites,
+  showOnStage: armed.showOnStage,
+  generation: armed.generation,
+  afterArrival: armed.request.arrivalRefreshSignal === armed.signal,
+});
+function oweRefresh(
+  request,
+  { surveyWrites, showOnStage, generation, afterArrival },
+) {
+  // The earliest arming's survey count wins: a survey since then still
+  // counts. The latest arming's stage and arrival policy wins.
+  request.owedRefresh = {
+    surveyWrites: request.owedRefresh?.surveyWrites ?? surveyWrites,
+    showOnStage,
+    generation,
+    afterArrival,
+  };
 }
 function scheduleSnapshot(
   ms,
   auto = true,
   showOnStage = true,
   surveyWrites = surveyStatusWrites,
+  generation = displayGeneration,
 ) {
   const request = bridgeRequest;
   const { signal } = request.snapshotController;
-  const generation = displayGeneration;
   clearTimeout(autoSnapTimer);
-  const armed = (autoSnapArmed = auto ? { request, surveyWrites } : null);
+  const armed = (autoSnapArmed = auto
+    ? { request, signal, surveyWrites, showOnStage, generation }
+    : null);
   autoSnapTimer = setTimeout(() => {
     autoSnapTimer = 0;
     if (autoSnapArmed === armed) autoSnapArmed = null;
     // A scan holding the camera when this fires leaves the refresh owed; its
     // release re-arms it (Q1454).
     if (!signal.aborted && connected && auto && request.scanActive)
-      oweRefresh(request, surveyWrites);
+      oweRefresh(request, armedPolicy(armed));
     if (signal.aborted || !connected || liveOn || request.scanActive) return;
     if (request.trip) return; // its release will re-arm the first frame
     const ownsStage = showOnStage && generation === displayGeneration;
