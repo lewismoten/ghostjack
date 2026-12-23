@@ -1205,3 +1205,13 @@ shared aim read fails, and a failed read before a picture is filed rejects that
 picture and ends the run, leaving the grid, thumbnails and panorama unchanged
 until a retry (Q1499). Browser regressions cover the eviction, reload and
 outage sequence and an idle peer whose planning or picture read fails.
+
+Claude Opus 5.5 (`claude-opus-5-5`) made All shots end the same way on its last
+stop as on earlier ones when the pose is found lost there, so the
+current-location mark is never restored on an unmeasured pose by coordinate
+equality alone, even when all nine slots share one stop (Q1500). It also made
+Find limits read the bridge's ticket count at Start instead of copying an idle
+connection's stale record, so one Find clears evicted uncertainty, and made
+Find report a range saved with a step still unmeasured rather than announcing
+recovery (Q1501). Browser regressions cover the shared final stop and a remote
+ticket issued before and during Find.

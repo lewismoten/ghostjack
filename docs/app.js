@@ -4104,11 +4104,17 @@ async function survey(keyboard) {
       tell(`All shots: ${k + 1} of ${k + route.length}.`);
     }
   }
+  // The last stop has no next iteration to notice a pose lost while its
+  // picture was out: end it the same way here, before coordinate equality can
+  // restore the current-location mark on an unmeasured pose (Q1500).
+  if (current() && poseLost(request)) return endLost();
   for (const st of pending)
     if (beyondLimits(st.pan, st.tilt)) recordFailure(st.slots, excludedShot);
   if (current()) {
     atSlot =
-      lastReached?.pan === pan && lastReached.tilt === tilt
+      !poseLost(request) &&
+      lastReached?.pan === pan &&
+      lastReached.tilt === tilt
         ? lastReached.slots[0]
         : 0;
     renderKeys();
@@ -6783,7 +6789,10 @@ $('limitsGo').onclick = async (event) => {
   stopSurvey();
   closeGrid();
   const request = bridgeRequest;
-  const measuredThrough = request.sharedAim?.issued;
+  // The ticket count this calibration vouches for is read from the bridge at
+  // Start, not copied from this connection's last shared record: an idle tab's
+  // copy can predate tickets issued before Find began (Q1501).
+  let measuredThrough;
   const run = (findRun = {
     sphere: sph.createSphere(),
     controller: new AbortController(),
@@ -6835,6 +6844,11 @@ $('limitsGo').onclick = async (event) => {
     run.controller.abort();
   }, lim.CAP_MS);
   try {
+    // A failed read vouches for nothing, so the bridge keeps any evicted
+    // uncertainty until a later Find reads it.
+    if (await Promise.race([refreshSharedAim(request, current), gone]))
+      measuredThrough = request.sharedAim?.issued;
+    if (!current()) throw new Error('stopped');
     const result = await Promise.race([
       lim.findLimits({
         grab: (keep = true) =>
@@ -6949,6 +6963,13 @@ $('limitsGo').onclick = async (event) => {
     if (!saved)
       return setStatus(
         'Range measured, but the bridge did not confirm the save.',
+        true,
+      );
+    // Success is announced only as far as the bridge confirmed recovery: a
+    // ticket it could not account for keeps its warning (Q1501).
+    if (stripUnmeasured(request.pose))
+      return setStatus(
+        'Range measured and saved, but a Strip scan step is still unmeasured. Run Find limits again.',
         true,
       );
     setStatus(`${glass.line('limitsDone')} Estimated range saved.`);
