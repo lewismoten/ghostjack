@@ -1143,3 +1143,17 @@ race cases now pass the All shots handler the click event it reads, so they
 reach their stale-response assertions (Q1476), and the dropped-nudge reconcile
 case advances the page clock only until the receipt arrives, with a variant for
 a reconcile that reaches the bridge after its movement guard (Q1477).
+
+Claude Opus (Claude Code, `claude-opus-5-5`) ended All shots as soon as its
+pose became unmeasured, checking again after each travel pacing wait, so no
+further travel starts from a lost position (Q1478). A connected tab or device
+now reads the bridge's shared aim before All shots plans its route and again
+before each picture is painted or filed, so another browser's stopped Strip
+scan step or trip refuses the run instead of filing off-target thumbnails
+(Q1479). Any reconciliation that changes the effective pose invalidates held
+pictures, even when a later one returns the estimate to the same coordinates
+(Q1480). The browser's aim cache keeps the bridge's last known unmeasured
+tickets, and only a successful bridge read or write clears them, so a reload
+whose aim read fails still shows the warning (Q1481). Browser regressions cover
+each case, including an idle tab, a separate device and a partial outage across
+a reload.

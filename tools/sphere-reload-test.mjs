@@ -1957,7 +1957,7 @@ async function withAimBridge(page, start, test, isolate = '') {
     };
     const replace = (pose) =>
       request(path, { method: 'POST', body: JSON.stringify(pose) });
-    await test(await attach(page), attach, read, replace, home);
+    await test(await attach(page), attach, read, replace, home, request);
   });
 }
 const jackOut = (page) =>
@@ -26363,6 +26363,345 @@ const unmeasuredPoseCases = [
     40_000,
   ],
 ];
+
+// ---- Q1478-Q1481: a pose lost under All shots, in peers and after reload ----
+
+// Another browser or device stops a Strip scan step: the bridge issues an
+// unmeasured ticket that no write on this page has named.
+const remoteUnmeasuredStep = async (request) =>
+  (
+    await request('/api/move', {
+      method: 'POST',
+      body: JSON.stringify({ dx: -4, dy: 0, trackAim: true, unmeasured: true }),
+    })
+  ).status;
+// The Q1451/Q1461 route: a held +10 nudge from pan 90 to 100, then A, with
+// the first survey picture held at +100.
+async function heldFirstPicture(page, client) {
+  client.holdMove = true;
+  const held = new Promise((resolve) => (client.held = resolve));
+  await nudgeRight(page);
+  await held;
+  await page.locator('#keyAll').press('a');
+  await statusIs(page, /waiting for the previous move/);
+  await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+  client.holdMove = false;
+  client.release();
+  await page.waitForFunction(() =>
+    document.getElementById('pose').textContent.startsWith('Pan +100 '),
+  );
+  await page.clock.runFor(700);
+  await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+  return () =>
+    page.evaluate(() => {
+      globalThis.probe.holdProfiled = false;
+      globalThis.probe.resumeProfiled();
+    });
+}
+async function surveyEnds(page) {
+  for (let i = 0; i < 80; i++) {
+    if (
+      /^(All shots stopped|All shots taken|No shots taken|Only)/.test(
+        await page.locator('#status').textContent(),
+      )
+    )
+      break;
+    await page.clock.runFor(100);
+  }
+  return page.locator('#status').textContent();
+}
+// A new browser context reads the stored thumbnails the way the shared
+// fixtures expect (as in Q1460's fresh browser).
+const storedPicturesProbe = (context) =>
+  context.addInitScript(() => {
+    globalThis.testStoredPictures = (key) => {
+      const pictures = {};
+      let present = false;
+      for (let slot = 1; slot <= 9; slot++) {
+        const raw = localStorage.getItem(`${key}:slot:${slot}`);
+        if (raw === null) continue;
+        present = true;
+        const entry = JSON.parse(raw);
+        if (entry) pictures[slot] = entry;
+      }
+      return present ? JSON.stringify(pictures) : null;
+    };
+  });
+const heldStart = {
+  pan: 90,
+  tilt: 0,
+  panMin: -100,
+  panMax: 100,
+  tiltMin: -20,
+  tiltMax: 20,
+};
+
+const lostPoseCases = [
+  [
+    'Q1478: All shots sends no travel once its pose became unmeasured during the run',
+    async (page) => {
+      await withAimBridge(
+        page,
+        heldStart,
+        async (client, attach, read, replace, home, request) => {
+          // Two stops: +100 (reached by the nudge) and -100 (a long travel).
+          await configureShots(
+            page,
+            nineShots((n) => (n === 1 ? 100 : -100)),
+          );
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          await page.clock.runFor(1200);
+          await settleShotPics(page);
+          const old = await storedPics(page);
+          const release = await heldFirstPicture(page, client);
+          // The production bridge's movement guard runs on real time.
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+          assert.equal(await remoteUnmeasuredStep(request), 200);
+          // The survey tab's debounced aim write learns the shared warning.
+          await page.clock.runFor(900);
+          await page.waitForFunction(() =>
+            /Strip scan step unmeasured/.test(
+              document.getElementById('pose').textContent,
+            ),
+          );
+          const before = client.movements.length;
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+          await colorSnapshots(page, 'red');
+          await release();
+          const status = await surveyEnds(page);
+          await page.clock.runFor(3000);
+          assert.deepEqual(
+            client.movements.slice(before),
+            [],
+            'no travel after the warning',
+          );
+          assert.deepEqual(client.movements, [['/api/move', 200]]);
+          assert.match(
+            status,
+            /^All shots stopped\. A Strip scan step ended unmeasured/,
+          );
+          assert.equal(await page.locator('#grid .fresh').count(), 0);
+          assert.equal(await page.locator('#grid .now').count(), 0);
+          await settleShotPics(page);
+          assert.deepEqual(await storedPics(page), old);
+          assert.deepEqual((await read()).unmeasured, [2]);
+        },
+      );
+    },
+    40_000,
+  ],
+  ...['an idle connected tab', 'a separately connected device'].map((who) => [
+    `Q1479: ${who} refuses All shots after another browser's stopped Strip scan step`,
+    async (page) => {
+      const context = who.endsWith('device')
+        ? await page.context().browser().newContext()
+        : page.context();
+      if (who.endsWith('device')) await storedPicturesProbe(context);
+      try {
+        await withAimBridge(
+          page,
+          { pan: 0, tilt: 0 },
+          async (client, attach) => {
+            const tabs = [page];
+            const frames = (motor) =>
+              Promise.all(
+                tabs.map((p) =>
+                  colorSnapshots(p, motor === -4 ? 'red' : 'black'),
+                ),
+              );
+            await configureShots(page, nineShots(0));
+            await client.connect();
+            await settleFirstSnapshot(page);
+            await statusIs(page, /^Fresh frame/);
+            // Connected before the scan; it never Jacks in again.
+            const other = await context.newPage();
+            await other.goto(new URL(page.url()).origin);
+            const peer = await attach(other);
+            tabs.push(other);
+            await configureShots(other, nineShots(0));
+            await peer.connect();
+            await settleFirstSnapshot(other);
+            await statusIs(other, /^Fresh frame/);
+            await other.clock.runFor(1200);
+            await settleShotPics(other);
+            const old = await rawPics(other);
+            assert.match(
+              await other.locator('#pose').textContent(),
+              /^Pan 0 · Tilt 0 \(estimated\)$/,
+            );
+            await stopUnmeasuredStep(page, client, frames);
+            await refusesAllShots(page);
+            // The peer still shows its old estimate until it acts.
+            await refusesAllShots(other);
+            assert.match(
+              await other.locator('#pose').textContent(),
+              /Strip scan step unmeasured/,
+            );
+            await settleShotPics(other);
+            assert.equal(await rawPics(other), old);
+            assert.ok(!(await pictureColors(other)).includes('red'));
+            assert.deepEqual(peer.movements, []);
+          },
+          'strip-guard',
+        );
+      } finally {
+        if (who.endsWith('device')) await context.close();
+      }
+    },
+    60_000,
+  ]),
+  [
+    'Q1480: a held survey picture is refused after the pose went +100, +50, +100',
+    async (page) => {
+      await withAimBridge(
+        page,
+        heldStart,
+        async (client, attach, read, replace) => {
+          await configureShots(page, nineShots(100));
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          await page.clock.runFor(1200);
+          await settleShotPics(page);
+          const old = await storedPics(page);
+          const release = await heldFirstPicture(page, client);
+          const writes = client.writes.length;
+          // Another writer moves the shared pose to +40; the page adopts
+          // +50 with its outstanding +10.
+          let { revision } = await read();
+          assert.equal(
+            (
+              await replace({
+                ...heldStart,
+                pan: 40,
+                settle: { revision, tickets: [] },
+              })
+            ).status,
+            200,
+          );
+          await page.clock.runFor(100);
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.startsWith('Pan +50 '),
+          );
+          await colorSnapshots(page, 'red');
+          // ...and back to +90, so the page returns to +100.
+          ({ revision } = await read());
+          assert.equal(
+            (
+              await replace({
+                ...heldStart,
+                pan: 90,
+                settle: { revision, tickets: [] },
+              })
+            ).status,
+            200,
+          );
+          await page.clock.runFor(900);
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.startsWith('Pan +100 '),
+          );
+          assert.deepEqual(
+            client.writes.slice(writes, writes + 2).map(([, status]) => status),
+            [409, 409],
+          );
+          await colorSnapshots(page, 'black');
+          await release();
+          const status = await surveyEnds(page);
+          assert.equal(
+            await page.locator('#grid .fresh').count(),
+            0,
+            `fresh cells (${status})`,
+          );
+          assert.match(
+            status,
+            /^No shots taken\. 9 failed \(shots 1, 2, 3, 4, 5, 6, 7, 8, 9\): the position changed before its picture arrived\./,
+          );
+          await page.clock.runFor(1000);
+          await settleShotPics(page);
+          assert.deepEqual(await storedPics(page), old);
+          assert.ok(!(await pictureColors(page)).includes('red'));
+          assert.deepEqual(
+            client.movements.map(([path]) => path),
+            ['/api/move'],
+          );
+        },
+      );
+    },
+    40_000,
+  ],
+  [
+    'Q1481: a reload whose aim read fails keeps the shared unmeasured warning',
+    async (page) => {
+      const context = await page.context().browser().newContext();
+      await storedPicturesProbe(context);
+      try {
+        await withAimBridge(
+          page,
+          { pan: 0, tilt: 0 },
+          async (client, attach, read) => {
+            const tabs = [page];
+            const frames = (motor) =>
+              Promise.all(
+                tabs.map((p) =>
+                  colorSnapshots(p, motor === -4 ? 'red' : 'black'),
+                ),
+              );
+            await configureShots(page, nineShots(0));
+            await client.connect();
+            await settleFirstSnapshot(page);
+            await statusIs(page, /^Fresh frame/);
+            const motor = await stopUnmeasuredStep(page, client, frames);
+            // A fresh browser learns the warning from the bridge...
+            const fresh = await context.newPage();
+            await fresh.goto(page.url());
+            let device = await attach(fresh);
+            tabs.push(fresh);
+            await configureShots(fresh, nineShots(0));
+            await frames(motor());
+            await device.connect();
+            await settleFirstSnapshot(fresh);
+            await fresh.clock.runFor(1200);
+            await refusesAllShots(fresh);
+            const cached = await cachedAim(fresh, 'A');
+            assert.deepEqual(cached.sharedUnmeasured, [1]);
+            assert.equal(cached.stripSteps, undefined);
+            // ...and reloads while only its aim read fails.
+            device = await attach(fresh);
+            device.failRead = true;
+            await configureShots(fresh, nineShots(0));
+            await frames(motor());
+            await device.connect();
+            await fresh.clock.runFor(1200);
+            await settleShotPics(fresh);
+            const old = await rawPics(fresh);
+            assert.match(
+              await fresh.locator('#pose').textContent(),
+              /Strip scan step unmeasured/,
+            );
+            await refusesAllShots(fresh);
+            await settleShotPics(fresh);
+            assert.equal(await rawPics(fresh), old);
+            assert.ok(!(await pictureColors(fresh)).includes('red'));
+            assert.deepEqual(
+              (await cachedAim(fresh, 'A')).sharedUnmeasured,
+              [1],
+              'only a successful bridge read clears the warning',
+            );
+            assert.deepEqual(device.movements, []);
+            assert.deepEqual((await read()).unmeasured, [1]);
+          },
+          'strip-guard',
+        );
+      } finally {
+        await context.close();
+      }
+    },
+    60_000,
+  ],
+];
+unmeasuredPoseCases.push(...lostPoseCases);
 
 // Observe only synthetic profiled pictures; keep native bitmaps to check closure.
 async function observeStripPictures(page, failure = '', failAt = 2) {
