@@ -14862,7 +14862,7 @@ export const surveyRaceCases = [
     },
   ],
   [
-    'Q1344/Q1385: after a clock rollback, only the original of two identical, equal-time captures keeps an unknown age',
+    'Q1344/Q1385/Q1433: after a clock rollback, identical equal-time captures get distinct IDs within and across tabs',
     async (page) => {
       const connect = await surveyApp(page, {
         shots: nineShots(0),
@@ -14914,30 +14914,38 @@ export const surveyRaceCases = [
       assert.equal(await stageColor(page), 'red');
       assert.equal(await age.textContent(), '(age unknown)');
 
-      // A second writer takes a real snapshot at the first one's wall time.
+      // The peer takes two snapshots without advancing its clock. An ID
+      // allocated once per writer would distinguish tabs but reuse the ID here.
+      const first = JSON.parse(original);
+      assert.equal(typeof first.id, 'string');
+      assert.ok(first.id.length);
+      const ids = new Set([first.id]);
       const peer = await page.context().newPage();
       try {
         await peer.goto(new URL('/', page.url()).href);
         await surveyApp(peer, { paused: true });
         await peer.clock.setSystemTime(at);
         await colorSnapshots(peer, 'red');
-        await trackFrameDecodes(peer);
-        await peer.locator('#shot').evaluate((button) => button.onclick());
-        await settleFrameDecodes(peer);
-        assert.equal(await peer.evaluate(() => globalThis.probe.snapshots), 1);
+        for (let count = 1; count <= 2; count++) {
+          await trackFrameDecodes(peer);
+          await peer.locator('#shot').evaluate((button) => button.onclick());
+          await settleFrameDecodes(peer);
+          assert.equal(
+            await peer.evaluate(() => globalThis.probe.snapshots),
+            count,
+          );
+          const next = JSON.parse(await cached());
+          assert.equal(next.at, first.at);
+          assert.equal(next.data, first.data);
+          assert.equal(next.forget, first.forget);
+          assert.equal(typeof next.id, 'string');
+          assert.ok(next.id.length);
+          assert.ok(!ids.has(next.id), 'each capture gets its own ID');
+          ids.add(next.id);
+        }
       } finally {
         await peer.close();
       }
-      const first = JSON.parse(original);
-      const second = JSON.parse(await cached());
-      assert.equal(second.at, first.at);
-      assert.equal(second.data, first.data);
-      assert.equal(second.forget, first.forget);
-      for (const frame of [first, second]) {
-        assert.equal(typeof frame.id, 'string');
-        assert.ok(frame.id.length);
-      }
-      assert.notEqual(second.id, first.id, 'each capture gets its own ID');
 
       await page.clock.setSystemTime(at + 60_000);
       await holdJackInWithEmptyStage(page, connect);
@@ -16489,7 +16497,7 @@ export const surveyRaceCases = [
     30_000,
   ],
   ...['while its trip is held', 'during its first picture'].map((when) => [
-    `Q1381: canceling All shots ${when} retires its progress and stale shot`,
+    `Q1381/Q1429: canceling All shots ${when} retires its progress and stale shot`,
     async (page) => {
       await page.setViewportSize({ width: 1024, height: 768 });
       const tripHeld = when === 'while its trip is held';
@@ -16537,6 +16545,10 @@ export const surveyRaceCases = [
       await page.keyboard.press('o');
       const panorama = page.getByRole('application', { name: /photo sphere/i });
       await panorama.waitFor();
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'All shots stopped.',
+      );
       await page.evaluate((tripHeld) => {
         const probe = globalThis.probe;
         if (tripHeld) {
@@ -16547,12 +16559,12 @@ export const surveyRaceCases = [
           probe.resumeProfiled();
         }
       }, tripHeld);
-      await page.clock.runFor(5000);
+      await page.clock.fastForward(25_000);
       await page.keyboard.press('Escape');
       await panorama.waitFor({ state: 'detached' });
-      assert.doesNotMatch(
+      assert.equal(
         await page.locator('#status').textContent(),
-        /^All shots: |shots taken/,
+        'All shots stopped.',
       );
       if (tripHeld) {
         // The accepted trip still landed, off shot 1.
@@ -17177,7 +17189,7 @@ export const surveyRaceCases = [
     30_000,
   ],
   ...['Sphere', 'lost capture'].map((how) => [
-    `Q1382/Q1386: a second drag ended by ${how} leaves a settled pose that a stationary click keeps`,
+    `Q1382/Q1386/Q1430: a second drag ended by ${how} leaves a settled pose that a stationary click keeps`,
     async (page) => {
       await page.setViewportSize({ width: 1024, height: 768 });
       await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
@@ -17203,8 +17215,10 @@ export const surveyRaceCases = [
       await page.mouse.move(x + 45, y);
       await page.mouse.move(x + 90, y);
       await page.mouse.up();
-      await page.waitForFunction(() =>
-        document.getElementById('pose').textContent.startsWith('Pan +10 '),
+      await page.waitForFunction(
+        () =>
+          document.getElementById('pose').textContent ===
+          'Pan +10 · Tilt 0 (estimated, moving)',
       );
       assert.equal(await moves(), start + 1);
       // Press the model again, before the second step goes out.
@@ -17224,8 +17238,13 @@ export const surveyRaceCases = [
           name: /photo sphere/i,
         });
         await panorama.waitFor();
+        assert.equal(
+          await page.locator('#pose').textContent(),
+          'Pan +10 · Tilt 0 (estimated)',
+          'Sphere settled the pose before pointer release',
+        );
         await page.mouse.up();
-        await page.clock.runFor(4500);
+        await page.clock.fastForward(9000);
         await page.keyboard.press('Escape');
         await panorama.waitFor({ state: 'detached' });
       } else {
@@ -18341,9 +18360,18 @@ export const surveyRaceCases = [
     },
   ]),
   ...[
-    ['Q1383: an unchanged frame with a malformed ID', { bad: 1 }, false],
-    ['Q1384: a legacy frame restored in the same generation', undefined, false],
-    ['Q1384: an identical legacy frame written after Forget', undefined, true],
+    ['Q1383/Q1431: an unchanged frame with an object ID', { bad: 1 }, false],
+    ['Q1431: an unchanged frame with an empty string ID', '', false],
+    [
+      'Q1384/Q1432: a legacy frame restored in the same generation',
+      undefined,
+      false,
+    ],
+    [
+      'Q1384/Q1432: an identical legacy frame written after Forget',
+      undefined,
+      true,
+    ],
   ].map(([name, id, forget]) => [
     `${name} has ${forget ? 'a known' : 'an unknown'} age after Jack-in is canceled`,
     async (page) => {
@@ -18353,7 +18381,7 @@ export const surveyRaceCases = [
         await openApp(peer, false, false);
       }
       const at = await page.evaluate(() => Date.now() + 3_600_000);
-      await page.evaluate(storeLastFrame, ['red', at, '', id]);
+      await page.evaluate(storeLastFrame, ['red', at, undefined, id]);
       const record = () =>
         page.evaluate(() => localStorage.getItem('lastFrame'));
       const original = await record();
@@ -18392,6 +18420,24 @@ export const surveyRaceCases = [
         forget ? '(1 min ago)' : '(age unknown)',
       );
       if (!forget) assert.equal(await record(), original);
+      await page.clock.fastForward(60_000);
+      assert.equal(
+        await age.textContent(),
+        forget ? '(2 min ago)' : '(age unknown)',
+      );
+      if (id !== undefined) {
+        // Reusing the same malformed ID and timestamp on different bytes
+        // must take the legacy path too, this time recognizing a new frame.
+        await page.evaluate(storeLastFrame, ['blue', at, undefined, id]);
+        await page.evaluate(() => {
+          globalThis.probe.holdStatus = false;
+          globalThis.probe.statusBody = '{}';
+        });
+        await connect('A');
+        await statusIs(page, /Lost the angle/);
+        assert.equal(await stageColor(page), 'blue');
+        assert.equal(await age.textContent(), '(2 min ago)');
+      }
     },
   ]),
   [
