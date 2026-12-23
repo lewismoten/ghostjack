@@ -1216,6 +1216,11 @@ Find report a range saved with a step still unmeasured rather than announcing
 recovery (Q1501). Browser regressions cover the shared final stop and a remote
 ticket issued before and during Find.
 
+Codex (`gpt-6.2-astra`) fixed aim settlement after a startup outage, refreshes
+from older bridges, ordering of shared Strip scan warnings across tabs, and
+motion feedback while All shots waits for a peer's trip. Browser regressions
+cover each fix (Q1506–Q1509).
+
 OpenAI Codex (GPT-6) strengthened the goto tests to check recovery after one
 failed preview and the wait for the main frame when every preview fails
 (Q1513). It also fixed travel completion so a zero-byte request receives a 400
