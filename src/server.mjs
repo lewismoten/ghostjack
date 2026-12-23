@@ -92,9 +92,9 @@ const json = (res, code, obj) => {
   res.end(JSON.stringify(obj));
 };
 
-async function readBody(req) {
+async function readBody(req, emptyBody = {}) {
   const body = await readRaw(req, 4096);
-  if (!body.length) return {};
+  if (!body.length) return emptyBody;
   try {
     return JSON.parse(body.toString('utf8'));
   } catch {
@@ -1012,7 +1012,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { outcome, receipt });
     }
     if (route === 'POST /api/travel/done') {
-      const body = await readBody(req);
+      const body = await readBody(req, null);
       if (!body || typeof body !== 'object' || Array.isArray(body))
         return json(res, 400, { error: 'JSON object needed' });
       const { travelId } = body;
