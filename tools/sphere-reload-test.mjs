@@ -120,7 +120,8 @@ async function openApp(
             '  globalThis.gjSceneProbe = () => ({ trip: trip !== null,' +
             ' ring: reticle.visible, tether: tether.visible });\n' +
             '  globalThis.gjModelPose = () => [head.rotation.y, -head.rotation.x].map(r => r / DEG);\n' +
-            '  globalThis.gjSceneMoving = () => ball.material.color.getHex() === amber;\n',
+            '  globalThis.gjSceneMoving = () => ball.material.color.getHex() === amber;\n' +
+            '  ball.onAfterRender = () => globalThis.gjModelDraws?.push(ball.material.color.getHex());\n',
         ),
       });
     }
@@ -16518,13 +16519,19 @@ export const surveyRaceCases = [
       await page.keyboard.press('1');
       // Q1435: read every slot's visual highlight and ARIA state, so a stale
       // .at class or a non-location aria-current on an inactive slot fails.
+      const slots = page
+        .getByRole('group', { name: /^Saved shots:/ })
+        .getByRole('button', { disabled: false })
+        .and(page.locator('[data-slot]'));
       const current = async () => {
-        const states = await page.evaluate(() =>
-          [...document.querySelectorAll('#keys [data-slot]')].map((b) => ({
-            slot: +b.dataset.slot,
-            at: b.classList.contains('at'),
-            aria: b.getAttribute('aria-current'),
-          })),
+        const states = await slots.evaluateAll((buttons) =>
+          buttons
+            .filter((b) => b.tabIndex >= 0)
+            .map((b) => ({
+              slot: +b.dataset.slot,
+              at: b.classList.contains('at'),
+              aria: b.getAttribute('aria-current'),
+            })),
         );
         assert.deepEqual(
           states.map((s) => s.slot),
@@ -16546,6 +16553,9 @@ export const surveyRaceCases = [
             .getAttribute('aria-current') === 'location',
       );
       assert.deepEqual(await current(), [1]);
+      const selected = slots.and(page.locator('[aria-current="location"]'));
+      await selected.focus();
+      assert.ok(await selected.evaluate((b) => b === document.activeElement));
       const travels = () =>
         page.evaluate(() => (globalThis.probe.travels ?? []).length);
       const before = await travels();
@@ -17601,6 +17611,22 @@ export const surveyRaceCases = [
       );
       assert.equal(await moves(), start + 1);
       assert.equal(await sceneMoving(), withScene ? true : null);
+      // Observe the ball's own draw callback, only in this window. 80 ms
+      // allows a render while the next camera step is still pending.
+      const drawsInWindow = async () => {
+        await page.evaluate(() => (globalThis.gjModelDraws = []));
+        await page.clock.runFor(80);
+        return page.evaluate(() => {
+          const colors = globalThis.gjModelDraws;
+          delete globalThis.gjModelDraws;
+          return colors;
+        });
+      };
+      if (withScene)
+        assert.ok(
+          (await drawsInWindow()).includes(0xffb000),
+          'amber draw between steps',
+        );
       // Press the model again, before the second step goes out.
       await page.mouse.move(x, y);
       await page.mouse.down();
@@ -17628,6 +17654,10 @@ export const surveyRaceCases = [
         await page.clock.fastForward(9000);
         await page.keyboard.press('Escape');
         await panorama.waitFor({ state: 'detached' });
+        assert.ok(
+          (await drawsInWindow()).includes(0x19e3ff),
+          'cyan draw after Escape',
+        );
       } else {
         await page.evaluate(() =>
           document
@@ -17648,17 +17678,21 @@ export const surveyRaceCases = [
       assert.equal(await sceneMoving(), withScene ? false : null);
       // A stationary click aims at the real pose: nothing to send. Q1434:
       // click through an actionable locator and require that the model
-      // itself received the press and release, so an inert or covered stage
-      // cannot pass by swallowing the click.
+      // itself received the press and release. The down listener runs after
+      // the app handler, while the mouse is still pressed.
       await page.evaluate(() => {
         const m = document.getElementById('model');
         globalThis.modelClicks = [];
-        for (const type of ['pointerdown', 'pointerup'])
-          m.addEventListener(
-            type,
-            (e) => globalThis.modelClicks.push([e.type, e.pointerType]),
-            { capture: true },
-          );
+        m.addEventListener('pointerdown', (e) =>
+          globalThis.modelClicks.push([
+            e.type,
+            e.pointerType,
+            m.hasPointerCapture(e.pointerId),
+          ]),
+        );
+        m.addEventListener('pointerup', (e) =>
+          globalThis.modelClicks.push([e.type, e.pointerType]),
+        );
       });
       assert.equal(
         await page.locator('#cameraStage').evaluate((el) => el.inert),
@@ -17668,7 +17702,7 @@ export const surveyRaceCases = [
         .locator('#model')
         .click({ position: { x: x - box.x, y: y - box.y }, timeout: 5000 });
       assert.deepEqual(await page.evaluate(() => globalThis.modelClicks), [
-        ['pointerdown', 'mouse'],
+        ['pointerdown', 'mouse', true],
         ['pointerup', 'mouse'],
       ]);
       await page.clock.runFor(5000);
@@ -18773,6 +18807,12 @@ export const surveyRaceCases = [
       false,
     ],
     [
+      'Q1445: a legacy frame restored in the same nonempty generation',
+      undefined,
+      false,
+      'prior-generation',
+    ],
+    [
       'Q1384/Q1432: an identical legacy frame written after Forget',
       undefined,
       true,
@@ -18782,9 +18822,9 @@ export const surveyRaceCases = [
       'Q1436: an identical legacy frame written after a second Forget',
       undefined,
       true,
-      'prior-generation',
+      'first Forget',
     ],
-  ].map(([name, id, forget, prior]) => [
+  ].map(([name, id, forget, startingGeneration]) => [
     `${name} has ${forget ? 'a known' : 'an unknown'} age after Jack-in is canceled`,
     async (page) => {
       const peer = forget ? await page.context().newPage() : null;
@@ -18792,8 +18832,18 @@ export const surveyRaceCases = [
         await peer.goto(page.url());
         await openApp(peer, false, false);
       }
+      const forgetInPeer = async () => {
+        await peer.locator('#forgetIce').evaluate((button) => button.onclick());
+        const generation = await peer.evaluate(() =>
+          localStorage.getItem('ghostjack-forget-generation'),
+        );
+        assert.ok(generation, 'Forget wrote a nonempty generation');
+        return generation;
+      };
       const at = await page.evaluate(() => Date.now() + 3_600_000);
-      if (prior)
+      let prior = startingGeneration;
+      if (startingGeneration === 'first Forget') prior = await forgetInPeer();
+      else if (prior)
         await page.evaluate(
           (prior) => localStorage.setItem('ghostjack-forget-generation', prior),
           prior,
@@ -18804,32 +18854,68 @@ export const surveyRaceCases = [
       const original = await record();
       assert.equal(JSON.parse(original).forget, prior);
       const connect = await openApp(page, false, false);
-      const age = page.locator('#lastAge');
-      // Q1438: the age only counts when it is shown with the picture.
-      const shownAge = async () => {
-        assert.ok(await page.locator('#snap').isVisible(), 'picture shown');
-        assert.ok(await age.isVisible(), 'age shown');
-        return age.textContent();
+      // Bring only the picture into view. The caption must be readable there
+      // both in its own row on phones and over the picture on desktop.
+      const checkAge = async (expected) => {
+        const snap = page.locator('#snap');
+        const age = page.locator('#lastAge');
+        for (const width of [320, 390, 1440]) {
+          await page.setViewportSize({ width, height: 900 });
+          assert.ok(await snap.isVisible(), 'picture shown');
+          await snap.evaluate((el) =>
+            el.scrollIntoView({ block: 'center', behavior: 'instant' }),
+          );
+          assert.ok(await age.isVisible(), 'age shown');
+          assert.equal(await age.textContent(), expected);
+          const readable = await age.evaluate((el) => {
+            const picture = document
+              .getElementById('snap')
+              .getBoundingClientRect();
+            const caption = document
+              .getElementById('lastBar')
+              .getBoundingClientRect();
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const text = range.getBoundingClientRect();
+            return (
+              text.width > 0 &&
+              text.height > 0 &&
+              text.left >= Math.max(0, caption.left, picture.left) &&
+              text.right <=
+                Math.min(innerWidth, caption.right, picture.right) &&
+              text.top >= Math.max(0, caption.top) &&
+              text.bottom <= Math.min(innerHeight, caption.bottom) &&
+              (caption.top >= picture.bottom ||
+                (text.top >= picture.top && text.bottom <= picture.bottom))
+            );
+          });
+          assert.ok(
+            readable,
+            `${expected} fits the visible caption at ${width}px`,
+          );
+        }
       };
       assert.equal(await stageColor(page), 'red');
-      assert.equal(await shownAge(), '(age unknown)');
+      await checkAge('(age unknown)');
       await page.clock.setSystemTime(at + 60_000);
       await page.clock.fastForward(1000);
-      assert.equal(await shownAge(), '(age unknown)');
+      await checkAge('(age unknown)');
 
       await holdJackInWithEmptyStage(page, connect);
       if (peer) {
         try {
-          await peer
-            .locator('#forgetIce')
-            .evaluate((button) => button.onclick());
-          const generation = await peer.evaluate(() =>
-            localStorage.getItem('ghostjack-forget-generation'),
-          );
-          assert.ok(generation);
+          const generation = await forgetInPeer();
           // A second Forget moves to a new nonempty generation (Q1436).
           if (prior) assert.notEqual(generation, prior);
           await peer.evaluate(storeLastFrame, ['red', at, generation]);
+          // The reader can still see the removal while the peer's replacement
+          // is propagating. Check its exact contents once this tab sees it.
+          await page.waitForFunction(
+            (generation) =>
+              JSON.parse(localStorage.getItem('lastFrame'))?.forget ===
+              generation,
+            generation,
+          );
           assert.deepEqual(JSON.parse(await record()), {
             ...JSON.parse(original),
             forget: generation,
@@ -18841,10 +18927,10 @@ export const surveyRaceCases = [
       await jackOut(page);
       await page.evaluate(() => globalThis.probe.resumeStatus());
       assert.equal(await stageColor(page), 'red');
-      assert.equal(await shownAge(), forget ? '(1 min ago)' : '(age unknown)');
+      await checkAge(forget ? '(1 min ago)' : '(age unknown)');
       if (!forget) assert.equal(await record(), original);
       await page.clock.fastForward(60_000);
-      assert.equal(await shownAge(), forget ? '(2 min ago)' : '(age unknown)');
+      await checkAge(forget ? '(2 min ago)' : '(age unknown)');
       if (id !== undefined) {
         // Reusing the same malformed ID and timestamp on different bytes
         // must take the legacy path too, this time recognizing a new frame.
@@ -18856,7 +18942,7 @@ export const surveyRaceCases = [
         await connect('A');
         await statusIs(page, /Lost the angle/);
         assert.equal(await stageColor(page), 'blue');
-        assert.equal(await shownAge(), '(2 min ago)');
+        await checkAge('(2 min ago)');
       }
     },
   ]),

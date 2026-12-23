@@ -1064,3 +1064,8 @@ release (Q1434), and the Sphere variant renders the real scene to confirm the
 model's moving color settles with its pose (Q1437). A second Forget from a
 nonempty generation now has its own frame-age case (Q1436), and those age
 checks require the age to be visible beside the restored picture (Q1438).
+
+Hermes Agent / OpenAI Codex (`gpt-6.2-astra`) added browser coverage for
+unchanged frame ages after Forget, successive Forget generations, and visible
+caption text. It also checked the model's rendered colors, pointer capture on a
+stationary press, and keyboard focus on saved-shot buttons (Q1445–Q1450).
