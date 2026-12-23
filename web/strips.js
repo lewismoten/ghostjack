@@ -345,8 +345,7 @@ export function paintStrips(rows, step, done, sp, calib) {
 
 // deps: { snap(): Promise<ImageBitmap> (the chosen picture size), step(dx, dy): Promise<void> (one small move,
 // resolves once sent), pose(): { pan, tilt } (the page's estimate, only used to paint the sphere), moved(dx, dy) (measured displacement, including zero at a wall),
-// still() (optional: also called alongside a measured-zero moved(0, 0) when the settled pictures matched with no
-// shift; an ambiguous or cancelled measurement calls neither), travelBy(dx): Promise<void>
+// An ambiguous or cancelled measurement does not call moved. travelBy(dx): Promise<void>
 // (one fast trip sideways by these units, resolves once the picture settles), cancelled(), note(text), update(state) }.
 // plan: { step (units), multi (several rows: bottom wall, then up by measured shifts), maxRows (8), hd, waitMs? }.
 // Rows never use the lens or limits: walls are found from measured shifts and rows are placed by them.
@@ -427,7 +426,6 @@ export async function stripScan(d, plan) {
       } else if (s < stillPx(cur)) {
         d.moved(0, 0);
         ambiguous = 0;
-        d.still?.();
         if (++still >= WALL_STILLS) {
           wall = true;
           break;
@@ -456,18 +454,19 @@ export async function stripScan(d, plan) {
       const shift = measure(prev, cur);
       prev.bmp.close();
       prev = cur;
-      if (shift === null) {
+      // A significant reverse shift cannot settle the commanded step. Stop
+      // here, as for an ambiguous reversal match, leaving it unmeasured.
+      if (shift === null || shift <= -stillPx(cur)) {
         prev.bmp.close();
         throw new Error(
           'Too little image detail to confirm movement; coverage is partial.',
         );
       }
-      if (shift >= stillPx(cur)) {
+      if (Math.abs(shift) < stillPx(cur)) {
+        d.moved(0, 0);
+      } else {
         row.moves = (row.moves || 0) + 1;
         d.moved(plan.step, 0);
-      } else {
-        d.moved(0, 0);
-        if (Math.abs(shift) < stillPx(cur)) d.still?.();
       }
     }
     let Xc = 0,
@@ -489,16 +488,17 @@ export async function stripScan(d, plan) {
         await d.step(plan.step, 0);
         const cur = await settle(),
           m = measure(prev, cur);
-        if (m === null) {
+        // Reverse motion is inconsistent with this step. Retry within the
+        // same three-measurement budget as an ambiguous image match.
+        if (m === null || m <= -stillPx(cur)) {
           cur.bmp.close();
           still = 0;
           if (++ambiguous >= 3) break;
           continue;
         }
         ambiguous = 0;
-        if (m < stillPx(cur)) {
+        if (Math.abs(m) < stillPx(cur)) {
           d.moved(0, 0);
-          if (Math.abs(m) < stillPx(cur)) d.still?.();
           cur.bmp.close();
           if (++still >= WALL_STILLS) {
             wall = true;
@@ -588,7 +588,6 @@ export async function stripScan(d, plan) {
       } else if (s < stillV(cur)) {
         d.moved(0, 0);
         ambiguous = 0;
-        d.still?.();
         if (i >= THROWAWAY && ++still >= WALL_STILLS) {
           wall = true;
           break;
@@ -633,7 +632,6 @@ export async function stripScan(d, plan) {
       } else if (Math.abs(s) < stillV(cur)) {
         d.moved(0, 0);
         ambiguous = 0;
-        d.still?.();
         if (i >= THROWAWAY && ++still >= WALL_STILLS) {
           top = true;
           break;

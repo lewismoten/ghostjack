@@ -13096,6 +13096,90 @@ async function texturedSnapshots(page) {
     );
   });
 }
+// Q1466: use the real coarse matcher and refinement on signed crop shifts.
+async function signedStripScan(page, scenario) {
+  await page.route('**/*.js', (route) =>
+    route.fulfill({
+      path: fileURLToPath(
+        new URL(
+          '../web' + new URL(route.request().url()).pathname,
+          import.meta.url,
+        ),
+      ),
+      contentType: 'text/javascript',
+    }),
+  );
+  return page.evaluate(async (scenario) => {
+    const { stripScan, analyze } = await import('/strips.js');
+    const { imageShift } = await import('/limits.js');
+    const source = document.createElement('canvas');
+    source.width = 320;
+    source.height = 90;
+    const g = source.getContext('2d');
+    const img = g.createImageData(320, 90);
+    let seed = 17;
+    for (let i = 0; i < img.data.length; i += 4) {
+      seed = (seed * 16807) % 2147483647;
+      img.data.fill(30 + (seed % 190), i, i + 3);
+      img.data[i + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+    const frame = document.createElement('canvas');
+    frame.width = 160;
+    frame.height = 90;
+    let x = 80,
+      positive = 0,
+      pan = 0,
+      before = null;
+    const moved = [],
+      shifts = [],
+      commands = [];
+    let result, error;
+    try {
+      result = await stripScan(
+        {
+          snap: async () => {
+            frame.getContext('2d').drawImage(source, -x, 0);
+            const bmp = await createImageBitmap(frame);
+            const pic = analyze(bmp);
+            if (before)
+              shifts.push(imageShift(before.hi, pic.hi, 'pan')?.sx * 160);
+            before = pic;
+            return bmp;
+          },
+          step: async (dx, dy) => {
+            commands.push([dx, dy]);
+            if (dx > 0 && ++positive <= 5)
+              x +=
+                scenario === 'forward' || (scenario === 'row' && positive <= 2)
+                  ? 4
+                  : -4;
+          },
+          moved: (dx, dy) => {
+            moved.push([dx, dy]);
+            pan += dx;
+          },
+          pose: () => ({ pan, tilt: 0 }),
+          cancelled: () => false,
+          note: () => {},
+          update: () => {},
+        },
+        { step: 4, waitMs: 0 },
+      );
+    } catch (e) {
+      error = e.message;
+    }
+    return {
+      error,
+      moved,
+      shifts: shifts.filter((s) => Math.abs(s) > 0.25),
+      commands,
+      positive,
+      partial: result?.partial,
+      strips: result?.rows[0]?.strips.length,
+    };
+  }, scenario);
+}
 // Q1459: one composited screen pixel inside the displayed still, tint and
 // all, as [r, g, b].
 async function stagePixel(page) {
@@ -18521,69 +18605,160 @@ export const surveyRaceCases = [
     },
     40_000,
   ],
+  ...['reversal', 'row', 'forward'].map((scenario) => [
+    `Q1466: signed strip shifts during ${scenario}`,
+    async (page) => {
+      const result = await signedStripScan(page, scenario);
+      assert.deepEqual(result.moved.slice(0, 3), [
+        [0, 0],
+        [0, 0],
+        [0, 0],
+      ]);
+      if (scenario === 'forward') {
+        assert.equal(result.error, undefined);
+        assert.equal(result.partial, false);
+        assert.equal(result.strips, 4);
+        assert.deepEqual(
+          result.moved.slice(3, 8),
+          Array.from({ length: 5 }, () => [4, 0]),
+        );
+      } else {
+        assert.match(result.error ?? '', /coverage is partial/);
+        assert.deepEqual(
+          result.moved.slice(3),
+          scenario === 'row'
+            ? [
+                [4, 0],
+                [4, 0],
+              ]
+            : [],
+        );
+        assert.equal(result.positive, scenario === 'row' ? 5 : 1);
+        assert.ok(result.shifts.some((s) => s < -3.9));
+      }
+    },
+  ]),
   [
     'Q1457: a step confirmed still at the left wall is settled before the first row starts',
     async (page) => {
-      await surveyApp(page, {
-        shots: nineShots(0),
-        aimPan: 0,
-        isolate: 'strip',
-      });
-      await settleFirstSnapshot(page);
-      await statusIs(page, /^Fresh frame/);
-      await page.keyboard.press('o');
-      await page.locator('.sphereview').waitFor();
-      await texturedSnapshots(page);
-      // Hold the first row's baseline read: the third profiled read after
-      // the third (still) step. The step before it already has its two
-      // settled, matching pictures.
-      await page.evaluate(async () => {
-        const probe = globalThis.probe;
-        const fetch = window.fetch;
-        let afterThird = 0;
-        window.fetch = async (url, options) => {
-          if (
-            /\/api\/snapshot\.jpg\?profile=/.test(url) &&
-            (probe.moveRequests ?? []).length === 3 &&
-            ++afterThird === 3
-          ) {
-            probe.rowReadHeld = true;
-            await new Promise((resolve) => (probe.releaseRowRead = resolve));
+      await withAimBridge(
+        page,
+        {
+          pan: 0,
+          tilt: 0,
+          panMin: -100,
+          panMax: 100,
+          tiltMin: -20,
+          tiltMax: 20,
+        },
+        async (client, attach, read) => {
+          const issued = [],
+            commands = [];
+          page.on('request', (req) => {
+            if (req.url().endsWith('/A/api/move')) {
+              const { dx, dy } = req.postDataJSON();
+              commands.push([dx, dy]);
+            }
+          });
+          client.moved = async ({ ticket }) => {
+            issued.push(ticket);
+            await page.evaluate(
+              (n) => (globalThis.probe.wallTickets = n),
+              issued.length,
+            );
+          };
+          await page.evaluate(
+            (shots) => (globalThis.probe.shots = shots),
+            nineShots(0),
+          );
+          await client.connect();
+          await page.clock.resume();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          await page.keyboard.press('o');
+          await page.locator('.sphereview').waitFor();
+          await texturedSnapshots(page);
+          // Hold the first row's baseline read: the third profiled read after
+          // the third (still) step. The step before it already has its two
+          // settled, matching pictures.
+          await page.evaluate(async () => {
+            const probe = globalThis.probe;
+            const fetch = window.fetch;
+            let afterThird = 0;
+            window.fetch = async (url, options) => {
+              if (
+                /\/api\/snapshot\.jpg\?profile=/.test(url) &&
+                probe.wallTickets === 3 &&
+                ++afterThird === 3
+              ) {
+                probe.rowReadHeld = true;
+                await new Promise(
+                  (resolve) => (probe.releaseRowRead = resolve),
+                );
+              }
+              return fetch(url, options);
+            };
+            await globalThis.testOpenStrips();
+          });
+          await page
+            .getByRole('button', { name: /Start the strip scan/ })
+            .click();
+          await page.waitForFunction(() => globalThis.probe.rowReadHeld, null, {
+            timeout: 40_000,
+          });
+          assert.deepEqual(commands, [
+            [-4, 0],
+            [-4, 0],
+            [-4, 0],
+          ]);
+          // Flush the final measured zero while the row baseline remains held.
+          await page.clock.runFor(1000);
+          const assertSettled = async () => {
+            assert.deepEqual(issued, [1, 2, 3]);
+            const shared = await read();
+            assert.deepEqual(
+              [shared.pan, shared.tilt, shared.issued, shared.openMoves],
+              [0, 0, 3, []],
+            );
+            const settlements = client.writes.filter(
+              ([, status]) => status === 200,
+            );
+            assert.deepEqual(
+              settlements
+                .flatMap(([body]) => body.settle.tickets)
+                .sort((a, b) => a - b),
+              issued,
+              'each issued ticket closes exactly once',
+            );
+            for (const [body] of settlements)
+              assert.deepEqual(
+                [body.pan, body.tilt],
+                [0, 0],
+                'every settlement is zero',
+              );
+          };
+          await assertSettled();
+          await page.locator('#keyAll').press('a');
+          await page.evaluate(() => globalThis.probe.releaseRowRead());
+          const status = page.locator('#status');
+          for (let i = 0; i < 100; i++) {
+            if (/^All shots taken/.test(await status.textContent())) break;
+            await page.waitForTimeout(100);
           }
-          return fetch(url, options);
-        };
-        await globalThis.testOpenStrips();
-      });
-      await page.getByRole('button', { name: /Start the strip scan/ }).click();
-      await page.waitForFunction(() => globalThis.probe.rowReadHeld, null, {
-        timeout: 40_000,
-      });
-      const moves = () =>
-        page.evaluate(() =>
-          globalThis.probe.moveRequests.map(([, b]) => [b.dx, b.dy]),
-        );
-      assert.deepEqual(await moves(), [
-        [-4, 0],
-        [-4, 0],
-        [-4, 0],
-      ]);
-      await page.locator('#keyAll').press('a');
-      await page.evaluate(() => globalThis.probe.releaseRowRead());
-      const status = page.locator('#status');
-      for (let i = 0; i < 100; i++) {
-        if (/^All shots taken/.test(await status.textContent())) break;
-        await page.waitForTimeout(100);
-      }
-      assert.equal(
-        await status.textContent(),
-        'All shots taken. Press one to go there.',
+          assert.equal(
+            await status.textContent(),
+            'All shots taken. Press one to go there.',
+          );
+          assert.equal(await page.locator('#grid .fresh').count(), 9);
+          assert.deepEqual(commands, [
+            [-4, 0],
+            [-4, 0],
+            [-4, 0],
+          ]);
+          await assertSettled();
+        },
+        'strip',
       );
-      assert.equal(await page.locator('#grid .fresh').count(), 9);
-      assert.deepEqual(await moves(), [
-        [-4, 0],
-        [-4, 0],
-        [-4, 0],
-      ]);
     },
     60_000,
   ],

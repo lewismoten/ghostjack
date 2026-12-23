@@ -1112,3 +1112,8 @@ Tape image viewed since then keeps the stage, and the refresh updates only the
 caches (Q1464). An owed arrival refresh keeps its 30-second deadline and marks
 the retained picture stale, reporting the failure in the frame notice (Q1465).
 Browser regressions cover each case.
+
+Codex fixed Strip scan's treatment of significant reverse image shifts so
+uncertain movement cannot settle as zero or confirm a wall (Q1466), removed the
+unreachable still callback (Q1473), and added signed-shift regressions and real
+bridge ticket settlement checks for stationary steps (Q1474).
