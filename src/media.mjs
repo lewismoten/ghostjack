@@ -23,8 +23,15 @@ export const clampWidth = (v, def) => {
 
 export { parseCrop } from '../web/saved-shots.js';
 
-// Run ffmpeg with a buffer on stdin and collect stdout.
-function pipeFfmpeg(args, input, signal) {
+// A conversion that outlasts this is stuck (a full-size frame takes well under a second).
+export const RESHAPE_MS = Math.max(
+  100,
+  Math.min(60000, Number(process.env.GJ_RESHAPE_MS) || 10000),
+);
+
+// Run ffmpeg with a buffer on stdin and collect stdout. The caller's signal and
+// an optional timeout both kill the child.
+function pipeFfmpeg(args, input, signal, timeoutMs) {
   return new Promise((resolve, reject) => {
     signal?.throwIfAborted();
     const p = spawn(FFMPEG, ['-hide_banner', '-loglevel', 'error', ...args], {
@@ -32,15 +39,29 @@ function pipeFfmpeg(args, input, signal) {
     });
     const abort = () => p.kill('SIGKILL');
     signal?.addEventListener('abort', abort, { once: true });
+    let timedOut = false;
+    const timer =
+      timeoutMs &&
+      setTimeout(() => {
+        timedOut = true;
+        abort();
+      }, timeoutMs);
     children.add(p);
     const out = [];
     p.stdout.on('data', (d) => out.push(d));
     p.on('error', reject);
     p.on('close', (code) => {
+      clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
       children.delete(p);
       const image = Buffer.concat(out);
-      if (code !== 0 || !image.length)
+      if (timedOut)
+        reject(
+          Object.assign(new Error('image conversion timed out'), {
+            code: 504,
+          }),
+        );
+      else if (code !== 0 || !image.length)
         reject(new Error('ffmpeg image conversion failed'));
       else resolve(image);
     });
@@ -50,7 +71,11 @@ function pipeFfmpeg(args, input, signal) {
 }
 
 // Crop (fractions) and scale a JPEG to `width` (keeps the aspect). With neither, it comes back as is.
-export async function reshapeJpeg(jpg, { crop, width } = {}) {
+// `signal` (the requester leaving) and `timeoutMs` each stop the conversion.
+export async function reshapeJpeg(
+  jpg,
+  { crop, width, signal, timeoutMs = RESHAPE_MS } = {},
+) {
   if (!crop && !width) return jpg;
   const vf = [];
   if (crop) {
@@ -75,6 +100,8 @@ export async function reshapeJpeg(jpg, { crop, width } = {}) {
       'pipe:1',
     ],
     jpg,
+    signal,
+    timeoutMs,
   );
 }
 
@@ -109,9 +136,11 @@ export function meanAbsDiff(a, b) {
 let readingSnapshot = false;
 
 // Two similar thumbnails indicate arrival. One deadline covers pauses, camera reads and ffmpeg.
+// An aborted `signal` (the requester left) ends the wait unsettled and stops its
+// pause, camera read and thumbnail at once.
 export async function waitSettled(
   maxMs,
-  { startMs = 500, pollMs = 150, threshold = 2 } = {},
+  { startMs = 500, pollMs = 150, threshold = 2, signal: caller } = {},
 ) {
   const end = performance.now() + maxMs;
   const controller = new AbortController();
@@ -144,16 +173,21 @@ export async function waitSettled(
     return false;
   }
   let timer;
+  let stop = () => {};
   const deadline = new Promise((resolve) => {
-    timer = setTimeout(() => {
+    stop = () => {
       resolve(false);
       controller.abort();
-    }, maxMs);
+    };
+    timer = setTimeout(stop, maxMs);
   });
+  if (caller?.aborted) stop();
+  else caller?.addEventListener('abort', stop, { once: true });
   try {
     return await Promise.race([poll(), deadline]);
   } finally {
     clearTimeout(timer);
+    caller?.removeEventListener('abort', stop);
   }
 }
 

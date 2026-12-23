@@ -1220,3 +1220,14 @@ Codex (`gpt-6.2-astra`) fixed aim settlement after a startup outage, refreshes
 from older bridges, ordering of shared Strip scan warnings across tabs, and
 motion feedback while All shots waits for a peer's trip. Browser regressions
 cover each fix (Q1506–Q1509).
+
+Claude Opus 5.5 (`claude-opus-5-5`) made a repeated goto to a target whose
+arrival timed out stay unsettled until two fresh pictures match there, instead
+of reporting a confirmed arrival from the unchanged estimate (Q1510). A goto
+now stops its settling pauses, preview reads and thumbnail conversions as soon
+as the requester disconnects, while the unconfirmed trip keeps its full
+movement guard (Q1511). The final picture's conversion, for goto and for
+snapshots, stops when the requester leaves and has its own 10-second limit,
+answering 504 instead of hanging (Q1512). Bridge regressions cover the
+same-target retry, a reload mid-goto and a stalled final encoder with and
+without a waiting client.
