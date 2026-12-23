@@ -1195,3 +1195,13 @@ the chosen center (Q1494). A saved shot whose crop lies beyond or between the
 range's zoom steps is recalled at the nearest step around the same center, with
 a status line saying so, so the request, the readout and the range agree; the
 stored shot is unchanged (Q1495).
+
+Claude Opus (`claude-opus-5-5`) made the browser keep the bridge's
+evicted-uncertainty flag in its cached aim, with the revision that showed it,
+so a reload whose aim read fails still warns and refuses All shots; a stale
+peer's write cannot drop the flag, and only a newer bridge record that no
+longer carries it clears it (Q1498). All shots now refuses to plan when its
+shared aim read fails, and a failed read before a picture is filed rejects that
+picture and ends the run, leaving the grid, thumbnails and panorama unchanged
+until a retry (Q1499). Browser regressions cover the eviction, reload and
+outage sequence and an idle peer whose planning or picture read fails.
