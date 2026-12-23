@@ -1183,3 +1183,11 @@ Codex (`gpt-6.2-astra`) fixed goto so it keeps checking for arrival after a
 failed thumbnail (Q1496) and made travel completion return a clean 400 for a
 JSON null body (Q1497). Bridge regressions cover thumbnail recovery, the
 settling deadline, and the validation response.
+
+Codex (`gpt-6.2-astra`) bound All shots travel to the shared aim revision and
+movement counter checked before motor dispatch (Q1502). The page retries aim
+reads overtaken by a write or reconciliation (Q1503), stops while a peer nudge
+awaits settlement (Q1504), and checks the movement counter before filing a
+picture, including when a peer has returned to the same stop (Q1505). Browser
+regressions check motor calls, the aim warning and cache, and durable thumbnail
+pixels using a camera stand-in.

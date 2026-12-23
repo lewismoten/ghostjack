@@ -1879,8 +1879,8 @@ async function findIdle(page, disabled = false) {
 
 // Exercise the production aim store on a throwaway bridge. Only move, travel
 // and aim are forwarded to it. The camera is the withBridge stand-in.
-async function withAimBridge(page, start, test, isolate = '') {
-  await withBridge(async ({ request, home }) => {
+async function withAimBridge(page, start, test, isolate = '', options) {
+  const run = async ({ request, home }) => {
     const path = '/api/aim';
     assert.equal(
       (await request(path, { method: 'POST', body: JSON.stringify(start) }))
@@ -1960,7 +1960,8 @@ async function withAimBridge(page, start, test, isolate = '') {
     const replace = (pose) =>
       request(path, { method: 'POST', body: JSON.stringify(pose) });
     await test(await attach(page), attach, read, replace, home, request);
-  });
+  };
+  await withBridge(run, undefined, options);
 }
 const jackOut = (page) =>
   page.locator('#jackOut').evaluate((button) => button.click());
@@ -21678,10 +21679,17 @@ export const surveyRaceCases = [
             document.getElementById('pose').textContent,
           ),
         );
-        assert.deepEqual(
-          await page.evaluate(() => globalThis.probe.travelRequests),
-          [{ dx: 30, dy: 0, trackAim: true }],
-        );
+        const surveyMoves = () =>
+          page.evaluate(() =>
+            globalThis.probe.travelRequests.map(({ dx, dy, trackAim }) => ({
+              dx,
+              dy,
+              trackAim,
+            })),
+          );
+        assert.deepEqual(await surveyMoves(), [
+          { dx: 30, dy: 0, trackAim: true },
+        ]);
         // Q854 keeps Find from taking a neck that is physically still moving.
         assert.equal(await page.locator('#limitsGo').isDisabled(), true);
         await page.clock.runFor(510);
@@ -21904,10 +21912,9 @@ export const surveyRaceCases = [
         if (ending === 'Stop')
           assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
         // Nothing was measured: no trip back, no saved range, no new info.
-        assert.deepEqual(
-          await page.evaluate(() => globalThis.probe.travelRequests),
-          [{ dx: 30, dy: 0, trackAim: true }],
-        );
+        assert.deepEqual(await surveyMoves(), [
+          { dx: 30, dy: 0, trackAim: true },
+        ]);
         // The page may re-share its pose, but never a new range or lens.
         for (const [bridge, aim] of await page.evaluate(
           (n) => globalThis.probe.aimPosts.slice(n),
@@ -26751,6 +26758,260 @@ const lostPoseCases = [
   ],
 ];
 unmeasuredPoseCases.push(...lostPoseCases);
+
+async function startSurveyFixture(page, client, stop) {
+  await configureShots(page, nineShots(stop));
+  await client.connect();
+  await settleFirstSnapshot(page);
+  await statusIs(page, /^Fresh frame/);
+  await page.clock.runFor(1200);
+  await settleShotPics(page);
+}
+async function peerNudge(request, dx, unmeasured = false) {
+  const response = await request('/api/move', {
+    method: 'POST',
+    body: JSON.stringify({ dx, dy: 0, trackAim: true, unmeasured }),
+  });
+  assert.equal(response.status, 200);
+  return (await response.json()).ticket;
+}
+async function settlePeer(read, replace, pan, ticket) {
+  const { revision } = await read();
+  assert.equal(
+    (await replace({ pan, tilt: 0, settle: { revision, tickets: [ticket] } }))
+      .status,
+    200,
+  );
+}
+
+unmeasuredPoseCases.push(
+  ...['settled', 'unmeasured'].map((peer) => [
+    `Q1502: delayed survey travel refuses dispatch after a peer move (${peer})`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          await startSurveyFixture(page, client, 10);
+          const planned = Promise.withResolvers();
+          const forward = Promise.withResolvers();
+          await page.route('**/A/api/travel', async (route) => {
+            planned.resolve(route.request().postDataJSON());
+            await forward.promise;
+            await route.fallback();
+          });
+          await page.locator('#keyAll').press('a');
+          const body = await planned.promise;
+          try {
+            assert.equal(body.dx, 10);
+            assert.deepEqual(body.expectedAim, {
+              revision: 1,
+              issued: 0,
+              accountedMoves: [],
+            });
+            const dx = peer === 'settled' ? 10 : -4;
+            const ticket = await peerNudge(request, dx, peer === 'unmeasured');
+            if (peer === 'settled') await settlePeer(read, replace, 10, ticket);
+            // Let the bridge's real pacing guard expire before delivering the POST.
+            await new Promise((resolve) => setTimeout(resolve, 1150));
+          } finally {
+            forward.resolve();
+          }
+          assert.match(await surveyEnds(page), /^All shots stopped/);
+          assert.deepEqual(client.movements, [['/api/travel', 409]]);
+          assert.equal(
+            await readFile(join(home, 'motor-calls'), 'utf8'),
+            peer === 'settled' ? '10\n' : '-4\n',
+          );
+          const shared = await read();
+          assert.deepEqual(
+            [shared.pan, shared.issued, shared.unmeasured],
+            peer === 'settled' ? [10, 1, []] : [0, 1, [1]],
+          );
+        },
+        '',
+        {
+          cameraSource: `
+        import { appendFileSync } from 'node:fs';
+        import { homedir } from 'node:os';
+        import { join } from 'node:path';
+        export async function move(dx) { appendFileSync(join(homedir(), 'motor-calls'), dx + '\\n'); }
+        export async function shutdown() {}
+      `,
+        },
+      );
+    },
+  ]),
+  [
+    'Q1503: a completed write overtakes a held confirmation without rolling back the warning or cache',
+    async (page) => {
+      await withAimBridge(
+        page,
+        heldStart,
+        async (client, attach, read, replace, home, request) => {
+          await startSurveyFixture(page, client, 100);
+          const release = await heldFirstPicture(page, client);
+          await page.evaluate(() => {
+            const send = window.fetch;
+            let reads = 0;
+            window.fetch = async (url, options) => {
+              const response = await send(url, options);
+              if (url.endsWith('/api/aim') && options.method !== 'POST') {
+                reads++;
+                if (reads === 1) {
+                  globalThis.heldAim = await response.clone().json();
+                  await new Promise(
+                    (resolve) => (globalThis.releaseOldAim = resolve),
+                  );
+                } else if (reads === 2) {
+                  await new Promise(
+                    (resolve) => (globalThis.releaseRetry = resolve),
+                  );
+                }
+              }
+              return response;
+            };
+          });
+          await release();
+          await page.waitForFunction(() => globalThis.releaseOldAim);
+          const old = await page.evaluate(() => globalThis.heldAim);
+          assert.deepEqual([old.pan, old.revision, old.issued], [90, 1, 1]);
+          await new Promise((resolve) => setTimeout(resolve, 1150));
+          assert.equal(await remoteUnmeasuredStep(request), 200);
+          await page.clock.runFor(900);
+          const warning = /Pan \+100 .*Strip scan step unmeasured/;
+          await page.waitForFunction(() =>
+            /Strip scan step unmeasured/.test(
+              document.getElementById('pose').textContent,
+            ),
+          );
+          const current = await read();
+          assert.deepEqual(
+            [current.pan, current.revision, current.unmeasured],
+            [100, 2, [2]],
+          );
+          await page.evaluate(() => globalThis.releaseOldAim());
+          await page.waitForFunction(() => globalThis.releaseRetry);
+          const check = async () => {
+            assert.match(await page.locator('#pose').textContent(), warning);
+            const cached = await cachedAim(page, 'A');
+            assert.deepEqual(
+              [cached.pan, cached.tilt, cached.sharedUnmeasured],
+              [100, 0, [2]],
+            );
+          };
+          await check();
+          await page.evaluate(() => globalThis.releaseRetry());
+          assert.match(await surveyEnds(page), /No shots taken/);
+          await check();
+        },
+      );
+    },
+  ],
+  [
+    'Q1504: All shots preserves its thumbnails through an open peer nudge and retries after settlement',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          await startSurveyFixture(page, client, 0);
+          const old = await storedPics(page);
+          const ticket = await peerNudge(request, 10);
+          const open = await read();
+          assert.deepEqual(
+            [open.pan, open.openMoves, open.unmeasured],
+            [0, [ticket], []],
+          );
+          await colorSnapshots(page, 'red');
+          await page.locator('#keyAll').press('a');
+          assert.match(
+            await surveyEnds(page),
+            /^All shots stopped.*Retry All shots/,
+          );
+          assert.equal(await page.locator('#grid .fresh').count(), 0);
+          await settleShotPics(page);
+          assert.deepEqual(await storedPics(page), old);
+          assert.deepEqual(client.movements, []);
+          await settlePeer(read, replace, 10, ticket);
+          await new Promise((resolve) => setTimeout(resolve, 1150));
+          client.moved = async () => colorSnapshots(page, 'black');
+          await page.locator('#keyAll').press('a');
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.includes('moving'),
+          );
+          assert.match(await surveyEnds(page), /^All shots taken/);
+          assert.deepEqual(client.movements, [['/api/travel', 200]]);
+          assert.equal((await read()).pan, 0);
+          await settleShotPics(page);
+          const colors = await pictureColors(page);
+          assert.equal(colors.length, 9);
+          for (const color of colors) {
+            // JPEG encoding can round black channels up by one.
+            assert.match(color, /^[01],[01],[01]$/);
+          }
+        },
+      );
+    },
+  ],
+  ...[true, false].map((moved) => [
+    `Q1505: a held red frame ${moved ? 'is rejected after a peer moves away and back' : 'files at an unchanged stop'}`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          await startSurveyFixture(page, client, 0);
+          const old = await storedPics(page);
+          // Hold exposure, then hold delivery of the bytes sampled at that position.
+          await page.evaluate(() => {
+            const send = window.fetch;
+            let armed = true;
+            window.fetch = async (url, options) => {
+              if (!armed || !url.includes('/api/snapshot.jpg?profile=p1'))
+                return send(url, options);
+              armed = false;
+              await new Promise((resolve) => (globalThis.expose = resolve));
+              const response = await send(url, options);
+              await new Promise((resolve) => (globalThis.deliver = resolve));
+              return response;
+            };
+          });
+          await page.locator('#keyAll').press('a');
+          await page.waitForFunction(() => globalThis.expose);
+          if (moved)
+            await settlePeer(read, replace, 10, await peerNudge(request, 10));
+          await colorSnapshots(page, 'red');
+          await page.evaluate(() => globalThis.expose());
+          await page.waitForFunction(() => globalThis.deliver);
+          if (moved) {
+            await new Promise((resolve) => setTimeout(resolve, 1150));
+            await settlePeer(read, replace, 0, await peerNudge(request, -10));
+          }
+          const shared = await read();
+          assert.deepEqual(
+            [shared.pan, shared.issued, shared.openMoves],
+            [0, moved ? 2 : 0, []],
+          );
+          await colorSnapshots(page, 'black');
+          await page.evaluate(() => globalThis.deliver());
+          assert.match(
+            await surveyEnds(page),
+            moved ? /^No shots taken/ : /^All shots taken/,
+          );
+          assert.equal(
+            await page.locator('#grid .fresh').count(),
+            moved ? 0 : 9,
+          );
+          await settleShotPics(page);
+          if (moved) assert.deepEqual(await storedPics(page), old);
+          else
+            assert.deepEqual(await pictureColors(page), Array(9).fill('red'));
+        },
+      );
+    },
+  ]),
+);
 
 // Observe only synthetic profiled pictures; keep native bitmaps to check closure.
 async function observeStripPictures(page, failure = '', failAt = 2) {
