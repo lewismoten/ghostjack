@@ -96,8 +96,9 @@ const moveReplyPending = (request) => !!request?.pose?.moveReplies?.size;
 const aimSessionReady = () =>
   connected && bridgeRequest?.ready && !bridgeRequest.trip;
 const aimReady = () => aimSessionReady() && !moveReplyPending(bridgeRequest);
-// A Find stopped after it moved leaves the neck somewhere unmeasured (Q1216).
-const poseLost = (request) => !!request?.pose?.findInterrupted;
+// Find limits and Strip scan both need pictures to establish where the neck is.
+const poseLost = (request) =>
+  !!(request?.pose?.findInterrupted || request?.pose?.stripSteps.length);
 const controls = [
   'live',
   'sound',
@@ -486,8 +487,8 @@ async function connect(e) {
           current() ? request : null,
         );
         if (!current()) return;
-        closeMove(request.pose, nudge);
-        if (receipt)
+        const stripStep = closeMove(request.pose, nudge, receipt);
+        if (receipt && !stripStep)
           acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
         checkedNudge = true;
       }
@@ -762,14 +763,15 @@ async function snapshot(
       surveyOwnsStatus());
   // A frame asked for while a nudge is still traveling may be shown, but it
   // cannot supply a preset, and the settled refresh stays owed (Q1232).
-  const settleLeft = nudgeRemaining(request);
+  const settleLeft = nudgeSettling(request);
   const settling = settleLeft > 0;
   if (settling) scheduleSnapshot(settleLeft + 300, true, showOnStage);
   else delete request.arrivalRefreshSignal;
   const scanAt = scanGeneration;
   const capture = shotCapture();
   const { cap } = capture;
-  const capturePose = settling ? null : settledPose();
+  const capturePose =
+    settling || request.pose.nudges?.size ? null : settledPose();
   const captureView = poseKey({ pan, tilt, crop });
   const poseGeneration = request.poseGeneration;
   // Transit snapshots may be displayed, but cannot claim a settled pose for
@@ -1422,6 +1424,7 @@ function restoreLocalAim(request) {
             ? [mine.moveUnconfirmed] // single-ID caches from Q1227
             : [],
       ),
+      stripSteps: Array.isArray(mine?.stripSteps) ? mine.stripSteps : [],
       findInterrupted: mine?.findInterrupted === true || undefined,
     });
   }
@@ -1437,6 +1440,7 @@ function cachePose(state) {
   if (state.travelUnconfirmed)
     record.travelUnconfirmed = state.travelUnconfirmed;
   if (state.pendingMoves.size) record.pendingMoves = [...state.pendingMoves];
+  if (state.stripSteps.length) record.stripSteps = state.stripSteps;
   if (state.findInterrupted) record.findInterrupted = true;
   store.set(state.key, JSON.stringify(record));
 }
@@ -1755,8 +1759,13 @@ function showPoseLabel() {
     $('pose').textContent = 'Position unknown';
     return;
   }
-  if (poseLost(poseRequest)) {
+  if (poseRequest?.pose?.findInterrupted) {
     $('pose').textContent = 'Position unknown. Run Find limits to measure it.';
+    return;
+  }
+  if (poseRequest?.pose?.stripSteps.length) {
+    $('pose').textContent =
+      `Pan ${sgn(pan)} · Tilt ${sgn(tilt)} (last estimate). Strip scan step unmeasured. Run Find limits to recover the position.`;
     return;
   }
   const target = bridgeRequest?.trip ?? aim;
@@ -2234,19 +2243,36 @@ const validMoveReceipt = (receipt) =>
 // Each maps to { checking, settled }: `checking` once its reply was lost and it
 // is asking the bridge; `settled` resolves after it leaves this map (Q1277).
 const movesInFlight = new Map();
-function closeMove(state, attempt) {
+// Strip receipts confirm a command, but only the comparison picture can
+// establish its displacement. Keep it separate from moves ready to settle.
+function closeMove(state, attempt, receipt) {
+  const strip = state.stripSteps.find((step) => step.attempt === attempt);
+  if (strip) {
+    if (receipt)
+      Object.assign(strip, {
+        dx: receipt.dx,
+        dy: receipt.dy,
+        ticket: receipt.ticket,
+      });
+    else state.stripSteps = state.stripSteps.filter((step) => step !== strip);
+  }
   if (state.pendingMoves.delete(attempt)) cachePose(state);
   state.moveReplies?.delete(attempt);
   if (bridgeRequest?.pose === state) updateAimControls();
+  return strip;
 }
 // Q1227: every tracked nudge carries a movement ID that the bridge journals
 // with its accepted displacement and ticket. The ID is cached before sending,
 // so a lost or failed reply (or a reload) is looked up instead of guessed.
 // Resolves with the receipt. Throws with a status when the bridge refused the
 // nudge before moving, or UnconfirmedMove while the outcome is unknown.
-async function trackedMove(request, dx, dy) {
+async function trackedMove(request, dx, dy, stripStep) {
   const state = request.pose;
   const attempt = crypto.getRandomValues(new Uint32Array(4)).join('-');
+  if (stripStep) {
+    Object.assign(stripStep, { attempt, dx, dy });
+    state.stripSteps.push(stripStep);
+  }
   state.pendingMoves.add(attempt);
   cachePose(state);
   // Keep ownership through reconciliation so Jack in cannot apply it twice.
@@ -2308,7 +2334,7 @@ async function moveReceipt(request, flight, attempt, dx, dy) {
       request.handshake.signal,
     );
   }
-  closeMove(state, attempt);
+  closeMove(state, attempt, receipt);
   if (!receipt)
     throw new Error(failure || 'the nudge never reached the camera');
   return receipt;
@@ -2472,7 +2498,7 @@ async function travel(
   current = () => me === aimRun,
   signal,
   expires = Infinity,
-  extendSurvey,
+  surveyStop,
   arrived,
 ) {
   const request = bridgeRequest;
@@ -2480,13 +2506,22 @@ async function travel(
   current = () => request === bridgeRequest && connected && belongs();
   if (!aimReady() || finding) return { reached: false };
   if (!dx && !dy) return { reached: false }; // already there (the bridge refuses an empty move)
-  const targetPan = pan + dx,
-    targetTilt = tilt + dy;
+  const targetPan = surveyStop?.pan ?? pan + dx,
+    targetTilt = surveyStop?.tilt ?? tilt + dy;
   while (current() && Date.now() - lastMove < 1100)
     await new Promise((r) => setTimeout(r, 100));
   if (!current()) return { reached: false };
   if (Date.now() >= expires)
     return { reached: false, error: 'the camera took too long' };
+  if (surveyStop) {
+    // A conflicting aim save may have changed the range or the origin
+    // while this stop waited for the previous move's pacing interval.
+    if (beyondLimits(targetPan, targetTilt))
+      return { reached: false, error: excludedShot };
+    dx = Math.round(targetPan - pan);
+    dy = Math.round(targetTilt - tilt);
+    if (!dx && !dy) return { reached: true };
+  }
   // The bridge that took the trip owns its displacement even if the run that
   // asked for it is cancelled (a survey whose grid was closed): a trip the
   // bridge accepted still happens (Q757).
@@ -2550,7 +2585,7 @@ async function travel(
     }
     if (!current() && !mine()) return { reached: false };
     const sentAt = Date.now();
-    if (extendSurvey) expires = extendSurvey(sentAt + ms);
+    if (surveyStop) expires = surveyStop.extend(sentAt + ms);
     accepted = true;
     let settled = false;
     const settle = () => {
@@ -2635,7 +2670,7 @@ async function travel(
       request.pose.travelUnconfirmed = attempt;
       cachePose(request.pose);
       showUnconfirmed(request, e.message);
-    } else if (current() && !extendSurvey) {
+    } else if (current() && !surveyStop) {
       // A survey reports the failed slots with its own bounded detail.
       setStatus(`Lost the angle. Move failed: ${e.message}`, true);
     }
@@ -3320,6 +3355,13 @@ async function surveyPicture(
     survey.removeEventListener('abort', stop);
   }
 }
+const beyondLimits = (pan, tilt) =>
+  limits &&
+  (pan < limits.panMin ||
+    pan > limits.panMax ||
+    tilt < limits.tiltMin ||
+    tilt > limits.tiltMax);
+const excludedShot = 'the shot is beyond the measured limits';
 async function survey(keyboard) {
   if (
     !connected ||
@@ -3329,7 +3371,7 @@ async function survey(keyboard) {
     bridgeRequest.picsRefreshing
   )
     return;
-  if (poseLost(bridgeRequest))
+  if (bridgeRequest.pose.findInterrupted)
     return setStatus(
       'Position unknown. Run Find limits before All shots, so each picture lands on its shot.',
       true,
@@ -3392,7 +3434,6 @@ async function survey(keyboard) {
   // settling time is still outstanding, leaves the estimate or the camera in
   // motion. Planning from it, or taking the first picture during it, would
   // file a transit frame as a shot (Q1422, Q1440).
-  let unmeasured = false;
   for (;;) {
     const nudges = [...(request.pose?.nudges ?? [])];
     const settling = nudgeSettling(request);
@@ -3401,10 +3442,7 @@ async function survey(keyboard) {
     if (request.trip) await request.trip.finished;
     else if (nudges.length)
       await Promise.race([
-        Promise.all(nudges).then((done) => {
-          // A Strip scan step stopped before its picture measured it.
-          if (done.includes(false)) unmeasured = true;
-        }),
+        Promise.all(nudges),
         new Promise((resolve) =>
           ctl.signal.addEventListener('abort', resolve, { once: true }),
         ),
@@ -3414,9 +3452,9 @@ async function survey(keyboard) {
   }
   // A stopped Strip scan step moved the camera by an unmeasured amount: every
   // picture could land beside its shot (Q1440).
-  if (unmeasured || poseLost(request)) {
-    ctl.result = unmeasured
-      ? 'All shots stopped. A Strip scan step ended unmeasured, so the camera may be a step off its shots. Press All shots again to take them anyway.'
+  if (poseLost(request)) {
+    ctl.result = request.pose.stripSteps.length
+      ? 'All shots stopped. A Strip scan step ended unmeasured, so the camera may be a step off its shots. Run Find limits before taking the shots.'
       : 'Position unknown. Run Find limits before All shots, so each picture lands on its shot.';
     tell(ctl.result, true);
     stopSurvey();
@@ -3427,22 +3465,9 @@ async function survey(keyboard) {
   // reply can shift the measured range (Q1439).
   const stops = [];
   for (let n = 1; n <= 9; n++) {
-    let s = shots[n - 1] ?? CENTER;
-    // A shot beyond the measured limits cannot be reached. Its clamped stop
-    // is a different view, so it is never pictured or selected (Q1214).
-    const beyond =
-      !!limits &&
-      (s.pan < limits.panMin ||
-        s.pan > limits.panMax ||
-        s.tilt < limits.tiltMin ||
-        s.tilt > limits.tiltMax);
-    if (limits)
-      s = {
-        ...s,
-        pan: Math.max(limits.panMin, Math.min(limits.panMax, s.pan)),
-        tilt: Math.max(limits.tiltMin, Math.min(limits.tiltMax, s.tilt)),
-      };
-    const key = `${s.pan},${s.tilt},${s.crop ?? ''}${beyond ? ',beyond' : ''}`;
+    const s = shots[n - 1] ?? CENTER;
+    const beyond = beyondLimits(s.pan, s.tilt);
+    const key = `${s.pan},${s.tilt},${s.crop ?? ''}`;
     const have = stops.find((x) => x.key === key);
     if (have) have.slots.push(n);
     else stops.push({ ...s, key, beyond, slots: [n] });
@@ -3463,6 +3488,10 @@ async function survey(keyboard) {
     // after that move's guard has settled, using its accepted pose.
     if (request.trip) await request.trip.finished;
     if (!current()) return;
+    if (beyondLimits(st.pan, st.tilt)) {
+      recordFailure(st.slots, excludedShot);
+      continue;
+    }
     for (const n of st.slots) gridCell(n).classList.add('now');
     const dx = Math.round(st.pan - pan),
       dy = Math.round(st.tilt - tilt);
@@ -3478,7 +3507,11 @@ async function survey(keyboard) {
         current,
         ctl.signal,
         expires,
-        (end) => (expires = Math.max(expires, end + SURVEY_SHOT_MS)),
+        {
+          pan: st.pan,
+          tilt: st.tilt,
+          extend: (end) => (expires = Math.max(expires, end + SURVEY_SHOT_MS)),
+        },
       );
       if (!current()) return;
       if (!reached) {
@@ -3548,9 +3581,7 @@ async function survey(keyboard) {
       tell(`All shots: ${k + 1} of ${route.length}.`);
     }
   }
-  for (const st of stops)
-    if (st.beyond)
-      recordFailure(st.slots, 'the shot is beyond the measured limits');
+  for (const st of stops) if (st.beyond) recordFailure(st.slots, excludedShot);
   if (current()) {
     atSlot =
       lastReached?.pan === pan && lastReached.tilt === tilt
@@ -5779,14 +5810,14 @@ async function downloadStrips() {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   stripView.note(`Saved ${name}.`);
 }
-async function sendMove(dx, dy, signal, belongs) {
+async function sendMove(dx, dy, signal, belongs, stripStep) {
   const current = () => !signal.aborted && belongs();
   for (let tries = 0; tries < 5; tries++) {
     while (current() && Date.now() - lastMove < 1100) await sleep(100);
     if (!current()) throw new DOMException('Stopped', 'AbortError');
     lastMove = Date.now();
     try {
-      return (await trackedMove(bridgeRequest, dx, dy)).ticket;
+      return await trackedMove(bridgeRequest, dx, dy, stripStep);
     } catch (e) {
       if (e.status !== 429) throw e;
     }
@@ -5813,44 +5844,15 @@ async function stripScan(st, o) {
   const profile = o.hd ? 'p0' : 'p1';
   const painted = new Map(); // row -> strips already on the sphere
   let lastRows = [];
-  let stripTicket;
-  // All shots waits on each step from its request until its picture measured
-  // it. It resolves false when the step was retired unmeasured, so a survey
-  // knows the camera may be off its estimate (Q1440).
-  let stripGuard;
-  function guardStep() {
-    let done;
-    stripGuard = new Promise((resolve) => (done = resolve));
-    stripGuard.done = done;
-    (request.pose.nudges ??= new Set()).add(stripGuard);
-  }
-  function releaseStep(measured) {
+  let stripStep, finishStep, stripGuard;
+  function releaseStep() {
     if (!stripGuard) return;
     request.pose.nudges.delete(stripGuard);
-    // An unmeasured step may still be traveling.
-    if (!measured)
-      request.pose.settlesAt = Math.max(
-        request.pose.settlesAt ?? 0,
-        performance.now() + TRAVEL_MS,
-      );
-    stripGuard.done(measured);
+    finishStep();
     stripGuard = undefined;
+    stripStep = undefined;
   }
-  // Keep the receipt private while measuring. Another tab may already be
-  // flushing the shared cache and must not settle this step as a wall.
-  function retireUnmeasuredStep() {
-    // A step still guarded here was never measured, with or without a ticket.
-    releaseStep(false);
-    if (!stripTicket) return;
-    request.pose.moves.push({ dx: 0, dy: 0, ticket: stripTicket });
-    stripTicket = undefined;
-    cachePose(request.pose);
-  }
-  function leaving() {
-    stopStrips();
-    retireUnmeasuredStep();
-  }
-  window.addEventListener('pagehide', leaving);
+  window.addEventListener('pagehide', stopStrips);
   try {
     const res = await st.stripScan(
       {
@@ -5879,23 +5881,21 @@ async function stripScan(st, o) {
         },
         step: async (dx, dy) => {
           if (!current()) throw new DOMException('Stopped', 'AbortError');
-          retireUnmeasuredStep();
-          guardStep();
-          try {
-            stripTicket = await sendMove(dx, dy, controller.signal, current);
-          } catch (e) {
-            // A refused or stopped request never moved; a lost reply leaves
-            // the pose to the unconfirmed-move path.
-            releaseStep(!(e instanceof UnconfirmedMove));
-            throw e;
-          }
+          releaseStep();
+          stripStep = {};
+          stripGuard = new Promise((resolve) => (finishStep = resolve));
+          (request.pose.nudges ??= new Set()).add(stripGuard);
+          await sendMove(dx, dy, controller.signal, current, stripStep);
+          if (request === poseRequest) showPoseLabel();
         },
         pose: () => ({ pan, tilt }),
         moved: (dx, dy) => {
           if (!current()) return;
-          acceptMovement(request, dx, dy, stripTicket);
-          stripTicket = undefined;
-          releaseStep(true);
+          request.pose.stripSteps = request.pose.stripSteps.filter(
+            (step) => step !== stripStep,
+          );
+          acceptMovement(request, dx, dy, stripStep.ticket);
+          releaseStep();
           showPose();
         },
         travelBy: async (dx) => {
@@ -5919,7 +5919,12 @@ async function stripScan(st, o) {
           lastRows = s.rows;
           stripView.update(s.rows, false);
           // the sphere above the band fills in slice by slice
-          if (o.paint && calib && request === bridgeRequest)
+          if (
+            o.paint &&
+            calib &&
+            request === bridgeRequest &&
+            !poseLost(request)
+          )
             st.paintStrips(s.rows, o.step || 4, painted, sphereNow(), calib);
         },
       },
@@ -5946,8 +5951,8 @@ async function stripScan(st, o) {
     stripView.update(lastRows, true, true); // keep what was scanned, ready to download
     if (e instanceof UnconfirmedMove) showUnconfirmedMove(request, e.message);
   } finally {
-    window.removeEventListener('pagehide', leaving);
-    retireUnmeasuredStep();
+    window.removeEventListener('pagehide', stopStrips);
+    releaseStep();
     stripping = false;
     if (stripController === controller) stripController = null;
     updateAimControls();
@@ -6261,6 +6266,11 @@ $('limitsGo').onclick = async (event) => {
     delete request.pose.findInterrupted;
     // A fresh measurement is worth sharing even if the bridge's copy could not be read.
     if (!request.pose.moves.length) request.aimUnknown = false;
+    // The new origin supersedes the unmeasured displacements. Close their
+    // tickets with the reset, without adding old steps to this measurement.
+    for (const { ticket } of request.pose.stripSteps)
+      if (ticket) request.pose.moves.push({ dx: 0, dy: 0, ticket });
+    request.pose.stripSteps = [];
     request.pose.reset = {
       id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
       revision: request.sharedAim?.revision,
