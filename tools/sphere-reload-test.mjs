@@ -16775,12 +16775,16 @@ export const surveyRaceCases = [
         globalThis.probe.releaseDecodes();
         await Promise.all(globalThis.probe.decodes);
       });
-      await settleShotPics(page);
-      assert.notEqual(
-        (await storedPics(page))[1].u,
-        old,
-        'the saved thumbnail changed',
-      );
+      // The writer also awaits its capture-order transaction, which can finish
+      // after the decode and the picture-lock barrier. Until then no writer
+      // has to be queued, so wait for the durable record itself (Q1427).
+      await page.waitForFunction((old) => {
+        const raw = globalThis.testStoredPictures(
+          'gm-shotpics:' + location.origin + '/A',
+        );
+        const u = JSON.parse(raw || '{}')[1]?.u;
+        return u && u !== old;
+      }, old);
       assert.deepEqual((await shotPicRecords(page)).A, { 1: 'red' });
       if (when === 'during') await finishTrip();
     },
@@ -16867,6 +16871,40 @@ export const surveyRaceCases = [
         await page.locator('#status').textContent(),
         'Aim speed: fine (4 a step).',
       );
+    },
+    30_000,
+  ],
+  [
+    "Q1428: an earlier survey's late failed save leaves a newer survey its progress",
+    async (page) => {
+      await surveyApp(page, {
+        calibrated: true,
+        shots: nineShots(0),
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await colorSnapshots(page, 'red');
+      await startHeldSurvey(page, 'All shots: 1 of 1.');
+      await page.keyboard.press('o');
+      await page.locator('.sphereview').waitFor();
+      // A second survey on the same bridge, stalled at its first picture,
+      // owns the status while the first survey's final save is still held.
+      await page.evaluate(() => {
+        globalThis.probe.stallProfiled = 'headers';
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.profiledPending);
+      const status = page.locator('#status');
+      const progress = 'All shots: 1 stops on the shortest route.';
+      assert.equal(await status.textContent(), progress);
+      // Every survey needs its own status owner: one shared owner would let
+      // the first survey's failure replace the second survey's progress.
+      await page.evaluate(() => {
+        globalThis.probe.releasePanorama(true);
+        return globalThis.probe.surveyDone;
+      });
+      assert.equal(await status.textContent(), progress);
     },
     30_000,
   ],
