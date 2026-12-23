@@ -100,8 +100,14 @@ requests a new destination frame.
 The page sends `trackAim: true` with a nudge or travel request. On success the
 bridge returns the accepted displacement and a numbered `ticket`. The aim record
 includes its pose `revision`, the last ticket `issued`, and the `openMoves`
-tickets whose displacements still need to be saved. A tracked travel commits its
-clamped displacement, advances the revision, and returns the resulting `aim`
+tickets whose displacements still need to be saved. A Strip scan step also sends
+`unmeasured: true`: only a picture can measure how far it moved, so its ticket
+is listed in `unmeasured` until a write settles it (with the measured
+displacement, or zero after Find limits). Every browser and device reading the
+record treats the pose as unknown while a ticket it has not measured itself is
+listed there, and no other write clears one. A write with `settle.reset` also
+drops listed tickets the open list has already pruned. A tracked travel commits
+its clamped displacement, advances the revision, and returns the resulting `aim`
 record with its receipt. Its ticket is already closed. A reconnect can read the
 endpoint even if the original page never received the receipt. A tracked move
 with an `attempt` ID is also written to a bounded journal in `aim.json` (never

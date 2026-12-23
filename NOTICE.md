@@ -1104,3 +1104,14 @@ unmeasured (Q1457). An owed refresh keeps any line written after a survey spoke
 and reports its failure in the frame notice (Q1458). A displayed still keeps
 the infrared tint of the moment its bytes arrived, while live video follows the
 camera (Q1459). Browser regressions cover each case.
+
+Claude Opus (Claude Code, `claude-opus-5-5`) kept a stopped Strip scan step
+unmeasured for every tab and device on the bridge: the bridge lists its ticket
+as unmeasured until a measurement or Find limits settles it, and another tab's
+write no longer clears it from the shared browser cache (Q1460). All shots now
+files a picture only while the pose it was asked from still stands at its stop
+within the current limits, so a shared aim change during the read is recorded
+as a failed stop (Q1461). Shot keys and SET refuse an unmeasured pose, with no
+current-location mark, while clearing a slot still works (Q1462). Browser
+regressions cover two tabs, a fresh browser, the current and next survey stops,
+and the shot keys.
