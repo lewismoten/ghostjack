@@ -1555,6 +1555,10 @@ code {
 .spherefind:focus-visible {
   outline: 2px solid #ffb000;
 }
+.spherebar button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 .spherenote {
   position: absolute;
   left: 6px;
@@ -1565,13 +1569,19 @@ code {
   color: #e8f6ff;
   background: rgba(8, 12, 18, 0.7);
   border-radius: 3px;
+  /* text only: drags and taps go through to the view or the buttons */
+  pointer-events: none;
 }
 /* Find limits' own Cancel, at the bottom of the preview it paints (Q1399);
-   the note moves up above it. */
+   the note moves up above it. While zoomed, sphereView.js moves both to the
+   part of the preview on screen and narrows Cancel so its label wraps (Q1412). */
 .spherefind {
   position: absolute;
   left: 6px;
   bottom: 6px;
+  max-width: calc(100% - 12px);
+  text-align: left;
+  overflow-wrap: anywhere;
 }
 .sphereview:has(.spherefind:not([hidden])) .spherenote {
   bottom: 40px;

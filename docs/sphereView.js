@@ -52,8 +52,11 @@ export async function createView(host, ctl) {
     'Sweep: fill the sphere. The camera visits every angle of its range and takes a small picture at each',
     () => (sweeping ? ctl.stopSweep() : ctl.sweep()),
   );
-  btn('Strip scan', 'Strip scan: a panorama from thin slices', () =>
-    ctl.stripScan(),
+  // Off while Find limits runs: its panel would cover Find's Cancel (Q1411).
+  const stripBtn = btn(
+    'Strip scan',
+    'Strip scan: a panorama from thin slices',
+    () => ctl.stripScan(),
   );
   btn(
     'Save sphere',
@@ -469,6 +472,39 @@ export async function createView(host, ctl) {
     );
   };
 
+  // Find's Cancel stays at the bottom left of the part of the preview on
+  // screen, which a pinch zoom or a reveal aligned to the toolbar's right end
+  // can shift far from the view's own corner; its label wraps to fit (Q1412).
+  // The note sits above it.
+  const placeFindStop = () => {
+    for (const el of [findStop, note]) el.style.left = el.style.bottom = '';
+    findStop.style.maxWidth = '';
+    if (findStop.hidden || !open) return;
+    const r = root.getBoundingClientRect(),
+      v = visible(),
+      left = clamp(v.left - r.left, 0, r.width),
+      right = clamp(v.right - r.left, 0, r.width),
+      top = clamp(v.top - r.top, 0, r.height),
+      bottom = clamp(r.bottom - v.bottom, 0, r.height);
+    if (right - left < 40 || r.height - bottom - top < 40) return;
+    findStop.style.left = note.style.left = `${left + 6}px`;
+    findStop.style.bottom = `${bottom + 6}px`;
+    findStop.style.maxWidth = `${right - left - 12}px`;
+    note.style.bottom = `${bottom + findStop.offsetHeight + 12}px`;
+  };
+  let placing = 0;
+  const schedulePlace = () => {
+    if (findStop.hidden || !open || placing) return;
+    placing = requestAnimationFrame(() => {
+      placing = 0;
+      placeFindStop();
+    });
+  };
+  window.visualViewport?.addEventListener('resize', schedulePlace);
+  window.visualViewport?.addEventListener('scroll', schedulePlace);
+  window.addEventListener('resize', schedulePlace);
+  window.addEventListener('scroll', schedulePlace, true);
+
   try {
     await boot();
   } catch {
@@ -515,6 +551,7 @@ export async function createView(host, ctl) {
           inline: r.width > v.right - v.left ? 'end' : 'nearest',
         });
       }
+      placeFindStop();
     },
     hide() {
       open = false;
@@ -523,6 +560,8 @@ export async function createView(host, ctl) {
     setFinding(on) {
       const had = document.activeElement === findStop;
       findStop.hidden = !on;
+      stripBtn.disabled = on;
+      placeFindStop();
       if (had && !on && open) root.focus({ preventScroll: true });
     },
     setSweeping(on) {

@@ -17510,14 +17510,35 @@ export const surveyRaceCases = [
       assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
     },
   ],
-  [
-    'Q1399: on a 320px touch phone, the Find preview has its own Cancel that stops further steps',
+  // Q1411: Strip scan open and idle, still loading, or asked for during Find
+  // never covers the preview's Cancel.
+  ...[null, 'open', 'loading', 'during'].map((strip) => [
+    `Q1399: on a 320px touch phone, the Find preview has its own Cancel that stops further steps${strip ? ` (Q1411: Strip scan ${strip})` : ''}`,
     async (page) => {
       const { touch, context } = await touchSurveyApp(page, {
         width: 320,
         height: 568,
       });
+      let release;
       try {
+        const stripButton = '.spherebar button:nth-child(2)';
+        if (strip === 'open' || strip === 'loading') {
+          if (strip === 'loading') {
+            const held = new Promise((resolve) => (release = resolve));
+            await touch.route('**/stripView.js', async (route) => {
+              await held;
+              await route.fallback();
+            });
+          }
+          await nativeTap(touch, '#keySphere');
+          await touch.locator('.sphereview').waitFor();
+          assert.equal(
+            await touch.locator(stripButton).innerText(),
+            'Strip scan',
+          );
+          await nativeTap(touch, stripButton);
+          if (strip === 'open') await touch.locator('.stripview').waitFor();
+        }
         await touch.evaluate(() => (globalThis.probe.holdProfiled = true));
         await touch.locator('#tab-dials').tap();
         await touch
@@ -17533,9 +17554,41 @@ export const surveyRaceCases = [
         const cancel = touch.getByRole('button', {
           name: /^Cancel Find limits/,
         });
+        await cancel.waitFor();
+        if (strip === 'loading') {
+          release();
+          await touch.locator('.stripview').waitFor({ state: 'attached' });
+          await touch.waitForTimeout(100);
+        }
+        if (strip === 'during') {
+          assert.equal(await touch.locator(stripButton).isDisabled(), true);
+          await nativeTap(touch, stripButton);
+          await touch.waitForTimeout(300);
+        }
+        if (strip)
+          assert.equal(await touch.locator('.stripview').isVisible(), false);
         assert.equal(await onScreen(cancel), true, 'Cancel is on screen');
+        await touch.evaluate(() => {
+          globalThis.probe.downOn = [];
+          addEventListener(
+            'pointerdown',
+            (e) => globalThis.probe.downOn.push(e.target.className),
+            true,
+          );
+        });
         await nativeTap(touch, '.spherefind');
-        await touch.evaluate(() => globalThis.probe.resumeProfiled());
+        assert.deepEqual(await touch.evaluate(() => globalThis.probe.downOn), [
+          'spherefind',
+        ]);
+        await touch.waitForFunction(
+          () => globalThis.probe.profiledSignals.at(-1).aborted,
+          null,
+          { timeout: 2000 },
+        );
+        await touch.evaluate(() => {
+          globalThis.probe.holdProfiled = false;
+          globalThis.probe.resumeProfiled();
+        });
         await touch.waitForFunction(
           () =>
             !document.getElementById('limitsGo').disabled ||
@@ -17551,12 +17604,15 @@ export const surveyRaceCases = [
               document.activeElement === document.querySelector('.sphereview'),
           ),
         );
+        // Strip scan comes back once Find is over.
+        assert.equal(await touch.locator(stripButton).isDisabled(), false);
       } finally {
+        release?.();
         await context.close();
       }
     },
     20000,
-  ],
+  ]),
   ...[1440, 390].flatMap((width) =>
     ['dark', 'light'].map((theme) => [
       `Q1399: the Find preview's Cancel passes axe at ${width}px in ${theme} without sideways scroll`,
@@ -17595,6 +17651,126 @@ export const surveyRaceCases = [
       20000,
     ]),
   ),
+  ...[
+    // [width, height, page scale]
+    [568, 320, 2],
+    [320, 568, 4],
+  ].map(([width, height, scale]) => [
+    `Q1412: at ${scale * 100}% zoom on a ${width}x${height} touch phone, Find's preview Cancel stays on screen and a native tap stops Find`,
+    async (page) => {
+      const { touch, context } = await touchSurveyApp(page, { width, height });
+      try {
+        await touch.evaluate(() => (globalThis.probe.holdProfiled = true));
+        await touch.locator('#tab-dials').tap();
+        const session = await context.newCDPSession(touch);
+        await session.send('Emulation.setPageScaleFactor', {
+          pageScaleFactor: scale,
+        });
+        await touch.waitForFunction(
+          (scale) => visualViewport.scale === scale,
+          scale,
+        );
+        await touch
+          .locator('#limitsGo')
+          .evaluate((el) => el.scrollIntoView({ block: 'start' }));
+        await nativeTap(touch, '#limitsGo');
+        await touch.waitForFunction(() => globalThis.probe.resumeProfiled);
+        const cancel = touch.getByRole('button', {
+          name: /^Cancel Find limits/,
+        });
+        await cancel.waitFor();
+        await touch.waitForTimeout(300); // let layout settle after the scroll
+        assert.equal(await onScreen(cancel), true, 'Cancel is on screen');
+        assert.deepEqual(await sphereShown(touch), SHOWN);
+        await touch.evaluate(() => {
+          globalThis.probe.downOn = [];
+          addEventListener(
+            'pointerdown',
+            (e) => globalThis.probe.downOn.push(e.target.className),
+            true,
+          );
+        });
+        await nativeTap(touch, '.spherefind');
+        assert.deepEqual(await touch.evaluate(() => globalThis.probe.downOn), [
+          'spherefind',
+        ]);
+        await touch.waitForFunction(
+          () => globalThis.probe.profiledSignals.at(-1).aborted,
+          null,
+          { timeout: 2000 },
+        );
+        await touch.evaluate(() => {
+          globalThis.probe.holdProfiled = false;
+          globalThis.probe.resumeProfiled();
+        });
+        await touch.waitForFunction(
+          () => !document.getElementById('limitsGo').disabled,
+        );
+        await touch.waitForTimeout(1500);
+        assert.equal(await touch.evaluate(() => globalThis.probe.moves), 0);
+        assert.ok(await cancel.isHidden());
+      } finally {
+        await context.close();
+      }
+    },
+    20000,
+  ]),
+  ...['Find alone', 'SPH asked first', 'Sphere already open'].map((state) => [
+    `Q1413: canceling Find while Sphere's module loads (${state}) ${state === 'Find alone' ? 'never opens Sphere later or takes focus from Glassmouth' : 'keeps the Sphere asked for'}`,
+    async (page) => {
+      await page.setViewportSize({ width: 320, height: 568 });
+      await surveyApp(page);
+      let release;
+      const held = new Promise((resolve) => (release = resolve));
+      if (state === 'Sphere already open') {
+        await page.locator('#keySphere').click();
+        await page.locator('.sphereview').waitFor();
+      } else
+        await page.route('**/sphereView.js', async (route) => {
+          await held;
+          await route.fallback();
+        });
+      try {
+        await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+        if (state === 'SPH asked first')
+          await page.locator('#keySphere').click();
+        await page.locator('#tab-dials').click();
+        await page.locator('#limitsGo').click();
+        await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+        await page.locator('#limitsStop').click();
+        await page.waitForFunction(
+          () => !document.getElementById('limitsGo').disabled,
+        );
+        await page.locator('#tab-glass').click();
+        release();
+        if (state === 'Find alone') {
+          await page.locator('.sphereview').waitFor({ state: 'attached' });
+          await page.waitForTimeout(300);
+          assert.ok(await page.locator('.sphereview').isHidden());
+          assert.equal(
+            await page.evaluate(() => document.activeElement.id),
+            'tab-glass',
+          );
+        } else {
+          await page.locator('.sphereview').waitFor();
+          assert.equal(await page.locator('.spherefind').isHidden(), true);
+        }
+        assert.equal(
+          await page.locator('#keySphere').getAttribute('aria-pressed'),
+          state === 'Find alone' ? 'false' : 'true',
+        );
+        await page.evaluate(() => {
+          globalThis.probe.holdProfiled = false;
+          globalThis.probe.resumeProfiled();
+        });
+        await page.waitForTimeout(1500);
+        assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+      } finally {
+        release();
+      }
+    },
+    20000,
+  ]),
   ...['at 200% zoom', 'with the stage bottom at y=2'].map((how) => [
     `Q1400: a native tap on SPH ${how} reveals the panorama and its toolbar`,
     async (page) => {
@@ -17711,16 +17887,31 @@ export const surveyRaceCases = [
     20000,
   ],
   ...[
-    // [letter typed, physical key, Dvorak]: the letter decides (Q1403).
+    // [letter typed, physical key, layout]: the letter decides (Q1403).
+    // Q1414: remapped A and another letter on physical KeyA (AZERTY).
     ['o', 'KeyS', 'Sphere'],
     ['r', 'KeyO', 'nothing'],
     ['s', 'Semicolon', 'SET'],
     ['o', 'KeyO', 'Sphere'],
+    ['a', 'KeyQ', 'All shots'],
+    ['q', 'KeyA', 'nothing'],
   ].map(([key, code, expected]) => [
     `Q1403: the letter ${key} on physical ${code} opens ${expected}`,
     async (page) => {
       await surveyApp(page);
+      await page.waitForFunction(
+        () => !document.getElementById('keyAll').disabled,
+      );
       await page.locator('#sound').focus();
+      // Every letter shortcut claims its key with preventDefault, so a
+      // window listener (after the document's) counts activations directly,
+      // without waiting for what they open (Q1414).
+      await page.evaluate(() => {
+        globalThis.probe.shortcuts = [];
+        addEventListener('keydown', (e) => {
+          if (e.defaultPrevented) globalThis.probe.shortcuts.push(e.key);
+        });
+      });
       const session = await page.context().newCDPSession(page);
       for (const type of ['keyDown', 'keyUp'])
         await session.send('Input.dispatchKeyEvent', {
@@ -17730,8 +17921,18 @@ export const surveyRaceCases = [
           text: type === 'keyDown' ? key : undefined,
           windowsVirtualKeyCode: key.toUpperCase().charCodeAt(0),
         });
-      await page.waitForTimeout(300);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.shortcuts),
+        expected === 'nothing' ? [] : [key],
+      );
       const pressed = (id) => page.locator(id).getAttribute('aria-pressed');
+      // Sphere shows (and presses SPH) once its view is built; wait for the
+      // expected state under the case deadline, not a fixed sample.
+      if (expected === 'Sphere')
+        await page.waitForFunction(
+          () => document.getElementById('keySphere').ariaPressed === 'true',
+        );
+      if (expected === 'All shots') await page.locator('#grid').waitFor();
       assert.equal(
         await pressed('#keySphere'),
         expected === 'Sphere' ? 'true' : 'false',
@@ -17739,6 +17940,10 @@ export const surveyRaceCases = [
       assert.equal(
         await pressed('#keySet'),
         expected === 'SET' ? 'true' : 'false',
+      );
+      assert.equal(
+        await page.locator('#grid').isVisible(),
+        expected === 'All shots',
       );
     },
   ]),
