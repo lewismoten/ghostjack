@@ -345,7 +345,7 @@ export function paintStrips(rows, step, done, sp, calib) {
 
 // deps: { snap(): Promise<ImageBitmap> (the chosen picture size), step(dx, dy): Promise<void> (one small move,
 // resolves once sent), pose(): { pan, tilt } (the page's estimate, only used to paint the sphere), moved(dx, dy) (measured displacement, including zero at a wall),
-// An ambiguous or cancelled measurement does not call moved. travelBy(dx): Promise<void>
+// An ambiguous or cancelled measurement, or a shift opposite to the step, does not call moved. travelBy(dx): Promise<void>
 // (one fast trip sideways by these units, resolves once the picture settles), cancelled(), note(text), update(state) }.
 // plan: { step (units), multi (several rows: bottom wall, then up by measured shifts), maxRows (8), hd, waitMs? }.
 // Rows never use the lens or limits: walls are found from measured shifts and rows are placed by them.
@@ -440,7 +440,9 @@ async function scanPictures(d, plan) {
       await d.step(-plan.step, 0);
       const cur = await settle(),
         match = measure(prev, cur),
-        s = match === null ? null : Math.abs(match);
+        // A significant shift toward +pan contradicts this -pan step (Q1475):
+        // leave it unmeasured, as for an ambiguous match.
+        s = match === null || match >= stillPx(cur) ? null : Math.abs(match);
       prev.bmp.close();
       prev = cur;
       if (s === null) {
@@ -602,7 +604,9 @@ async function scanPictures(d, plan) {
       await d.step(0, -plan.step);
       const cur = await settle(),
         match = measureV(prev, cur),
-        s = match === null ? null : Math.abs(match);
+        // Content sliding down means the camera tilted up, against this
+        // downward step (Q1475): leave it unmeasured, as for an ambiguous match.
+        s = match === null || match <= -stillV(cur) ? null : Math.abs(match);
       prev.bmp.close();
       prev = cur;
       if (s === null) {
@@ -646,7 +650,10 @@ async function scanPictures(d, plan) {
     ) {
       await d.step(0, plan.step);
       const cur = await settle(),
-        s = measureV(prev, cur);
+        match = measureV(prev, cur),
+        // Content sliding up means the camera tilted down, against this
+        // upward step (Q1475): leave it unmeasured, as for an ambiguous match.
+        s = match === null || match >= stillV(cur) ? null : match;
       prev.bmp.close();
       prev = cur;
       if (s === null) {

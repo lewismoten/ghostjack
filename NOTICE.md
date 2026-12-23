@@ -1133,3 +1133,13 @@ Codex fixed expanding-range All shots routing, bounded unresolved Strip scan
 retries, preserved Tape still infrared metadata, closed scan bitmaps on failed
 captures, announced calibration cancellation and released retired refresh
 connection descriptors (Q1467–Q1472). Browser regressions cover all six cases.
+
+Claude Opus (Claude Code, `claude-opus-5-5`) made Strip scan's left-wall
+search, bottom-wall search and climb to the next row treat a significant image
+shift against the commanded step as unmeasured, like the positive-pan path, so
+contrary motion leaves the bridge ticket open instead of settling a wrong pose
+(Q1475). Real-bridge regressions cover all three directions. Four older survey
+race cases now pass the All shots handler the click event it reads, so they
+reach their stale-response assertions (Q1476), and the dropped-nudge reconcile
+case advances the page clock only until the receipt arrives, with a variant for
+a reconcile that reaches the bridge after its movement guard (Q1477).
