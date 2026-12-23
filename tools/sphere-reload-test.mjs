@@ -16516,18 +16516,36 @@ export const surveyRaceCases = [
         body.focus();
       });
       await page.keyboard.press('1');
-      const current = () =>
-        page.evaluate(() =>
-          [...document.querySelectorAll('#keys [data-slot]')]
-            .filter((b) => b.getAttribute('aria-current') === 'location')
-            .map((b) => +b.dataset.slot),
+      // Q1435: read every slot's visual highlight and ARIA state, so a stale
+      // .at class or a non-location aria-current on an inactive slot fails.
+      const current = async () => {
+        const states = await page.evaluate(() =>
+          [...document.querySelectorAll('#keys [data-slot]')].map((b) => ({
+            slot: +b.dataset.slot,
+            at: b.classList.contains('at'),
+            aria: b.getAttribute('aria-current'),
+          })),
         );
+        assert.deepEqual(
+          states.map((s) => s.slot),
+          [1, 2, 3, 4, 5, 6, 7, 8, 9],
+        );
+        const lit = states.filter((s) => s.at).map((s) => s.slot);
+        const marked = states
+          .filter((s) => s.aria !== null && s.aria !== 'false')
+          .map((s) => s.slot);
+        assert.deepEqual(marked, lit, 'ARIA current matches the highlight');
+        for (const s of states)
+          if (s.at) assert.equal(s.aria, 'location', `slot ${s.slot}`);
+        return lit;
+      };
       await page.waitForFunction(
         () =>
           document
             .querySelector('#keys [data-slot="1"]')
             .getAttribute('aria-current') === 'location',
       );
+      assert.deepEqual(await current(), [1]);
       const travels = () =>
         page.evaluate(() => (globalThis.probe.travels ?? []).length);
       const before = await travels();
@@ -17543,9 +17561,19 @@ export const surveyRaceCases = [
     `Q1382/Q1386/Q1430: a second drag ended by ${how} leaves a settled pose that a stationary click keeps`,
     async (page) => {
       await page.setViewportSize({ width: 1024, height: 768 });
-      await surveyApp(page, { shots: nineShots(0), aimPan: 0 });
+      // Q1437: the Sphere variant renders the real scene, so the model's
+      // moving color is observed as well as the pose text.
+      const withScene = how === 'Sphere';
+      await surveyApp(page, { shots: nineShots(0), aimPan: 0, withScene });
       await settleFirstSnapshot(page);
       await statusIs(page, /^Fresh frame/);
+      if (withScene)
+        await page.waitForFunction(() => !!globalThis.gjSceneMoving);
+      const sceneMoving = () =>
+        withScene
+          ? page.evaluate(() => globalThis.gjSceneMoving())
+          : Promise.resolve(null);
+      assert.equal(await sceneMoving(), withScene ? false : null);
       const moves = () => page.evaluate(() => globalThis.probe.moves);
       const start = await moves();
       const box = await page.locator('#model').boundingBox();
@@ -17572,6 +17600,7 @@ export const surveyRaceCases = [
           'Pan +10 · Tilt 0 (estimated, moving)',
       );
       assert.equal(await moves(), start + 1);
+      assert.equal(await sceneMoving(), withScene ? true : null);
       // Press the model again, before the second step goes out.
       await page.mouse.move(x, y);
       await page.mouse.down();
@@ -17594,6 +17623,7 @@ export const surveyRaceCases = [
           'Pan +10 · Tilt 0 (estimated)',
           'Sphere settled the pose before pointer release',
         );
+        assert.equal(await sceneMoving(), false, 'Sphere settled the color');
         await page.mouse.up();
         await page.clock.fastForward(9000);
         await page.keyboard.press('Escape');
@@ -17613,10 +17643,34 @@ export const surveyRaceCases = [
         await page.locator('#pose').textContent(),
         'Pan +10 · Tilt 0 (estimated)',
       );
-      // A stationary click aims at the real pose: nothing to send.
-      await page.mouse.move(x, y);
-      await page.mouse.down();
-      await page.mouse.up();
+      // The model's color settled with the label, before the stationary
+      // click below could clear it.
+      assert.equal(await sceneMoving(), withScene ? false : null);
+      // A stationary click aims at the real pose: nothing to send. Q1434:
+      // click through an actionable locator and require that the model
+      // itself received the press and release, so an inert or covered stage
+      // cannot pass by swallowing the click.
+      await page.evaluate(() => {
+        const m = document.getElementById('model');
+        globalThis.modelClicks = [];
+        for (const type of ['pointerdown', 'pointerup'])
+          m.addEventListener(
+            type,
+            (e) => globalThis.modelClicks.push([e.type, e.pointerType]),
+            { capture: true },
+          );
+      });
+      assert.equal(
+        await page.locator('#cameraStage').evaluate((el) => el.inert),
+        false,
+      );
+      await page
+        .locator('#model')
+        .click({ position: { x: x - box.x, y: y - box.y }, timeout: 5000 });
+      assert.deepEqual(await page.evaluate(() => globalThis.modelClicks), [
+        ['pointerdown', 'mouse'],
+        ['pointerup', 'mouse'],
+      ]);
       await page.clock.runFor(5000);
       assert.equal(await moves(), start + 1);
       assert.equal(
@@ -18723,7 +18777,14 @@ export const surveyRaceCases = [
       undefined,
       true,
     ],
-  ].map(([name, id, forget]) => [
+    // Q1436: a second Forget, from a nonempty generation to a new one.
+    [
+      'Q1436: an identical legacy frame written after a second Forget',
+      undefined,
+      true,
+      'prior-generation',
+    ],
+  ].map(([name, id, forget, prior]) => [
     `${name} has ${forget ? 'a known' : 'an unknown'} age after Jack-in is canceled`,
     async (page) => {
       const peer = forget ? await page.context().newPage() : null;
@@ -18732,17 +18793,29 @@ export const surveyRaceCases = [
         await openApp(peer, false, false);
       }
       const at = await page.evaluate(() => Date.now() + 3_600_000);
-      await page.evaluate(storeLastFrame, ['red', at, undefined, id]);
+      if (prior)
+        await page.evaluate(
+          (prior) => localStorage.setItem('ghostjack-forget-generation', prior),
+          prior,
+        );
+      await page.evaluate(storeLastFrame, ['red', at, prior, id]);
       const record = () =>
         page.evaluate(() => localStorage.getItem('lastFrame'));
       const original = await record();
+      assert.equal(JSON.parse(original).forget, prior);
       const connect = await openApp(page, false, false);
       const age = page.locator('#lastAge');
+      // Q1438: the age only counts when it is shown with the picture.
+      const shownAge = async () => {
+        assert.ok(await page.locator('#snap').isVisible(), 'picture shown');
+        assert.ok(await age.isVisible(), 'age shown');
+        return age.textContent();
+      };
       assert.equal(await stageColor(page), 'red');
-      assert.equal(await age.textContent(), '(age unknown)');
+      assert.equal(await shownAge(), '(age unknown)');
       await page.clock.setSystemTime(at + 60_000);
       await page.clock.fastForward(1000);
-      assert.equal(await age.textContent(), '(age unknown)');
+      assert.equal(await shownAge(), '(age unknown)');
 
       await holdJackInWithEmptyStage(page, connect);
       if (peer) {
@@ -18754,6 +18827,8 @@ export const surveyRaceCases = [
             localStorage.getItem('ghostjack-forget-generation'),
           );
           assert.ok(generation);
+          // A second Forget moves to a new nonempty generation (Q1436).
+          if (prior) assert.notEqual(generation, prior);
           await peer.evaluate(storeLastFrame, ['red', at, generation]);
           assert.deepEqual(JSON.parse(await record()), {
             ...JSON.parse(original),
@@ -18766,16 +18841,10 @@ export const surveyRaceCases = [
       await jackOut(page);
       await page.evaluate(() => globalThis.probe.resumeStatus());
       assert.equal(await stageColor(page), 'red');
-      assert.equal(
-        await age.textContent(),
-        forget ? '(1 min ago)' : '(age unknown)',
-      );
+      assert.equal(await shownAge(), forget ? '(1 min ago)' : '(age unknown)');
       if (!forget) assert.equal(await record(), original);
       await page.clock.fastForward(60_000);
-      assert.equal(
-        await age.textContent(),
-        forget ? '(2 min ago)' : '(age unknown)',
-      );
+      assert.equal(await shownAge(), forget ? '(2 min ago)' : '(age unknown)');
       if (id !== undefined) {
         // Reusing the same malformed ID and timestamp on different bytes
         // must take the legacy path too, this time recognizing a new frame.
@@ -18787,7 +18856,7 @@ export const surveyRaceCases = [
         await connect('A');
         await statusIs(page, /Lost the angle/);
         assert.equal(await stageColor(page), 'blue');
-        assert.equal(await age.textContent(), '(2 min ago)');
+        assert.equal(await shownAge(), '(2 min ago)');
       }
     },
   ]),

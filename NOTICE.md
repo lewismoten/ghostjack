@@ -1055,3 +1055,12 @@ and keep surrogate pairs whole (Q1424); slots are grouped by their full
 reasons, not shortened copies (Q1425). Each validated frame keeps the infrared
 state seen with it for its grid cell and stored thumbnail (Q1426). Browser
 regressions cover each case.
+
+Claude Opus 5.5 (Claude Code, `claude-opus-5-5`) tightened the Q1429–Q1432
+browser regressions. The All shots cancel cases compare every slot's highlight
+and current-location state (Q1435). The second-drag cases click the model
+through an actionable locator and require that it received the press and
+release (Q1434), and the Sphere variant renders the real scene to confirm the
+model's moving color settles with its pose (Q1437). A second Forget from a
+nonempty generation now has its own frame-age case (Q1436), and those age
+checks require the age to be visible beside the restored picture (Q1438).
