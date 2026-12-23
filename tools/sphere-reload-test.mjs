@@ -40,6 +40,9 @@ async function openApp(
         appSource +=
           '\nglobalThis.testSphere = sphereNow; globalThis.testSaveSphere = () => sphereKeep.save();\n';
       }
+    } else if (isolate === 'ir-poll') {
+      // Run the page's own infrared status poll on demand (Q1426).
+      appSource += '\nglobalThis.testPollIR = () => pollIR();\n';
     } else if (isolate === 'say-jobs') {
       // A read-only observer on the speech job records (Q1291).
       appSource +=
@@ -13061,9 +13064,9 @@ const nineShots = (pan, name = 's') =>
 // A bridge whose nine shots are loaded and whose first snapshot has settled.
 async function surveyApp(
   page,
-  { shots, calibrated, aimPan, panLimit, paused, withScene } = {},
+  { shots, calibrated, aimPan, panLimit, paused, withScene, isolate = '' } = {},
 ) {
-  const connect = await openApp(page, false, false, '', withScene);
+  const connect = await openApp(page, false, false, isolate, withScene);
   // Paused: no timer fires until the test advances the clock.
   if (paused)
     await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
@@ -13100,7 +13103,7 @@ async function surveyApp(
 }
 // Hold the survey's final checkpoint and expose completion of the real click
 // handler, including its status update after the encoder and storage settle.
-async function startHeldSurvey(page, lastProgress) {
+async function startHeldSurvey(page, lastProgress, wait = true) {
   await page.evaluate((lastProgress) => {
     const probe = globalThis.probe;
     const encode = HTMLCanvasElement.prototype.toBlob;
@@ -13120,7 +13123,7 @@ async function startHeldSurvey(page, lastProgress) {
     button.click();
     button.onclick = start;
   }, lastProgress);
-  await page.waitForFunction(() => globalThis.probe.releasePanorama);
+  if (wait) await page.waitForFunction(() => globalThis.probe.releasePanorama);
 }
 
 async function chooseFineAim(page) {
@@ -16969,6 +16972,354 @@ export const surveyRaceCases = [
         lines.at(-1),
         `No shots taken. 9 failed (shots 1, 2, 3, 4, 5, 6, 7, 8, 9): ${why}.`,
       );
+    },
+    30_000,
+  ]),
+  ...['acknowledged', 'held reply'].map((phase) => [
+    `Q1422: All shots waits out a nudge (${phase}) before it pictures the first stop`,
+    async (page) => {
+      const held = phase === 'held reply';
+      // Acknowledged: slot 1 is the nudge's destination, so its stop needs no
+      // trip. Held reply: every slot is at the start pose, which the nudge's
+      // acknowledgment then moves the estimate off.
+      await surveyApp(page, {
+        shots: nineShots((n) => (held ? 0 : n === 1 ? 10 : 30)),
+        aimPan: 0,
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      // Only a slot at the start pose has a thumbnail from the first frame.
+      if (held)
+        await page.waitForFunction(() =>
+          localStorage.getItem('gm-shotpics:' + location.origin + '/A:slot:1'),
+        );
+      const old = await rawPics(page);
+      await colorSnapshots(page, 'red');
+      const profiled = () =>
+        page.evaluate(
+          () =>
+            (globalThis.probe.snapshotUrls ?? []).filter(
+              (s) => s === 'profiled',
+            ).length,
+        );
+      await page.evaluate((held) => {
+        globalThis.probe.holdMove = held;
+        globalThis.probe.holdTravel = !held;
+        globalThis.probe.travelMs = 100;
+      }, held);
+      await nudgeRight(page);
+      if (held) await page.waitForFunction(() => globalThis.probe.resumeMove);
+      else await statusIs(page, /^Nudged one small step/);
+      await page.locator('#keyAll').press('a');
+      await statusIs(page, /^All shots: waiting for the previous move\.$/);
+      assert.equal(await profiled(), 0, 'no picture while the nudge is out');
+      // The camera reaches its destination: every later frame is blue.
+      await colorSnapshots(page, 'blue');
+      if (held) {
+        await page.evaluate(() => {
+          globalThis.probe.holdMove = false;
+          globalThis.probe.resumeMove();
+        });
+        await page.waitForFunction(
+          () =>
+            document.getElementById('pose').textContent ===
+            'Pan +10 · Tilt 0 (estimated)',
+        );
+        await page.clock.runFor(100);
+        assert.equal(await profiled(), 0, 'no picture while settling');
+        assert.equal(
+          await page.locator('#status').textContent(),
+          'All shots: waiting for the previous move.',
+        );
+      }
+      await page.clock.runFor(700);
+      if (held)
+        for (let i = 0; i < 40; i++) {
+          if (
+            /^All shots taken/.test(await page.locator('#status').textContent())
+          )
+            break;
+          await page.clock.runFor(250);
+        }
+      await page.waitForFunction(() =>
+        document.querySelector('#grid [data-cell="1"]').matches('.fresh'),
+      );
+      assert.equal(await stageColor(page, '#grid [data-cell="1"] img'), 'blue');
+      await page.waitForFunction(
+        ([old, slots]) => {
+          const raw = globalThis.testStoredPictures(
+            'gm-shotpics:' + location.origin + '/A',
+          );
+          const before = JSON.parse(old || '{}');
+          const now = JSON.parse(raw || '{}');
+          return slots.every((n) => now[n]?.u && now[n].u !== before[n]?.u);
+        },
+        [old, held ? [1, 2, 3, 4, 5, 6, 7, 8, 9] : [1]],
+      );
+      const records = (await shotPicRecords(page)).A;
+      const blue = (rgb) => {
+        const [r, g, b] = String(rgb).split(',').map(Number);
+        return r < 60 && g < 60 && b > 200;
+      };
+      for (const n of held ? [1, 2, 3, 4, 5, 6, 7, 8, 9] : [1])
+        assert.ok(blue(records[n]), `slot ${n} holds the arrival frame`);
+      if (held) {
+        assert.equal(
+          await page.locator('#status').textContent(),
+          'All shots taken. Press one to go there.',
+        );
+        assert.deepEqual(
+          await page.evaluate(() =>
+            globalThis.probe.travelRequests.map((t) => t.dx),
+          ),
+          [-10],
+        );
+      } else {
+        assert.equal(await profiled(), 1);
+        await page.evaluate(() => {
+          globalThis.probe.holdTravel = false;
+          globalThis.probe.resumeTravel?.();
+        });
+      }
+    },
+    30_000,
+  ]),
+  ...['closed early', 'open', 'newer line'].map((order) => [
+    `Q1423: a deferred startup frame (Sphere ${order}) keeps the survey result and a failed panorama save visible`,
+    async (page) => {
+      const shots = nineShots(0);
+      for (const shot of shots.slice(1)) shot.crop = [0, 0, 0.5, 0.5];
+      await surveyApp(page, { calibrated: true, shots, paused: true });
+      await page.evaluate(() => (globalThis.probe.failProfiledFrom = 1));
+      await startHeldSurvey(
+        page,
+        'Lost the angle. Shots 2, 3, 4, 5, 6, 7, 8, 9 failed: failed.',
+      );
+      await page.keyboard.press('o');
+      await page.locator('.sphereview').waitFor();
+      const result =
+        'Only 1 of 9 shots taken. 8 failed (shots 2, 3, 4, 5, 6, 7, 8, 9): failed.';
+      const status = page.locator('#status');
+      assert.equal(await status.textContent(), result);
+      if (order !== 'open') {
+        await page.locator('.sphereview').press('Escape');
+        await page.locator('.sphereview').waitFor({ state: 'hidden' });
+      }
+      if (order === 'newer line') await chooseFineAim(page);
+      const shown =
+        order === 'newer line' ? 'Aim speed: fine (4 a step).' : result;
+      if (order === 'open')
+        await page.evaluate(() => {
+          globalThis.probe.snapshotResponse = Response.json(
+            { error: 'failed' },
+            { status: 500 },
+          );
+        });
+      else await colorSnapshots(page, 'red');
+      await page.clock.fastForward(500);
+      await page.waitForFunction(() =>
+        globalThis.probe.snapshotUrls.includes('full'),
+      );
+      if (order === 'open')
+        await page.waitForFunction(
+          () => !document.getElementById('frameNotice').hidden,
+        );
+      else await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.snapshotUrls),
+        ['profiled', 'profiled', 'full'],
+      );
+      assert.equal(await status.textContent(), shown);
+      await page.evaluate(() => {
+        globalThis.probe.releasePanorama(true);
+        return globalThis.probe.surveyDone;
+      });
+      assert.equal(
+        await status.textContent(),
+        order === 'newer line'
+          ? shown
+          : result + ' Panorama could not be saved.',
+      );
+      if (order === 'open') {
+        assert.equal(
+          await page.locator('#frameNotice').textContent(),
+          'First frame failed: failed.',
+        );
+        await page.locator('.sphereview').press('Escape');
+        await page.locator('.sphereview').waitFor({ state: 'hidden' });
+        // axe schedules its own timers.
+        await page.clock.resume();
+        await checkNoticeAccessibility(page);
+      } else {
+        assert.ok(await page.locator('#frameNotice').isHidden());
+        assert.equal(await lastFrameColor(page), 'red');
+      }
+    },
+    30_000,
+  ]),
+  ...[
+    ['Q1424 mixed short and long', 'busy', 'z'.repeat(1024), false],
+    ['Q1424 mixed, failed save', 'busy', 'z'.repeat(1024), true],
+    [
+      'Q1425 shared prefix',
+      'x'.repeat(95) + ' pan guard',
+      'x'.repeat(95) + ' tilt guard',
+      false,
+    ],
+  ].map(([name, first, second, save]) => [
+    `${name}: travel refusals keep every live announcement bounded and name the latest slots`,
+    async (page) => {
+      // With a save, slot 1 is pictured at the start pose so the panorama
+      // has something to keep; its encode is then failed.
+      await surveyApp(page, {
+        calibrated: save,
+        // A running clock would let a timed autosave take the panorama
+        // before the final checkpoint whose encode this case fails.
+        paused: save,
+        shots: nineShots((n) =>
+          save ? ([0, 10][n - 1] ?? 20) : n === 1 ? 10 : 20,
+        ),
+        // An explicit aim reply would drop the calibrated lens.
+        aimPan: save ? undefined : 0,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.evaluate((first) => {
+        const probe = globalThis.probe;
+        probe.travelStatus = 429;
+        probe.travelError = first;
+        probe.holdTravel = true;
+        probe.lines = [];
+        new MutationObserver((records) => {
+          for (const record of records)
+            for (const node of record.addedNodes)
+              probe.lines.push(node.textContent);
+        }).observe(document.getElementById('status'), { childList: true });
+      }, first);
+      // The status when the final checkpoint encodes, with a save.
+      const lastProgress = `Lost the angle. Shots 3, 4, 5, 6, 7, 8, 9 failed: ${second.slice(0, 95)}….`;
+      if (save) await startHeldSurvey(page, lastProgress, false);
+      else await page.locator('#keyAll').press('a');
+      await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        const resume = probe.resumeTravel;
+        delete probe.resumeTravel;
+        resume();
+      });
+      // The second trip waits out the bridge's one-move-a-second pacing.
+      while (
+        !(await page.evaluate(
+          () =>
+            globalThis.probe.travelRequests.length === 2 &&
+            !!globalThis.probe.resumeTravel,
+        ))
+      )
+        await page.clock.runFor(200);
+      await page.evaluate((second) => {
+        const probe = globalThis.probe;
+        probe.travelError = second;
+        probe.holdTravel = false;
+        probe.resumeTravel();
+      }, second);
+      if (save) {
+        await page.waitForFunction(() => globalThis.probe.releasePanorama);
+        await page.evaluate(() => {
+          globalThis.probe.releasePanorama(true);
+          return globalThis.probe.surveyDone;
+        });
+      } else await statusIs(page, /^No shots taken/);
+      const lines = await page.evaluate(() => globalThis.probe.lines);
+      for (const line of lines) {
+        assert.ok(line.length <= 160, `${line.length} units: ${line}`);
+        assert.ok(line.isWellFormed());
+      }
+      const final = lines.at(-1);
+      const latest = save
+        ? 'Shots 3, 4, 5, 6, 7, 8, 9'
+        : 'Shots 2, 3, 4, 5, 6, 7, 8, 9';
+      const head = save
+        ? `Only 1 of 9 shots taken. 8 failed (shots 2, 3, 4, 5, 6, 7, 8, 9). ${latest} failed: `
+        : `No shots taken. 9 failed (shots 1, 2, 3, 4, 5, 6, 7, 8, 9). ${latest} failed: `;
+      const tail = save ? '. Panorama could not be saved.' : '.';
+      assert.ok(final.startsWith(head), final);
+      assert.ok(final.endsWith('…' + tail), final);
+      const shown = final.slice(head.length, -tail.length - 1);
+      assert.ok(shown.length > 0 && second.startsWith(shown), final);
+      assert.equal(final.length, 160);
+      assert.equal(await page.locator('#status').textContent(), final);
+    },
+    30_000,
+  ]),
+  ...['during', 'after'].map((when) => [
+    `Q1426: a thumbnail decoded after an infrared poll (${when} the next trip) keeps its own frame's flag`,
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : 20)),
+        aimPan: 0,
+        isolate: 'ir-poll',
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.waitForFunction(() =>
+        localStorage.getItem('gm-shotpics:' + location.origin + '/A:slot:1'),
+      );
+      const old = (await storedPics(page))[1].u;
+      await colorSnapshots(page, 'red');
+      await holdDecodes(page, true, { profiledOnly: true });
+      await page.evaluate(() => (globalThis.probe.holdTravel = true));
+      await page.locator('#keyAll').press('a');
+      await page.waitForFunction(
+        () => globalThis.probe.resumeTravel && globalThis.probe.heldDecodes,
+      );
+      const cell = page.locator('#grid [data-cell="1"]');
+      assert.equal(await stageColor(page, '#grid .fresh img'), 'red');
+      assert.equal(
+        await cell.evaluate((b) => b.classList.contains('ir')),
+        false,
+      );
+      await page.keyboard.press('o');
+      await page.locator('.sphereview').waitFor();
+      const finishTrip = async () => {
+        await page.evaluate(() => {
+          globalThis.probe.holdTravel = false;
+          globalThis.probe.resumeTravel();
+        });
+        await page.waitForFunction(
+          () =>
+            document.getElementById('pose').textContent ===
+            'Pan +20 · Tilt 0 (estimated)',
+        );
+      };
+      if (when === 'after') await finishTrip();
+      // The next status poll reports infrared while the thumbnail decodes.
+      await page.evaluate(() => {
+        globalThis.probe.statusBody = JSON.stringify({
+          night: 'auto',
+          inNightVision: true,
+        });
+      });
+      await page.evaluate(() => globalThis.testPollIR());
+      await page.waitForFunction(() =>
+        document.getElementById('stage').classList.contains('ir'),
+      );
+      await page.evaluate(async () => {
+        globalThis.probe.releaseDecodes();
+        await Promise.all(globalThis.probe.decodes);
+      });
+      await page.waitForFunction(
+        (old) =>
+          JSON.parse(
+            globalThis.testStoredPictures(
+              'gm-shotpics:' + location.origin + '/A',
+            ) || '{}',
+          )[1]?.u !== old,
+        old,
+      );
+      assert.equal((await shotPicRecords(page)).A[1], 'red');
+      assert.equal((await storedPics(page))[1].ir, false);
+      if (when === 'during') await finishTrip();
     },
     30_000,
   ]),

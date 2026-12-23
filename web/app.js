@@ -116,8 +116,19 @@ function setStatus(t, bad, owner) {
   $('status').textContent = t;
   if (bad) snd.sfx.error();
 }
+// Each All shots run owns its announcements with its own symbol.
+const surveyOwnsStatus = () =>
+  typeof statusOwner === 'symbol' && statusOwner.description === 'survey';
+// A frame failure that must not replace a survey result or a newer line in
+// the status gets its own notice instead (Q1423).
+function setFrameNotice(message = '') {
+  $('frameNotice').textContent = message;
+  $('frameNotice').hidden = !message;
+  if (message) snd.sfx.error();
+}
 function setConnectionState(state, first = false) {
   setLiveNotice();
+  setFrameNotice();
   const on = state === 'connected';
   const offline = state === 'disconnected';
   // A job this connection was following keeps going without it: its last
@@ -741,6 +752,12 @@ async function snapshot(
   stopLive();
   // A queued capture may still owe the cache a frame after Tape takes the stage.
   const generation = showOnStage ? ++displayGeneration : null;
+  // A startup frame owed behind a survey never replaces its result, nor any
+  // newer line that replaced that result before this frame finished (Q1423).
+  const behindSurvey = () =>
+    auto &&
+    request.initialSnapshotPending &&
+    (request.initialSnapshotBehindSurvey || surveyOwnsStatus());
   // A frame asked for while a nudge is still traveling may be shown, but it
   // cannot supply a preset, and the settled refresh stays owed (Q1232).
   const settleLeft = nudgeRemaining(request);
@@ -808,6 +825,7 @@ async function snapshot(
     const bitmap = await createImageBitmap(blob);
     bitmap.close();
     if (!captureCurrent()) return false;
+    capture.ir = ir; // this frame's own infrared state (Q1426)
     const frame = {
       at: capture.takenAt,
       id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
@@ -825,7 +843,11 @@ async function snapshot(
     // the display. Only the current display owner may show it or report success.
     if (!isCurrent()) return false;
     showImage(blob, snapshotAlt, sourceCrop, frame);
-    if (!(auto && request.initialSnapshotPending && sphereWanted))
+    setFrameNotice();
+    if (!(
+      behindSurvey() ||
+      (auto && request.initialSnapshotPending && sphereWanted)
+    ))
       setStatus(
         auto
           ? 'Fresh frame.'
@@ -848,18 +870,20 @@ async function snapshot(
         'Stale',
         'Previous camera frame, shown after a failed refresh',
       );
-    setStatus(
-      afterArrival
-        ? `Arrived. Frame refresh failed: ${e.message}`
-        : `Lost the angle. Snapshot failed: ${e.message}`,
-      true,
-    );
+    const failure = afterArrival
+      ? `Arrived. Frame refresh failed: ${e.message}`
+      : `Lost the angle. Snapshot failed: ${e.message}`;
+    // Behind a survey result, both failures stay visible (Q1423).
+    if (behindSurvey())
+      setFrameNotice(`First frame failed: ${surveyErrorDetail(e.message)}.`);
+    else setStatus(failure, true);
     foley.staticBurst();
     return { current: true, captured: false };
   } finally {
     // A superseding zoom still owes the first capture if it aborted this one.
     if (!signal.aborted) {
       request.initialSnapshotPending = false;
+      delete request.initialSnapshotBehindSurvey;
       // A refused nudge may re-arm this obligation after a fenced capture
       // finishes. Its completed signal must no longer look in flight.
       if (request.initialSnapshotSignal === signal)
@@ -1857,9 +1881,18 @@ async function move(dx, dy, quiet, afterArrival = false) {
   // The camera can move before its acknowledgment reaches us.
   invalidatePoseFrames(request);
   const pendingGeneration = request.poseGeneration;
+  // All shots waits for this nudge's reply and settling time before it plans
+  // a route or takes its first picture (Q1422). The pose is shared by every
+  // Jack-in to this address, so the record lives there.
+  let nudgeDone;
+  const nudge = new Promise((resolve) => (nudgeDone = resolve));
+  (request.pose.nudges ??= new Set()).add(nudge);
   try {
     const accepted = await trackedMove(request, dx, dy);
     acceptMovement(request, accepted.dx, accepted.dy, accepted.ticket);
+    // The camera is still traveling for this step's budget (Q1232), timed on
+    // the monotonic clock (Q1234), even if another Jack-in owns the page now.
+    request.settlesAt = request.pose.settlesAt = performance.now() + TRAVEL_MS;
     if (request !== bridgeRequest) return false;
     foley.servo(TRAVEL_MS / 1000);
     if (dx) request.blocked[dx > 0 ? 'l' : 'r'] = false;
@@ -1870,9 +1903,6 @@ async function move(dx, dy, quiet, afterArrival = false) {
     }
     showPose();
     wallCheck(request, dx, dy, before, beforeLive);
-    // The camera is still traveling for this step's budget (Q1232), timed on
-    // the monotonic clock (Q1234).
-    request.settlesAt = performance.now() + TRAVEL_MS;
     request.arrivalRefreshSignal = afterArrival ? signal : null;
     if (!liveOn) scheduleSnapshot(TRAVEL_MS + 300);
     if (!quiet) setStatus('Nudged one small step.');
@@ -1908,6 +1938,9 @@ async function move(dx, dy, quiet, afterArrival = false) {
     }
     setStatus(`Lost the angle. Move failed: ${e.message}`, true);
     return false;
+  } finally {
+    request.pose.nudges.delete(nudge);
+    nudgeDone();
   }
 }
 // Reading the picture cheaply: a 32 x 18 gray copy of the live video, when it is playing and readable.
@@ -3141,38 +3174,51 @@ function closeGrid() {
 // switches bridges invalidates it, and its pending reads are aborted (Q757).
 let surveyGeneration = 0,
   surveyController = null;
+// Every survey announcement fits one live-region write (Q1419, Q1424).
+const SURVEY_LINE_MAX = 160;
+const surveyDetail = (message) =>
+  message?.trim().replace(/\s+/g, ' ') || 'no detail available';
 // The same short detail goes in the visible status and its live announcement.
-function surveyErrorDetail(message) {
-  const detail = message?.trim().replace(/\s+/g, ' ') || 'no detail available';
-  if (detail.length <= 96) return detail;
+// `max` counts UTF-16 units, the ellipsis included.
+function surveyErrorDetail(message, max = 96) {
+  const detail = surveyDetail(message);
+  if (detail.length <= max) return detail;
   // Leave room for the ellipsis and keep a surrogate pair together.
-  const end = detail.codePointAt(94) > 0xffff ? 94 : 95;
-  return detail.slice(0, end) + '…';
+  const end = Math.max(0, max - 1);
+  const cut = end && detail.codePointAt(end - 1) > 0xffff ? end - 1 : end;
+  return detail.slice(0, cut) + '…';
 }
 function shotList(slots, label = 'Shot') {
   return `${label}${slots.length > 1 ? 's' : ''} ${slots.join(', ')}`;
 }
 function failedShots(slots, reason) {
-  return `${shotList(slots)} failed: ${reason}.`;
+  return `${shotList(slots)} failed: ${surveyErrorDetail(reason)}.`;
 }
-function failureSummary(ctl, completed) {
+// The whole announcement: its slot lists and any suffix come first, and the
+// latest reason gets what is left of the line (Q1424). Slots are grouped by
+// their full reasons, never by a shortened display copy (Q1425).
+function failureSummary(ctl, completed, prefix = '', suffix = '') {
   const slots = [...ctl.failures.keys()].sort((a, b) => a - b);
   const sameReason = slots.filter((n) => ctl.failures.get(n) === ctl.lastWhy);
   const summary = completed
     ? `${slots.length} failed (${shotList(slots, 'shot')})`
     : `${shotList(slots)} failed`;
-  return sameReason.length === slots.length
-    ? `${summary}: ${ctl.lastWhy}.`
-    : `${summary}. ${failedShots(sameReason, ctl.lastWhy)}`;
+  const head =
+    sameReason.length === slots.length
+      ? `${prefix}${summary}: `
+      : `${prefix}${summary}. ${shotList(sameReason)} failed: `;
+  const tail = `.${suffix}`;
+  const room = SURVEY_LINE_MAX - head.length - tail.length;
+  return head + surveyErrorDetail(ctl.lastWhy, Math.min(96, room)) + tail;
 }
 function stopSurvey() {
   const ctl = surveyController;
   if (ctl && statusOwner === ctl.statusOwner) {
     let result = ctl.result;
-    if (!result) {
-      result = 'All shots stopped.';
-      if (ctl.failures.size) result += ' ' + failureSummary(ctl, false);
-    }
+    if (!result)
+      result = ctl.failures.size
+        ? failureSummary(ctl, false, 'All shots stopped. ')
+        : 'All shots stopped.';
     setStatus(result, false, ctl.statusOwner);
   }
   surveyGeneration++;
@@ -3180,6 +3226,27 @@ function stopSurvey() {
   if (surveyController?.scanOwner)
     scanReleasesCamera(surveyController.request, surveyController.scanOwner);
   surveyController = null;
+}
+// Time left in the newest acknowledged nudge on this address, whichever
+// Jack-in sent it (Q1422).
+function nudgeSettling(request) {
+  const settlesAt = Math.max(
+    request.settlesAt ?? 0,
+    request.pose?.settlesAt ?? 0,
+  );
+  return Math.min(TRAVEL_MS, settlesAt - performance.now());
+}
+// Waits up to ms, or until the survey is stopped.
+function surveyPause(ms, signal) {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done);
+  });
 }
 // Bound a stalled read independently of the physical trip's ceiling.
 const SURVEY_SHOT_MS = 20000;
@@ -3273,9 +3340,14 @@ async function survey(keyboard) {
   ctl.request = bridgeRequest;
   ctl.failures = new Map();
   ctl.statusOwner = Symbol('survey');
+  // The first frame this connection still owes now arrives behind this
+  // survey's announcements (Q1423).
+  if (bridgeRequest.initialSnapshotPending)
+    bridgeRequest.initialSnapshotBehindSurvey = true;
   const tell = (text, bad) => setStatus(text, bad, ctl.statusOwner);
+  // Each slot keeps its full reason; announcements shorten it (Q1425).
   const recordFailure = (slots, why) => {
-    ctl.lastWhy = surveyErrorDetail(why);
+    ctl.lastWhy = surveyDetail(why);
     for (const n of slots) ctl.failures.set(n, ctl.lastWhy);
   };
   const request = bridgeRequest,
@@ -3327,9 +3399,23 @@ async function survey(keyboard) {
     }
   }
   showGrid(keyboard);
-  if (request.trip) {
+  // A trip, or a nudge whose reply or settling time is still outstanding,
+  // leaves the estimate or the camera in motion. Planning from it, or taking
+  // the first picture during it, would file a transit frame as a shot (Q1422).
+  for (;;) {
+    const nudges = [...(request.pose?.nudges ?? [])];
+    const settling = nudgeSettling(request);
+    if (!request.trip && !nudges.length && settling <= 0) break;
     tell('All shots: waiting for the previous move.');
-    await request.trip.finished;
+    if (request.trip) await request.trip.finished;
+    else if (nudges.length)
+      await Promise.race([
+        Promise.all(nudges),
+        new Promise((resolve) =>
+          ctl.signal.addEventListener('abort', resolve, { once: true }),
+        ),
+      ]);
+    else await surveyPause(settling, ctl.signal);
     if (!current()) return;
   }
   const route = shortestRoute(
@@ -3392,6 +3478,9 @@ async function survey(keyboard) {
             // Paint the validated bitmap at this stop, before its read releases it.
             if (!st.crop && canPaintFrame(request))
               painted = paintFrame(bmp, cap) || painted;
+            // The infrared state seen with this frame labels its grid cell
+            // and its stored thumbnail alike; a later poll cannot (Q1426).
+            capture.ir = ir;
             return blob;
           },
         );
@@ -3403,7 +3492,7 @@ async function survey(keyboard) {
           img.src = URL.createObjectURL(blob);
           img.hidden = false;
           b.classList.add('fresh');
-          b.classList.toggle('ir', ir);
+          b.classList.toggle('ir', capture.ir);
         }
         // A validated stop owns these pixels even if the next recall cancels
         // the survey. Its bridge, slot definitions and capture stamp still apply.
@@ -3438,9 +3527,16 @@ async function survey(keyboard) {
         ? lastReached.slots[0]
         : 0;
     renderKeys();
-    ctl.result = ctl.failures.size
-      ? `${taken.length ? `Only ${taken.length} of 9 shots taken` : 'No shots taken'}. ${failureSummary(ctl, true)}`
-      : 'All shots taken. Press one to go there.';
+    const resultLine = (suffix = '') =>
+      ctl.failures.size
+        ? failureSummary(
+            ctl,
+            true,
+            `${taken.length ? `Only ${taken.length} of 9 shots taken` : 'No shots taken'}. `,
+            suffix,
+          )
+        : `All shots taken. Press one to go there.${suffix}`;
+    ctl.result = resultLine();
     // All slots are accounted for even while this connection saves its pixels.
     const saved = painted ? await sphereKeep.checkpoint() : undefined;
     // Cancellation can publish the count before the final save settles.
@@ -3451,7 +3547,7 @@ async function survey(keyboard) {
     )
       tell(
         saved === false
-          ? `${ctl.result} Panorama could not be saved.`
+          ? resultLine(' Panorama could not be saved.')
           : ctl.result,
         ctl.failures.size > 0 || saved === false,
       );
@@ -3982,7 +4078,15 @@ async function rememberShotPic(
     const { cap, takenAt } = capture;
     const [u, order] = await Promise.all([thumbOf(blob, 320), capture.order]);
     if (request !== bridgeRequest || !current()) return;
-    const pic = { u, at: captureStamp(), cap, takenAt, order, ir };
+    // Captures label their own infrared state when validated (Q1426).
+    const pic = {
+      u,
+      at: captureStamp(),
+      cap,
+      takenAt,
+      order,
+      ir: capture.ir ?? ir,
+    };
     for (const { n, pose, edit } of targets) {
       if (
         (edit && request.slotEdits[n - 1] !== edit) ||
