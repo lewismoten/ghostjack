@@ -105,9 +105,12 @@ tickets whose displacements still need to be saved. A Strip scan step also sends
 is listed in `unmeasured` until a write settles it (with the measured
 displacement, or zero after Find limits). Every browser and device reading the
 record treats the pose as unknown while a ticket it has not measured itself is
-listed there, and no other write clears one. A write with `settle.reset` also
-drops listed tickets the open list has already pruned. A tracked travel commits
-its clamped displacement, advances the revision, and returns the resulting `aim`
+listed there. If an unmeasured ticket leaves the 32-ticket open window, the
+bridge persists `evictedUnmeasured: true`. The pose stays unknown even after all
+remaining open tickets settle. A successful Find limits sends its reset ID and
+`settle.measuredThrough`, the last ticket issued when it started. The bridge
+clears the flag only if that count still matches. A tracked travel commits its
+clamped displacement, advances the revision, and returns the resulting `aim`
 record with its receipt. Its ticket is already closed. A reconnect can read the
 endpoint even if the original page never received the receipt. A tracked move
 with an `attempt` ID is also written to a bounded journal in `aim.json` (never

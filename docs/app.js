@@ -111,7 +111,11 @@ const sharedUnmeasured = (state) =>
   );
 // A Strip scan step moved the camera by an amount no picture has measured.
 const stripUnmeasured = (state) =>
-  !!(state?.stripSteps.length || sharedUnmeasured(state).length);
+  !!(
+    state?.stripSteps.length ||
+    state?.sharedAim?.evictedUnmeasured ||
+    sharedUnmeasured(state).length
+  );
 // Find limits and Strip scan both need pictures to establish where the neck is.
 const poseLost = (request) =>
   !!(request?.pose?.findInterrupted || stripUnmeasured(request?.pose));
@@ -1507,15 +1511,31 @@ function showRange() {
 // including acceptances that arrive after another connection has taken over.
 const bridgePoses = new Map();
 const aimWriter = crypto.getRandomValues(new Uint32Array(4)).join('-');
+const validCachedStep = (step) =>
+  typeof step?.attempt === 'string' &&
+  /^[\w-]{1,64}$/.test(step.attempt) &&
+  Number.isFinite(step.dx) &&
+  Number.isFinite(step.dy) &&
+  (step.ticket === undefined ||
+    (Number.isSafeInteger(step.ticket) && step.ticket > 0));
+function readCachedAim(key) {
+  try {
+    const record = JSON.parse(store.get(key, 'null'));
+    const steps = record?.stripSteps;
+    if (
+      steps === undefined ||
+      (Array.isArray(steps) && steps.every(validCachedStep))
+    )
+      return record;
+  } catch {
+    /* no usable copy in this browser */
+  }
+  return null;
+}
 function restoreLocalAim(request) {
   const key = `gm-aim:${base}`;
   if (!bridgePoses.has(key)) {
-    let mine;
-    try {
-      mine = JSON.parse(store.get(key, 'null'));
-    } catch {
-      /* no usable copy in this browser */
-    }
+    const mine = readCachedAim(key);
     // Older pendingPose caches have no recoverable delta. Their coordinates
     // remain a fallback for axes missing from the shared record.
     bridgePoses.set(key, {
@@ -1598,16 +1618,9 @@ const ticketClosed = (state, ticket) =>
   ticket <= state.sharedAim?.issued &&
   !state.sharedAim.openMoves?.includes(ticket);
 function otherTabSteps(state) {
-  let stored;
-  try {
-    stored = JSON.parse(store.get(state.key, 'null'))?.stripSteps;
-  } catch {
-    return [];
-  }
-  if (!Array.isArray(stored)) return [];
+  const stored = readCachedAim(state.key)?.stripSteps ?? [];
   return stored.filter(
     (step) =>
-      typeof step?.attempt === 'string' &&
       !state.knownSteps?.has(step.attempt) &&
       !state.stripSteps.some((mine) => mine.attempt === step.attempt) &&
       !ticketClosed(state, step.ticket),
@@ -1832,7 +1845,11 @@ async function flushAim(request) {
   const revision = request.sharedAim?.revision;
   if (!request.sharedAim || revision !== undefined || tickets.length)
     body.settle = { revision: revision ?? -1, tickets, writer: aimWriter };
-  if (body.settle && reset?.id) body.settle.reset = reset.id;
+  if (body.settle && reset?.id) {
+    body.settle.reset = reset.id;
+    if (reset.measuredThrough !== undefined)
+      body.settle.measuredThrough = reset.measuredThrough;
+  }
 
   // A Find finishing during an older write waits for its queued calibration
   // to reach the bridge before offering the automatic sweep.
@@ -1976,6 +1993,10 @@ async function loadAim(request, current) {
   }
 }
 function showPoseLabel() {
+  if (atSlot && poseLost(poseRequest)) {
+    atSlot = 0;
+    renderKeys();
+  }
   // Offline, a timed-out trip's pose is unknown until a reconnect checks it.
   if (
     moveReplyPending(poseRequest) ||
@@ -3797,13 +3818,9 @@ async function survey(keyboard) {
     else stops.push({ ...s, key, slots: [n] });
   }
   const pending = new Set(stops);
-  const nextRoute = () =>
-    shortestRoute(
-      { pan, tilt },
-      [...pending].filter((st) => !beyondLimits(st.pan, st.tilt)),
-    );
-  let route = nextRoute();
-  tell(`All shots: ${route.length} stops on the shortest route.`);
+  const reachableStops = () =>
+    [...pending].filter((st) => !beyondLimits(st.pan, st.tilt));
+  tell(`All shots: ${reachableStops().length} stops on the shortest route.`);
   // What really happened at each stop (taken, above): only a stop the camera
   // reached and answered with a readable picture counts as taken.
   for (let k = 0; k < stops.length; k++) {
@@ -3815,14 +3832,10 @@ async function survey(keyboard) {
     // A rejected picture can mean the pose was lost under this run (Q1478).
     if (poseLost(request)) return endLost();
     // Retain unvisited stops: shared limits can expand while a picture is held.
-    route = nextRoute();
+    const route = shortestRoute({ pan, tilt }, reachableStops());
     const st = route[0];
     if (!st) break;
     pending.delete(st);
-    if (beyondLimits(st.pan, st.tilt)) {
-      recordFailure(st.slots, excludedShot);
-      continue;
-    }
     for (const n of st.slots) gridCell(n).classList.add('now');
     const dx = Math.round(st.pan - pan),
       dy = Math.round(st.tilt - tilt);
@@ -6220,7 +6233,7 @@ function decodeStripPicture(blob, signal) {
 }
 async function stripScan(st, o) {
   if (!aimReady() || finding || sweeping || stripping) return;
-  if (bridgeRequest.pose.stripSteps.length) {
+  if (stripUnmeasured(bridgeRequest.pose)) {
     const message =
       'Position unknown. Run Find limits before another Strip scan.';
     stripView.note(message);
@@ -6550,6 +6563,7 @@ $('limitsGo').onclick = async (event) => {
   stopSurvey();
   closeGrid();
   const request = bridgeRequest;
+  const measuredThrough = request.sharedAim?.issued;
   const run = (findRun = {
     sphere: sph.createSphere(),
     controller: new AbortController(),
@@ -6694,6 +6708,7 @@ $('limitsGo').onclick = async (event) => {
         request.pose.moves.push({ dx: 0, dy: 0, ticket });
     request.pose.stripSteps = [];
     request.pose.reset = {
+      measuredThrough,
       id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
       revision: request.sharedAim?.revision,
       writer: aimWriter,

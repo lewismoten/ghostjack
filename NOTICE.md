@@ -1157,3 +1157,9 @@ tickets, and only a successful bridge read or write clears them, so a reload
 whose aim read fails still shows the warning (Q1481). Browser regressions cover
 each case, including an idle tab, a separate device and a partial outage across
 a reload.
+
+Hermes Agent (OpenAI Codex, `gpt-6.2-astra`) kept unmeasured Strip scan steps
+visible across ticket eviction, blocked repeat scans from a fresh browser, and
+cleared the selected shot when its location became uncertain. Jack in recovers
+from malformed cached steps. Survey tests mark the held frame, and route
+planning skips a redundant range check (Q1482–Q1487).
