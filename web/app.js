@@ -1625,37 +1625,50 @@ function cachePose(state) {
   // Another tab's unmeasured steps in this browser's shared copy stay there
   // until the bridge closes their tickets: a tab that never sent them cannot
   // clear them by writing its own pose (Q1460).
-  const stripSteps = [...state.stripSteps, ...otherTabSteps(state)];
+  const stored = readCachedAim(state.key);
+  const stripSteps = [...state.stripSteps, ...otherTabSteps(state, stored)];
   if (stripSteps.length) record.stripSteps = stripSteps;
-  // The bridge's shared warning survives a reload whose aim read fails. A
-  // stored ticket goes only once this page's own bridge record shows it
-  // measured; another tab's older record cannot drop it (Q1481).
-  const remote = new Set(knownUnmeasured(state));
-  for (const ticket of storedUnmeasured(state))
-    if (!(
-      state.sharedAim &&
-      ticket <= state.sharedAim.issued &&
-      !state.sharedAim.unmeasured?.includes(ticket)
-    ))
-      remote.add(ticket);
-  // Bounded like the bridge's own open list.
-  if (remote.size) record.sharedUnmeasured = [...remote].slice(-32);
+  // Issuing a ticket advances issued without a revision bump. Settling it
+  // advances revision without issuing a ticket. An empty observation counts
+  // too, so a stale tab cannot undo either change with a local cache write.
+  const shared = state.sharedAim;
+  const current =
+    Number.isSafeInteger(shared?.revision) &&
+    Number.isSafeInteger(shared.issued) &&
+    Array.isArray(shared.unmeasured) &&
+    (shared.revision > (stored?.warningRevision ?? -1) ||
+      (shared.revision === stored.warningRevision &&
+        shared.issued >= stored.warningIssued));
+  if (current) {
+    record.warningRevision = shared.revision;
+    record.warningIssued = shared.issued;
+    // An older cache has no counters. Its tickets beyond this observation
+    // stay pending until a bridge read can speak for them.
+    const later = Array.isArray(stored?.sharedUnmeasured)
+      ? stored.sharedUnmeasured.filter(
+          (ticket) => Number.isSafeInteger(ticket) && ticket > shared.issued,
+        )
+      : [];
+    record.sharedUnmeasured = [...shared.unmeasured, ...later].slice(-32);
+  } else if (Array.isArray(stored?.sharedUnmeasured)) {
+    record.warningRevision = stored.warningRevision;
+    record.warningIssued = stored.warningIssued;
+    record.sharedUnmeasured = stored.sharedUnmeasured;
+  } else if (knownUnmeasured(state).length) {
+    // Caches and bridges from before the warning counters.
+    record.sharedUnmeasured = knownUnmeasured(state);
+  }
   // Likewise the bridge's flag for unmeasured tickets it no longer lists. It
   // is stored with the revision that showed it: only a later revision, which
   // a successful read or write brought this page, can report it cleared. A
-  // peer still holding an older record keeps it (Q1498).
-  const evicted = cachedEvictedMark(state);
+  // peer still holding an older record keeps it (Q1498), and a stale tab
+  // whose counters trail the stored ones cannot set it again either.
+  const stale =
+    !!shared && !current && Number.isSafeInteger(stored?.warningRevision);
+  const evicted = stale ? evictedMark(stored) : cachedEvictedMark(state);
   if (evicted) record.evictedUnmeasured = evicted;
   if (state.findInterrupted) record.findInterrupted = true;
   store.set(state.key, JSON.stringify(record));
-}
-function storedUnmeasured(state) {
-  try {
-    const stored = JSON.parse(store.get(state.key, 'null'))?.sharedUnmeasured;
-    return Array.isArray(stored) ? stored.filter(Number.isInteger) : [];
-  } catch {
-    return [];
-  }
 }
 // A stored evicted-uncertainty mark: { revision } of the bridge record that
 // showed it, or null.
@@ -1693,9 +1706,8 @@ const ticketClosed = (state, ticket) =>
   ticket != null &&
   ticket <= state.sharedAim?.issued &&
   !state.sharedAim.openMoves?.includes(ticket);
-function otherTabSteps(state) {
-  const stored = readCachedAim(state.key)?.stripSteps ?? [];
-  return stored.filter(
+function otherTabSteps(state, stored) {
+  return (stored?.stripSteps ?? []).filter(
     (step) =>
       !state.knownSteps?.has(step.attempt) &&
       !state.stripSteps.some((mine) => mine.attempt === step.attempt) &&
@@ -1838,6 +1850,18 @@ function reconcileAim(request, shared) {
       invalidatePoseFrames(bridgeRequest);
   }
 }
+const legacyAimFields = [
+  'updated',
+  'pan',
+  'tilt',
+  'panMin',
+  'panMax',
+  'tiltMin',
+  'tiltMax',
+  'fovH',
+  'fovV',
+  'tiltDegPerUnit',
+];
 // Read the bridge's shared aim again before and during a position-dependent
 // run. A connected peer learns otherwise only when its own write conflicts,
 // so another tab's stopped Strip scan step, travel or measured move would
@@ -1847,6 +1871,7 @@ async function refreshSharedAim(request, current) {
   for (let tries = 0; tries < 3; tries++) {
     if (request.pose.writing) await request.pose.writing;
     if (!current()) return false;
+    const known = request.sharedAim;
     let shared;
     try {
       shared = await bridgeJson('/api/aim', undefined, 5000);
@@ -1857,26 +1882,41 @@ async function refreshSharedAim(request, current) {
     if (!shared || typeof shared !== 'object' || Array.isArray(shared))
       return false;
     // A write that began during the read settles first; then read again.
-    if (request.pose.writing) continue;
-    const known = request.sharedAim;
-    // A write bumps the revision; a nudge or Strip scan step issues a ticket.
+    if (request.pose.writing || known !== request.sharedAim) continue;
+    const legacy = shared.revision === undefined && shared.issued === undefined;
     if (
+      [shared.revision, shared.issued].some(
+        (n) => n !== undefined && (!Number.isSafeInteger(n) || n < 0),
+      ) ||
+      legacyAimFields.some(
+        (key) => shared[key] != null && !Number.isFinite(shared[key]),
+      ) ||
+      (legacy && !legacyAimFields.some((key) => Number.isFinite(shared[key])))
+    )
+      return false;
+    const changed =
+      request.aimUnknown ||
       !known ||
-      (shared.revision !== undefined && shared.revision !== known.revision) ||
-      (shared.issued !== undefined && shared.issued !== known.issued)
-    ) {
+      shared.revision !== known.revision ||
+      shared.issued !== known.issued ||
+      (legacy && legacyAimFields.some((key) => shared[key] !== known[key]));
+    if (changed) {
       reconcileAim(request, shared);
-      cachePose(request.pose);
-      showPose(true, false);
+      const recover = request.aimUnknown;
+      request.aimUnknown = false;
+      if (recover && (request.pose.moves.length || request.pose.reset))
+        saveAim(false, request);
+      else cachePose(request.pose);
     }
     // Another connection's trip is still moving the camera. This page's own
     // settled trip can still be listed while its done notice is in flight.
-    if (
+    const adoptTrip =
       shared.trip &&
       !request.trip &&
-      shared.trip.travelId !== request.settledTravelId
-    )
-      resumeTrip(request, shared.trip);
+      shared.trip.travelId !== request.settledTravelId;
+    if (adoptTrip) resumeTrip(request, shared.trip);
+    if (changed || adoptTrip) showPose(true, false);
+    if (adoptTrip) updateAimControls();
     return true;
   }
   return false;
@@ -3928,7 +3968,10 @@ async function survey(keyboard) {
     lastReached = null;
   const aimRead = await refreshSharedAim(request, current);
   if (!current()) return;
-  if (request.trip) await request.trip.finished;
+  if (request.trip) {
+    tell('All shots: waiting for the previous move.');
+    await request.trip.finished;
+  }
   if (!current()) return;
   // A stopped Strip scan step moved the camera by an unmeasured amount: every
   // picture could land beside its shot (Q1440). The same holds once the pose
@@ -3972,7 +4015,10 @@ async function survey(keyboard) {
     if (!current()) return;
     // A failed probe does not stop the physical move. Resume the route only
     // after that move's guard has settled, using its accepted pose.
-    if (request.trip) await request.trip.finished;
+    if (request.trip) {
+      tell('All shots: waiting for the previous move.');
+      await request.trip.finished;
+    }
     if (!current()) return;
     // A rejected picture can mean the pose was lost under this run (Q1478).
     if (poseLost(request)) return endLost();
