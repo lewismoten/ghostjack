@@ -1183,3 +1183,13 @@ Codex (`gpt-6.2-astra`) fixed goto so it keeps checking for arrival after a
 failed thumbnail (Q1496) and made travel completion return a clean 400 for a
 JSON null body (Q1497). Bridge regressions cover thumbnail recovery, the
 settling deadline, and the validation response.
+
+Claude Opus 5.5 (`claude-opus-5-5`) made All shots end the same way on its last
+stop as on earlier ones when the pose is found lost there, so the
+current-location mark is never restored on an unmeasured pose by coordinate
+equality alone, even when all nine slots share one stop (Q1500). It also made
+Find limits read the bridge's ticket count at Start instead of copying an idle
+connection's stale record, so one Find clears evicted uncertainty, and made
+Find report a range saved with a step still unmeasured rather than announcing
+recovery (Q1501). Browser regressions cover the shared final stop and a remote
+ticket issued before and during Find.

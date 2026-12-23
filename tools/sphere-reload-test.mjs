@@ -27518,6 +27518,181 @@ const crossFrameCases = [
 ];
 surveyRaceCases.push(...crossFrameCases);
 
+// ---- Q1500-Q1501: the last survey stop and Find limits' ticket count ----
+
+const finalStopFindCases = [
+  [
+    'Q1500: pose loss found on the last shared survey stop leaves no current-location mark',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          // All nine slots share the center stop: the first stop is the last.
+          await configureShots(page, nineShots(0));
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await page.clock.runFor(1200);
+          await page.locator('#keyAll').press('1');
+          await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+          await page.locator('#keyAll').press('a');
+          await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+          // Another client stops a step while the picture is held; the
+          // survey's live read discovers it before filing the picture.
+          assert.equal(await remoteUnmeasuredStep(request), 200);
+          await page.evaluate(() => {
+            globalThis.probe.holdProfiled = false;
+            globalThis.probe.resumeProfiled();
+          });
+          const status = await surveyEnds(page);
+          // Inspect both marks before another keypress.
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Strip scan step unmeasured/,
+          );
+          assert.equal(await page.locator('#keys .at').count(), 0);
+          assert.equal(
+            await page.locator('#keys [aria-current="location"]').count(),
+            0,
+          );
+          assert.equal(await page.locator('#grid .fresh').count(), 0);
+          assert.equal(await page.locator('#grid .now').count(), 0);
+          assert.match(
+            status,
+            /^All shots stopped\. A Strip scan step ended unmeasured/,
+          );
+          assert.deepEqual(client.movements, []);
+        },
+      );
+    },
+    40_000,
+  ],
+  ...['before', 'during'].map((when) => [
+    `Q1501: Find limits from an idle tab reads the ticket count at Start (remote ticket ${when} the run)`,
+    async (page) => {
+      const seed = {
+        pan: 0,
+        tilt: 0,
+        revision: 1,
+        issued: 33,
+        openMoves: [],
+        unmeasured: [],
+        resets: [],
+        evictedUnmeasured: true,
+      };
+      await withBridge(
+        async ({ request }) => {
+          const connect = await openApp(page, false, false, 'strip-guard');
+          await page.clock.pauseAt(
+            await page.evaluate(() => Date.now() + 10000),
+          );
+          const writes = [];
+          let reads = 0;
+          await page.route('**/A/api/**', async (route) => {
+            const req = route.request();
+            const path = new URL(req.url()).pathname.slice(2);
+            let res, json;
+            try {
+              res = await request(path, {
+                method: req.method(),
+                body: req.postData() ?? undefined,
+              });
+              json = await res.json();
+            } catch {
+              return route.abort().catch(() => {});
+            }
+            if (path === '/api/aim' && req.method() === 'POST')
+              writes.push([req.postDataJSON(), res.status]);
+            if (path === '/api/aim' && req.method() === 'GET') reads++;
+            return route.fulfill({ status: res.status, json });
+          });
+          await page.evaluate(() => (globalThis.probe.realAimBridge = 'A'));
+          await connect('A');
+          await aimReady(page);
+          await settleFirstSnapshot(page);
+          await page.clock.runFor(1200);
+          const get = async () => (await request('/api/aim')).json();
+          // Another client's tracked move: this idle tab last saw ticket 33.
+          const remoteMove = async () =>
+            (
+              await request('/api/move', {
+                method: 'POST',
+                body: JSON.stringify({ dx: 4, dy: 0, trackAim: true }),
+              })
+            ).json();
+          if (when === 'before') assert.equal((await remoteMove()).ticket, 34);
+          assert.equal((await get()).evictedUnmeasured, true);
+          // The real Find algorithm drives the textured synthetic motor;
+          // its aim reads and writes reach the production bridge.
+          await page.evaluate(() => {
+            const fetch = window.fetch;
+            window.fetch = (url, options) => {
+              const path = new URL(url).pathname;
+              if (
+                (path === '/A/api/move' || path === '/A/api/travel') &&
+                !JSON.parse(options.body).trackAim
+              ) {
+                const bridge = globalThis.probe.realAimBridge;
+                globalThis.probe.realAimBridge = undefined;
+                try {
+                  return fetch(url, options);
+                } finally {
+                  globalThis.probe.realAimBridge = bridge;
+                }
+              }
+              return fetch(url, options);
+            };
+            document.getElementById('limitsSweep').checked = false;
+          });
+          await installFindRoom(page);
+          const readsBefore = reads;
+          await page.locator('#limitsGo').evaluate((b) => b.click());
+          let issued = false;
+          const status = () => page.locator('#status').textContent();
+          await advanceFindUntil(page, async () => {
+            // Once Start has read the count, a ticket follows it.
+            if (when === 'during' && !issued && reads > readsBefore) {
+              issued = true;
+              assert.equal((await remoteMove()).ticket, 34);
+            }
+            return /range saved|Range measured/i.test(await status());
+          });
+          const live = await get();
+          const vouched = writes.filter(([body]) => body.settle?.reset);
+          assert.equal(vouched.length, 1);
+          assert.equal(vouched[0][1], 200);
+          assert.equal(
+            vouched[0][0].settle.measuredThrough,
+            when === 'before' ? 34 : 33,
+          );
+          if (when === 'before') {
+            // One Find on an idle tab clears eviction the first time.
+            assert.equal(live.evictedUnmeasured, false);
+            assert.match(await status(), /Estimated range saved\.$/);
+            assert.doesNotMatch(
+              await page.locator('#pose').textContent(),
+              /unmeasured/,
+            );
+          } else {
+            // A ticket issued during calibration keeps its uncertainty, and
+            // the status says so instead of announcing recovery.
+            assert.equal(live.evictedUnmeasured, true);
+            assert.match(await status(), /still unmeasured/);
+            assert.match(
+              await page.locator('#pose').textContent(),
+              /unmeasured/,
+            );
+          }
+        },
+        undefined,
+        { aimSource: JSON.stringify(seed) },
+      );
+    },
+    60_000,
+  ]),
+];
+surveyRaceCases.push(...finalStopFindCases);
+
 // Shared browser fixtures for the storage suite.
 export {
   openApp,
