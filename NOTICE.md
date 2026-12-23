@@ -1000,3 +1000,9 @@ as a guard for Q1378 (Q1395). It added browser regressions that fail without
 the guard that keeps a shot's newer steps moving when a held preview ends, and
 without the press-time retirement of a preview whose capture never took effect
 (Q1397).
+
+OpenAI Codex fixed All shots cancellation during the first Sphere load, kept
+completed capture results during the final panorama save, and preserved failed
+slots and a bounded explanation across later stops (Q1405–Q1407, Q1410). It
+added browser coverage for those cases and strengthened the old-finger capture
+and canceled-shot reason assertions (Q1408–Q1409).

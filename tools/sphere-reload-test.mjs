@@ -16466,49 +16466,211 @@ export const surveyRaceCases = [
     },
     30_000,
   ]),
-  [
-    'Q1381/Q1396: canceling All shots right after a failed stop says the rest was stopped',
+  ...[
+    ['Q1381/Q1396/Q1409', 1024, 1, 'failed'],
+    ['Q1410 long detail', 320, 2, 'z'.repeat(8192)],
+    ['Q1410 empty detail', 320, 2, '   '],
+  ].map(([name, width, slots, detail]) => [
+    `${name}: canceling All shots right after a failed stop preserves its failure detail`,
     async (page) => {
-      await page.setViewportSize({ width: 1024, height: 768 });
+      await page.setViewportSize({ width, height: 768 });
       await surveyApp(page, {
-        shots: nineShots((n) => (n === 1 ? 0 : 30)),
+        shots: nineShots((n) => (n <= slots ? 0 : 30)),
         aimPan: 0,
       });
       await settleFirstSnapshot(page);
       await statusIs(page, /^Fresh frame/);
-      await page.locator('body').evaluate((body) => {
-        body.tabIndex = -1;
-        body.focus();
-      });
-      const before = await page.evaluate(
-        () => (globalThis.probe.travels ?? []).length,
-      );
-      await page.evaluate(() => {
-        globalThis.probe.failProfiledFrom = 0;
+      await page.evaluate((detail) => {
+        globalThis.probe.snapshotResponse = Response.json(
+          { error: detail },
+          { status: 503 },
+        );
         globalThis.probe.holdTravel = true;
-      });
-      await page.keyboard.press('a');
-      // The first stop (shot 1, where the camera is) fails its picture, and
-      // the trip to the second stop is held.
-      await page.waitForFunction(
-        (n) => (globalThis.probe.travels ?? []).length > n,
-        before,
+      }, detail);
+      await page.locator('#keyAll').press('a');
+      await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      const status = page.locator('#status');
+      const failure = (await status.textContent()).replace(
+        /^Lost the angle\. /,
+        '',
       );
-      await statusIs(page, /^Lost the angle\. Shot 1 failed: /);
+      if (slots === 1) assert.equal(failure, 'Shot 1 failed: failed.');
+      else if (detail.trim()) {
+        assert.ok(failure.length < 160, 'bounded live progress');
+        assert.match(failure, /^Shots 1, 2 failed: z+…\.$/);
+      } else assert.equal(failure, 'Shots 1, 2 failed: HTTP 503.');
       await page.keyboard.press('o');
       const panorama = page.getByRole('application', { name: /photo sphere/i });
       await panorama.waitFor();
       await page.evaluate(() => {
-        const probe = globalThis.probe;
-        probe.holdTravel = false;
-        probe.resumeTravel();
+        globalThis.probe.holdTravel = false;
+        globalThis.probe.resumeTravel();
       });
-      await page.clock.runFor(5000);
+      await page.clock.fastForward(5000);
       await page.keyboard.press('Escape');
       await panorama.waitFor({ state: 'detached' });
-      assert.match(
+      const stopped = await status.textContent();
+      assert.equal(stopped, 'All shots stopped. ' + failure);
+      if (width === 320) {
+        assert.ok(stopped.length < 160, 'bounded cancellation announcement');
+        assert.equal(
+          await page.evaluate(() => document.documentElement.scrollWidth),
+          width,
+        );
+        if (detail.trim()) await checkNoticeAccessibility(page);
+      }
+    },
+    30_000,
+  ]),
+  [
+    'Q1405: a held Sphere import stops a three-stop survey at the trip already sent',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => Math.min(n - 1, 2) * 20),
+        aimPan: 0,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      let release;
+      const gate = new Promise((resolve) => (release = resolve));
+      const requested = page.waitForRequest('**/sphereView.js');
+      await page.route('**/sphereView.js', async (route) => {
+        await gate;
+        await route.fallback();
+      });
+      try {
+        await page.evaluate(() => {
+          globalThis.probe.failProfiledFrom = 0;
+          globalThis.probe.holdTravel = true;
+        });
+        await page.locator('#keyAll').press('a');
+        await page.waitForFunction(() => globalThis.probe.resumeTravel);
+        await statusIs(page, /^Lost the angle\. Shot 1 failed: failed\.$/);
+        const trips = () =>
+          page.evaluate(() => globalThis.probe.travelRequests.length);
+        assert.equal(await trips(), 1);
+        await page.keyboard.press('o');
+        await requested;
+        await page.evaluate(() => {
+          globalThis.probe.holdTravel = false;
+          globalThis.probe.resumeTravel();
+        });
+        await page.clock.runFor(5000);
+        assert.equal(
+          await trips(),
+          1,
+          'no second trip while Sphere is loading',
+        );
+        assert.equal(
+          await page.locator('#pose').textContent(),
+          'Pan +20 · Tilt 0 (estimated)',
+        );
+        release();
+        const panorama = page.getByRole('application', {
+          name: /photo sphere/i,
+        });
+        await panorama.waitFor();
+        await page.keyboard.press('Escape');
+        await panorama.waitFor({ state: 'detached' });
+        assert.equal(
+          await page.evaluate(() => document.activeElement.id),
+          'keyAll',
+        );
+        assert.equal(await trips(), 1);
+      } finally {
+        release();
+      }
+    },
+    30_000,
+  ],
+  ...[false, true].map((failed) => [
+    `Q1406: Sphere keeps a completed survey result during the final save after a ${failed ? 'failed' : 'successful'} last stop`,
+    async (page) => {
+      await surveyApp(page, {
+        calibrated: true,
+        shots: nineShots((n) => (failed && n > 1 ? 10 : 0)),
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.evaluate((failed) => {
+        if (failed) globalThis.probe.failProfiledFrom = 1;
+        const encode = HTMLCanvasElement.prototype.toBlob;
+        HTMLCanvasElement.prototype.toBlob = function (...args) {
+          const lastLine = document.getElementById('status').textContent;
+          if (
+            this.width !== 2048 ||
+            !(failed
+              ? lastLine.startsWith('Lost the angle. Shots 2,')
+              : lastLine === 'All shots: 1 of 1.')
+          )
+            return encode.apply(this, args);
+          HTMLCanvasElement.prototype.toBlob = encode;
+          globalThis.probe.releasePanorama = () => encode.apply(this, args);
+        };
+      }, failed);
+      await page.locator('#keyAll').press('a');
+      await page.waitForFunction(() => globalThis.probe.releasePanorama);
+      assert.equal(await page.locator('#grid .fresh').count(), failed ? 1 : 9);
+      const result = failed
+        ? 'Only 1 of 9 shots taken. 8 failed (shots 2, 3, 4, 5, 6, 7, 8, 9): failed.'
+        : 'All shots taken. Press one to go there.';
+      await page.keyboard.press('o');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      assert.ok(await page.locator('#grid').isHidden());
+      assert.equal(await page.locator('#status').textContent(), result);
+      await page.evaluate(() => globalThis.probe.releasePanorama());
+      await savedSphere(page, 'A');
+      await page.keyboard.press('Escape');
+      await panorama.waitFor({ state: 'detached' });
+      assert.equal(await page.locator('#status').textContent(), result);
+    },
+    30_000,
+  ]),
+  [
+    'Q1407: a later successful stop keeps the earlier failure in the cancellation summary',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => Math.min(n - 1, 2) * 20),
+        aimPan: 0,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      await page.evaluate(() => {
+        globalThis.probe.snapshotResponse = Response.json(
+          { error: 'sensor unavailable' },
+          { status: 503 },
+        );
+        globalThis.probe.holdTravel = true;
+      });
+      await page.locator('#keyAll').press('a');
+      await page.waitForFunction(() => globalThis.probe.resumeTravel);
+      await statusIs(
+        page,
+        /^Lost the angle\. Shot 1 failed: sensor unavailable\.$/,
+      );
+      await page.evaluate(() => {
+        delete globalThis.probe.snapshotResponse;
+        globalThis.probe.resumeTravel();
+      });
+      await page.waitForFunction(
+        () => globalThis.probe.travelRequests.length === 2,
+      );
+      await statusIs(page, /^All shots: 2 of 3\.$/);
+      assert.equal(await page.locator('#grid .fresh').count(), 1);
+      await page.keyboard.press('o');
+      const panorama = page.getByRole('application', { name: /photo sphere/i });
+      await panorama.waitFor();
+      await page.evaluate(() => {
+        globalThis.probe.holdTravel = false;
+        globalThis.probe.resumeTravel();
+      });
+      await page.clock.fastForward(5000);
+      await page.keyboard.press('Escape');
+      await panorama.waitFor({ state: 'detached' });
+      assert.equal(
         await page.locator('#status').textContent(),
-        /^All shots stopped\. Shot 1 failed: /,
+        'All shots stopped. Shot 1 failed: sensor unavailable.',
       );
     },
     30_000,
@@ -16829,9 +16991,29 @@ export const surveyRaceCases = [
         y: box.y + box.height / 2,
         id: 1,
       };
+      const model = page.locator('#model');
+      await model.evaluate((el) =>
+        el.addEventListener(
+          'pointerdown',
+          (e) => {
+            globalThis.probe.oldPointer = e.pointerId;
+          },
+          { once: true },
+        ),
+      );
+      const holdsOldPointer = () =>
+        model.evaluate((el) =>
+          el.hasPointerCapture(globalThis.probe.oldPointer),
+        );
       await touch('touchStart', [old]);
       await touch('touchMove', [{ ...old, x: old.x + 30 }]);
+      assert.equal(await holdsOldPointer(), true, 'old finger captured');
       await connect('B');
+      assert.equal(
+        await holdsOldPointer(),
+        false,
+        'old finger released on reconnect',
+      );
       await page.waitForFunction(
         () =>
           !document.getElementById('keySet').disabled &&
