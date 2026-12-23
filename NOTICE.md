@@ -1088,3 +1088,8 @@ Hermes Agent / OpenAI Codex (`gpt-6.2-astra`) added browser coverage for
 unchanged frame ages after Forget, successive Forget generations, and visible
 caption text. It also checked the model's rendered colors, pointer capture on a
 stationary press, and keyboard focus on saved-shot buttons (Q1445–Q1450).
+
+Codex (gpt-6.2-astra) fixed All shots travel after a shared range change and
+kept unmeasured Strip scan steps with the camera pose across Stop and reload.
+Browser regressions cover the range conflict and the survey, startup and manual
+snapshot paths that could save pictures under the wrong pose (Q1451–Q1453).

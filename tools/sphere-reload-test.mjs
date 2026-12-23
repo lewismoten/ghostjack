@@ -29,6 +29,13 @@ async function openApp(
     );
     if (isolate.startsWith('strip')) {
       appSource += '\nglobalThis.testOpenStrips = openStrips;\n';
+      if (isolate === 'strip-guard') {
+        // Await the real thumbnail encoder and its subsequent queued writes.
+        appSource += `
+const saveStripPic = rememberShotPic;
+rememberShotPic = (...args) => (globalThis.testStripPicWrite = saveStripPic(...args));
+`;
+      }
       if (isolate === 'strip-persistence') {
         const pacing =
           'while (current() && Date.now() - lastMove < 1100) await sleep(100);';
@@ -1850,7 +1857,7 @@ async function findIdle(page, disabled = false) {
 
 // Exercise the production aim store on a throwaway bridge. Only move, travel
 // and aim are forwarded to it. The camera is the withBridge stand-in.
-async function withAimBridge(page, start, test) {
+async function withAimBridge(page, start, test, isolate = '') {
   await withBridge(async ({ request, home }) => {
     const path = '/api/aim';
     assert.equal(
@@ -1860,7 +1867,7 @@ async function withAimBridge(page, start, test) {
     );
     const read = async () => (await request(path)).json();
     const attach = async (p) => {
-      const connect = await openApp(p, false, false);
+      const connect = await openApp(p, false, false, isolate);
       await p.clock.pauseAt(await p.evaluate(() => Date.now() + 10000));
       const client = { writes: [], movements: [], reconciles: [] };
       await p.route('**/A/api/**', async (route) => {
@@ -1895,6 +1902,7 @@ async function withAimBridge(page, start, test) {
           client.reconciles.push([res.status, json.receipt ?? null]);
         if (apiPath === '/api/move' || apiPath === '/api/travel') {
           client.movements.push([apiPath, res.status]);
+          if (res.ok) await client.moved?.(json);
           // The bridge accepted the move; the page never hears back.
           if (client.dropMove && res.ok) {
             client.dropMove = false;
@@ -17482,6 +17490,248 @@ export const surveyRaceCases = [
       }
     },
     30_000,
+  ]),
+  ...['held picture', 'travel pacing'].map((when) => [
+    `Q1451: All shots honors a conflicting shared range during ${when}`,
+    async (page) => {
+      const start = {
+        pan: 90,
+        tilt: 0,
+        panMin: -100,
+        panMax: 100,
+        tiltMin: -20,
+        tiltMax: 20,
+      };
+      await withAimBridge(
+        page,
+        start,
+        async (client, attach, read, replace) => {
+          await page.evaluate(
+            (s) => (globalThis.probe.shots = s),
+            nineShots((n) => (n === 1 ? 100 : -100)),
+          );
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          client.holdMove = true;
+          const held = new Promise((resolve) => (client.held = resolve));
+          await nudgeRight(page);
+          await held;
+          await page.locator('#keyAll').press('a');
+          await statusIs(page, /waiting for the previous move/);
+          await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+          client.holdMove = false;
+          client.release();
+          await page.waitForFunction(() =>
+            document.getElementById('pose').textContent.startsWith('Pan +100 '),
+          );
+          await page.clock.runFor(700);
+          await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+          const release = () =>
+            page.evaluate(() => {
+              globalThis.probe.holdProfiled = false;
+              globalThis.probe.resumeProfiled();
+            });
+          if (when === 'travel pacing') {
+            await release();
+            await page.locator('#grid [data-cell="2"].now').waitFor();
+          }
+          const { revision, openMoves } = await read();
+          assert.equal(openMoves.length, 1);
+          assert.equal(
+            (
+              await replace({
+                ...start,
+                panMin: -90,
+                panMax: 110,
+                settle: { revision, tickets: [] },
+              })
+            ).status,
+            200,
+          );
+          // Only advance to the debounced write. Observe the bounds the page
+          // adopted before letting its pacing timer or its next stop run.
+          await page.clock.runFor(100);
+          await page.waitForFunction(
+            () =>
+              JSON.parse(
+                localStorage.getItem('gm-aim:' + location.origin + '/A'),
+              )?.limits?.panMin === -90,
+          );
+          assert.deepEqual(
+            client.writes.map(([, status]) => status),
+            [409],
+          );
+          // The production bridge's movement guard runs on real time.
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+          if (when === 'held picture') {
+            await page.clock.runFor(800);
+            await page.waitForFunction(
+              () =>
+                !JSON.parse(
+                  localStorage.getItem('gm-aim:' + location.origin + '/A'),
+                ).moves,
+            );
+            const shared = await read();
+            assert.deepEqual(
+              [shared.pan, shared.panMin, shared.panMax, shared.openMoves],
+              [100, -90, 110, []],
+            );
+            await release();
+          }
+          for (let i = 0; i < 50; i++) {
+            if (
+              client.movements.length > 1 ||
+              /shots taken/i.test(await page.locator('#status').textContent())
+            )
+              break;
+            await page.clock.runFor(100);
+          }
+          assert.deepEqual(
+            client.movements,
+            [['/api/move', 200]],
+            `shared pan ${(await read()).pan} after route dispatch`,
+          );
+          await statusIs(
+            page,
+            /^Only 1 of 9 shots taken\. 8 failed \(shots 2, 3, 4, 5, 6, 7, 8, 9\): the shot is beyond the measured limits\./,
+          );
+          await page.clock.runFor(800);
+          await page.waitForFunction(
+            () =>
+              !JSON.parse(
+                localStorage.getItem('gm-aim:' + location.origin + '/A'),
+              ).moves,
+          );
+          assert.equal((await read()).pan, 100);
+          assert.deepEqual(
+            client.writes.map(([, status]) => status),
+            [409, 200],
+          );
+          assert.equal(await page.locator('#grid .fresh').count(), 1);
+        },
+      );
+    },
+    30_000,
+  ]),
+  ...[
+    ['Q1452', 'Stop before the first All shots'],
+    ['Q1452', 'reload before the startup frame'],
+    ['Q1453', 'Snapshot before the measuring frame'],
+  ].map(([issue, when]) => [
+    `${issue}: an unmeasured strip step fences ${when}`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read) => {
+          let motor = 0;
+          const motorFrame = () =>
+            colorSnapshots(page, motor === -4 ? 'red' : 'black');
+          client.moved = async ({ dx }) => {
+            motor += dx;
+            await motorFrame();
+          };
+          const configure = () =>
+            page.evaluate((s) => (globalThis.probe.shots = s), nineShots(0));
+          await configure();
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          await page.waitForFunction(() =>
+            localStorage.getItem(
+              'gm-shotpics:' + location.origin + '/A:slot:9',
+            ),
+          );
+          const old = await rawPics(page);
+          const originalColors = Object.values((await shotPicRecords(page)).A);
+          assert.equal(originalColors.length, 9);
+          assert.ok(!originalColors.includes('red'));
+          await page.clock.fastForward(3000);
+          await page.locator('#keySphere').press('o');
+          await page.locator('.sphereview').waitFor();
+          await page.evaluate(() => globalThis.testOpenStrips());
+          client.holdMove = true;
+          const held = new Promise((resolve) => (client.held = resolve));
+          await page
+            .getByRole('button', { name: /Start the strip scan/ })
+            .evaluate((b) => b.click());
+          for (let i = 0; i < 60 && !client.movements.length; i++) {
+            await page.clock.fastForward(250);
+            await page.waitForTimeout(20); // allow native decode and the bridge reply
+          }
+          await held;
+          const profiled = () =>
+            page.evaluate(
+              () =>
+                globalThis.probe.snapshotUrls.filter((s) => s === 'profiled')
+                  .length,
+            );
+          const before = await profiled();
+          assert.equal(before, 4);
+          assert.equal(motor, -4);
+          if (when.startsWith('Stop'))
+            await page
+              .getByRole('button', { name: 'Stop the strip scan' })
+              .evaluate((b) => b.click());
+          client.holdMove = false;
+          client.release();
+          await aimReady(page);
+          if (when.startsWith('Stop')) {
+            await page.clock.fastForward(3000);
+            await statusIs(page, /^Strip scan stopped/);
+            await page.locator('#keyAll').press('a');
+            await page.clock.fastForward(1500);
+            await page.waitForFunction(() =>
+              /^(All shots stopped|All shots taken)/.test(
+                document.getElementById('status').textContent,
+              ),
+            );
+          } else if (when.startsWith('reload')) {
+            assert.deepEqual((await read()).openMoves, [1]);
+            const again = await attach(page);
+            await configure();
+            await motorFrame();
+            await again.connect();
+            await settleFirstSnapshot(page);
+            await page.clock.runFor(1200);
+            await statusIs(page, /^Fresh frame/);
+            assert.deepEqual(again.movements, []);
+          } else {
+            await page.locator('#shot').evaluate((b) => b.click());
+            await statusIs(page, /Snapshot taken/);
+            assert.equal(await profiled(), before);
+          }
+          await page.evaluate(() => globalThis.testStripPicWrite);
+          await settleShotPics(page);
+          const colors = Object.values((await shotPicRecords(page)).A);
+          const result = {
+            fresh: await page.locator('#grid .fresh').count(),
+            colors: [...new Set(colors)],
+            poses: [
+              ...new Set(
+                Object.values(await storedPics(page)).map((p) => p.pose),
+              ),
+            ],
+          };
+          assert.deepEqual(result, {
+            fresh: 0,
+            colors: [...new Set(originalColors)],
+            poses: ['0,0,'],
+          });
+          assert.equal(await rawPics(page), old);
+          assert.deepEqual(client.movements, [['/api/move', 200]]);
+          if (when.startsWith('Stop')) {
+            await statusIs(page, /^All shots stopped\. A Strip scan step/);
+            assert.equal(await profiled(), before);
+          } else assert.equal(await stageColor(page), 'red');
+          if (issue === 'Q1452')
+            assert.deepEqual((await read()).openMoves, [1]);
+        },
+        'strip-guard',
+      );
+    },
+    40_000,
   ]),
   [
     'Q1440: a held Strip scan step keeps All shots from picturing or saving a stop',

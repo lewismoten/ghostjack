@@ -344,7 +344,7 @@ export function paintStrips(rows, step, done, sp, calib) {
 }
 
 // deps: { snap(): Promise<ImageBitmap> (the chosen picture size), step(dx, dy): Promise<void> (one small move,
-// resolves once sent), pose(): { pan, tilt } (the page's estimate, only used to paint the sphere), moved(dx, dy) (a step that was seen to move the picture), travelBy(dx): Promise<void>
+// resolves once sent), pose(): { pan, tilt } (the page's estimate, only used to paint the sphere), moved(dx, dy) (measured displacement, including zero at a wall), travelBy(dx): Promise<void>
 // (one fast trip sideways by these units, resolves once the picture settles), cancelled(), note(text), update(state) }.
 // plan: { step (units), multi (several rows: bottom wall, then up by measured shifts), maxRows (8), hd, waitMs? }.
 // Rows never use the lens or limits: walls are found from measured shifts and rows are placed by them.
@@ -423,6 +423,7 @@ export async function stripScan(d, plan) {
             'Too little image detail to confirm movement; scan stopped.',
           );
       } else if (s < stillPx(cur)) {
+        d.moved(0, 0);
         ambiguous = 0;
         if (++still >= WALL_STILLS) {
           wall = true;
@@ -461,7 +462,7 @@ export async function stripScan(d, plan) {
       if (shift >= stillPx(cur)) {
         row.moves = (row.moves || 0) + 1;
         d.moved(plan.step, 0);
-      }
+      } else d.moved(0, 0);
     }
     let Xc = 0,
       still = 0,
@@ -490,6 +491,7 @@ export async function stripScan(d, plan) {
         }
         ambiguous = 0;
         if (m < stillPx(cur)) {
+          d.moved(0, 0);
           cur.bmp.close();
           if (++still >= WALL_STILLS) {
             wall = true;
@@ -577,6 +579,7 @@ export async function stripScan(d, plan) {
             'Too little image detail to confirm tilt; coverage is partial.',
           );
       } else if (s < stillV(cur)) {
+        d.moved(0, 0);
         ambiguous = 0;
         if (i >= THROWAWAY && ++still >= WALL_STILLS) {
           wall = true;
@@ -620,6 +623,7 @@ export async function stripScan(d, plan) {
             'Too little image detail to confirm tilt; coverage is partial.',
           );
       } else if (Math.abs(s) < stillV(cur)) {
+        d.moved(0, 0);
         ambiguous = 0;
         if (i >= THROWAWAY && ++still >= WALL_STILLS) {
           top = true;
