@@ -1220,3 +1220,5 @@ Codex (`gpt-6.2-astra`) fixed aim settlement after a startup outage, refreshes
 from older bridges, ordering of shared Strip scan warnings across tabs, and
 motion feedback while All shots waits for a peer's trip. Browser regressions
 cover each fix (Q1506–Q1509).
+
+Codex (`gpt-6.2-astra`) fixed eviction clears and peer-trip aim (Q1518, Q1519).

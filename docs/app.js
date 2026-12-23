@@ -1603,7 +1603,7 @@ function restoreLocalAim(request) {
         ? mine.sharedUnmeasured.filter(Number.isInteger)
         : [],
       // The bridge's evicted-uncertainty flag as last seen here (Q1498).
-      cachedEvicted: !!evictedMark(mine),
+      cachedEvicted: evictedMark(mine),
       findInterrupted: mine?.findInterrupted === true || undefined,
     });
     // This tab now holds the restored steps and clears them itself (Q1460).
@@ -1658,14 +1658,9 @@ function cachePose(state) {
     // Caches and bridges from before the warning counters.
     record.sharedUnmeasured = knownUnmeasured(state);
   }
-  // Likewise the bridge's flag for unmeasured tickets it no longer lists. It
-  // is stored with the revision that showed it: only a later revision, which
-  // a successful read or write brought this page, can report it cleared. A
-  // peer still holding an older record keeps it (Q1498), and a stale tab
-  // whose counters trail the stored ones cannot set it again either.
-  const stale =
-    !!shared && !current && Number.isSafeInteger(stored?.warningRevision);
-  const evicted = stale ? evictedMark(stored) : cachedEvictedMark(state);
+  // An evicted ticket's warning carries the revision that showed it. A
+  // later calibration seen by any tab can clear it (Q1498, Q1518).
+  const evicted = cachedEvictedMark(state, stored, current);
   if (evicted) record.evictedUnmeasured = evicted;
   if (state.findInterrupted) record.findInterrupted = true;
   store.set(state.key, JSON.stringify(record));
@@ -1678,20 +1673,26 @@ function evictedMark(record) {
   if (!mark || typeof mark !== 'object') return null;
   return { revision: Number.isSafeInteger(mark.revision) ? mark.revision : -1 };
 }
-function cachedEvictedMark(state) {
+function cachedEvictedMark(state, record, current) {
   const shared = state.sharedAim;
-  if (shared?.evictedUnmeasured)
+  const stored = evictedMark(record);
+  if (!shared) {
+    // A peer can observe a calibration while this tab's aim read is down.
+    // Without counters an absent mark cannot clear the restored warning.
+    if (
+      stored ||
+      (Number.isSafeInteger(record?.warningRevision) &&
+        Number.isSafeInteger(record.warningIssued) &&
+        record.warningRevision > (state.cachedEvicted?.revision ?? -1))
+    )
+      state.cachedEvicted = stored;
+    return state.cachedEvicted;
+  }
+  if (!current && Number.isSafeInteger(record?.warningRevision)) return stored;
+  if (shared.evictedUnmeasured)
     return {
       revision: Number.isSafeInteger(shared.revision) ? shared.revision : -1,
     };
-  let stored = null;
-  try {
-    stored = evictedMark(JSON.parse(store.get(state.key, 'null')));
-  } catch {
-    /* no usable copy */
-  }
-  // Not yet reconciled: the flag restored at load still stands.
-  if (!shared) return stored ?? (state.cachedEvicted ? { revision: -1 } : null);
   if (
     stored &&
     !(
@@ -2900,6 +2901,20 @@ function resumeTrip(request, active) {
       const shared = await bridgeJson('/api/aim');
       if (!current()) return;
       if (shared.trip) {
+        // Before acknowledgment the trip has an ID but aim is still its origin.
+        // Adopt the committed estimate as soon as the bridge times the trip.
+        if (
+          Number.isFinite(shared.trip.remainingMs) &&
+          (active.remainingMs == null ||
+            active.travelId !== shared.trip.travelId)
+        ) {
+          reconcileAim(request, shared);
+          trip.p = pan;
+          trip.t = tilt;
+          cachePose(request.pose);
+          showPose(true, false);
+        }
+        active = shared.trip;
         wait(shared.trip.remainingMs);
         return;
       }

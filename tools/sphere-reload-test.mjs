@@ -26769,7 +26769,7 @@ const aimUnavailableLine =
   /^All shots stopped\. The bridge's shared aim could not be read/;
 const sharedAimCases = [
   [
-    'Q1498: evicted uncertainty survives a reload whose aim read fails',
+    'Q1498/Q1518: evicted uncertainty survives a reload whose aim read fails',
     async (page) => {
       await withAimBridge(
         page,
@@ -26794,6 +26794,12 @@ const sharedAimCases = [
           // counters since Q1508, so only the evicted mark warns.
           assert.deepEqual(cached.sharedUnmeasured ?? [], []);
           assert.equal(typeof cached.evictedUnmeasured, 'object');
+          const peer = await page.context().newPage();
+          await peer.goto(new URL(page.url()).origin);
+          const other = await attach(peer);
+          await configureShots(peer, nineShots(0));
+          await other.connect();
+          await settleFirstSnapshot(peer);
           // Reload with the same storage while only GET aim fails.
           const device = await attach(page);
           device.failRead = true;
@@ -26835,6 +26841,33 @@ const sharedAimCases = [
           });
           assert.equal(found.status, 200);
           assert.equal((await found.json()).evictedUnmeasured, false);
+          await peer.locator('#keyAll').press('a');
+          assert.match(await surveyEnds(peer), /^All shots taken/);
+          const cleared = await cachedAim(peer, 'A');
+          assert.equal(cleared.evictedUnmeasured, undefined);
+          assert.deepEqual(
+            [cleared.warningRevision, cleared.warningIssued],
+            [2, 33],
+          );
+
+          // The tab whose read failed still writes its nudge attempt and refusal.
+          await page.route('**/A/api/move', (route) =>
+            route.fulfill({ status: 429, json: { error: 'rate limited' } }),
+          );
+          await nudgeRight(page);
+          await statusIs(page, /Move failed: rate limited/);
+          const afterRefusal = await cachedAim(page, 'A');
+          assert.deepEqual(
+            [afterRefusal.warningRevision, afterRefusal.warningIssued],
+            [2, 33],
+          );
+          assert.equal(afterRefusal.evictedUnmeasured, undefined);
+          assert.equal((await read()).evictedUnmeasured, false);
+          const offline = await attach(page);
+          offline.failRead = true;
+          await offline.connect();
+          await assertAim(page, 0, 0);
+
           const recovered = await attach(page);
           await configureShots(page, nineShots(0));
           await recovered.connect();
@@ -27088,7 +27121,7 @@ const refreshedAimCases = [
     30_000,
   ]),
   [
-    'Q1509: All shots shows motion and disables arrows until a peer trip is released',
+    'Q1509/Q1519: All shots shows motion and disables arrows until a peer trip is released',
     async (page) => {
       await withAimBridge(
         page,
@@ -27098,14 +27131,37 @@ const refreshedAimCases = [
           await client.connect();
           await settleFirstSnapshot(page);
           await statusIs(page, /^Fresh frame/);
-          const trip = await request('/api/travel', {
+          const post = request('/api/travel', {
             method: 'POST',
             body: JSON.stringify({ dx: 10, dy: 0, trackAim: true }),
           });
+          let pending, trip;
+          try {
+            // The fake camera reports status once it has received the move.
+            assert.equal((await request('/api/status')).status, 200);
+            pending = (await read()).trip;
+            assert.equal(pending.remainingMs, null);
+            await page.locator('#keyAll').press('a');
+            await statusIs(page, /waiting for the previous move/);
+            await assertAim(page, 0, 0, true);
+            await assertArrowsDisabled(page);
+          } finally {
+            // Release the camera even if a pre-acknowledgment assertion fails.
+            await request('/api/info');
+            trip = await post;
+          }
           assert.equal(trip.status, 200);
           const { travelId, ms } = await trip.json();
-          await page.locator('#keyAll').press('a');
-          await statusIs(page, /waiting for the previous move/);
+          assert.equal(travelId, pending.travelId);
+          const poll = page.waitForResponse(
+            (r) =>
+              r.url().endsWith('/A/api/aim') && r.request().method() === 'GET',
+          );
+          await page.clock.runFor(260);
+          const polled = await (await poll).json();
+          assert.equal(polled.trip.travelId, travelId);
+          assert.equal(polled.pan, 10);
+          await page.clock.runFor(60);
           await assertAim(page, 10, 0, true);
           await assertArrowsDisabled(page);
           assert.equal((await read()).trip.travelId, travelId);
@@ -27123,6 +27179,20 @@ const refreshedAimCases = [
           await assertAim(page, 10, 0);
           assert.equal(await page.locator('.pad button:enabled').count(), 4);
           assert.deepEqual(client.movements, []);
+        },
+        undefined,
+        {
+          cameraSource: `
+            let started, acknowledge;
+            const received = new Promise((resolve) => { started = resolve; });
+            export async function status() { await received; return {}; }
+            export function move() {
+              started();
+              return new Promise((resolve) => { acknowledge = resolve; });
+            }
+            export function info() { acknowledge(); return {}; }
+            export function shutdown() {}
+          `,
         },
       );
     },
