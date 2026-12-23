@@ -1184,6 +1184,38 @@ failed thumbnail (Q1496) and made travel completion return a clean 400 for a
 JSON null body (Q1497). Bridge regressions cover thumbnail recovery, the
 settling deadline, and the validation response.
 
+Claude Opus (Anthropic, `claude-opus-5-5`) gave every camera snapshot a
+30-second deadline covering its request and body, so a held or partial JPEG
+times out, keeps the last good picture and lets Stills retry (Q1492). Tape
+images saved before crops were recorded keep View, Download and Save but refuse
+box zoom until a fresh camera frame, and their copies stay unmarked instead of
+claiming a full-sensor crop (Q1493). Four zoomed-area buttons move the digital
+crop by keyboard or click without moving the camera, and the zoom range keeps
+the chosen center (Q1494). A saved shot whose crop lies beyond or between the
+range's zoom steps is recalled at the nearest step around the same center, with
+a status line saying so, so the request, the readout and the range agree; the
+stored shot is unchanged (Q1495).
+
+Claude Opus (`claude-opus-5-5`) made the browser keep the bridge's
+evicted-uncertainty flag in its cached aim, with the revision that showed it,
+so a reload whose aim read fails still warns and refuses All shots; a stale
+peer's write cannot drop the flag, and only a newer bridge record that no
+longer carries it clears it (Q1498). All shots now refuses to plan when its
+shared aim read fails, and a failed read before a picture is filed rejects that
+picture and ends the run, leaving the grid, thumbnails and panorama unchanged
+until a retry (Q1499). Browser regressions cover the eviction, reload and
+outage sequence and an idle peer whose planning or picture read fails.
+
+Claude Opus 5.5 (`claude-opus-5-5`) made All shots end the same way on its last
+stop as on earlier ones when the pose is found lost there, so the
+current-location mark is never restored on an unmeasured pose by coordinate
+equality alone, even when all nine slots share one stop (Q1500). It also made
+Find limits read the bridge's ticket count at Start instead of copying an idle
+connection's stale record, so one Find clears evicted uncertainty, and made
+Find report a range saved with a step still unmeasured rather than announcing
+recovery (Q1501). Browser regressions cover the shared final stop and a remote
+ticket issued before and during Find.
+
 Codex (`gpt-6.2-astra`) bound All shots travel to the shared aim revision and
 movement counter checked before motor dispatch (Q1502). The page retries aim
 reads overtaken by a write or reconciliation (Q1503), stops while a peer nudge
@@ -1191,3 +1223,31 @@ awaits settlement (Q1504), and checks the movement counter before filing a
 picture, including when a peer has returned to the same stop (Q1505). Browser
 regressions check motor calls, the aim warning and cache, and durable thumbnail
 pixels using a camera stand-in.
+
+Claude Opus 5.5 (`claude-opus-5-5`) merged that fix with the failed-read
+refusal (Q1499): All shots ends for either reason, and a run refused for both
+names both.
+
+Codex (`gpt-6.2-astra`) fixed aim settlement after a startup outage, refreshes
+from older bridges, ordering of shared Strip scan warnings across tabs, and
+motion feedback while All shots waits for a peer's trip. Browser regressions
+cover each fix (Q1506–Q1509).
+
+Claude Opus 5.5 (`claude-opus-5-5`) made a repeated goto to a target whose
+arrival timed out stay unsettled until two fresh pictures match there, instead
+of reporting a confirmed arrival from the unchanged estimate (Q1510). A goto
+now stops its settling pauses, preview reads and thumbnail conversions as soon
+as the requester disconnects, while the unconfirmed trip keeps its full
+movement guard (Q1511). The final picture's conversion, for goto and for
+snapshots, stops when the requester leaves and has its own 10-second limit,
+answering 504 instead of hanging (Q1512). Bridge regressions cover the
+same-target retry, a reload mid-goto and a stalled final encoder with and
+without a waiting client.
+
+OpenAI Codex (GPT-6) strengthened the goto tests to check recovery after one
+failed preview and the wait for the main frame when every preview fails
+(Q1513). It also fixed travel completion so a zero-byte request receives a 400
+and tested that an empty object or a stale trip ID preserves the movement guard
+(Q1514).
+
+Codex (`gpt-6.2-astra`) fixed eviction clears and peer-trip aim (Q1518, Q1519).

@@ -121,7 +121,9 @@ const peerMoveReason =
 const stripUnmeasured = (state) =>
   !!(
     state?.stripSteps.length ||
-    state?.sharedAim?.evictedUnmeasured ||
+    (state?.sharedAim
+      ? state.sharedAim.evictedUnmeasured
+      : state?.cachedEvicted) ||
     sharedUnmeasured(state).length
   );
 // Find limits and Strip scan both need pictures to establish where the neck is.
@@ -175,6 +177,7 @@ function setConnectionState(state, first = false) {
   const label = on ? 'Jacked in' : offline ? 'Flatline' : 'Connecting';
   if (!on) clearRig();
   for (const id of controls) $(id).disabled = !on;
+  syncZoomPan();
   if (on) {
     // Reconciliation may have waited since restoreSay read the tab receipt.
     connected.sayJob = pendingSays.get(connected.sayIdentity);
@@ -649,12 +652,19 @@ setInterval(() => {
 }, 1000);
 
 const RECALL_FRAME_TIMEOUT_MS = 30_000;
+// Any other camera snapshot, cropped or not: request and body together.
+const SNAPSHOT_TIMEOUT_MS = 30_000;
 const snapshotAlt = 'Latest camera snapshot';
 const offlineFrameAlt = 'Last known camera frame, shown while not connected';
 const pendingFrameAlt =
   'Previous camera frame, shown while the arrival frame loads';
 let displayedShot = null;
 let displayedCrop = null;
+// Tape records from before crops were kept have no crop field. Their framing
+// is unknown, so box zoom needs a fresh camera frame (Q1493).
+let displayedCropKnown = true;
+const legacyFramingLine =
+  'This saved snapshot predates zoom records, so its framing is unknown. Take a fresh frame to box zoom.';
 // Image metadata is independent of the live camera capture and its age caption.
 let displayedIR = null;
 // A camera picture has an identity even when its cached timestamp is missing
@@ -717,6 +727,7 @@ function showLastAge() {
 function clearDisplayedShot() {
   discardDrag();
   displayedCrop = null;
+  displayedCropKnown = true;
   setDisplayedCamera(null);
   const snap = $('snap');
   if (snap.dataset.url) URL.revokeObjectURL(snap.dataset.url);
@@ -736,6 +747,7 @@ function showImage(
   sourceCrop,
   capture = null,
   imageIR = capture?.ir,
+  cropKnown = true,
 ) {
   // A camera frame that lands while a box selection is held waits for the
   // pointer to lift, so the box keeps the picture it was drawn on (Q1490).
@@ -750,6 +762,7 @@ function showImage(
   }
   discardDrag();
   displayedCrop = sourceCrop ?? null;
+  displayedCropKnown = cropKnown;
   setDisplayedCamera(capture);
   displayedIR = typeof imageIR === 'boolean' ? imageIR : null;
   $('lastBar').hidden = true;
@@ -932,9 +945,14 @@ async function snapshot(
       if (!r.ok) throw new Error((await r.json()).error);
       return r.blob();
     };
-    const blob = afterArrival
-      ? await ownedRead(signal, readFrame, RECALL_FRAME_TIMEOUT_MS)
-      : await readFrame(signal);
+    // Headers and body share one deadline, so a held or partial JPEG cannot
+    // stall Stills: the timeout keeps the last good picture and the next tick
+    // retries. Jack out or a newer capture still closes it at once (Q1492).
+    const blob = await ownedRead(
+      signal,
+      readFrame,
+      afterArrival ? RECALL_FRAME_TIMEOUT_MS : SNAPSHOT_TIMEOUT_MS,
+    );
     // This frame's own infrared state, bound when it arrived: a poll during
     // the decode below cannot relabel it (Q1426, Q1443).
     const seenIr = ir;
@@ -1242,7 +1260,8 @@ $('shotSave').onclick = async () => {
     await tape.add({
       kind: 'image',
       blob,
-      crop: displayedCrop,
+      // Unknown legacy framing stays unknown in its copy (Q1493).
+      ...(displayedCropKnown ? { crop: displayedCrop } : {}),
       ...(typeof displayedIR === 'boolean' ? { ir: displayedIR } : {}),
       name: tape.stamp('jpg'),
     });
@@ -1411,13 +1430,17 @@ async function renderTape() {
             stopLive();
             tapeViewGeneration = ++displayGeneration;
             // Older Tape images have no IR metadata: show their original colors.
+            // Older ones still have no crop field either; null means uncropped.
+            const known = it.crop !== undefined;
             showImage(
               it.blob,
               `Saved Tape snapshot ${it.name}`,
               it.crop,
               null,
               it.ir === true,
+              known,
             );
+            if (!known) setStatus(legacyFramingLine);
           } else media.requestFullscreen?.().catch(() => media.play());
         }),
         mk('Download', () => tape.download(it.blob, it.name)),
@@ -1588,6 +1611,8 @@ function restoreLocalAim(request) {
       cachedUnmeasured: Array.isArray(mine?.sharedUnmeasured)
         ? mine.sharedUnmeasured.filter(Number.isInteger)
         : [],
+      // The bridge's evicted-uncertainty flag as last seen here (Q1498).
+      cachedEvicted: evictedMark(mine),
       findInterrupted: mine?.findInterrupted === true || undefined,
     });
     // This tab now holds the restored steps and clears them itself (Q1460).
@@ -1609,40 +1634,90 @@ function cachePose(state) {
   // Another tab's unmeasured steps in this browser's shared copy stay there
   // until the bridge closes their tickets: a tab that never sent them cannot
   // clear them by writing its own pose (Q1460).
-  const stripSteps = [...state.stripSteps, ...otherTabSteps(state)];
+  const stored = readCachedAim(state.key);
+  const stripSteps = [...state.stripSteps, ...otherTabSteps(state, stored)];
   if (stripSteps.length) record.stripSteps = stripSteps;
-  // The bridge's shared warning survives a reload whose aim read fails. A
-  // stored ticket goes only once this page's own bridge record shows it
-  // measured; another tab's older record cannot drop it (Q1481).
-  const remote = new Set(knownUnmeasured(state));
-  for (const ticket of storedUnmeasured(state))
-    if (!(
-      state.sharedAim &&
-      ticket <= state.sharedAim.issued &&
-      !state.sharedAim.unmeasured?.includes(ticket)
-    ))
-      remote.add(ticket);
-  // Bounded like the bridge's own open list.
-  if (remote.size) record.sharedUnmeasured = [...remote].slice(-32);
+  // Issuing a ticket advances issued without a revision bump. Settling it
+  // advances revision without issuing a ticket. An empty observation counts
+  // too, so a stale tab cannot undo either change with a local cache write.
+  const shared = state.sharedAim;
+  const current =
+    Number.isSafeInteger(shared?.revision) &&
+    Number.isSafeInteger(shared.issued) &&
+    Array.isArray(shared.unmeasured) &&
+    (shared.revision > (stored?.warningRevision ?? -1) ||
+      (shared.revision === stored.warningRevision &&
+        shared.issued >= stored.warningIssued));
+  if (current) {
+    record.warningRevision = shared.revision;
+    record.warningIssued = shared.issued;
+    // An older cache has no counters. Its tickets beyond this observation
+    // stay pending until a bridge read can speak for them.
+    const later = Array.isArray(stored?.sharedUnmeasured)
+      ? stored.sharedUnmeasured.filter(
+          (ticket) => Number.isSafeInteger(ticket) && ticket > shared.issued,
+        )
+      : [];
+    record.sharedUnmeasured = [...shared.unmeasured, ...later].slice(-32);
+  } else if (Array.isArray(stored?.sharedUnmeasured)) {
+    record.warningRevision = stored.warningRevision;
+    record.warningIssued = stored.warningIssued;
+    record.sharedUnmeasured = stored.sharedUnmeasured;
+  } else if (knownUnmeasured(state).length) {
+    // Caches and bridges from before the warning counters.
+    record.sharedUnmeasured = knownUnmeasured(state);
+  }
+  // An evicted ticket's warning carries the revision that showed it. A
+  // later calibration seen by any tab can clear it (Q1498, Q1518).
+  const evicted = cachedEvictedMark(state, stored, current);
+  if (evicted) record.evictedUnmeasured = evicted;
   if (state.findInterrupted) record.findInterrupted = true;
   store.set(state.key, JSON.stringify(record));
 }
-function storedUnmeasured(state) {
-  try {
-    const stored = JSON.parse(store.get(state.key, 'null'))?.sharedUnmeasured;
-    return Array.isArray(stored) ? stored.filter(Number.isInteger) : [];
-  } catch {
-    return [];
+// A stored evicted-uncertainty mark: { revision } of the bridge record that
+// showed it, or null.
+function evictedMark(record) {
+  const mark = record?.evictedUnmeasured;
+  if (mark === true) return { revision: -1 };
+  if (!mark || typeof mark !== 'object') return null;
+  return { revision: Number.isSafeInteger(mark.revision) ? mark.revision : -1 };
+}
+function cachedEvictedMark(state, record, current) {
+  const shared = state.sharedAim;
+  const stored = evictedMark(record);
+  if (!shared) {
+    // A peer can observe a calibration while this tab's aim read is down.
+    // Without counters an absent mark cannot clear the restored warning.
+    if (
+      stored ||
+      (Number.isSafeInteger(record?.warningRevision) &&
+        Number.isSafeInteger(record.warningIssued) &&
+        record.warningRevision > (state.cachedEvicted?.revision ?? -1))
+    )
+      state.cachedEvicted = stored;
+    return state.cachedEvicted;
   }
+  if (!current && Number.isSafeInteger(record?.warningRevision)) return stored;
+  if (shared.evictedUnmeasured)
+    return {
+      revision: Number.isSafeInteger(shared.revision) ? shared.revision : -1,
+    };
+  if (
+    stored &&
+    !(
+      Number.isSafeInteger(shared.revision) && shared.revision > stored.revision
+    )
+  )
+    return stored;
+  return null;
 }
 // A ticket the bridge has issued and no longer lists as open is settled.
 const ticketClosed = (state, ticket) =>
   ticket != null &&
   ticket <= state.sharedAim?.issued &&
   !state.sharedAim.openMoves?.includes(ticket);
-function otherTabSteps(state) {
-  const stored = readCachedAim(state.key)?.stripSteps ?? [];
-  return stored.filter(
+function otherTabSteps(state, stored) {
+  return (stored?.stripSteps ?? []).filter(
     (step) =>
       !state.knownSteps?.has(step.attempt) &&
       !state.stripSteps.some((mine) => mine.attempt === step.attempt) &&
@@ -1704,8 +1779,10 @@ function reconcileAim(request, shared) {
   state.aimGeneration++;
   const before = { pan: state.pan, tilt: state.tilt };
   state.sharedAim = request.sharedAim = shared;
-  // The bridge's own record now speaks for its unmeasured tickets (Q1481).
+  // The bridge's own record now speaks for its unmeasured tickets (Q1481)
+  // and for its evicted ones (Q1498).
   delete state.cachedUnmeasured;
+  delete state.cachedEvicted;
   const origin = movementOrigin(state);
   if (
     state.rejected &&
@@ -1784,6 +1861,18 @@ function reconcileAim(request, shared) {
       invalidatePoseFrames(bridgeRequest);
   }
 }
+const legacyAimFields = [
+  'updated',
+  'pan',
+  'tilt',
+  'panMin',
+  'panMax',
+  'tiltMin',
+  'tiltMax',
+  'fovH',
+  'fovV',
+  'tiltDegPerUnit',
+];
 // Read the bridge's shared aim again before and during a position-dependent
 // run. A connected peer learns otherwise only when its own write conflicts,
 // so another tab's stopped Strip scan step, travel or measured move would
@@ -1793,6 +1882,7 @@ async function refreshSharedAim(request, current) {
   for (let tries = 0; tries < 3; tries++) {
     if (request.pose.writing) await request.pose.writing;
     if (!current()) return false;
+    const known = request.sharedAim;
     // A write can start and finish before this response arrives (Q1503).
     const observed = request.pose.aimGeneration;
     let shared;
@@ -1805,27 +1895,46 @@ async function refreshSharedAim(request, current) {
     if (!shared || typeof shared !== 'object' || Array.isArray(shared))
       return false;
     // A write that began during the read settles first; then read again.
-    if (request.pose.writing || observed !== request.pose.aimGeneration)
-      continue;
-    const known = request.sharedAim;
-    // A write bumps the revision; a nudge or Strip scan step issues a ticket.
     if (
+      request.pose.writing ||
+      known !== request.sharedAim ||
+      observed !== request.pose.aimGeneration
+    )
+      continue;
+    const legacy = shared.revision === undefined && shared.issued === undefined;
+    if (
+      [shared.revision, shared.issued].some(
+        (n) => n !== undefined && (!Number.isSafeInteger(n) || n < 0),
+      ) ||
+      legacyAimFields.some(
+        (key) => shared[key] != null && !Number.isFinite(shared[key]),
+      ) ||
+      (legacy && !legacyAimFields.some((key) => Number.isFinite(shared[key])))
+    )
+      return false;
+    const changed =
+      request.aimUnknown ||
       !known ||
-      (shared.revision !== undefined && shared.revision !== known.revision) ||
-      (shared.issued !== undefined && shared.issued !== known.issued)
-    ) {
+      shared.revision !== known.revision ||
+      shared.issued !== known.issued ||
+      (legacy && legacyAimFields.some((key) => shared[key] !== known[key]));
+    if (changed) {
       reconcileAim(request, shared);
-      cachePose(request.pose);
-      showPose(true, false);
+      const recover = request.aimUnknown;
+      request.aimUnknown = false;
+      if (recover && (request.pose.moves.length || request.pose.reset))
+        saveAim(false, request);
+      else cachePose(request.pose);
     }
     // Another connection's trip is still moving the camera. This page's own
     // settled trip can still be listed while its done notice is in flight.
-    if (
+    const adoptTrip =
       shared.trip &&
       !request.trip &&
-      shared.trip.travelId !== request.settledTravelId
-    )
-      resumeTrip(request, shared.trip);
+      shared.trip.travelId !== request.settledTravelId;
+    if (adoptTrip) resumeTrip(request, shared.trip);
+    if (changed || adoptTrip) showPose(true, false);
+    if (adoptTrip) updateAimControls();
     return true;
   }
   return false;
@@ -2810,6 +2919,20 @@ function resumeTrip(request, active) {
       const shared = await bridgeJson('/api/aim');
       if (!current()) return;
       if (shared.trip) {
+        // Before acknowledgment the trip has an ID but aim is still its origin.
+        // Adopt the committed estimate as soon as the bridge times the trip.
+        if (
+          Number.isFinite(shared.trip.remainingMs) &&
+          (active.remainingMs == null ||
+            active.travelId !== shared.trip.travelId)
+        ) {
+          reconcileAim(request, shared);
+          trip.p = pan;
+          trip.t = tilt;
+          cachePose(request.pose);
+          showPose(true, false);
+        }
+        active = shared.trip;
         wait(shared.trip.remainingMs);
         return;
       }
@@ -3405,13 +3528,30 @@ function setMode(on) {
 }
 const sameCrop = (a, b) =>
   (!a && !b) || (a && b && a.every((v, i) => Math.abs(v - b[i]) < 0.002));
+// The crop a saved shot is recalled with. A width today's zoom range can
+// hold is used as saved; an older one outside its limits or between its
+// steps takes the range's nearest zoom around the same center, so the
+// request, the readout and the range agree. The stored shot is unchanged
+// (Q1495).
+function shotCrop(s) {
+  if (!s.crop) return null;
+  const saved = 1 / s.crop[2];
+  const zoom = rangeZoom(saved);
+  if (Math.abs(1 / zoom - s.crop[2]) < 0.002)
+    return { crop: s.crop, zoom, saved };
+  if (zoom === 1) return { crop: null, zoom, saved };
+  const size = 1 / zoom;
+  const origin = (center) => Math.min(1 - size, Math.max(0, center - size / 2));
+  const [cx, cy] = cropCenter(s.crop);
+  return { crop: [origin(cx), origin(cy), size, size], zoom, saved };
+}
 // An unmeasured pose is at no shot, whatever its last estimate says (Q1462).
 function atShotLocation(s) {
   return (
     !poseLost(poseRequest) &&
     Math.abs(s.pan - pan) < 2 &&
     Math.abs(s.tilt - tilt) < 2 &&
-    sameCrop(s.crop, crop)
+    sameCrop(shotCrop(s)?.crop, crop)
   );
 }
 // A readback decodes fresh objects, including untouched slots. Compare the
@@ -3470,16 +3610,26 @@ async function pressSlot(n) {
   const s = shots[n - 1] ?? CENTER;
   // zoom first, so the snapshot after the move is already framed
   renewSnapshotController(bridgeRequest);
-  if (s.crop) {
-    crop = s.crop;
-    $('zoom').value = 1 / s.crop[2];
-    $('zoomOut').textContent = `${Number((1 / s.crop[2]).toFixed(2))}x`;
+  const framing = shotCrop(s);
+  let adjusted = '';
+  if (framing) {
+    crop = framing.crop;
+    $('zoom').value = framing.zoom;
+    $('zoomOut').textContent = `${framing.zoom}x`;
+    syncZoomPan();
+    if (framing.crop !== s.crop) {
+      const max = Number($('zoom').max);
+      adjusted =
+        framing.saved > max
+          ? ` It was saved at ${Number(framing.saved.toFixed(2))}x; zoom stops at ${max}x, so it opens at ${framing.zoom}x.`
+          : ` It was saved at ${Number(framing.saved.toFixed(2))}x and opens at the nearest zoom step, ${framing.zoom}x.`;
+    }
   } else {
     setZoom(1);
   }
   atSlot = atShotLocation(s) ? n : 0;
   renderKeys();
-  setStatus(`Shot ${n}: ${s.name}.`);
+  setStatus(`Shot ${n}: ${s.name}.${adjusted}`);
   if (atSlot) {
     if (!liveOn) snapshot(true, true, { afterArrival: true });
     return;
@@ -3743,6 +3893,8 @@ const beyondLimits = (pan, tilt) =>
     tilt > limits.tiltMax);
 const excludedShot = 'the shot is beyond the measured limits';
 const leftStop = 'the position changed before its picture arrived';
+const aimUnavailable =
+  "the bridge's shared aim could not be read, so another device's move may be missing";
 // Why a lost pose refuses an action that needs it (Q1440, Q1462).
 const lostPoseLine = (request, action) =>
   stripUnmeasured(request.pose)
@@ -3838,14 +3990,9 @@ async function survey(keyboard) {
   }
   // An idle connected tab hears of another tab's or device's moves only when
   // it reads the bridge: read it now, before planning from the estimate. A
-  // failed read keeps any warning this browser already knows of (Q1479).
-  await refreshSharedAim(request, current);
-  if (!current()) return;
-  if (request.trip) await request.trip.finished;
-  if (!current()) return;
-  // A stopped Strip scan step moved the camera by an unmeasured amount: every
-  // picture could land beside its shot (Q1440). The same holds once the pose
-  // is lost during the run: no further travel starts from it (Q1478).
+  // failed read keeps any warning this browser already knows of (Q1479), and
+  // no plan is made without it: another device's step may be missing from
+  // the estimate (Q1499).
   const endSurvey = (reason) => {
     const done = taken.length
       ? `Only ${taken.length} of 9 shots taken. `
@@ -3853,20 +4000,39 @@ async function survey(keyboard) {
     ctl.result = done + reason;
     for (let n = 1; n <= 9; n++) gridCell(n).classList.remove('now');
     tell(ctl.result, true);
-    // Pixels painted at stops reached before the loss are still saved.
+    // Pixels painted at stops reached before the survey ended are still saved.
     if (painted) sphereKeep.checkpoint();
     stopSurvey();
   };
+  // A failed read and a peer's open nudge are separate refusals: when both
+  // hold, the message names both, so neither retry condition is hidden.
+  const endUnavailable = () =>
+    endSurvey(
+      "The bridge's shared aim could not be read, so another device's move may be missing. Try All shots again once the bridge answers." +
+        (hasPeerMove(request.pose) ? ` ${peerMoveReason}` : ''),
+    );
+  const taken = [];
+  let painted = false,
+    lastReached = null;
+  const aimRead = await refreshSharedAim(request, current);
+  if (!current()) return;
+  if (request.trip) {
+    tell('All shots: waiting for the previous move.');
+    await request.trip.finished;
+  }
+  if (!current()) return;
+  // A stopped Strip scan step moved the camera by an unmeasured amount: every
+  // picture could land beside its shot (Q1440). The same holds once the pose
+  // is lost during the run: no further travel starts from it (Q1478).
   const endLost = () =>
     endSurvey(
       stripUnmeasured(request.pose)
         ? 'A Strip scan step ended unmeasured, so the camera may be a step off its shots. Run Find limits before taking the shots.'
         : 'Position unknown. Run Find limits before All shots, so each picture lands on its shot.',
     );
-  const taken = [];
-  let painted = false,
-    lastReached = null;
+  // A warning this browser already knows of outranks the failed read.
   if (poseLost(request)) return endLost();
+  if (!aimRead) return endUnavailable();
   if (hasPeerMove(request.pose)) return endSurvey(peerMoveReason);
   // Distinct stops, each with the slots that share it, classified against
   // the limits as they stand once every earlier move has settled: a nudge
@@ -3874,10 +4040,12 @@ async function survey(keyboard) {
   const stops = [];
   for (let n = 1; n <= 9; n++) {
     const s = shots[n - 1] ?? CENTER;
-    const key = `${s.pan},${s.tilt},${s.crop ?? ''}`;
+    // Each stop is framed as its recall would frame it (Q1495).
+    const crop = shotCrop(s)?.crop ?? null;
+    const key = `${s.pan},${s.tilt},${crop ?? ''}`;
     const have = stops.find((x) => x.key === key);
     if (have) have.slots.push(n);
-    else stops.push({ ...s, key, slots: [n] });
+    else stops.push({ ...s, crop, key, slots: [n] });
   }
   const pending = new Set(stops);
   const reachableStops = () =>
@@ -3889,7 +4057,10 @@ async function survey(keyboard) {
     if (!current()) return;
     // A failed probe does not stop the physical move. Resume the route only
     // after that move's guard has settled, using its accepted pose.
-    if (request.trip) await request.trip.finished;
+    if (request.trip) {
+      tell('All shots: waiting for the previous move.');
+      await request.trip.finished;
+    }
     if (!current()) return;
     // A rejected picture can mean the pose was lost under this run (Q1478).
     if (poseLost(request)) return endLost();
@@ -3922,9 +4093,11 @@ async function survey(keyboard) {
       );
       if (!current()) return;
       if (conflict) {
-        await refreshSharedAim(request, current);
+        const reread = await refreshSharedAim(request, current);
         if (!current()) return;
         if (poseLost(request)) return endLost();
+        // Without the read, the refusal cannot be explained or ruled a peer's.
+        if (!reread) return endUnavailable();
         return endSurvey(
           hasPeerMove(request.pose)
             ? peerMoveReason
@@ -3988,8 +4161,14 @@ async function survey(keyboard) {
             return blob;
           },
           // Read the bridge before the picture is painted or filed: another
-          // tab's stopped step, trip or write invalidates it (Q1479).
-          () => refreshSharedAim(request, current),
+          // tab's stopped step, trip or write invalidates it (Q1479). Without
+          // that read the picture is not filed (Q1499).
+          async () => {
+            if (!(await refreshSharedAim(request, current)))
+              throw Object.assign(new Error(aimUnavailable), {
+                aimUnavailable: true,
+              });
+          },
         );
         if (!current()) return;
         if (!atStop()) throw new Error(leftStop);
@@ -4012,10 +4191,17 @@ async function survey(keyboard) {
         );
       } catch (e) {
         if (!current()) return;
-        if (hasPeerMove(request.pose) && !poseLost(request))
-          return endSurvey(peerMoveReason);
         stopFailed = true;
         why = atStop() ? e.message || 'picture failed' : leftStop;
+        // No further stop is planned from an estimate the bridge could not
+        // confirm (Q1499). endUnavailable also names an open peer nudge.
+        if (e.aimUnavailable) {
+          for (const n of st.slots) gridCell(n).classList.remove('now');
+          recordFailure(st.slots, why);
+          return endUnavailable();
+        }
+        if (hasPeerMove(request.pose) && !poseLost(request))
+          return endSurvey(peerMoveReason);
       }
     }
     if (!current()) return;
@@ -4028,11 +4214,17 @@ async function survey(keyboard) {
       tell(`All shots: ${k + 1} of ${k + route.length}.`);
     }
   }
+  // The last stop has no next iteration to notice a pose lost while its
+  // picture was out: end it the same way here, before coordinate equality can
+  // restore the current-location mark on an unmeasured pose (Q1500).
+  if (current() && poseLost(request)) return endLost();
   for (const st of pending)
     if (beyondLimits(st.pan, st.tilt)) recordFailure(st.slots, excludedShot);
   if (current()) {
     atSlot =
-      lastReached?.pan === pan && lastReached.tilt === tilt
+      !poseLost(request) &&
+      lastReached?.pan === pan &&
+      lastReached.tilt === tilt
         ? lastReached.slots[0]
         : 0;
     renderKeys();
@@ -5309,6 +5501,15 @@ function queueZoomSnapshot() {
   displayGeneration++;
   scheduleSnapshot(150, false);
 }
+// The zoom the range would hold for a value: its own min, max and step.
+function rangeZoom(value) {
+  const range = $('zoom').cloneNode();
+  range.value = value;
+  return range.valueAsNumber;
+}
+// The middle of the requested crop, or of the whole picture.
+const cropCenter = (c = crop) =>
+  c ? [c[0] + c[2] / 2, c[1] + c[3] / 2] : [0.5, 0.5];
 function setZoom(value, cx = 0.5, cy = 0.5) {
   // The range applies its own min, max and step to slider and box selections.
   const slider = $('zoom');
@@ -5318,9 +5519,40 @@ function setZoom(value, cx = 0.5, cy = 0.5) {
   const origin = (center) => Math.min(1 - size, Math.max(0, center - size / 2));
   crop = zoom === 1 ? null : [origin(cx), origin(cy), size, size];
   $('zoomOut').textContent = `${zoom}x`;
+  syncZoomPan();
 }
+// The zoomed area moves only while there is one, and never moves the camera.
+function syncZoomPan() {
+  for (const b of $('zoomPan').querySelectorAll('button'))
+    b.disabled = !connected || !crop;
+}
+// One keyboard or click step shifts the crop by a twentieth of the picture,
+// so any center a box could pick is reachable without a pointer (Q1494).
+const ZOOM_PAN_STEP = 0.05;
+for (const b of $('zoomPan').querySelectorAll('button'))
+  b.onclick = () => {
+    if (!crop || !connected) return;
+    const [x, y, w, h] = crop;
+    const shift = (v, d, size) =>
+      Math.round(
+        Math.min(1 - size, Math.max(0, v + d * ZOOM_PAN_STEP)) * 10000,
+      ) / 10000;
+    const next = [
+      shift(x, Number(b.dataset.dx), w),
+      shift(y, Number(b.dataset.dy), h),
+      w,
+      h,
+    ];
+    if (next[0] === x && next[1] === y) {
+      setStatus('The zoomed area is already at that edge of the picture.');
+      return;
+    }
+    crop = next;
+    queueZoomSnapshot();
+  };
 $('zoom').oninput = () => {
-  setZoom($('zoom').valueAsNumber);
+  // A new zoom level keeps the area chosen by a box or the arrows (Q1494).
+  setZoom($('zoom').valueAsNumber, ...cropCenter());
   queueZoomSnapshot();
 };
 $('zoomReset').onclick = () => {
@@ -5362,6 +5594,12 @@ stage.addEventListener('pointerdown', (e) => {
   if (drag || !connected || snap.hidden || !snap.naturalWidth) return;
   // Controls over the picture (grid tiles, questions, arrows) keep their clicks.
   if (e.target.closest('button, input, form, .shotgrid, .stripview')) return;
+  // A legacy Tape image could already be zoomed: mapping a box through the
+  // full sensor could zoom out (Q1493).
+  if (!displayedCropKnown) {
+    setStatus(legacyFramingLine, true);
+    return;
+  }
   // object-fit: contain centers the picture inside the image element.
   const rect = snap.getBoundingClientRect();
   const scale = Math.min(
@@ -6661,7 +6899,10 @@ $('limitsGo').onclick = async (event) => {
   stopSurvey();
   closeGrid();
   const request = bridgeRequest;
-  const measuredThrough = request.sharedAim?.issued;
+  // The ticket count this calibration vouches for is read from the bridge at
+  // Start, not copied from this connection's last shared record: an idle tab's
+  // copy can predate tickets issued before Find began (Q1501).
+  let measuredThrough;
   const run = (findRun = {
     sphere: sph.createSphere(),
     controller: new AbortController(),
@@ -6713,6 +6954,11 @@ $('limitsGo').onclick = async (event) => {
     run.controller.abort();
   }, lim.CAP_MS);
   try {
+    // A failed read vouches for nothing, so the bridge keeps any evicted
+    // uncertainty until a later Find reads it.
+    if (await Promise.race([refreshSharedAim(request, current), gone]))
+      measuredThrough = request.sharedAim?.issued;
+    if (!current()) throw new Error('stopped');
     const result = await Promise.race([
       lim.findLimits({
         grab: (keep = true) =>
@@ -6827,6 +7073,13 @@ $('limitsGo').onclick = async (event) => {
     if (!saved)
       return setStatus(
         'Range measured, but the bridge did not confirm the save.',
+        true,
+      );
+    // Success is announced only as far as the bridge confirmed recovery: a
+    // ticket it could not account for keeps its warning (Q1501).
+    if (stripUnmeasured(request.pose))
+      return setStatus(
+        'Range measured and saved, but a Strip scan step is still unmeasured. Run Find limits again.',
         true,
       );
     setStatus(`${glass.line('limitsDone')} Estimated range saved.`);

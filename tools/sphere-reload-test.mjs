@@ -1879,89 +1879,98 @@ async function findIdle(page, disabled = false) {
 
 // Exercise the production aim store on a throwaway bridge. Only move, travel
 // and aim are forwarded to it. The camera is the withBridge stand-in.
-async function withAimBridge(page, start, test, isolate = '', options) {
-  const run = async ({ request, home }) => {
-    const path = '/api/aim';
-    assert.equal(
-      (await request(path, { method: 'POST', body: JSON.stringify(start) }))
-        .status,
-      200,
-    );
-    const read = async () => (await request(path)).json();
-    const attach = async (p) => {
-      const connect = await openApp(p, false, false, isolate);
-      await p.clock.pauseAt(await p.evaluate(() => Date.now() + 10000));
-      const client = { writes: [], movements: [], reconciles: [] };
-      await p.route('**/A/api/**', async (route) => {
-        const req = route.request();
-        const apiPath = new URL(req.url()).pathname.slice(2);
-        const write = apiPath === path && req.method() === 'POST';
-        if (apiPath === path && !write && client.failRead)
-          return route.fulfill({ status: 503, json: {} });
-        if (apiPath === '/api/move/reconcile' && client.failReconcile) {
-          client.reconciles.push([503, null]);
-          return route.fulfill({ status: 503, json: { error: 'offline' } });
-        }
-        let res, json;
-        try {
-          res = await request(apiPath, {
-            method: req.method(),
-            body: req.postData() ?? undefined,
-          });
-          json = await res.json();
-        } catch {
-          // The case ended (and its bridge stopped) while the page still ran.
-          return route.abort().catch(() => {});
-        }
-        if (write) {
-          client.writes.push([req.postDataJSON(), res.status]);
-          if (client.dropSave && res.ok) {
-            client.dropSave = false;
-            return route.abort();
+async function withAimBridge(
+  page,
+  start,
+  test,
+  isolate = '',
+  bridgeOptions = undefined,
+) {
+  await withBridge(
+    async ({ request, home }) => {
+      const path = '/api/aim';
+      assert.equal(
+        (await request(path, { method: 'POST', body: JSON.stringify(start) }))
+          .status,
+        200,
+      );
+      const read = async () => (await request(path)).json();
+      const attach = async (p) => {
+        const connect = await openApp(p, false, false, isolate);
+        await p.clock.pauseAt(await p.evaluate(() => Date.now() + 10000));
+        const client = { writes: [], movements: [], reconciles: [] };
+        await p.route('**/A/api/**', async (route) => {
+          const req = route.request();
+          const apiPath = new URL(req.url()).pathname.slice(2);
+          const write = apiPath === path && req.method() === 'POST';
+          if (apiPath === path && !write && client.failRead)
+            return route.fulfill({ status: 503, json: {} });
+          if (apiPath === '/api/move/reconcile' && client.failReconcile) {
+            client.reconciles.push([503, null]);
+            return route.fulfill({ status: 503, json: { error: 'offline' } });
           }
-        }
-        if (apiPath === '/api/move/reconcile')
-          client.reconciles.push([res.status, json.receipt ?? null]);
-        if (apiPath === '/api/move' || apiPath === '/api/travel') {
-          client.movements.push([apiPath, res.status]);
-          if (res.ok) await client.moved?.(json);
-          // The bridge accepted the move; the page never hears back.
-          if (client.dropMove && res.ok) {
-            client.dropMove = false;
-            return route.abort();
-          }
-          if (client.holdMove)
-            await new Promise((resolve) => {
-              client.release = resolve;
-              client.held();
+          let res, json;
+          try {
+            res = await request(apiPath, {
+              method: req.method(),
+              body: req.postData() ?? undefined,
             });
-        }
-        return route.fulfill({ status: res.status, json });
-      });
-      await p.evaluate((b) => {
-        globalThis.probe.realAimBridge = 'A';
-        globalThis.probe.aimResponses = { B: b };
-      }, measuredAim);
-      client.connect = async (name = 'A') => {
-        await connect(name);
-        await aimReady(p);
-      };
-      client.flush = async () => {
-        const response = p.waitForEvent('requestfinished', {
-          predicate: (req) =>
-            req.url().endsWith('/A/api/aim') && req.method() === 'POST',
-          timeout: 3000,
+            json = await res.json();
+          } catch {
+            // The case ended (and its bridge stopped) while the page still ran.
+            return route.abort().catch(() => {});
+          }
+          if (write) {
+            client.writes.push([req.postDataJSON(), res.status]);
+            if (client.dropSave && res.ok) {
+              client.dropSave = false;
+              return route.abort();
+            }
+          }
+          if (apiPath === '/api/move/reconcile')
+            client.reconciles.push([res.status, json.receipt ?? null]);
+          if (apiPath === '/api/move' || apiPath === '/api/travel') {
+            client.movements.push([apiPath, res.status]);
+            if (res.ok) await client.moved?.(json);
+            // The bridge accepted the move; the page never hears back.
+            if (client.dropMove && res.ok) {
+              client.dropMove = false;
+              return route.abort();
+            }
+            if (client.holdMove)
+              await new Promise((resolve) => {
+                client.release = resolve;
+                client.held();
+              });
+          }
+          return route.fulfill({ status: res.status, json });
         });
-        await p.clock.runFor(1000);
-        await response;
+        await p.evaluate((b) => {
+          globalThis.probe.realAimBridge = 'A';
+          globalThis.probe.aimResponses = { B: b };
+        }, measuredAim);
+        client.connect = async (name = 'A') => {
+          await connect(name);
+          await aimReady(p);
+        };
+        client.flush = async () => {
+          const response = p.waitForEvent('requestfinished', {
+            predicate: (req) =>
+              req.url().endsWith('/A/api/aim') && req.method() === 'POST',
+            timeout: 3000,
+          });
+          await p.clock.runFor(1000);
+          await response;
+        };
+        return client;
       };
-      return client;
-    };
-    const replace = (pose) =>
-      request(path, { method: 'POST', body: JSON.stringify(pose) });
-    await test(await attach(page), attach, read, replace, home, request);
-  };
-  await withBridge(run, undefined, options);
+      const replace = (pose) =>
+        request(path, { method: 'POST', body: JSON.stringify(pose) });
+      await test(await attach(page), attach, read, replace, home, request);
+    },
+    undefined,
+    bridgeOptions,
+  );
 }
 const jackOut = (page) =>
   page.locator('#jackOut').evaluate((button) => button.click());
@@ -26759,6 +26768,445 @@ const lostPoseCases = [
 ];
 unmeasuredPoseCases.push(...lostPoseCases);
 
+// ---- Q1498-Q1499: shared uncertainty when the aim read fails ----
+
+// The status line All shots ends with when it cannot read the shared aim.
+const aimUnavailableLine =
+  /^All shots stopped\. The bridge's shared aim could not be read/;
+const sharedAimCases = [
+  [
+    'Q1498/Q1518: evicted uncertainty survives a reload whose aim read fails',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace) => {
+          // The boundary Q1483's 33-ticket regression reaches once the
+          // surviving tickets have settled.
+          const seeded = await read();
+          assert.equal(seeded.evictedUnmeasured, true);
+          assert.deepEqual([seeded.openMoves, seeded.unmeasured], [[], []]);
+          await configureShots(page, nineShots(0));
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await page.clock.runFor(1200);
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Strip scan step unmeasured/,
+          );
+          await refusesAllShots(page);
+          const cached = await cachedAim(page, 'A');
+          // No open ticket: the bridge's empty list is kept with its
+          // counters since Q1508, so only the evicted mark warns.
+          assert.deepEqual(cached.sharedUnmeasured ?? [], []);
+          assert.equal(typeof cached.evictedUnmeasured, 'object');
+          const peer = await page.context().newPage();
+          await peer.goto(new URL(page.url()).origin);
+          const other = await attach(peer);
+          await configureShots(peer, nineShots(0));
+          await other.connect();
+          await settleFirstSnapshot(peer);
+          // Reload with the same storage while only GET aim fails.
+          const device = await attach(page);
+          device.failRead = true;
+          await configureShots(page, nineShots(0));
+          await colorSnapshots(page, 'red');
+          await device.connect();
+          await page.clock.runFor(1200);
+          await settleShotPics(page);
+          const old = await rawPics(page);
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Strip scan step unmeasured/,
+          );
+          await refusesAllShots(page);
+          await page.clock.runFor(1000);
+          await settleShotPics(page);
+          assert.equal(await page.locator('#grid .fresh').count(), 0);
+          assert.equal(await rawPics(page), old);
+          assert.ok(!(await pictureColors(page)).includes('red'));
+          assert.equal(
+            typeof (await cachedAim(page, 'A')).evictedUnmeasured,
+            'object',
+            'only a successful bridge read clears the evicted warning',
+          );
+          assert.deepEqual(device.movements, []);
+          assert.equal((await read()).evictedUnmeasured, true);
+          // Find limits measures a new origin through ticket 33; the next
+          // successful read clears the warning and its cached copy.
+          const { revision } = await read();
+          const found = await replace({
+            pan: 0,
+            tilt: 0,
+            settle: {
+              revision,
+              tickets: [],
+              reset: 'find',
+              measuredThrough: 33,
+            },
+          });
+          assert.equal(found.status, 200);
+          assert.equal((await found.json()).evictedUnmeasured, false);
+          await peer.locator('#keyAll').press('a');
+          assert.match(await surveyEnds(peer), /^All shots taken/);
+          const cleared = await cachedAim(peer, 'A');
+          assert.equal(cleared.evictedUnmeasured, undefined);
+          assert.deepEqual(
+            [cleared.warningRevision, cleared.warningIssued],
+            [2, 33],
+          );
+
+          // The tab whose read failed still writes its nudge attempt and refusal.
+          await page.route('**/A/api/move', (route) =>
+            route.fulfill({ status: 429, json: { error: 'rate limited' } }),
+          );
+          await nudgeRight(page);
+          await statusIs(page, /Move failed: rate limited/);
+          const afterRefusal = await cachedAim(page, 'A');
+          assert.deepEqual(
+            [afterRefusal.warningRevision, afterRefusal.warningIssued],
+            [2, 33],
+          );
+          assert.equal(afterRefusal.evictedUnmeasured, undefined);
+          assert.equal((await read()).evictedUnmeasured, false);
+          const offline = await attach(page);
+          offline.failRead = true;
+          await offline.connect();
+          await assertAim(page, 0, 0);
+
+          const recovered = await attach(page);
+          await configureShots(page, nineShots(0));
+          await recovered.connect();
+          await page.clock.runFor(1200);
+          assert.doesNotMatch(
+            await page.locator('#pose').textContent(),
+            /unmeasured/,
+          );
+          assert.equal(
+            (await cachedAim(page, 'A')).evictedUnmeasured,
+            undefined,
+          );
+        },
+        'strip-guard',
+        {
+          aimSource: JSON.stringify({
+            revision: 0,
+            issued: 33,
+            openMoves: [],
+            unmeasured: [],
+            evictedUnmeasured: true,
+          }),
+        },
+      );
+    },
+    60_000,
+  ],
+  ...['planning', 'picture confirmation'].map((when) => [
+    `Q1499: an idle peer refuses All shots when its ${when} aim read fails`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          await configureShots(page, nineShots(0));
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          await page.clock.runFor(1200);
+          await settleShotPics(page);
+          const old = await rawPics(page);
+          let release;
+          if (when === 'planning') {
+            // Another client's step reaches this tab only through GET aim.
+            assert.equal(await remoteUnmeasuredStep(request), 200);
+            client.failRead = true;
+          } else {
+            await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+            await page.locator('#keyAll').press('a');
+            await page.clock.runFor(300);
+            await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+            assert.equal(await remoteUnmeasuredStep(request), 200);
+            client.failRead = true;
+            release = () =>
+              page.evaluate(() => {
+                globalThis.probe.holdProfiled = false;
+                globalThis.probe.resumeProfiled();
+              });
+          }
+          assert.deepEqual((await read()).unmeasured, [1]);
+          await colorSnapshots(page, 'red');
+          if (release) await release();
+          else await page.locator('#keyAll').press('a');
+          const status = await surveyEnds(page);
+          assert.match(status, aimUnavailableLine);
+          await page.clock.runFor(1000);
+          assert.equal(await page.locator('#grid .fresh').count(), 0);
+          assert.equal(await page.locator('#grid .now').count(), 0);
+          await settleShotPics(page);
+          assert.equal(await rawPics(page), old);
+          assert.ok(!(await pictureColors(page)).includes('red'));
+          assert.deepEqual(client.movements, []);
+          assert.deepEqual((await read()).unmeasured, [1]);
+          // Once the bridge answers again, a retry learns the remote step.
+          client.failRead = false;
+          await refusesAllShots(page);
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Strip scan step unmeasured/,
+          );
+          await settleShotPics(page);
+          assert.equal(await rawPics(page), old);
+          assert.deepEqual(client.movements, []);
+        },
+      );
+    },
+    60_000,
+  ]),
+];
+unmeasuredPoseCases.push(...sharedAimCases);
+
+const refreshedAimCases = [
+  ...['before', 'after'].map((when) => [
+    `Q1506: a nudge ${when} the survey recovers from the startup aim outage settles without reconnecting`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read) => {
+          await client.connect();
+          // Reload with a trusted estimate while only the aim endpoint is down.
+          client = await attach(page);
+          client.failRead = true;
+          await configureShots(page, nineShots(when === 'before' ? 10 : 0));
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          const { revision } = await read();
+          if (when === 'before') {
+            await nudgeRight(page);
+            await statusIs(page, /^Nudged/);
+            await page.clock.runFor(1500);
+            assert.deepEqual((await read()).openMoves, [1]);
+          }
+          assert.deepEqual(client.writes, []);
+          client.failRead = false;
+          await page.locator('#keyAll').press('a');
+          assert.match(await surveyEnds(page), /^All shots taken/);
+          assert.equal(await page.locator('#grid .fresh').count(), 9);
+          if (when === 'after') {
+            await page.locator('#gridClose').evaluate((b) => b.click());
+            await nudgeRight(page);
+            await statusIs(page, /^Nudged/);
+          }
+          await page.clock.runFor(2000);
+          assert.deepEqual(
+            client.writes.map(([body, status]) => [
+              body.pan,
+              body.settle.revision,
+              body.settle.tickets,
+              status,
+            ]),
+            [[10, revision, [1], 200]],
+          );
+          const aim = await read();
+          assert.equal(aim.pan, 10);
+          assert.deepEqual(aim.openMoves, []);
+        },
+      );
+    },
+    30_000,
+  ]),
+  ...[false, true].map((changed) => [
+    `Q1507: All shots reconciles a ${changed ? 'changed' : 'stable'} legacy bridge pose`,
+    async (page) => {
+      const destination = changed ? 10 : 0;
+      await surveyApp(page, {
+        aimPan: 0,
+        shots: nineShots(destination),
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      if (changed) {
+        await page.evaluate(() =>
+          Object.assign(globalThis.probe.aimResponses.A, {
+            pan: 10,
+            panMax: 120,
+            fovH: 70,
+            fovV: 40,
+            tiltDegPerUnit: 1,
+          }),
+        );
+      }
+      await page.locator('#keyAll').press('a');
+      assert.match(await surveyEnds(page), /^All shots taken/);
+      await assertAim(page, destination, 0);
+      const cached = await cachedAim(page, 'A');
+      assert.equal(cached.limits.panMax, changed ? 120 : 100);
+      if (changed) assert.equal(cached.lens.fovH, 70);
+      assert.equal(await page.locator('#grid .fresh').count(), 9);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travelRequests),
+        [],
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+    },
+  ]),
+  ...['cleared', 'issued'].map((change) => [
+    `Q1508: a stale tab's refused nudge preserves a peer's ${change} warning during an outage`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          if (change === 'cleared')
+            assert.equal(await remoteUnmeasuredStep(request), 200);
+          await client.connect();
+          const peer = await page.context().newPage();
+          await peer.goto(new URL(page.url()).origin);
+          const other = await attach(peer);
+          await configureShots(peer, nineShots(0));
+          await other.connect();
+          await settleFirstSnapshot(peer);
+          if (change === 'cleared') {
+            const { revision } = await read();
+            assert.equal(
+              (
+                await replace({
+                  pan: 0,
+                  tilt: 0,
+                  settle: { revision, tickets: [1] },
+                })
+              ).status,
+              200,
+            );
+          } else assert.equal(await remoteUnmeasuredStep(request), 200);
+          await peer.locator('#keyAll').press('a');
+          assert.match(
+            await surveyEnds(peer),
+            change === 'cleared' ? /^All shots taken/ : /^All shots stopped/,
+          );
+          const expected = (await read()).unmeasured;
+          assert.deepEqual(expected, change === 'cleared' ? [] : [1]);
+          assert.deepEqual(
+            (await cachedAim(peer, 'A')).sharedUnmeasured,
+            expected,
+          );
+          // A refused move still caches its attempt and cleanup from the stale tab.
+          await page.route('**/A/api/move', (route) =>
+            route.fulfill({ status: 429, json: { error: 'rate limited' } }),
+          );
+          await nudgeRight(page);
+          await statusIs(page, /Move failed: rate limited/);
+          const cached = await cachedAim(page, 'A');
+          assert.deepEqual(cached.sharedUnmeasured, expected);
+          const { revision, issued } = await read();
+          assert.deepEqual(
+            [cached.warningRevision, cached.warningIssued],
+            [revision, issued],
+          );
+          const offline = await attach(peer);
+          offline.failRead = true;
+          await offline.connect();
+          assert.equal(
+            (await peer.locator('#pose').textContent()).includes(
+              'Strip scan step unmeasured',
+            ),
+            expected.length > 0,
+          );
+          assert.deepEqual(
+            (await cachedAim(peer, 'A')).sharedUnmeasured,
+            expected,
+          );
+        },
+      );
+    },
+    30_000,
+  ]),
+  [
+    'Q1509/Q1519: All shots shows motion and disables arrows until a peer trip is released',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          await configureShots(page, nineShots(10));
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          const post = request('/api/travel', {
+            method: 'POST',
+            body: JSON.stringify({ dx: 10, dy: 0, trackAim: true }),
+          });
+          let pending, trip;
+          try {
+            // The fake camera reports status once it has received the move.
+            assert.equal((await request('/api/status')).status, 200);
+            pending = (await read()).trip;
+            assert.equal(pending.remainingMs, null);
+            await page.locator('#keyAll').press('a');
+            await statusIs(page, /waiting for the previous move/);
+            await assertAim(page, 0, 0, true);
+            await assertArrowsDisabled(page);
+          } finally {
+            // Release the camera even if a pre-acknowledgment assertion fails.
+            await request('/api/info');
+            trip = await post;
+          }
+          assert.equal(trip.status, 200);
+          const { travelId, ms } = await trip.json();
+          assert.equal(travelId, pending.travelId);
+          const poll = page.waitForResponse(
+            (r) =>
+              r.url().endsWith('/A/api/aim') && r.request().method() === 'GET',
+          );
+          await page.clock.runFor(260);
+          const polled = await (await poll).json();
+          assert.equal(polled.trip.travelId, travelId);
+          assert.equal(polled.pan, 10);
+          await page.clock.runFor(60);
+          await assertAim(page, 10, 0, true);
+          await assertArrowsDisabled(page);
+          assert.equal((await read()).trip.travelId, travelId);
+          assert.equal(
+            (
+              await request('/api/travel/done', {
+                method: 'POST',
+                body: JSON.stringify({ travelId }),
+              })
+            ).status,
+            200,
+          );
+          await page.clock.runFor(ms + 10);
+          assert.match(await surveyEnds(page), /^All shots taken/);
+          await assertAim(page, 10, 0);
+          assert.equal(await page.locator('.pad button:enabled').count(), 4);
+          assert.deepEqual(client.movements, []);
+        },
+        undefined,
+        {
+          cameraSource: `
+            let started, acknowledge;
+            const received = new Promise((resolve) => { started = resolve; });
+            export async function status() { await received; return {}; }
+            export function move() {
+              started();
+              return new Promise((resolve) => { acknowledge = resolve; });
+            }
+            export function info() { acknowledge(); return {}; }
+            export function shutdown() {}
+          `,
+        },
+      );
+    },
+    30_000,
+  ],
+];
+unmeasuredPoseCases.push(...refreshedAimCases);
+
 async function startSurveyFixture(page, client, stop) {
   await configureShots(page, nineShots(stop));
   await client.connect();
@@ -26902,7 +27350,13 @@ unmeasuredPoseCases.push(
           };
           await check();
           await page.evaluate(() => globalThis.releaseRetry());
-          assert.match(await surveyEnds(page), /No shots taken/);
+          // The only stop is the last one: since Q1500 a pose lost there ends
+          // the run the same way as on earlier stops, and files nothing.
+          assert.match(
+            await surveyEnds(page),
+            /^All shots stopped\. A Strip scan step ended unmeasured/,
+          );
+          assert.equal(await page.locator('#grid .fresh').count(), 0);
           await check();
         },
       );
@@ -27010,6 +27464,56 @@ unmeasuredPoseCases.push(
         },
       );
     },
+  ]),
+);
+
+// Q1502-Q1505 merged with Q1499: a peer's open nudge and a failed shared aim
+// read each refuse All shots on their own; together the message names both.
+const peerOrOutageLine =
+  /Another move is awaiting settlement\. Retry All shots after it settles\.$/;
+unmeasuredPoseCases.push(
+  ...[
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ].map(([peer, outage]) => [
+    `Q1502/Q1499: All shots with peer move ${peer ? 'open' : 'none'} and aim read ${outage ? 'failing' : 'working'}`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          // The page learns of the open nudge from its connect-time read, so
+          // it still knows of it when the planning read later fails.
+          const ticket = peer ? await peerNudge(request, 10) : undefined;
+          await startSurveyFixture(page, client, 0);
+          assert.deepEqual((await read()).openMoves, peer ? [ticket] : []);
+          const old = await storedPics(page);
+          client.failRead = outage;
+          await colorSnapshots(page, 'red');
+          await page.locator('#keyAll').press('a');
+          const status = await surveyEnds(page);
+          if (!peer && !outage) {
+            assert.match(status, /^All shots taken/);
+            assert.equal(await page.locator('#grid .fresh').count(), 9);
+            return;
+          }
+          if (outage) assert.match(status, aimUnavailableLine);
+          else assert.doesNotMatch(status, /could not be read/);
+          if (peer) assert.match(status, peerOrOutageLine);
+          else assert.doesNotMatch(status, /Another move/);
+          if (peer && !outage)
+            assert.match(status, /^All shots stopped\. Another move/);
+          assert.equal(await page.locator('#grid .fresh').count(), 0);
+          assert.equal(await page.locator('#grid .now').count(), 0);
+          await settleShotPics(page);
+          assert.deepEqual(await storedPics(page), old);
+          assert.deepEqual(client.movements, []);
+        },
+      );
+    },
+    60_000,
   ]),
 );
 
@@ -27778,6 +28282,521 @@ const crossFrameCases = [
   ],
 ];
 surveyRaceCases.push(...crossFrameCases);
+
+// Q1492-Q1495: snapshot deadlines and digital zoom framing.
+const zoomFramingCases = [
+  [
+    'Q1492: a held JPEG body times out, keeps the last picture, and Stills recovers',
+    async (page) => {
+      const reads = [];
+      let blueJpeg = null;
+      const server = createServer((req, res) => {
+        const crop = new URL(req.url, 'http://localhost').searchParams.get(
+          'crop',
+        );
+        if (!crop) return res.end('<title>Stalled body test</title>');
+        const read = { crop, closed: false };
+        res.once('close', () => (read.closed = true));
+        reads.push(read);
+        res.writeHead(200, { 'Content-Type': 'image/jpeg' });
+        if (reads.length === 1) {
+          res.write(Buffer.from([0xff, 0xd8])); // hold the body open
+          server.emit('held', res);
+        } else res.end(blueJpeg);
+      });
+      try {
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        await page.goto(`http://127.0.0.1:${server.address().port}`);
+        const connect = await openApp(page, false, false);
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+        blueJpeg = Buffer.from(
+          await page.evaluate(async () => {
+            const canvas = document.createElement('canvas');
+            const g = canvas.getContext('2d');
+            g.fillStyle = 'blue';
+            g.fillRect(0, 0, canvas.width, canvas.height);
+            const blob = await new Promise((r) =>
+              canvas.toBlob(r, 'image/jpeg', 1),
+            );
+            return Array.from(new Uint8Array(await blob.arrayBuffer()));
+          }),
+        );
+        await colorSnapshots(page, 'red', 'image/jpeg');
+        await connect('A');
+        await aimReady(page);
+        await settleFirstSnapshot(page);
+        assert.equal(await stageColor(page), 'red');
+        await page.route('**/A/api/snapshot.jpg?crop=*', (r) => r.continue());
+        await page.evaluate(() => (globalThis.probe.nativeZoom = true));
+        // End on Zoom, then 1-second Stills during its debounce.
+        const [[held]] = await Promise.all([
+          once(server, 'held', { signal: AbortSignal.timeout(2000) }),
+          (async () => {
+            await page.locator('#zoom').press('End');
+            await page.locator('#stills').selectOption('1');
+          })(),
+        ]);
+        assert.deepEqual(
+          reads.map((r) => r.crop),
+          ['0.3750,0.3750,0.2500,0.2500'],
+        );
+        // One millisecond before the deadline the body is still open.
+        await page.clock.runFor(29_000);
+        assert.equal(reads[0].closed, false);
+        await Promise.all([
+          once(held, 'close', { signal: AbortSignal.timeout(2000) }),
+          page.clock.runFor(1_100),
+        ]);
+        await statusIs(page, /did not answer in time/);
+        // The last good picture stays on stage.
+        assert.equal(await stageColor(page), 'red');
+        // Stills retries on its next tick and shows one complete JPEG.
+        for (let i = 0; i < 40 && reads.length < 2; i++)
+          await page.clock.runFor(100);
+        assert.equal(reads.length, 2);
+        assert.equal(reads[1].crop, '0.3750,0.3750,0.2500,0.2500');
+        await statusIs(page, /^Stills every 1 s\. Frame 1\./);
+        assert.equal(await stageColor(page), 'blue');
+      } finally {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      }
+    },
+    30_000,
+  ],
+  [
+    'Q1493: a first-parent Tape record keeps View and Download but refuses box zoom',
+    async (page) => {
+      // The Tape record exactly as the first parent of 6f17560 wrote it:
+      // tape.js fields with no crop field at all.
+      await page.evaluate(async () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 320;
+        canvas.height = 160;
+        const g = canvas.getContext('2d');
+        g.fillStyle = 'blue';
+        g.fillRect(0, 0, canvas.width, canvas.height);
+        const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg'));
+        const db = await new Promise((resolve, reject) => {
+          const r = indexedDB.open('ghostjack-tape', 1);
+          r.onupgradeneeded = () =>
+            r.result.createObjectStore('items', {
+              keyPath: 'id',
+              autoIncrement: true,
+            });
+          r.onsuccess = () => resolve(r.result);
+          r.onerror = () => reject(r.error);
+        });
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction('items', 'readwrite');
+          tx.objectStore('items').add({
+            kind: 'image',
+            blob,
+            name: 'ghostjack-20261215-120000.jpg',
+            type: blob.type,
+            size: blob.size,
+            created: Date.now(),
+          });
+          tx.oncomplete = resolve;
+          tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+      });
+      await openRedSnapshot(page);
+      await page.locator('#tab-tape').press('Enter');
+      await page
+        .locator('#tapeList')
+        .getByRole('button', { name: 'View' })
+        .press('Enter');
+      await statusIs(page, /predates zoom records/);
+      assert.equal(await stageColor(page), 'blue');
+      assert.equal(await page.locator('#shotDl').isDisabled(), false);
+      assert.equal(await page.locator('#shotSave').isDisabled(), false);
+      const before = await page.evaluate(() => globalThis.probe.snapshots);
+      const snap = page.locator('#snap');
+      await snap.scrollIntoViewIfNeeded();
+      const rect = await snap.boundingBox();
+      await page.mouse.move(
+        rect.x + rect.width * 0.25,
+        rect.y + rect.height * 0.25,
+      );
+      await page.mouse.down();
+      await page.mouse.move(
+        rect.x + rect.width * 0.75,
+        rect.y + rect.height * 0.75,
+      );
+      await page.mouse.up();
+      await page.clock.runFor(1000);
+      assert.equal(await page.locator('#box').isHidden(), true);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.snapshots),
+        before,
+      );
+      assert.equal(await page.locator('#zoom').inputValue(), '1');
+      await statusIs(page, /Take a fresh frame to box zoom/);
+      assert.equal(
+        await page.locator('#snap').getAttribute('alt'),
+        'Saved Tape snapshot ghostjack-20261215-120000.jpg',
+      );
+      // Its copy stays a legacy record: unknown framing is never recorded
+      // as an uncropped full-sensor picture.
+      await page.locator('#shotSave').evaluate((button) => button.onclick());
+      await page.waitForFunction(
+        () => document.querySelectorAll('#tapeList li').length === 2,
+      );
+      assert.deepEqual(
+        await page.evaluate(async () =>
+          (await (await import('/tape.js')).list()).map((it) => 'crop' in it),
+        ),
+        [false, false],
+      );
+      // A fresh camera frame has known framing again.
+      await page.locator('#shot').press('Enter');
+      await statusIs(page, /^Hold that frame\. Snapshot taken\./);
+      const src = await snap.getAttribute('src');
+      await page.mouse.move(
+        rect.x + rect.width * 0.25,
+        rect.y + rect.height * 0.25,
+      );
+      await page.mouse.down();
+      await page.mouse.move(
+        rect.x + rect.width * 0.75,
+        rect.y + rect.height * 0.75,
+      );
+      await page.mouse.up();
+      await page.waitForFunction(
+        (old) => document.getElementById('snap').src !== old,
+        src,
+      );
+      assert.ok(Number(await page.locator('#zoom').inputValue()) > 1);
+    },
+  ],
+  [
+    'Q1494: keyboard alone frames an off-center digital zoom with no camera move',
+    async (page) => {
+      await openRedSnapshot(page);
+      const arrows = page.locator('#zoomPan button');
+      assert.equal(await arrows.count(), 4);
+      for (const b of await arrows.all())
+        assert.equal(await b.isDisabled(), true);
+      const crop = () =>
+        page.evaluate(() =>
+          globalThis.probe.snapshotCrop.split(',').map(Number),
+        );
+      const settle = async (expected) => {
+        await page.waitForFunction(
+          (want) => globalThis.probe.snapshotCrop === want,
+          expected,
+        );
+        await statusIs(page, /^Hold that frame\. Zoomed snapshot taken\./);
+      };
+      for (let i = 0; i < 4; i++)
+        await page.locator('#zoom').press('ArrowRight');
+      await settle('0.2500,0.2500,0.5000,0.5000');
+      for (const b of await arrows.all())
+        assert.equal(await b.isDisabled(), false);
+      // Tab reaches the zoomed-area buttons from the range.
+      await page.locator('#zoom').focus();
+      await page.keyboard.press('Tab'); // Reset zoom
+      await page.keyboard.press('Tab');
+      assert.equal(
+        await page.evaluate(() => document.activeElement.id),
+        'zoomLeft',
+      );
+      for (let i = 0; i < 3; i++) await page.keyboard.press('Enter');
+      await page.keyboard.press('Tab');
+      for (let i = 0; i < 3; i++) await page.keyboard.press('Enter');
+      await settle('0.1000,0.1000,0.5000,0.5000');
+      assert.equal(await page.locator('#zoom').inputValue(), '2');
+      assert.equal(await page.locator('#zoomOut').textContent(), '2x');
+      // A further zoom step keeps the chosen center.
+      await page.locator('#zoom').press('ArrowRight');
+      const expected = [0.35 - 1 / 4.5, 0.35 - 1 / 4.5, 1 / 2.25, 1 / 2.25];
+      await page.waitForFunction(() =>
+        globalThis.probe.snapshotCrop?.endsWith('0.4444,0.4444'),
+      );
+      (await crop()).forEach((v, i) =>
+        assert.ok(Math.abs(v - expected[i]) < 0.0002, String(v)),
+      );
+      // The edge stops the area; the physical camera never moved.
+      for (let i = 0; i < 3; i++)
+        await page.locator('#zoomLeft').press('Enter');
+      await page.waitForFunction(() =>
+        globalThis.probe.snapshotCrop?.startsWith('0.0000,0.1278,'),
+      );
+      await page.locator('#zoomLeft').press('Enter');
+      await statusIs(page, /already at that edge/);
+      assert.deepEqual(
+        await page.evaluate(() => [
+          globalThis.probe.moves,
+          globalThis.probe.travelRequests.length,
+        ]),
+        [0, 0],
+      );
+      // The enabled area controls pass axe and keep the page unscrolled.
+      await checkNoticeAccessibility(page);
+      // Reset zoom puts the area controls away again.
+      await page.locator('#zoomReset').press('Enter');
+      for (const b of await arrows.all())
+        assert.equal(await b.isDisabled(), true);
+    },
+    30_000,
+  ],
+  [
+    'Q1495: a legacy saved-shot crop beyond 4x recalls with one agreed zoom',
+    async (page) => {
+      const legacy = [0.4, 0.45, 0.1, 0.056];
+      const connect = await openApp(page, false, false);
+      await page.evaluate((crop) => {
+        globalThis.probe.shots = [{ name: 'Legacy', pan: 0, tilt: 0, crop }];
+        globalThis.probe.aimResponses = {
+          A: {
+            panMin: -100,
+            panMax: 100,
+            tiltMin: -20,
+            tiltMax: 20,
+            pan: 0,
+            tilt: 0,
+          },
+        };
+      }, legacy);
+      await connect('A');
+      await aimReady(page);
+      await page.waitForFunction(() => globalThis.probe.snapshotResponses >= 1);
+      const slot = page.locator('#keys [data-slot="1"]');
+      await page.waitForFunction(
+        () => !document.querySelector('#keys [data-slot="1"]').disabled,
+      );
+      await page.waitForFunction(
+        () => document.getElementById('status').textContent === 'Fresh frame.',
+      );
+      // Record every status line: the arrival frame's own line follows.
+      await page.evaluate(() => {
+        const status = document.getElementById('status');
+        globalThis.probe.statusLines = [];
+        new MutationObserver(() =>
+          globalThis.probe.statusLines.push(status.textContent),
+        ).observe(status, {
+          childList: true,
+          characterData: true,
+          subtree: true,
+        });
+      });
+      await slot.press('Enter');
+      // Centered where the saved crop was, at the range's 4x limit.
+      await page.waitForFunction(
+        () => globalThis.probe.snapshotCrop === '0.3250,0.3530,0.2500,0.2500',
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.statusLines[0]),
+        'Shot 1: Legacy. It was saved at 10x; zoom stops at 4x, so it opens at 4x.',
+      );
+      const zoom = page.locator('#zoom');
+      assert.equal(await zoom.inputValue(), '4');
+      assert.equal(await zoom.evaluate((r) => r.valueAsNumber), 4);
+      assert.equal(await page.locator('#zoomOut').textContent(), '4x');
+      assert.equal(await slot.getAttribute('aria-current'), 'location');
+      // The first keyboard step goes down from 4x around the same center.
+      await zoom.press('ArrowLeft');
+      const size = 1 / 3.75;
+      const expected = [0.45 - size / 2, 0.478 - size / 2, size, size]
+        .map((v) => v.toFixed(4))
+        .join(',');
+      await page.waitForFunction(
+        (want) => globalThis.probe.snapshotCrop === want,
+        expected,
+      );
+      assert.equal(await zoom.inputValue(), '3.75');
+      assert.equal(await page.locator('#zoomOut').textContent(), '3.75x');
+      // The stored shot itself is unchanged, and nothing moved the camera.
+      assert.deepEqual(
+        await page.evaluate(() => [
+          globalThis.probe.shots[0].crop,
+          globalThis.probe.shotPosts.length,
+          globalThis.probe.moves,
+          globalThis.probe.travelRequests.length,
+        ]),
+        [legacy, 0, 0, 0],
+      );
+    },
+  ],
+];
+surveyRaceCases.push(...zoomFramingCases);
+
+// ---- Q1500-Q1501: the last survey stop and Find limits' ticket count ----
+
+const finalStopFindCases = [
+  [
+    'Q1500: pose loss found on the last shared survey stop leaves no current-location mark',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          // All nine slots share the center stop: the first stop is the last.
+          await configureShots(page, nineShots(0));
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await page.clock.runFor(1200);
+          await page.locator('#keyAll').press('1');
+          await page.evaluate(() => (globalThis.probe.holdProfiled = true));
+          await page.locator('#keyAll').press('a');
+          await page.waitForFunction(() => globalThis.probe.resumeProfiled);
+          // Another client stops a step while the picture is held; the
+          // survey's live read discovers it before filing the picture.
+          assert.equal(await remoteUnmeasuredStep(request), 200);
+          await page.evaluate(() => {
+            globalThis.probe.holdProfiled = false;
+            globalThis.probe.resumeProfiled();
+          });
+          const status = await surveyEnds(page);
+          // Inspect both marks before another keypress.
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Strip scan step unmeasured/,
+          );
+          assert.equal(await page.locator('#keys .at').count(), 0);
+          assert.equal(
+            await page.locator('#keys [aria-current="location"]').count(),
+            0,
+          );
+          assert.equal(await page.locator('#grid .fresh').count(), 0);
+          assert.equal(await page.locator('#grid .now').count(), 0);
+          assert.match(
+            status,
+            /^All shots stopped\. A Strip scan step ended unmeasured/,
+          );
+          assert.deepEqual(client.movements, []);
+        },
+      );
+    },
+    40_000,
+  ],
+  ...['before', 'during'].map((when) => [
+    `Q1501: Find limits from an idle tab reads the ticket count at Start (remote ticket ${when} the run)`,
+    async (page) => {
+      const seed = {
+        pan: 0,
+        tilt: 0,
+        revision: 1,
+        issued: 33,
+        openMoves: [],
+        unmeasured: [],
+        resets: [],
+        evictedUnmeasured: true,
+      };
+      await withBridge(
+        async ({ request }) => {
+          const connect = await openApp(page, false, false, 'strip-guard');
+          await page.clock.pauseAt(
+            await page.evaluate(() => Date.now() + 10000),
+          );
+          const writes = [];
+          let reads = 0;
+          await page.route('**/A/api/**', async (route) => {
+            const req = route.request();
+            const path = new URL(req.url()).pathname.slice(2);
+            let res, json;
+            try {
+              res = await request(path, {
+                method: req.method(),
+                body: req.postData() ?? undefined,
+              });
+              json = await res.json();
+            } catch {
+              return route.abort().catch(() => {});
+            }
+            if (path === '/api/aim' && req.method() === 'POST')
+              writes.push([req.postDataJSON(), res.status]);
+            if (path === '/api/aim' && req.method() === 'GET') reads++;
+            return route.fulfill({ status: res.status, json });
+          });
+          await page.evaluate(() => (globalThis.probe.realAimBridge = 'A'));
+          await connect('A');
+          await aimReady(page);
+          await settleFirstSnapshot(page);
+          await page.clock.runFor(1200);
+          const get = async () => (await request('/api/aim')).json();
+          // Another client's tracked move: this idle tab last saw ticket 33.
+          const remoteMove = async () =>
+            (
+              await request('/api/move', {
+                method: 'POST',
+                body: JSON.stringify({ dx: 4, dy: 0, trackAim: true }),
+              })
+            ).json();
+          if (when === 'before') assert.equal((await remoteMove()).ticket, 34);
+          assert.equal((await get()).evictedUnmeasured, true);
+          // The real Find algorithm drives the textured synthetic motor;
+          // its aim reads and writes reach the production bridge.
+          await page.evaluate(() => {
+            const fetch = window.fetch;
+            window.fetch = (url, options) => {
+              const path = new URL(url).pathname;
+              if (
+                (path === '/A/api/move' || path === '/A/api/travel') &&
+                !JSON.parse(options.body).trackAim
+              ) {
+                const bridge = globalThis.probe.realAimBridge;
+                globalThis.probe.realAimBridge = undefined;
+                try {
+                  return fetch(url, options);
+                } finally {
+                  globalThis.probe.realAimBridge = bridge;
+                }
+              }
+              return fetch(url, options);
+            };
+            document.getElementById('limitsSweep').checked = false;
+          });
+          await installFindRoom(page);
+          const readsBefore = reads;
+          await page.locator('#limitsGo').evaluate((b) => b.click());
+          let issued = false;
+          const status = () => page.locator('#status').textContent();
+          await advanceFindUntil(page, async () => {
+            // Once Start has read the count, a ticket follows it.
+            if (when === 'during' && !issued && reads > readsBefore) {
+              issued = true;
+              assert.equal((await remoteMove()).ticket, 34);
+            }
+            return /range saved|Range measured/i.test(await status());
+          });
+          const live = await get();
+          const vouched = writes.filter(([body]) => body.settle?.reset);
+          assert.equal(vouched.length, 1);
+          assert.equal(vouched[0][1], 200);
+          assert.equal(
+            vouched[0][0].settle.measuredThrough,
+            when === 'before' ? 34 : 33,
+          );
+          if (when === 'before') {
+            // One Find on an idle tab clears eviction the first time.
+            assert.equal(live.evictedUnmeasured, false);
+            assert.match(await status(), /Estimated range saved\.$/);
+            assert.doesNotMatch(
+              await page.locator('#pose').textContent(),
+              /unmeasured/,
+            );
+          } else {
+            // A ticket issued during calibration keeps its uncertainty, and
+            // the status says so instead of announcing recovery.
+            assert.equal(live.evictedUnmeasured, true);
+            assert.match(await status(), /still unmeasured/);
+            assert.match(
+              await page.locator('#pose').textContent(),
+              /unmeasured/,
+            );
+          }
+        },
+        undefined,
+        { aimSource: JSON.stringify(seed) },
+      );
+    },
+    60_000,
+  ]),
+];
+surveyRaceCases.push(...finalStopFindCases);
 
 // Shared browser fixtures for the storage suite.
 export {

@@ -92,9 +92,9 @@ const json = (res, code, obj) => {
   res.end(JSON.stringify(obj));
 };
 
-async function readBody(req) {
+async function readBody(req, emptyBody = {}) {
   const body = await readRaw(req, 4096);
-  if (!body.length) return {};
+  if (!body.length) return emptyBody;
   try {
     return JSON.parse(body.toString('utf8'));
   } catch {
@@ -693,17 +693,20 @@ async function stream(req, res, profile) {
 
 // Only an unfinished response owns camera work. A normal keep-alive request
 // can finish reading its request body long before the picture is ready.
-async function snapshotForResponse(res, profile) {
+// Call release() once the response no longer needs the signal.
+function responseSignal(res) {
   const client = new AbortController();
   const abort = () => client.abort();
   res.once('close', abort);
-  try {
-    if (res.destroyed) abort();
-    return await camera.snapshot(profile, { signal: client.signal });
-  } finally {
-    res.off('close', abort);
-  }
+  if (res.destroyed) abort();
+  return { signal: client.signal, release: () => res.off('close', abort) };
 }
+
+// The last goto target whose arrival no matching pictures confirmed (null once one did).
+let unconfirmedPose = null;
+const samePose = (a, b) => !!a && a.pan === b.pan && a.tilt === b.tilt;
+// A same-target retry looks for two matching pictures for at most this long.
+const CONFIRM_MS = 1500;
 
 // Go to an absolute pan/tilt (or a saved shot) in one travel move, wait for the picture to settle and
 // answer with a snapshot. Headers: X-GJ-Pan, X-GJ-Tilt, X-GJ-Settled.
@@ -738,22 +741,48 @@ async function goto(req, res) {
   const dx = clamp(tp - cur.pan, 480),
     dy = clamp(tt - cur.tilt, 190);
   const ms = travelMs(dx, dy);
-  let settled = true;
-  if (dx || dy) {
-    const owner = await dispatchMove(dx, dy, 100, ms);
-    setAim({ ...aim, pan: cur.pan + dx, tilt: cur.tilt + dy });
-    settled = await media.waitSettled(ms);
-    if (settled) finishMovement(owner);
-  } else checkMovement();
-  const jpg = await media.reshapeJpeg(await snapshotForResponse(res, 'p0'), {
-    crop,
-    width,
-  });
+  const pose = { pan: cur.pan + dx, tilt: cur.tilt + dy };
+  // One signal covers settling, the final picture and its conversion: a
+  // requester who leaves stops all of them. An unconfirmed trip keeps its full
+  // movement guard either way.
+  const { signal, release } = responseSignal(res);
+  try {
+    let settled = true;
+    if (dx || dy) {
+      const owner = await dispatchMove(dx, dy, 100, ms);
+      setAim({ ...aim, ...pose });
+      unconfirmedPose = pose;
+      settled = await media.waitSettled(ms, { signal });
+      if (settled) finishMovement(owner);
+    } else {
+      checkMovement();
+      // Repeating a goto whose arrival was never confirmed moves nothing, so the
+      // earlier timeout still stands until two fresh pictures match here.
+      if (samePose(unconfirmedPose, pose)) {
+        const since = lastDispatch;
+        settled =
+          (await media.waitSettled(CONFIRM_MS, { signal, startMs: 0 })) &&
+          lastDispatch === since;
+      }
+    }
+    if (samePose(unconfirmedPose, pose) && settled) unconfirmedPose = null;
+    signal.throwIfAborted();
+    const jpg = await media.reshapeJpeg(
+      await camera.snapshot('p0', { signal }),
+      { crop, width, signal },
+    );
+    signal.throwIfAborted();
+    respondGoto(res, jpg, pose, settled);
+  } finally {
+    release();
+  }
+}
+function respondGoto(res, jpg, pose, settled) {
   res.writeHead(200, {
     'Content-Type': 'image/jpeg',
     'Cache-Control': 'no-store',
-    'X-GJ-Pan': String(cur.pan + dx),
-    'X-GJ-Tilt': String(cur.tilt + dy),
+    'X-GJ-Pan': String(pose.pan),
+    'X-GJ-Tilt': String(pose.tilt),
     'X-GJ-Settled': settled ? '1' : '0',
     'Access-Control-Expose-Headers':
       'X-GJ-Pan, X-GJ-Tilt, X-GJ-Settled, Content-Length',
@@ -906,24 +935,31 @@ const server = createServer(async (req, res) => {
     }
     if (route === 'GET /api/snapshot.jpg') {
       const q = url.searchParams;
-      const jpg = await snapshotForResponse(res, q.get('profile') || 'p0');
-      if (res.destroyed || res.writableEnded) return;
-      const crop = media.parseCrop(
-        (q.get('crop') || '').split(',').map(Number),
-      );
-      // The old behavior stays: a crop alone is scaled to 1280 wide; no crop and no width is untouched.
-      const width = q.has('width')
-        ? media.clampWidth(q.get('width'), 1280)
-        : crop
-          ? 1280
-          : 0;
-      const image = await media.reshapeJpeg(jpg, { crop, width });
-      if (res.destroyed || res.writableEnded) return;
-      res.writeHead(200, {
-        'Content-Type': 'image/jpeg',
-        'Cache-Control': 'no-store',
-      });
-      return res.end(image);
+      const { signal, release } = responseSignal(res);
+      try {
+        const jpg = await camera.snapshot(q.get('profile') || 'p0', {
+          signal,
+        });
+        if (res.destroyed || res.writableEnded) return;
+        const crop = media.parseCrop(
+          (q.get('crop') || '').split(',').map(Number),
+        );
+        // The old behavior stays: a crop alone is scaled to 1280 wide; no crop and no width is untouched.
+        const width = q.has('width')
+          ? media.clampWidth(q.get('width'), 1280)
+          : crop
+            ? 1280
+            : 0;
+        const image = await media.reshapeJpeg(jpg, { crop, width, signal });
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, {
+          'Content-Type': 'image/jpeg',
+          'Cache-Control': 'no-store',
+        });
+        return res.end(image);
+      } finally {
+        release();
+      }
     }
     if (route === 'POST /api/goto') return await goto(req, res);
     if (route === 'POST /api/clip' || route === 'POST /api/listen')
@@ -1026,7 +1062,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { outcome, receipt });
     }
     if (route === 'POST /api/travel/done') {
-      const body = await readBody(req);
+      const body = await readBody(req, null);
       if (!body || typeof body !== 'object' || Array.isArray(body))
         return json(res, 400, { error: 'JSON object needed' });
       const { travelId } = body;
@@ -1214,7 +1250,9 @@ const server = createServer(async (req, res) => {
     if (!res.headersSent)
       json(
         res,
-        [400, 404, 409, 413, 415, 429, 503].includes(e.code) ? e.code : 502,
+        [400, 404, 409, 413, 415, 429, 503, 504].includes(e.code)
+          ? e.code
+          : 502,
         {
           error: String(e.message || e).slice(0, 200),
         },
