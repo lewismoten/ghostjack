@@ -26752,6 +26752,211 @@ const lostPoseCases = [
 ];
 unmeasuredPoseCases.push(...lostPoseCases);
 
+const refreshedAimCases = [
+  ...['before', 'after'].map((when) => [
+    `Q1506: a nudge ${when} the survey recovers from the startup aim outage settles without reconnecting`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read) => {
+          await client.connect();
+          // Reload with a trusted estimate while only the aim endpoint is down.
+          client = await attach(page);
+          client.failRead = true;
+          await configureShots(page, nineShots(when === 'before' ? 10 : 0));
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          const { revision } = await read();
+          if (when === 'before') {
+            await nudgeRight(page);
+            await statusIs(page, /^Nudged/);
+            await page.clock.runFor(1500);
+            assert.deepEqual((await read()).openMoves, [1]);
+          }
+          assert.deepEqual(client.writes, []);
+          client.failRead = false;
+          await page.locator('#keyAll').press('a');
+          assert.match(await surveyEnds(page), /^All shots taken/);
+          assert.equal(await page.locator('#grid .fresh').count(), 9);
+          if (when === 'after') {
+            await page.locator('#gridClose').evaluate((b) => b.click());
+            await nudgeRight(page);
+            await statusIs(page, /^Nudged/);
+          }
+          await page.clock.runFor(2000);
+          assert.deepEqual(
+            client.writes.map(([body, status]) => [
+              body.pan,
+              body.settle.revision,
+              body.settle.tickets,
+              status,
+            ]),
+            [[10, revision, [1], 200]],
+          );
+          const aim = await read();
+          assert.equal(aim.pan, 10);
+          assert.deepEqual(aim.openMoves, []);
+        },
+      );
+    },
+    30_000,
+  ]),
+  ...[false, true].map((changed) => [
+    `Q1507: All shots reconciles a ${changed ? 'changed' : 'stable'} legacy bridge pose`,
+    async (page) => {
+      const destination = changed ? 10 : 0;
+      await surveyApp(page, {
+        aimPan: 0,
+        shots: nineShots(destination),
+        paused: true,
+      });
+      await settleFirstSnapshot(page);
+      await statusIs(page, /^Fresh frame/);
+      if (changed) {
+        await page.evaluate(() =>
+          Object.assign(globalThis.probe.aimResponses.A, {
+            pan: 10,
+            panMax: 120,
+            fovH: 70,
+            fovV: 40,
+            tiltDegPerUnit: 1,
+          }),
+        );
+      }
+      await page.locator('#keyAll').press('a');
+      assert.match(await surveyEnds(page), /^All shots taken/);
+      await assertAim(page, destination, 0);
+      const cached = await cachedAim(page, 'A');
+      assert.equal(cached.limits.panMax, changed ? 120 : 100);
+      if (changed) assert.equal(cached.lens.fovH, 70);
+      assert.equal(await page.locator('#grid .fresh').count(), 9);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.travelRequests),
+        [],
+      );
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+    },
+  ]),
+  ...['cleared', 'issued'].map((change) => [
+    `Q1508: a stale tab's refused nudge preserves a peer's ${change} warning during an outage`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          if (change === 'cleared')
+            assert.equal(await remoteUnmeasuredStep(request), 200);
+          await client.connect();
+          const peer = await page.context().newPage();
+          await peer.goto(new URL(page.url()).origin);
+          const other = await attach(peer);
+          await configureShots(peer, nineShots(0));
+          await other.connect();
+          await settleFirstSnapshot(peer);
+          if (change === 'cleared') {
+            const { revision } = await read();
+            assert.equal(
+              (
+                await replace({
+                  pan: 0,
+                  tilt: 0,
+                  settle: { revision, tickets: [1] },
+                })
+              ).status,
+              200,
+            );
+          } else assert.equal(await remoteUnmeasuredStep(request), 200);
+          await peer.locator('#keyAll').press('a');
+          assert.match(
+            await surveyEnds(peer),
+            change === 'cleared' ? /^All shots taken/ : /^All shots stopped/,
+          );
+          const expected = (await read()).unmeasured;
+          assert.deepEqual(expected, change === 'cleared' ? [] : [1]);
+          assert.deepEqual(
+            (await cachedAim(peer, 'A')).sharedUnmeasured,
+            expected,
+          );
+          // A refused move still caches its attempt and cleanup from the stale tab.
+          await page.route('**/A/api/move', (route) =>
+            route.fulfill({ status: 429, json: { error: 'rate limited' } }),
+          );
+          await nudgeRight(page);
+          await statusIs(page, /Move failed: rate limited/);
+          const cached = await cachedAim(page, 'A');
+          assert.deepEqual(cached.sharedUnmeasured, expected);
+          const { revision, issued } = await read();
+          assert.deepEqual(
+            [cached.warningRevision, cached.warningIssued],
+            [revision, issued],
+          );
+          const offline = await attach(peer);
+          offline.failRead = true;
+          await offline.connect();
+          assert.equal(
+            (await peer.locator('#pose').textContent()).includes(
+              'Strip scan step unmeasured',
+            ),
+            expected.length > 0,
+          );
+          assert.deepEqual(
+            (await cachedAim(peer, 'A')).sharedUnmeasured,
+            expected,
+          );
+        },
+      );
+    },
+    30_000,
+  ]),
+  [
+    'Q1509: All shots shows motion and disables arrows until a peer trip is released',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, request) => {
+          await configureShots(page, nineShots(10));
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await statusIs(page, /^Fresh frame/);
+          const trip = await request('/api/travel', {
+            method: 'POST',
+            body: JSON.stringify({ dx: 10, dy: 0, trackAim: true }),
+          });
+          assert.equal(trip.status, 200);
+          const { travelId, ms } = await trip.json();
+          await page.locator('#keyAll').press('a');
+          await statusIs(page, /waiting for the previous move/);
+          await assertAim(page, 10, 0, true);
+          await assertArrowsDisabled(page);
+          assert.equal((await read()).trip.travelId, travelId);
+          assert.equal(
+            (
+              await request('/api/travel/done', {
+                method: 'POST',
+                body: JSON.stringify({ travelId }),
+              })
+            ).status,
+            200,
+          );
+          await page.clock.runFor(ms + 10);
+          assert.match(await surveyEnds(page), /^All shots taken/);
+          await assertAim(page, 10, 0);
+          assert.equal(await page.locator('.pad button:enabled').count(), 4);
+          assert.deepEqual(client.movements, []);
+        },
+      );
+    },
+    30_000,
+  ],
+];
+unmeasuredPoseCases.push(...refreshedAimCases);
+
 // Observe only synthetic profiled pictures; keep native bitmaps to check closure.
 async function observeStripPictures(page, failure = '', failAt = 2) {
   await page.evaluate(

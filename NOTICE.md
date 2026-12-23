@@ -1183,3 +1183,8 @@ Codex (`gpt-6.2-astra`) fixed goto so it keeps checking for arrival after a
 failed thumbnail (Q1496) and made travel completion return a clean 400 for a
 JSON null body (Q1497). Bridge regressions cover thumbnail recovery, the
 settling deadline, and the validation response.
+
+Codex (`gpt-6.2-astra`) fixed aim settlement after a startup outage, refreshes
+from older bridges, ordering of shared Strip scan warnings across tabs, and
+motion feedback while All shots waits for a peer's trip. Browser regressions
+cover each fix (Q1506–Q1509).
