@@ -131,6 +131,15 @@ the same ID; an unread or timed-out response keeps movement and Snapshot blocked
 across a same-page Jack-in. An unknown dispatch retains its pending ID and shows
 Position unknown across Jack-ins and reloads.
 
+The movement guard also survives a bridge restart. Before each camera step the
+bridge writes `movement-guard.json` beside `aim.json`; if it cannot, the camera
+is never called. While the camera has not yet acknowledged the step the record
+has no end, so a restart guards that step's full estimate from startup (and then
+records that end, so later restarts do not extend it). Once acknowledged, it
+holds the estimated arrival time, and a restart keeps only the time that
+remains. A matching `travel/done` shortens it on disk as well. A restored trip
+keeps its `travelId`.
+
 To save an estimate, send its fields to `POST /api/aim` with
 `settle: { revision, tickets }`. The bridge writes the pose and consumes those
 tickets together. HTTP 409 returns the current record. On a conflict or a lost

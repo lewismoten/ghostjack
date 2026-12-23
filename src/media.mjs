@@ -153,7 +153,12 @@ export async function waitSettled(
         readingSnapshot = true;
         let jpg;
         try {
-          jpg = await camera.snapshot('p1', { signal, deadline: end });
+          // A departed requester also gives up the camera queue (Q1521).
+          jpg = await camera.snapshot('p1', {
+            signal,
+            deadline: end,
+            cancel: caller,
+          });
         } catch {
           // Keep the travel guard for its full estimate. The final snapshot
           // gets its own attempt and can reconnect the camera if necessary.

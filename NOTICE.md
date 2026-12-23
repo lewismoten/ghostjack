@@ -1251,3 +1251,8 @@ and tested that an empty object or a stale trip ID preserves the movement guard
 (Q1514).
 
 Codex (`gpt-6.2-astra`) fixed eviction clears and peer-trip aim (Q1518, Q1519).
+
+Claude Opus 5.5 (`claude-opus-5-5`) kept the movement guard across a bridge
+restart: it is saved before each camera step and restored at startup (Q1520). A
+departed goto now gives up its active preview read so the next snapshot is not
+blocked (Q1521).
