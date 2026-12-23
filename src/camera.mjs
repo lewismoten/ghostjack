@@ -235,8 +235,10 @@ function run(fn, options) {
   return enqueue(
     (remaining) => withSession(fn, { ...options, remaining }),
     options?.remaining,
-    // Settling probes already bound each camera stage to their deadline.
-    options?.deadline === undefined ? options?.signal : undefined,
+    // Settling probes already bound each camera stage to their deadline, so
+    // reaching it leaves the session alone. A departed caller (`cancel`)
+    // still releases the queue, retiring a read Playwright cannot stop (Q1521).
+    options?.deadline === undefined ? options?.signal : options?.cancel,
   );
 }
 
@@ -247,7 +249,9 @@ async function call(name, extra, timeout) {
   return msg;
 }
 
-export function snapshot(profile = 'p0', { signal, deadline } = {}) {
+// `cancel` (with a deadline) is the original caller leaving: it gives up the
+// read's place in the camera queue, unlike the deadline itself.
+export function snapshot(profile = 'p0', { signal, deadline, cancel } = {}) {
   if (!['p0', 'p1'].includes(profile)) profile = 'p0';
   const remaining = () => {
     signal?.throwIfAborted();
@@ -277,7 +281,7 @@ export function snapshot(profile = 'p0', { signal, deadline } = {}) {
         throw new Error('picture download failed');
       return body;
     },
-    { signal, deadline, remaining },
+    { signal, deadline, cancel, remaining },
   );
 }
 
