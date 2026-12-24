@@ -2521,6 +2521,7 @@ const aimReconciliationCases = [
         { ...measuredAim, pan: 30, tilt: 4 },
         async (a, attach, read) => {
           await a.connect();
+          await settleFirstSnapshot(page);
           a.dropMove = true;
           // Q1477: on a busy machine the first reconcile can reach the bridge
           // after its real-time movement guard, and succeed at once.
@@ -2576,7 +2577,16 @@ const aimReconciliationCases = [
           );
           const cached = await cachedAim(page, 'A');
           assert.equal(cached.pendingMoves, undefined);
-          assert.deepEqual(cached.moves, [{ dx: 10, dy: 0, ticket: 1 }]);
+          const owner = await read();
+          assert.deepEqual(cached.moves, [
+            {
+              dx: 10,
+              dy: 0,
+              ticket: 1,
+              attempt: owner.openAttempts[1],
+              boot: owner.boot,
+            },
+          ]);
           await a.flush();
           await assertAim(page, 40, 4);
           const final = await read();
@@ -2614,7 +2624,9 @@ const aimReconciliationCases = [
           const { receipt } = await first.json();
           await statusIs(page, /^Nudged one small step\./);
           const move = { dx: 10, dy: 0, ticket: 1 };
-          assert.deepEqual((await cachedAim(page, 'A')).moves, [move]);
+          assert.deepEqual((await cachedAim(page, 'A')).moves, [
+            { ...move, attempt, boot: (await read()).boot },
+          ]);
           assert.deepEqual((await read()).openMoves, [move.ticket]);
 
           // Replay the lookup on Jack-in by restoring just the pending ID
@@ -3201,7 +3213,11 @@ const aimReconciliationCases = [
           const [saved, record] = await post('/api/aim', {
             pan: 6,
             tilt: 0,
-            settle: { revision: shared.revision, tickets: [5, 6] },
+            settle: {
+              revision: shared.revision,
+              boot: shared.boot,
+              tickets: [5, 6],
+            },
           });
           assert.equal(saved, 200);
           assert.equal(record.journal, undefined);
@@ -27087,13 +27103,13 @@ const refreshedAimCases = [
           await other.connect();
           await settleFirstSnapshot(peer);
           if (change === 'cleared') {
-            const { revision } = await read();
+            const { revision, boot } = await read();
             assert.equal(
               (
                 await replace({
                   pan: 0,
                   tilt: 0,
-                  settle: { revision, tickets: [1] },
+                  settle: { revision, boot, tickets: [1] },
                 })
               ).status,
               200,
@@ -27251,10 +27267,15 @@ async function peerNudge(request, dx, unmeasured = false) {
   return (await response.json()).ticket;
 }
 async function settlePeer(read, replace, pan, ticket) {
-  const { revision } = await read();
+  const { revision, boot } = await read();
   assert.equal(
-    (await replace({ pan, tilt: 0, settle: { revision, tickets: [ticket] } }))
-      .status,
+    (
+      await replace({
+        pan,
+        tilt: 0,
+        settle: { revision, boot, tickets: [ticket] },
+      })
+    ).status,
     200,
   );
 }
@@ -27280,6 +27301,7 @@ unmeasuredPoseCases.push(
           try {
             assert.equal(body.dx, 10);
             assert.deepEqual(body.expectedAim, {
+              boot: (await read()).boot,
               revision: 1,
               issued: 0,
               accountedMoves: [],
@@ -28860,6 +28882,128 @@ const evictedSeed = {
   evictedUnmeasured: true,
 };
 const sharedRecordCases = [
+  ...['retained', 'reused', 'unjournaled', 'legacy'].map((kind) => [
+    `Q1535: browser and disk agree after restart (${kind} ticket)`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (old, attach, read, replace, oldHome) => {
+          await old.connect();
+          await nudgeRight(page);
+          await statusIs(page, /^Nudged/);
+          const cached = await cachedAim(page, 'A');
+          assert.equal(cached.moves[0].ticket, 1);
+          const aimFile = '.config/ghostjack/aim.json';
+          const original = JSON.parse(await readFile(join(oldHome, aimFile)));
+          const retained = kind === 'retained';
+          if (kind === 'legacy') {
+            // An installed page may have saved only the delta and ticket.
+            await page.evaluate(() => {
+              const key = 'gm-aim:' + location.origin + '/A';
+              const record = JSON.parse(localStorage.getItem(key));
+              record.moves = [{ dx: 10, dy: 0, ticket: 1 }];
+              localStorage.setItem(key, JSON.stringify(record));
+            });
+          }
+          await withAimBridge(
+            page,
+            { pan: retained ? 0 : 40, tilt: 0 },
+            async (fresh, attach, read, replace, home, request) => {
+              if (!retained) {
+                const step = await request('/api/move', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    dx: -4,
+                    trackAim: true,
+                    unmeasured: true,
+                    attempt:
+                      kind === 'unjournaled'
+                        ? undefined
+                        : 'restored-strip-step',
+                  }),
+                });
+                assert.equal(step.status, 200);
+              }
+              const before = await read();
+              assert.notEqual(before.boot, cached.warningBoot);
+              assert.deepEqual(before.openMoves, [1]);
+              assert.deepEqual(before.unmeasured, retained ? [] : [1]);
+              await fresh.connect();
+              if (retained) await fresh.flush();
+              else await page.clock.runFor(1500);
+              const disk = JSON.parse(await readFile(join(home, aimFile)));
+              assert.deepEqual(
+                [
+                  disk.pan,
+                  disk.openMoves,
+                  disk.unmeasured,
+                  await page.locator('#pose').textContent(),
+                ],
+                retained
+                  ? [10, [], [], 'Pan +10 · Tilt 0 (estimated)']
+                  : [
+                      40,
+                      [1],
+                      [1],
+                      'Pan +40 · Tilt 0 (last estimate). Strip scan step unmeasured. Run Find limits to recover the position.',
+                    ],
+              );
+              assert.equal((await cachedAim(page, 'A')).moves, undefined);
+            },
+            '',
+            retained ? { aimSource: JSON.stringify(original) } : undefined,
+          );
+        },
+      );
+    },
+    30_000,
+  ]),
+  [
+    'Q1535: a live nudge answered by a new boot waits for its origin',
+    async (page) => {
+      await withAimBridge(page, { pan: 0, tilt: 0 }, async (client) => {
+        await client.connect();
+        await settleFirstSnapshot(page);
+        await withBridge(async ({ request, home }) => {
+          const origin = await request('/api/aim', {
+            method: 'POST',
+            body: JSON.stringify({ pan: 40, tilt: 0 }),
+          });
+          assert.equal(origin.status, 200);
+          await page.route(/\/A\/api\/(aim|move)$/, async (route) => {
+            const req = route.request();
+            const res = await request(new URL(req.url()).pathname.slice(2), {
+              method: req.method(),
+              body: req.postData() ?? undefined,
+            });
+            await route.fulfill({ status: res.status, json: await res.json() });
+          });
+          await nudgeRight(page);
+          await statusIs(page, /^Nudged/);
+          assert.equal(
+            await page.locator('#pose').textContent(),
+            'Position unknown',
+          );
+          assert.equal((await cachedAim(page, 'A')).pan, 0);
+          await client.flush();
+          await page.waitForFunction(
+            () =>
+              document.getElementById('pose').textContent ===
+              'Pan +50 · Tilt 0 (estimated)',
+          );
+          await client.flush();
+          const disk = JSON.parse(
+            await readFile(join(home, '.config/ghostjack/aim.json')),
+          );
+          assert.deepEqual(
+            [disk.pan, disk.issued, disk.openMoves],
+            [50, 1, []],
+          );
+        });
+      });
+    },
+  ],
   ...['unmeasured step', 'calibration'].map((change) => [
     `Q1515: a tab's stale cache write cannot overwrite a peer's newer ${change}`,
     async (page) => {
@@ -29079,16 +29223,22 @@ const sharedRecordCases = [
           assert.deepEqual((await read()).openMoves, [1]);
           const accepted = await cachedAim(peer, 'A');
           assert.equal(accepted.pan, 10);
-          assert.deepEqual(accepted.moves, [{ dx: 10, dy: 0, ticket: 1 }]);
+          const live = await read();
+          const move = {
+            dx: 10,
+            dy: 0,
+            ticket: 1,
+            attempt: live.openAttempts[1],
+            boot: live.boot,
+          };
+          assert.ok(move.attempt);
+          assert.deepEqual(accepted.moves, [move]);
           // A's next nudge is refused.
           await refuseMoves(page);
           await nudgeRight(page);
           await statusIs(page, /Move failed: rate limited/);
           const kept = await cachedAim(page, 'A');
-          assert.deepEqual(
-            [kept.pan, kept.tilt, kept.moves],
-            [10, 0, [{ dx: 10, dy: 0, ticket: 1 }]],
-          );
+          assert.deepEqual([kept.pan, kept.tilt, kept.moves], [10, 0, [move]]);
           // B reloads with aim reads working and settles its own receipt.
           const again = await attach(peer);
           await configureShots(peer, nineShots(0));

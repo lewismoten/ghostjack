@@ -102,18 +102,50 @@ const knownUnmeasured = (state) =>
   (state?.cachedWarnings
     ? state.cachedWarnings.sharedUnmeasured
     : state?.sharedAim?.unmeasured) ?? [];
+// A ticket number is unique only within its issuing boot. A restored
+// journal can prove that an open ticket survived into another run.
+function matchesAim(move, shared) {
+  const owner = shared?.openAttempts?.[move.ticket];
+  return owner === undefined
+    ? move.boot === shared?.boot
+    : move.attempt === owner;
+}
+// A bridge that supplies neither identity can accept a live legacy nudge,
+// but its ticket counter alone cannot authorize replay after a reread.
+function canReplayMove(move, shared) {
+  return (
+    (!move.ticket ||
+      shared.boot !== undefined ||
+      shared.openAttempts?.[move.ticket] !== undefined) &&
+    matchesAim(move, shared)
+  );
+}
 // Strip scan steps the bridge still lists as unmeasured, whichever tab or
 // device sent them, less any this page has since measured and not yet
 // settled (Q1460).
 const sharedUnmeasured = (state) =>
   knownUnmeasured(state).filter(
-    (ticket) => !state.moves.some((move) => move.ticket === ticket),
+    (ticket) =>
+      !state.moves.some(
+        (move) =>
+          !move.unverified &&
+          move.ticket === ticket &&
+          (state.cachedWarnings
+            ? !!move.boot && move.boot === state.cachedWarnings.warningBoot
+            : matchesAim(move, state.sharedAim)),
+      ),
   );
 // A peer's ordinary nudge has moved the camera, but shared coordinates
 // still omit its displacement until the sender settles the ticket.
 const hasPeerMove = (state) =>
   state.sharedAim?.openMoves?.some(
-    (ticket) => !state.moves.some((move) => move.ticket === ticket),
+    (ticket) =>
+      !state.moves.some(
+        (move) =>
+          !move.unverified &&
+          move.ticket === ticket &&
+          matchesAim(move, state.sharedAim),
+      ),
   );
 const peerMoveReason =
   'Another move is awaiting settlement. Retry All shots after it settles.';
@@ -127,8 +159,14 @@ const stripUnmeasured = (state) =>
     sharedUnmeasured(state).length
   );
 // Find limits and Strip scan both need pictures to establish where the neck is.
+const awaitingMoveOrigin = (request) =>
+  request?.pose?.moves.some((move) => move.unverified);
 const poseLost = (request) =>
-  !!(request?.pose?.findInterrupted || stripUnmeasured(request?.pose));
+  !!(
+    request?.pose?.findInterrupted ||
+    stripUnmeasured(request?.pose) ||
+    awaitingMoveOrigin(request)
+  );
 const controls = [
   'live',
   'sound',
@@ -504,8 +542,7 @@ async function connect(e) {
         )
           throw new Error('the bridge could not confirm this travel attempt');
         delete request.pose.travelUnconfirmed;
-        if (receipt)
-          acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
+        if (receipt) acceptMovement(request, { ...receipt, attempt });
         else cachePose(request.pose);
       }
       // A live POST owns its ID and fences the controls. It can lose its
@@ -530,7 +567,7 @@ async function connect(e) {
         if (!current()) return;
         const stripStep = closeMove(request.pose, nudge, receipt);
         if (receipt && !stripStep)
-          acceptMovement(request, receipt.dx, receipt.dy, receipt.ticket);
+          acceptMovement(request, { ...receipt, attempt: nudge });
         checkedNudge = true;
       }
       // From here this Jack-in owns any older nudge on its pose (Q1277).
@@ -1661,10 +1698,15 @@ function cacheRegressed(state, stored) {
   )
     return true;
   const kept = new Set(
-    (Array.isArray(stored.moves) ? stored.moves : []).map((m) => m?.ticket),
+    (Array.isArray(stored.moves) ? stored.moves : []).map(
+      (m) => m?.attempt ?? m?.ticket,
+    ),
   );
   return state.moves.some(
-    ({ ticket }) => Number.isSafeInteger(ticket) && !kept.has(ticket),
+    (move) =>
+      Number.isSafeInteger(move.ticket) &&
+      move.boot === stored.warningBoot &&
+      !kept.has(move.attempt ?? move.ticket),
   );
 }
 function writeCachedPose(state) {
@@ -1676,10 +1718,23 @@ function writeCachedPose(state) {
   // move was refused cannot erase them (Q1517).
   const others = otherTabMoves(state, stored);
   for (const move of others) {
+    if (move.unverified) continue;
     if (Number.isFinite(record.pan)) record.pan += move.dx;
     if (Number.isFinite(record.tilt)) record.tilt += move.dy;
   }
   if (moves.length || others.length) record.moves = [...moves, ...others];
+  // A stale tab may still hold receipts from a retired boot. Keep the
+  // newer tab's pose and its receipts together when repairing the cache.
+  if (
+    state.sharedAim &&
+    !state.aimFresh &&
+    stored?.warningBoot &&
+    stored.warningBoot !== state.sharedAim.boot
+  ) {
+    record.pan = stored.pan;
+    record.tilt = stored.tilt;
+    record.moves = stored.moves;
+  }
   if (reset) record.reset = reset;
   if (state.rejected) record.rejected = state.rejected;
   if (state.travelUnconfirmed)
@@ -1806,7 +1861,11 @@ function otherTabMoves(state, stored) {
       move.ticket > 0 &&
       Number.isFinite(move.dx) &&
       Number.isFinite(move.dy) &&
-      !state.moves.some((mine) => mine.ticket === move.ticket) &&
+      (!state.sharedAim || canReplayMove(move, state.sharedAim)) &&
+      !state.moves.some(
+        (mine) =>
+          (mine.attempt ?? mine.ticket) === (move.attempt ?? move.ticket),
+      ) &&
       !ticketClosed(state, move.ticket),
   );
 }
@@ -1824,9 +1883,24 @@ function invalidatePoseFrames(request) {
   delete request.refusedPoseGenerations;
   delete request.poseFrame;
 }
-function acceptMovement(request, dx, dy, ticket, shared) {
+function acceptMovement(request, receipt) {
+  const { dx, dy, ticket, attempt, aim: shared } = receipt;
+  const move = { dx, dy, ticket, attempt, boot: receipt.boot ?? shared?.boot };
   invalidatePoseFrames(request);
   const state = request.pose;
+  // A reply and the last aim read can straddle a restart in either order.
+  // Keep the receipt until a conditional write obtains the live aim record.
+  const observed =
+    state.sharedAim ??
+    (state.cachedWarnings?.warningBoot && {
+      boot: state.cachedWarnings.warningBoot,
+    });
+  if (ticket && observed && !matchesAim(move, observed)) {
+    if (!state.moves.some((held) => held.attempt === attempt))
+      state.moves.push({ ...move, unverified: true });
+    cachePose(state);
+    return;
+  }
   // This address may have reconnected while the receipt was in flight.
   // Its latest read already includes every issued ticket that is closed.
   if (
@@ -1835,7 +1909,7 @@ function acceptMovement(request, dx, dy, ticket, shared) {
   )
     return;
   // An open ticket can already be counted locally while its aim save is pending.
-  if (ticket != null && state.moves.some((move) => move.ticket === ticket))
+  if (ticket != null && state.moves.some((held) => held.attempt === attempt))
     return;
   // Adopt the committed travel directly on its live connection. If a save is
   // in flight, let its existing revision check order the receipt and the save.
@@ -1844,7 +1918,7 @@ function acceptMovement(request, dx, dy, ticket, shared) {
     cachePose(state);
     return;
   }
-  state.moves.push({ dx, dy, ticket });
+  state.moves.push(move);
   if (state === poseRequest.pose) {
     pan += dx;
     tilt += dy;
@@ -1863,6 +1937,7 @@ function acceptMovement(request, dx, dy, ticket, shared) {
 function movementOrigin(state) {
   const origin = { pan: state.pan, tilt: state.tilt };
   for (const move of state.moves) {
+    if (move.unverified) continue;
     origin.pan -= move.dx;
     origin.tilt -= move.dy;
   }
@@ -1888,8 +1963,16 @@ function reconcileAim(request, shared) {
   // later are still due even though the snapshot cannot list them yet.
   const open = new Set(shared.openMoves);
   state.moves = state.moves.filter(
-    ({ ticket }) => !ticket || ticket > shared.issued || open.has(ticket),
+    (move) =>
+      canReplayMove(move, shared) &&
+      (!move.ticket || move.ticket > shared.issued || open.has(move.ticket)),
   );
+  // Journal-confirmed receipts can now identify this boot even if the next
+  // read fails and only the cached warning list is available.
+  for (const move of state.moves) {
+    move.boot = shared.boot;
+    delete move.unverified;
+  }
   // Another tab's Find limits can settle a step this page could not measure.
   state.stripSteps = state.stripSteps.filter(
     (step) => !ticketClosed(state, step.ticket),
@@ -2062,6 +2145,7 @@ async function flushAim(request) {
     ...state.lens,
   };
   for (const move of state.moves.slice(moves.length)) {
+    if (move.unverified) continue;
     body.pan -= move.dx;
     body.tilt -= move.dy;
   }
@@ -2071,9 +2155,19 @@ async function flushAim(request) {
   const tickets = moves.map((move) => move.ticket).filter(Boolean);
   // A failed read (or a ticket from a newly upgraded bridge) requires a
   // revision conflict before publishing. Older bridges return no revision.
-  const revision = request.sharedAim?.revision;
+  const revision = moves.some(
+    (move) =>
+      move.unverified || (move.ticket && !matchesAim(move, request.sharedAim)),
+  )
+    ? -1
+    : request.sharedAim?.revision;
   if (!request.sharedAim || revision !== undefined || tickets.length)
-    body.settle = { revision: revision ?? -1, tickets, writer: aimWriter };
+    body.settle = {
+      revision: revision ?? -1,
+      boot: request.sharedAim?.boot,
+      tickets,
+      writer: aimWriter,
+    };
   if (body.settle && reset?.id) {
     body.settle.reset = reset.id;
     if (reset.measuredThrough !== undefined)
@@ -2234,6 +2328,7 @@ function showPoseLabel() {
   // Offline, a timed-out trip's pose is unknown until a reconnect checks it.
   if (
     moveReplyPending(poseRequest) ||
+    awaitingMoveOrigin(poseRequest) ||
     (!bridgeRequest &&
       (poseRequest?.pose?.travelUnconfirmed ||
         poseRequest?.pose?.pendingMoves.size))
@@ -2434,7 +2529,7 @@ async function move(dx, dy, quiet, afterArrival = false) {
   (request.pose.nudges ??= new Set()).add(nudge);
   try {
     const accepted = await trackedMove(request, dx, dy);
-    acceptMovement(request, accepted.dx, accepted.dy, accepted.ticket);
+    acceptMovement(request, accepted);
     // The camera is still traveling for this step's budget (Q1232), timed on
     // the monotonic clock (Q1234), even if another Jack-in owns the page now.
     request.settlesAt = request.pose.settlesAt = performance.now() + TRAVEL_MS;
@@ -2792,6 +2887,7 @@ function closeMove(state, attempt, receipt) {
         dx: receipt.dx,
         dy: receipt.dy,
         ticket: receipt.ticket,
+        boot: receipt.boot,
       });
     else state.stripSteps = state.stripSteps.filter((step) => step !== strip);
   }
@@ -2893,7 +2989,7 @@ async function moveReceipt(request, flight, attempt, dx, dy, unmeasured) {
   closeMove(state, attempt, receipt);
   if (!receipt)
     throw new Error(failure || 'the nudge never reached the camera');
-  return receipt;
+  return { ...receipt, attempt };
 }
 // Asks the bridge what became of a movement ID. A null receipt is definitive
 // only if the outcome is not unknown; the bridge also fences late dispatch.
@@ -3098,6 +3194,7 @@ async function travel(
     dy = Math.round(targetTilt - tilt);
     if (!dx && !dy) return { reached: true };
     expectedAim = {
+      boot: request.sharedAim?.boot,
       revision: request.sharedAim?.revision,
       issued: request.sharedAim?.issued,
       accountedMoves: request.sharedAim?.openMoves ?? [],
@@ -3145,15 +3242,9 @@ async function travel(
   showPose(false, false);
   if (!quiet) setStatus(glass.line('moveStart'));
   try {
-    const {
-      dx: acceptedDx,
-      dy: acceptedDy,
-      ms,
-      ticket,
-      travelId,
-      aim: shared,
-    } = await travelReply(dx, dy, attempt, expires, expectedAim);
-    acceptMovement(request, acceptedDx, acceptedDy, ticket, shared);
+    const receipt = await travelReply(dx, dy, attempt, expires, expectedAim);
+    const { dx: acceptedDx, dy: acceptedDy, ms, travelId } = receipt;
+    acceptMovement(request, { ...receipt, attempt });
     // An accepted trip moves the camera even when the run that asked for it
     // was canceled: a shot it left is no longer current (Q1381).
     if (
@@ -6752,7 +6843,7 @@ async function stripScan(st, o) {
           request.pose.stripSteps = request.pose.stripSteps.filter(
             (step) => step !== stripStep,
           );
-          acceptMovement(request, dx, dy, stripStep.ticket);
+          acceptMovement(request, { ...stripStep, dx, dy });
           releaseStep();
           showPose();
         },
@@ -7142,14 +7233,21 @@ $('limitsGo').onclick = async (event) => {
     if (!request.pose.moves.length) request.aimUnknown = false;
     // The new origin supersedes the unmeasured displacements. Close their
     // tickets with the reset, without adding old steps to this measurement.
-    for (const { ticket } of request.pose.stripSteps)
-      if (ticket) request.pose.moves.push({ dx: 0, dy: 0, ticket });
+    for (const step of request.pose.stripSteps)
+      if (step.ticket && matchesAim(step, request.sharedAim))
+        request.pose.moves.push({ ...step, dx: 0, dy: 0 });
     // Steps another tab or device left unmeasured close the same way. The
     // reset drops any the bridge's open list has already pruned (Q1460).
     const open = request.pose.sharedAim?.openMoves ?? [];
     for (const ticket of sharedUnmeasured(request.pose))
       if (open.includes(ticket))
-        request.pose.moves.push({ dx: 0, dy: 0, ticket });
+        request.pose.moves.push({
+          dx: 0,
+          dy: 0,
+          ticket,
+          attempt: request.sharedAim?.openAttempts?.[ticket],
+          boot: request.sharedAim?.boot,
+        });
     request.pose.stripSteps = [];
     request.pose.reset = {
       measuredThrough,

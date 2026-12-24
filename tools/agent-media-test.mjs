@@ -419,6 +419,70 @@ test('Q1511 a goto whose requester leaves stops taking previews but keeps the mo
   assert.equal(statSync(f.path('move-request')).size, 1);
 });
 
+test('Q1535 ticket settlement requires the boot that supplied the origin', async (t) => {
+  const f = fixture(t);
+  const first = await f.bridge();
+  const { boot } = await (await first.api('aim')).json();
+  await first.stop();
+  const { api } = await f.bridge();
+  const origin = await (await api('aim', { pan: 40, tilt: 0 })).json();
+  assert.notEqual(origin.boot, boot);
+  const { ticket } = await (
+    await api('move', {
+      dx: -4,
+      trackAim: true,
+      unmeasured: true,
+      attempt: 'new-step',
+    })
+  ).json();
+  const file = f.path('.config/ghostjack/aim.json');
+  const before = readFileSync(file, 'utf8');
+  for (const suppliedBoot of [boot, undefined]) {
+    const result = await api('aim', {
+      pan: 50,
+      tilt: 0,
+      settle: {
+        boot: suppliedBoot,
+        revision: origin.revision,
+        tickets: [ticket],
+      },
+    });
+    assert.equal(result.status, 409);
+    assert.deepEqual((await result.json()).unmeasured, [ticket]);
+    assert.equal(readFileSync(file, 'utf8'), before);
+  }
+});
+
+test('Q1536 equal counters on a new boot reject relative survey travel before any camera call', async (t) => {
+  const f = fixture(t);
+  const first = await f.bridge();
+  const origin = await (await first.api('aim', { pan: 0, tilt: 0 })).json();
+  const expectedAim = {
+    boot: origin.boot,
+    revision: origin.revision,
+    issued: origin.issued,
+    accountedMoves: origin.openMoves,
+  };
+  await first.stop();
+  const file = '.config/ghostjack/aim.json';
+  const disk = JSON.parse(readFileSync(f.path(file)));
+  f.write(file, JSON.stringify({ ...disk, pan: 40 }));
+  const { api } = await f.bridge();
+  const current = await (await api('aim')).json();
+  assert.notEqual(current.boot, origin.boot);
+  assert.deepEqual(
+    [current.revision, current.issued, current.openMoves],
+    [expectedAim.revision, expectedAim.issued, expectedAim.accountedMoves],
+  );
+  const travel = { dx: 10, trackAim: true, expectedAim };
+  assert.equal((await api('travel', travel)).status, 409);
+  assert.equal(count(f, 'move-request'), 0);
+  assert.deepEqual(await (await api('aim')).json(), current);
+  expectedAim.boot = current.boot;
+  assert.equal((await api('travel', travel)).status, 200);
+  assert.equal(count(f, 'move-request'), 1);
+});
+
 test('Q1520 a restart keeps the guard of an acknowledged goto whose requester left', async (t) => {
   const f = fixture(t);
   f.write('fail-thumb', 'always');
