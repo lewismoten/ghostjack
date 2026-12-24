@@ -429,7 +429,7 @@ test('Q1527 a peer nudge still awaiting measurement blocks a goto planned from t
   const settled = await api('aim', {
     pan: 20,
     tilt: 0,
-    settle: { revision: shared.revision, tickets: [1] },
+    settle: { boot: shared.boot, revision: shared.revision, tickets: [1] },
   });
   assert.equal(settled.status, 200);
   const back = await gotoAt(api, 10);
@@ -504,11 +504,11 @@ test('Q1528 goto never plans across an open nudge, and a re-center keeps the pen
   const refused = await gotoAt(bridge.api, 10);
   assert.equal(refused.status, 409);
   assert.equal(count(f, 'move-request'), 1);
-  const { revision } = await aimNow(bridge.api);
+  const { revision, boot } = await aimNow(bridge.api);
   const settle = await bridge.api('aim', {
     pan: 10,
     tilt: 0,
-    settle: { revision, tickets: [1] },
+    settle: { boot, revision, tickets: [1] },
   });
   assert.equal(settle.status, 200);
   const trip = await gotoAt(bridge.api, 20);
@@ -557,10 +557,11 @@ test('Q1528 a late ticket settlement corrects the pending target in the same wri
     }),
   );
   let bridge = await f.bridge();
+  const { boot } = await aimNow(bridge.api);
   const corrected = await bridge.api('aim', {
     pan: 20,
     tilt: 0,
-    settle: { revision: 5, tickets: [1] },
+    settle: { boot, revision: 5, tickets: [1] },
   });
   assert.equal(corrected.status, 200);
   assert.deepEqual(savedAim(f).unconfirmedArrival, { pan: 20, tilt: 0 });
