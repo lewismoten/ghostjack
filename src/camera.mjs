@@ -285,18 +285,30 @@ export function snapshot(profile = 'p0', { signal, deadline, cancel } = {}) {
   );
 }
 
-export function move(dx, dy, speed = 100) {
-  return run(async () => {
-    const sp = { x: speed, y: speed, space: '' };
-    await call('ccm_ptz_ctl', {
-      token: 'ptz0',
-      trans: {
-        pan_tilt: { x: dx, y: dy, space: '' },
-        _deprecated_zoom: { x: 0, space: '' },
-      },
-      speed: { pan_tilt: sp, _deprecated_zoom: { x: 0, space: '' } },
+// A failure before the motor command reaches the page (sign-in, a closed
+// session, a queue that never ran it) carries `moveSent: false`: the camera
+// cannot have moved. Any later failure may follow an accepted step (Q1529).
+export async function move(dx, dy, speed = 100) {
+  let sent = false;
+  try {
+    await run(async () => {
+      const sp = { x: speed, y: speed, space: '' };
+      sent = true;
+      await call('ccm_ptz_ctl', {
+        token: 'ptz0',
+        trans: {
+          pan_tilt: { x: dx, y: dy, space: '' },
+          _deprecated_zoom: { x: 0, space: '' },
+        },
+        speed: { pan_tilt: sp, _deprecated_zoom: { x: 0, space: '' } },
+      });
     });
-  });
+  } catch (e) {
+    if (sent) throw e;
+    throw Object.assign(e instanceof Error ? e : new Error(String(e)), {
+      moveSent: false,
+    });
+  }
 }
 
 async function readConf() {

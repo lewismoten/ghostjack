@@ -64,7 +64,7 @@ the first start.
 | `GET /api/record/:id`                                                  | Download the finished MP4 (`Content-Disposition: attachment`, name `ghostjack-YYYYMMDD-HHMMSS.mp4`). 409 while it is still recording.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | `DELETE /api/record/:id`                                               | Remove the file. The page does this after it has its copy; leftovers are also deleted when the bridge exits or starts. Recordings show the owner's home and are never committed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `GET /api/say/:id`                                                     | `queued`, `speaking`, `done`, `failed` or `canceled` (an ask's question answered before it played; with `ahead`, how many lines wait first).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| `POST /api/goto` `{pan, tilt, crop?, width?}` or `{shot}`              | Agent API. One fast travel move to an absolute pan and tilt (the shared estimated units; clamped to the measured range when known, and to one travel move of 480 across and 190 up or down), waits until the picture settles, then returns a JPEG from the main stream. Headers `X-GJ-Pan`, `X-GJ-Tilt`, `X-GJ-Settled: 1\|0`. `shot: 1` to `9` goes to a saved shot. 429 inside a second of the last move.                                                                                                                                                                                                                                                                                |
+| `POST /api/goto` `{pan, tilt, crop?, width?}` or `{shot}`              | Agent API. One fast travel move to an absolute pan and tilt (the shared estimated units; clamped to the measured range when known, and to one travel move of 480 across and 190 up or down), waits until the picture settles, then returns a JPEG from the main stream. Headers `X-GJ-Pan`, `X-GJ-Tilt`, `X-GJ-Settled: 1\|0`. `shot: 1` to `9` goes to a saved shot. 429 inside a second of the last move. 409 without moving while the shared position omits a move (open tickets, `evictedUnmeasured` or `poseUnknown`).                                                                                                                                                                |
 | `POST /api/clip` `{seconds, width?, audio?}`                           | Agent API. Records 1 to 30 s of the stream and returns an MP4 (H.264 scaled to `width`, default 640, re-encoded; at 1920 the video is copied; AAC audio only with `audio: true`). 409 if a recording or another clip is running.                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `POST /api/listen` `{seconds, format?}`                                | Agent API. 1 to 30 s from the camera microphone, as 16 kHz mono WAV (default) or M4A. Shares the one-capture lock with clips and recording.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 | `POST /api/play?level=&chime=&band=`                                   | Agent API. A raw audio body (`Content-Type: audio/*`, 2 MB, 30 s after decoding) played through the same queue, wake pulse, chime, normalizer, limiter and level cap as say. `band=0` skips the phone band filter. Returns 202 `{id, status}`; poll `GET /api/say/:id`. Counts toward the ten a minute.                                                                                                                                                                                                                                                                                                                                                                                    |
@@ -109,20 +109,24 @@ sends `unmeasured: true`: only a picture can measure how far it moved, so its
 ticket is listed in `unmeasured` until a write settles it (with the measured
 displacement, or zero after Find limits). Every browser and device reading the
 record treats the pose as unknown while a ticket it has not measured itself is
-listed there. If an unmeasured ticket leaves the 32-ticket open window, the
-bridge persists `evictedUnmeasured: true`. The pose stays unknown even after all
-remaining open tickets settle. A successful Find limits sends its reset ID and
-`settle.measuredThrough`, the last ticket issued when it started. The bridge
-clears the flag only if that count still matches. A tracked travel commits its
-clamped displacement, advances the revision, and returns the resulting `aim`
-record with its receipt. Its ticket is already closed. A reconnect can read the
-endpoint even if the original page never received the receipt. A tracked move
-with an `attempt` ID is also written to a bounded journal in `aim.json` (never
-sent to pages), so a page whose reply was lost can reconcile it by ID. If that
-write fails after the camera accepted the move, the bridge still replies with
-the receipt, keeps it in memory and retries the write every second. Travel
-accepts an optional `origin: {pan, tilt}` as a fallback for missing shared
-coordinates. The bridge uses its own value for every axis it has.
+listed there. An untracked step, or a step whose camera acknowledgment was lost,
+sets `poseUnknown: true`: the camera may stand anywhere relative to the saved
+pose. A write with a reset ID (re-center, Find limits) or a pose write without
+`settle` clears it; an ordinary settled save does not. If an unmeasured ticket
+leaves the 32-ticket open window, the bridge persists `evictedUnmeasured: true`.
+The pose stays unknown even after all remaining open tickets settle. A
+successful Find limits sends its reset ID and `settle.measuredThrough`, the last
+ticket issued when it started. The bridge clears the flag only if that count
+still matches. A tracked travel commits its clamped displacement, advances the
+revision, and returns the resulting `aim` record with its receipt. Its ticket is
+already closed. A reconnect can read the endpoint even if the original page
+never received the receipt. A tracked move with an `attempt` ID is also written
+to a bounded journal in `aim.json` (never sent to pages), so a page whose reply
+was lost can reconcile it by ID. If that write fails after the camera accepted
+the move, the bridge still replies with the receipt, keeps it in memory and
+retries the write every second. Travel accepts an optional `origin: {pan, tilt}`
+as a fallback for missing shared coordinates. The bridge uses its own value for
+every axis it has.
 
 Before dispatching an attempt, the bridge atomically writes an uncertainty fence
 to `movement-dispatches.json` beside `aim.json`. If the fence cannot be written,

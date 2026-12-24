@@ -1281,3 +1281,15 @@ a goto to that target waits, and the next camera step or an observed trip
 arrival retires it. A re-center carries the pending target into its new
 coordinates, and an older saved flag applies to the saved pose (Q1526). Bridge
 regressions cover a trip after a timed-out goto and an older saved flag.
+
+OpenAI Codex (gpt-6.2-astra), in an adversarial review, found three ways a goto
+could report a settled arrival from a stale shared estimate after Q1526. Claude
+Opus 5.5 (`claude-opus-5-5`) fixed them. Goto now answers 409 without moving
+while the shared position omits a move: an open nudge ticket, an untracked step
+or a step whose acknowledgment was lost. The last two set `poseUnknown` until a
+re-center, Find limits or a direct pose write publishes a new pose (Q1527,
+Q1528). Settling an older ticket now corrects the pending target in the same
+write (Q1528). Only a step the camera accepted retires the pending target: a
+call refused before the motor command keeps it (Q1529). Bridge regressions
+cover the peer nudge, untracked move and travel, an open ticket with a restart
+and re-center, an older saved record, and both camera failure points.

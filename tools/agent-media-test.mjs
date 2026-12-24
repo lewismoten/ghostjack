@@ -363,6 +363,290 @@ test('Q1526 a stale bare unconfirmed flag from aim.json waits only at the curren
   assert.equal(count(f, 'move-request'), 0);
 });
 
+// A goto with failing thumbnails: status and headers, body consumed.
+async function gotoAt(api, pan, tilt = 0) {
+  const response = await api('goto', { pan, tilt, width: 320 });
+  const body =
+    response.headers.get('content-type') === 'image/jpeg'
+      ? await response.arrayBuffer()
+      : await response.json();
+  return {
+    status: response.status,
+    settled: response.headers.get('x-gj-settled'),
+    pan: response.headers.get('x-gj-pan'),
+    body,
+  };
+}
+const savedAim = (f) =>
+  JSON.parse(readFileSync(f.path('.config/ghostjack/aim.json'), 'utf8'));
+const aimNow = async (api) => (await api('aim')).json();
+// The fake camera's next move() fails once when `move-fail` says how:
+// `before` the motor command is sent (camera sign-in fails), or `after` it
+// went out and its acknowledgment was lost.
+function failingMoves(f) {
+  const source = readFileSync(f.path('camera.mjs'), 'utf8');
+  const patched = source
+    .replace(
+      "import { appendFileSync, existsSync, readFileSync } from 'node:fs';",
+      "import { appendFileSync, existsSync, readFileSync, rmSync } from 'node:fs';",
+    )
+    .replace(
+      "export async function move() {\n  mark('move-request');",
+      `export async function move() {
+  const failure = existsSync(file('move-fail'))
+    ? readFileSync(file('move-fail'), 'utf8')
+    : '';
+  if (failure) rmSync(file('move-fail'));
+  if (failure === 'before')
+    throw Object.assign(new Error('camera sign-in failed'), { moveSent: false });
+  mark('move-request');
+  if (failure === 'after') throw new Error('acknowledgment lost');`,
+    );
+  assert.match(patched, /rmSync\(file\('move-fail'\)\)/);
+  assert.match(patched, /readFileSync, rmSync/);
+  f.write('camera.mjs', patched);
+}
+
+test('Q1527 a peer nudge still awaiting measurement blocks a goto planned from the old estimate', async (t) => {
+  const f = fixture(t);
+  f.write('fail-thumb', 'always');
+  const { api } = await f.bridge();
+  assert.equal((await gotoAt(api, 10)).settled, '0');
+  await sleep(150);
+  const nudge = await api('move', { dx: 10, trackAim: true, unmeasured: true });
+  assert.equal(nudge.status, 200);
+  await sleep(1150);
+  const shared = await aimNow(api);
+  assert.deepEqual([shared.pan, shared.unmeasured], [10, [1]]);
+  const previews = count(f, 'snapshot-request');
+  // The camera is a step past pan 10: the estimate cannot prove arrival.
+  const refused = await gotoAt(api, 10);
+  assert.equal(refused.status, 409);
+  assert.match(refused.body.error, /unsettled/);
+  assert.equal(count(f, 'snapshot-request'), previews);
+  assert.equal(count(f, 'move-request'), 2);
+  // Once the page publishes the measured endpoint, goto plans from it.
+  const settled = await api('aim', {
+    pan: 20,
+    tilt: 0,
+    settle: { revision: shared.revision, tickets: [1] },
+  });
+  assert.equal(settled.status, 200);
+  const back = await gotoAt(api, 10);
+  assert.deepEqual([back.status, back.settled], [200, '0']);
+  assert.equal(count(f, 'move-request'), 3);
+});
+
+for (const kind of ['move', 'travel']) {
+  test(`Q1527 an untracked ${kind} leaves the shared pose unknown until a new pose is published`, async (t) => {
+    const f = fixture(t);
+    f.write('fail-thumb', 'always');
+    const { api } = await f.bridge();
+    assert.equal((await gotoAt(api, 10)).settled, '0');
+    await sleep(150);
+    const step = await api(kind, { dx: 10 });
+    assert.equal(step.status, 200);
+    if (kind === 'travel')
+      await api('travel/done', { travelId: (await step.json()).travelId });
+    await sleep(1150);
+    const shared = await aimNow(api);
+    assert.deepEqual([shared.pan, shared.poseUnknown], [10, true]);
+    const previews = count(f, 'snapshot-request');
+    const refused = await gotoAt(api, 10);
+    assert.equal(refused.status, 409);
+    assert.match(refused.body.error, /unknown/);
+    assert.equal(count(f, 'snapshot-request'), previews);
+    assert.equal(count(f, 'move-request'), 2);
+    // A page or agent re-centers on where the camera really is.
+    const centered = await api('aim', {
+      pan: 20,
+      tilt: 0,
+      settle: { revision: shared.revision, tickets: [], reset: 'peer-center' },
+    });
+    assert.equal(centered.status, 200);
+    assert.equal((await centered.json()).poseUnknown, undefined);
+    const back = await gotoAt(api, 10);
+    assert.deepEqual([back.status, back.settled], [200, '0']);
+    assert.equal(count(f, 'move-request'), 3);
+  });
+}
+
+test('Q1527 a tracked travel with a committed endpoint still allows goto', async (t) => {
+  const f = fixture(t);
+  f.write('fail-thumb', 'always');
+  const { api } = await f.bridge();
+  assert.equal((await gotoAt(api, 10)).settled, '0');
+  await sleep(150);
+  const trip = await (await api('travel', { dx: 10, trackAim: true })).json();
+  assert.equal(trip.aim.pan, 20);
+  assert.equal(trip.aim.poseUnknown, undefined);
+  await api('travel/done', { travelId: trip.travelId });
+  await sleep(1150);
+  const previews = count(f, 'snapshot-request');
+  // The bridge committed this endpoint itself and the page saw it arrive.
+  const there = await gotoAt(api, 20);
+  assert.deepEqual([there.status, there.settled], [200, '1']);
+  assert.equal(count(f, 'snapshot-request'), previews);
+  assert.equal(count(f, 'move-request'), 2);
+});
+
+test('Q1528 goto never plans across an open nudge, and a re-center keeps the pending target', async (t) => {
+  const f = fixture(t);
+  f.write('fail-thumb', 'always');
+  let bridge = await f.bridge();
+  assert.equal((await bridge.api('aim', { pan: 0, tilt: 0 })).status, 200);
+  const nudge = await (
+    await bridge.api('move', { dx: 10, trackAim: true })
+  ).json();
+  assert.equal(nudge.ticket, 1);
+  await sleep(1100);
+  // Ticket 1 is still open: the shared zero omits the nudge's +10.
+  const refused = await gotoAt(bridge.api, 10);
+  assert.equal(refused.status, 409);
+  assert.equal(count(f, 'move-request'), 1);
+  const { revision } = await aimNow(bridge.api);
+  const settle = await bridge.api('aim', {
+    pan: 10,
+    tilt: 0,
+    settle: { revision, tickets: [1] },
+  });
+  assert.equal(settle.status, 200);
+  const trip = await gotoAt(bridge.api, 20);
+  assert.deepEqual([trip.status, trip.settled], [200, '0']);
+  assert.deepEqual(savedAim(f).unconfirmedArrival, { pan: 20, tilt: 0 });
+  await bridge.stop();
+  bridge = await f.bridge();
+  let previews = count(f, 'snapshot-request');
+  assert.equal((await gotoAt(bridge.api, 20)).settled, '0');
+  assert.ok(count(f, 'snapshot-request') >= previews + 2);
+  const centered = await bridge.api('aim', {
+    pan: 0,
+    tilt: 0,
+    settle: {
+      revision: (await aimNow(bridge.api)).revision,
+      tickets: [],
+      reset: 'peer-center',
+    },
+  });
+  assert.equal(centered.status, 200);
+  assert.deepEqual(savedAim(f).unconfirmedArrival, { pan: 0, tilt: 0 });
+  previews = count(f, 'snapshot-request');
+  assert.equal((await gotoAt(bridge.api, 0)).settled, '0');
+  assert.ok(count(f, 'snapshot-request') >= previews + 2);
+  assert.equal(count(f, 'move-request'), 2);
+});
+
+test('Q1528 a late ticket settlement corrects the pending target in the same write', async (t) => {
+  const f = fixture(t);
+  f.write('fail-thumb', 'always');
+  // What an earlier bridge saved after a goto planned across open ticket 1:
+  // the nudge's +10 then the goto's +10, recorded as pan 10.
+  f.write(
+    '.config/ghostjack/aim.json',
+    JSON.stringify({
+      updated: 1,
+      revision: 5,
+      issued: 1,
+      openMoves: [1],
+      unmeasured: [],
+      journal: [],
+      resets: [],
+      pan: 10,
+      tilt: 0,
+      unconfirmedArrival: { pan: 10, tilt: 0 },
+    }),
+  );
+  let bridge = await f.bridge();
+  const corrected = await bridge.api('aim', {
+    pan: 20,
+    tilt: 0,
+    settle: { revision: 5, tickets: [1] },
+  });
+  assert.equal(corrected.status, 200);
+  assert.deepEqual(savedAim(f).unconfirmedArrival, { pan: 20, tilt: 0 });
+  await bridge.stop();
+  bridge = await f.bridge();
+  let previews = count(f, 'snapshot-request');
+  const there = await gotoAt(bridge.api, 20);
+  assert.deepEqual([there.status, there.settled], [200, '0']);
+  assert.ok(count(f, 'snapshot-request') >= previews + 2);
+  const centered = await bridge.api('aim', {
+    pan: 0,
+    tilt: 0,
+    settle: {
+      revision: (await aimNow(bridge.api)).revision,
+      tickets: [],
+      reset: 'peer-center',
+    },
+  });
+  assert.equal(centered.status, 200);
+  // Never inverted to -10.
+  assert.deepEqual(savedAim(f).unconfirmedArrival, { pan: 0, tilt: 0 });
+  previews = count(f, 'snapshot-request');
+  assert.equal((await gotoAt(bridge.api, 0)).settled, '0');
+  assert.ok(count(f, 'snapshot-request') >= previews + 2);
+  assert.equal(count(f, 'move-request'), 0);
+});
+
+test('Q1529 a camera call that fails before sending the motor command keeps the pending arrival', async (t) => {
+  const f = fixture(t);
+  f.write('fail-thumb', 'always');
+  failingMoves(f);
+  let bridge = await f.bridge();
+  assert.equal((await gotoAt(bridge.api, 10)).settled, '0');
+  await sleep(150);
+  f.write('move-fail', 'before');
+  const failed = await bridge.api('move', { dx: 10, trackAim: true });
+  assert.equal(failed.status, 502);
+  assert.equal(existsSync(f.path('move-fail')), false);
+  assert.deepEqual(savedAim(f).unconfirmedArrival, { pan: 10, tilt: 0 });
+  assert.equal((await aimNow(bridge.api)).poseUnknown, undefined);
+  await bridge.stop();
+  bridge = await f.bridge();
+  await sleep(1100);
+  const previews = count(f, 'snapshot-request');
+  const retry = await gotoAt(bridge.api, 10);
+  assert.deepEqual([retry.status, retry.settled], [200, '0']);
+  assert.ok(count(f, 'snapshot-request') >= previews + 2);
+  assert.equal(count(f, 'move-request'), 1);
+});
+
+test('Q1529 a lost motor acknowledgment marks the pose unknown and keeps the guard', async (t) => {
+  const f = fixture(t);
+  f.write('fail-thumb', 'always');
+  failingMoves(f);
+  let bridge = await f.bridge();
+  assert.equal((await gotoAt(bridge.api, 10)).settled, '0');
+  await sleep(150);
+  f.write('move-fail', 'after');
+  const failed = await bridge.api('move', { dx: 10, trackAim: true });
+  assert.equal(failed.status, 502);
+  assert.equal(count(f, 'move-request'), 2);
+  // The camera may have taken the step: guarded, and not a clean clear.
+  assert.equal((await bridge.api('move', { dx: 10 })).status, 429);
+  assert.equal(savedAim(f).poseUnknown, true);
+  assert.deepEqual(savedAim(f).unconfirmedArrival, { pan: 10, tilt: 0 });
+  await bridge.stop();
+  bridge = await f.bridge();
+  await sleep(1100);
+  const shared = await aimNow(bridge.api);
+  assert.equal(shared.poseUnknown, true);
+  const previews = count(f, 'snapshot-request');
+  const refused = await gotoAt(bridge.api, 10);
+  assert.equal(refused.status, 409);
+  assert.equal(count(f, 'snapshot-request'), previews);
+  assert.equal(count(f, 'move-request'), 2);
+  const centered = await bridge.api('aim', {
+    pan: 10,
+    tilt: 0,
+    settle: { revision: shared.revision, tickets: [], reset: 'peer-center' },
+  });
+  assert.equal(centered.status, 200);
+  const after = await gotoAt(bridge.api, 10);
+  assert.deepEqual([after.status, after.settled], [200, '0']);
+  assert.equal(count(f, 'move-request'), 2);
+});
+
 for (const stage of ['preview', 'final snapshot']) {
   test(`Q1523a peer re-center during the ${stage} invalidates a same-target confirmation`, async (t) => {
     const f = fixture(t);
