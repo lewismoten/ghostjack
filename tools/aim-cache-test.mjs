@@ -12,6 +12,36 @@ function section(from, to) {
   assert.ok(start >= 0 && end > start);
   return app.slice(start, end);
 }
+
+test('Q1545 re-center keeps the ticket boundary of its own shared read', () => {
+  const button = {};
+  const request = { pose: {}, sharedAim: { revision: 3, issued: 7 } };
+  runInNewContext(
+    section("$('recenter').onclick =", 'showPose(true, false);'),
+    {
+      $: () => button,
+      bridgeRequest: { ready: true },
+      moveReplyPending: () => false,
+      limits: null,
+      connected: true,
+      pan: 10,
+      tilt: 0,
+      poseRequest: request,
+      crypto,
+      aimWriter: 'test-writer',
+      showPose() {},
+    },
+  );
+  button.onclick();
+  request.sharedAim.issued = 8;
+  assert.equal(request.pose.reset.measuredThrough, 7);
+  assert.equal(request.pose.reset.revision, 3);
+  // With no shared read a later revision rebase must cover zero tickets.
+  delete request.sharedAim;
+  button.onclick();
+  assert.equal(request.pose.reset.measuredThrough, 0);
+});
+
 function tab(store, boot, ticket) {
   const key = 'gm-aim:fixture';
   const state = {

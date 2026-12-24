@@ -112,21 +112,27 @@ record treats the pose as unknown while a ticket it has not measured itself is
 listed there. An untracked step, or a step whose camera acknowledgment was lost,
 sets `poseUnknown: true`: the camera may stand anywhere relative to the saved
 pose. A write with a reset ID (re-center, Find limits) or a pose write without
-`settle` clears it; an ordinary settled save does not. If an unmeasured ticket
-leaves the 32-ticket open window, the bridge persists `evictedUnmeasured: true`.
-The pose stays unknown even after all remaining open tickets settle. A
-successful Find limits sends its reset ID and `settle.measuredThrough`, the last
-ticket issued when it started. The bridge clears the flag only if that count
-still matches. A tracked travel commits its clamped displacement, advances the
-revision, and returns the resulting `aim` record with its receipt. Its ticket is
-already closed. A reconnect can read the endpoint even if the original page
-never received the receipt. A tracked move with an `attempt` ID is also written
-to a bounded journal in `aim.json` (never sent to pages), so a page whose reply
-was lost can reconcile it by ID. If that write fails after the camera accepted
-the move, the bridge still replies with the receipt, keeps it in memory and
-retries the write every second. Travel accepts an optional `origin: {pan, tilt}`
-as a fallback for missing shared coordinates. The bridge uses its own value for
-every axis it has.
+`settle` clears it; an ordinary settled save does not. Any open ticket pushed
+out of the 32-ticket window sets `poseUnknown`. An evicted Strip scan ticket
+also sets `evictedUnmeasured: true`. The pose stays unknown even after all
+remaining open tickets settle. A successful Find limits sends its reset ID and
+`settle.measuredThrough`, the last ticket issued when it started. The bridge
+clears the flag only if that count still matches. A tracked travel commits its
+clamped displacement, advances the revision, and returns the resulting `aim`
+record with its receipt. Its ticket is already closed. A reconnect can read the
+endpoint even if the original page never received the receipt. A tracked move
+with an `attempt` ID is also written to a bounded journal in `aim.json` (never
+sent to pages), so a page whose reply was lost can reconcile it by ID. If that
+write fails after the camera accepted the move, the bridge still replies with
+the receipt, keeps it in memory and retries the write every second. Travel
+accepts an optional `origin: {pan, tilt}` as a fallback for missing shared
+coordinates. The bridge uses its own value for every axis it has.
+
+An open nudge expires after 60 seconds of bridge uptime and sets `poseUnknown`.
+On its first restart with that ticket, the bridge gives the page a fresh 60
+seconds to replay the measured displacement. A clean shutdown saves the unused
+portion of that grace period. If the bridge crashes during grace, the ticket
+expires on the next start. Newer tickets still get their own replay window.
 
 Before dispatching an attempt, the bridge atomically writes an uncertainty fence
 to `movement-dispatches.json` beside `aim.json`. If the fence cannot be written,
@@ -185,6 +191,14 @@ whose reset ID is listed knows that reset was committed, even after later
 writes. A newer revision without it is an independent write: the page keeps its
 reset and saves it again on that revision. An ordinary aim POST without `settle`
 replaces the estimate and advances its revision.
+
+Issuing a nudge ticket advances the revision. A reset planned on an earlier
+revision gets HTTP 409. Send `settle.measuredThrough` with the `issued` count
+observed at the measurement to retire only open tickets through that count. A
+count above the current `issued` also gets HTTP 409. A reset with a pose and no
+boundary retires all open tickets at its matching revision. An ordinary save
+that names open tickets can still use the settled coordinates from before those
+nudges if the only intervening revisions issued tickets without eviction.
 
 ## Say (Glassmouth's mouth)
 

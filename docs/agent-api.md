@@ -64,6 +64,30 @@ first. If the caller disconnects, the bridge stops its pictures and conversions
 at once, but an unconfirmed trip still holds off other moves for its full
 estimate. A final conversion stuck for 10 seconds answers 504.
 
+To set the current view as zero without moving the camera, first confirm it is
+at rest and is a safe center. With no saved range or lens calibration, send this
+body to `POST /api/aim`. Copy `revision` and `boot` from a fresh `GET /api/aim`,
+use its `issued` count for `measuredThrough`, and generate a fresh UUID for
+`reset` each time you choose a new center.
+
+```json
+{
+  "pan": 0,
+  "tilt": 0,
+  "settle": {
+    "revision": 7,
+    "boot": "a1b2c3d4e5f6",
+    "tickets": [],
+    "writer": "agent",
+    "reset": "e29717b5-46f5-48f1-b48b-679617e76f3d",
+    "measuredThrough": 3
+  }
+}
+```
+
+If you cannot determine a safe reset, ask the owner to re-center the camera by
+hand.
+
 ## Watch: `POST /api/clip`
 
 ```sh

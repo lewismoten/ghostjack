@@ -1325,6 +1325,36 @@ writer starts from the latest of these before adding outstanding displacements
 once each (Q1539). Browser regressions cover a held peer reply, a delayed read
 from a retired run and unequal tab starting positions.
 
+Claude Opus 5.5 (`claude-opus-5-5`), in the adversarial review of dc7fa7b,
+found that orphaned nudge tickets permanently blocked goto and that the real
+camera adapter retried motor commands after a lost acknowledgment. OpenAI Codex
+(GPT-6) fixed both (Q1545, Q1546). An origin reset retires all covered tickets,
+and open tickets expire after 60 seconds into an unknown pose that a re-center
+can clear. Ticket deadlines persist across restarts. The camera adapter refuses
+to resend a dispatched motor command and reports whether it was sent; safe
+session recovery for reads remains available. Regressions cover reset recovery,
+ticket boundaries and expiration, and the real adapter's lost-reply path with a
+synthetic transport.
+
+Claude Opus 5.5 reviewed the 12d6771 merge and identified Q1557–Q1560. OpenAI
+Codex (`gpt-6.2-astra`) fixed camera session recovery before motor dispatch,
+stale re-centers after a nudge, ticket replay after bridge downtime, and
+unknown-pose reporting when the open-ticket window evicts a tracked move.
+
+OpenAI Codex (`gpt-6.2-astra`), in the adversarial review of ed17d84, found
+three shared aim-cache faults that Claude Opus 5.5 (`claude-opus-5-5`) fixed.
+Each unresolved nudge now also keeps its own bridge-scoped browser entry,
+written before the move is sent and removed only on a definitive answer, so an
+overlapping whole-record write from another tab can no longer erase its
+recovery ID (Q1549). A record from a page before Q1539, which carries counters
+but no settled base, now yields its base when its coordinates and listed
+displacements establish one; otherwise its newer pose is kept and the bridge is
+read again (Q1550). A page aim read now carries the bridge run it observed
+through to publication and is checked again after the panorama restore, so a
+peer's newer run is read again or kept rather than overwritten (Q1551). Browser
+regressions cover a held cleanup write, a real first-parent writer, an
+unsplittable older record and a held panorama transaction.
+
 Claude Opus 5.5 (`claude-opus-5-5`), in an adversarial review of the Q997 merge
 (19cbebf), found that a restore listener subscribed before `keep()` could paint
 during the restore notification and then have its autosave timers cleared by
