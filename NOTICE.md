@@ -1235,14 +1235,15 @@ cover each fix (Q1506–Q1509).
 
 Claude Opus 5.5 (`claude-opus-5-5`) made a repeated goto to a target whose
 arrival timed out stay unsettled until two fresh pictures match there, instead
-of reporting a confirmed arrival from the unchanged estimate (Q1510). A goto
-now stops its settling pauses, preview reads and thumbnail conversions as soon
-as the requester disconnects, while the unconfirmed trip keeps its full
-movement guard (Q1511). The final picture's conversion, for goto and for
-snapshots, stops when the requester leaves and has its own 10-second limit,
-answering 504 instead of hanging (Q1512). Bridge regressions cover the
-same-target retry, a reload mid-goto and a stalled final encoder with and
-without a waiting client.
+of reporting a confirmed arrival from the unchanged estimate (Q1510); only a
+goto to that same target waits, and the pending target is now saved with the
+shared aim (Q1522, Q1526). A goto now stops its settling pauses, preview reads
+and thumbnail conversions as soon as the requester disconnects, while the
+unconfirmed trip keeps its full movement guard (Q1511). The final picture's
+conversion, for goto and for snapshots, stops when the requester leaves and has
+its own 10-second limit, answering 504 instead of hanging (Q1512). Bridge
+regressions cover the same-target retry, a reload mid-goto and a stalled final
+encoder with and without a waiting client.
 
 OpenAI Codex (GPT-6) strengthened the goto tests to check recovery after one
 failed preview and the wait for the main frame when every preview fails
@@ -1260,3 +1261,12 @@ blocked (Q1521).
 OpenAI Codex (gpt-6.2-astra) fixed goto confirmation across bridge restarts and
 peer re-centers, the reconnect pose warning, and All shots recovery after a
 peer trip finishes early (Q1522–Q1525). Regression tests cover all four.
+
+Claude Opus 5.5 (`claude-opus-5-5`), in an adversarial review, found that a
+goto's unconfirmed arrival outlived later trips, so every later goto that
+needed no move waited for matching previews and reported it was unsettled.
+Claude Opus (Fable) fixed it: the saved flag now names the pending target, only
+a goto to that target waits, and the next camera step or an observed trip
+arrival retires it. A re-center carries the pending target into its new
+coordinates, and an older saved flag applies to the saved pose (Q1526). Bridge
+regressions cover a trip after a timed-out goto and an older saved flag.

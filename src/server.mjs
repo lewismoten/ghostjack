@@ -129,8 +129,21 @@ let aim = {
   journal: [],
   resets: [],
 };
+// The target of a goto whose arrival two matching previews have not yet
+// confirmed: `{pan, tilt}` in the record's own coordinates, or absent.
+const samePose = (a, b) => !!a && a.pan === b.pan && a.tilt === b.tilt;
+const isPose = (v) =>
+  !!v &&
+  typeof v === 'object' &&
+  [v.pan, v.tilt].every(
+    (n) => Number.isSafeInteger(n) && Math.abs(n) <= 100000,
+  );
 try {
   Object.assign(aim, JSON.parse(readFileSync(AIM_FILE, 'utf8')));
+  // Q1522 saved a bare flag for the pose it had just written (Q1526).
+  if (aim.unconfirmedArrival === true)
+    aim.unconfirmedArrival = { pan: aim.pan ?? 0, tilt: aim.tilt ?? 0 };
+  if (!isPose(aim.unconfirmedArrival)) delete aim.unconfirmedArrival;
   // Older records can still list an unmeasured ticket outside the open window.
   if (aim.unmeasured.some((id) => !aim.openMoves.includes(id))) {
     aim.evictedUnmeasured = true;
@@ -237,7 +250,9 @@ function movementReceipt(b, accepted, travel) {
   return { ticket };
 }
 const MAX_RESETS = 32;
-function setAim(b, awaitingArrival = false) {
+// `arrival` is the target of the goto that just dispatched: its endpoint
+// stays unconfirmed until two previews match there.
+function setAim(b, arrival = null) {
   const { settle } = b;
   if (
     settle &&
@@ -262,7 +277,7 @@ function setAim(b, awaitingArrival = false) {
     updated: Date.now(),
     revision: aim.revision + 1,
     issued: aim.issued,
-    unconfirmedArrival: awaitingArrival || aim.unconfirmedArrival,
+    unconfirmedArrival: arrival ?? aim.unconfirmedArrival,
     ...(settle?.writer && { writer: settle.writer }),
     openMoves: aim.openMoves.filter((id) => !tickets.has(id)),
     unmeasured: aim.unmeasured.filter((id) => !tickets.has(id)),
@@ -298,7 +313,16 @@ function setAim(b, awaitingArrival = false) {
       });
     n[k] = Math.round(v * 100) / 100;
   }
-  return awaitingArrival ? commitAim(n) : persistAim(n);
+  // A re-center names the current spot anew without moving: the pending
+  // target moves into the new coordinates with it.
+  const pending = n.unconfirmedArrival;
+  if (!arrival && pending && settle?.reset)
+    n.unconfirmedArrival = {
+      pan: pending.pan + (n.pan ?? 0) - (aim.pan ?? 0),
+      tilt: pending.tilt + (n.tilt ?? 0) - (aim.tilt ?? 0),
+    };
+  if (!isPose(n.unconfirmedArrival)) delete n.unconfirmedArrival;
+  return arrival ? commitAim(n) : persistAim(n);
 }
 
 // Saved shots: nine numbered slots of pan, tilt and zoom, like the preset
@@ -666,6 +690,9 @@ async function dispatchMove(dx, dy, speed, ms, travelId, attempt) {
   }
   const owner = { until: Infinity, ms, travelId };
   movement = owner;
+  // A new step retires an earlier goto's unconfirmed arrival: the guard now
+  // covers this one, and a goto that moves records its own target (Q1526).
+  clearArrival();
   try {
     lastDispatch = performance.now();
     await camera.move(dx, dy, speed);
@@ -675,6 +702,11 @@ async function dispatchMove(dx, dy, speed, ms, travelId, attempt) {
     if (movement === owner) saveGuard(owner);
   }
   return owner;
+}
+
+function clearArrival() {
+  if (aim.unconfirmedArrival)
+    commitAim({ ...aim, unconfirmedArrival: undefined });
 }
 
 function finishMovement(owner) {
@@ -821,14 +853,17 @@ async function goto(req, res) {
       owner = await dispatchMove(dx, dy, 100, ms);
       // The endpoint is only an estimate until two previews match. A restart
       // must recover both facts from the same movement receipt.
-      setAim({ ...aim, ...pose }, true);
+      setAim({ ...aim, ...pose }, pose);
     } else checkMovement();
     const revision = aim.revision;
     const dispatch = lastDispatch;
     const sameOrigin = () =>
       aim.revision === revision && lastDispatch === dispatch;
     let settled = true;
-    if (aim.unconfirmedArrival) {
+    // Repeating a goto whose arrival was never confirmed moves nothing, so
+    // the earlier timeout still stands until two pictures match here. Any
+    // other no-move goto has nothing to wait for (Q1526).
+    if (owner || samePose(aim.unconfirmedArrival, pose)) {
       settled = await media.waitSettled(owner ? ms : CONFIRM_MS, {
         signal,
         startMs: owner ? undefined : 0,
@@ -843,8 +878,7 @@ async function goto(req, res) {
     signal.throwIfAborted();
     // A peer can re-center without moving, even during the final snapshot.
     settled = settled && sameOrigin();
-    if (settled && aim.unconfirmedArrival)
-      commitAim({ ...aim, unconfirmedArrival: undefined });
+    if (settled && samePose(aim.unconfirmedArrival, pose)) clearArrival();
     respondGoto(res, jpg, pose, settled);
   } finally {
     release();
@@ -1139,7 +1173,10 @@ const server = createServer(async (req, res) => {
       if (!body || typeof body !== 'object' || Array.isArray(body))
         return json(res, 400, { error: 'JSON object needed' });
       const { travelId } = body;
-      if (travelId && movement?.travelId === travelId) finishMovement(movement);
+      if (travelId && movement?.travelId === travelId) {
+        finishMovement(movement);
+        clearArrival(); // An observed arrival ends any older uncertainty.
+      }
       return json(res, 200, { ok: true });
     }
     if (route === 'GET /api/shots') return json(res, 200, getShots());

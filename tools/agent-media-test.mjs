@@ -308,8 +308,63 @@ test('Q1510/Q1522 repeating an unconfirmed goto stays unsettled until two pictur
   assert.equal(statSync(f.path('move-request')).size, 1);
 });
 
+test('Q1526 a later trip retires an unconfirmed goto, so a no-move goto elsewhere is settled', async (t) => {
+  const f = fixture(t);
+  // Previews never match, as when someone is moving in the room.
+  f.write('fail-thumb', 'always');
+  const { api } = await f.bridge();
+  const first = await api('goto', { pan: 10, tilt: 0, width: 320 });
+  assert.equal(first.headers.get('x-gj-settled'), '0');
+  await first.arrayBuffer();
+  const trip = await (await api('travel', { dx: 20 })).json();
+  assert.equal(trip.ok, true);
+  await api('travel/done', { travelId: trip.travelId });
+  await sleep(1100);
+  // The page records its estimate of where the trip ended.
+  assert.equal((await api('aim', { pan: 30, tilt: 0 })).status, 200);
+  const previews = count(f, 'snapshot-request');
+  const started = performance.now();
+  const response = await api('goto', { pan: 30, tilt: 0, width: 320 });
+  const ms = performance.now() - started;
+  assert.equal(response.status, 200);
+  await response.arrayBuffer();
+  assert.equal(response.headers.get('x-gj-pan'), '30');
+  // Nothing moved since the observed arrival: no confirmation wait.
+  assert.equal(response.headers.get('x-gj-settled'), '1');
+  assert.equal(count(f, 'snapshot-request'), previews);
+  assert.equal(count(f, 'move-request'), 2);
+  assert.ok(ms < 1500, `goto took ${Math.round(ms)} ms`);
+});
+
+test('Q1526 a stale bare unconfirmed flag from aim.json waits only at the current pose', async (t) => {
+  const f = fixture(t);
+  f.write('fail-thumb', 'always');
+  f.write(
+    '.config/ghostjack/aim.json',
+    JSON.stringify({
+      updated: 1,
+      revision: 3,
+      issued: 0,
+      openMoves: [],
+      unmeasured: [],
+      journal: [],
+      resets: [],
+      pan: 10,
+      tilt: 0,
+      unconfirmedArrival: true,
+    }),
+  );
+  const { api } = await f.bridge();
+  assert.equal((await (await api('aim')).json()).unconfirmedArrival, undefined);
+  const at = await api('goto', { pan: 10, tilt: 0, width: 320 });
+  await at.arrayBuffer();
+  assert.equal(at.headers.get('x-gj-settled'), '0');
+  assert.ok(count(f, 'snapshot-request') >= 2);
+  assert.equal(count(f, 'move-request'), 0);
+});
+
 for (const stage of ['preview', 'final snapshot']) {
-  test(`Q1523 a peer re-center during the ${stage} invalidates a same-target confirmation`, async (t) => {
+  test(`Q1523a peer re-center during the ${stage} invalidates a same-target confirmation`, async (t) => {
     const f = fixture(t);
     f.write('fail-thumb', 'always');
     const { api } = await f.bridge();
