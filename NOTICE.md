@@ -1452,3 +1452,9 @@ answer that rolls back just that edit (Q1570). A SET superseded by a newer edit
 of the same slot no longer retires the still's shared proof (Q1573).
 Disposable-bridge browser tests replace a held red still with a blue one, hold
 the slot POST across a peer move, and save three times from one still.
+
+OpenAI Codex fixed Q1577 and Q1578 from the adversarial review
+`review-gj-08b1554` by OpenAI Codex (`gpt-6.2-astra`). The page reconciles
+camera position after a stale-frame refusal and uses a dedicated bridge route
+for snapshot-backed saves. Disposable-bridge regressions cover recall after a
+peer move and a current page paired with the server from `923a56a`.

@@ -2943,6 +2943,7 @@ function showPoseLabel() {
   }
   // Offline, a timed-out trip's pose is unknown until a reconnect checks it.
   if (
+    poseRequest?.shotAimStale ||
     moveReplyPending(poseRequest) ||
     awaitingMoveOrigin(poseRequest) ||
     (!bridgeRequest &&
@@ -4305,8 +4306,9 @@ async function saveShot(n, shot, write, stamp) {
   const address = base;
   markUnsettled(address, write, true);
   const proof = stamp ? `&stamp=${encodeURIComponent(stamp)}` : '';
+  const path = `/api/shots/${n}${stamp ? '/frame' : ''}`;
   try {
-    const list = await bridgeJson(`/api/shots/${n}?write=${write}${proof}`, {
+    const list = await bridgeJson(`${path}?write=${write}${proof}`, {
       method: 'POST',
       body: JSON.stringify(shot),
     });
@@ -4315,7 +4317,32 @@ async function saveShot(n, shot, write, stamp) {
   } catch (e) {
     // An HTTP answer settles the write; a timeout or lost connection doesn't.
     if (e.status) markUnsettled(address, write, false);
+    if (stamp && (e.status === 404 || e.status === 405))
+      throw new Error(
+        'update and restart the bridge to save snapshots with stale-frame protection.',
+        { cause: e },
+      );
     throw e;
+  }
+}
+// A 412 invalidates the recall origin even when the saved slot itself is
+// unchanged. Keep recall fenced across a failed read or an open peer nudge.
+async function refreshShotAim(request) {
+  const check = (request.checkingShotAim = {});
+  const current = () =>
+    request === bridgeRequest && request.checkingShotAim === check;
+  try {
+    if (
+      (await refreshSharedAim(request, current)) &&
+      current() &&
+      !hasPeerMove(request.pose)
+    )
+      request.shotAimStale = false;
+  } finally {
+    if (current()) {
+      delete request.checkingShotAim;
+      showPoseLabel();
+    }
   }
 }
 // A slot write the bridge refused because its own list is unreadable or in
@@ -4467,6 +4494,24 @@ async function pressSlot(n) {
     return askName(n);
   }
   const request = bridgeRequest;
+  if (request.shotAimStale) {
+    if (request.checkingShotAim) {
+      setStatus(
+        `Checking camera position. Press shot ${n} again after the check.`,
+      );
+      return;
+    }
+    await refreshShotAim(request);
+    if (request !== bridgeRequest || me !== aimRun || request.picsRefreshing)
+      return;
+    if (request.shotAimStale) {
+      setStatus(
+        `Camera position is unconfirmed. Retry shot ${n} once the bridge has settled.`,
+        true,
+      );
+      return;
+    }
+  }
   const settleLeft = nudgeRemaining(request);
   if (request.trip || settleLeft > 0) {
     atSlot = 0;
@@ -5237,7 +5282,12 @@ const poseKey = (s) =>
 // After a Find stopped mid-walk the estimate is stale: Snapshot and Download
 // still work, but nothing may file the picture under a pose (Q1216).
 function poseIsSettled() {
-  return aimReady() && !aim && !poseLost(bridgeRequest);
+  return (
+    aimReady() &&
+    !aim &&
+    !bridgeRequest.shotAimStale &&
+    !poseLost(bridgeRequest)
+  );
 }
 function settledPose() {
   return poseIsSettled() ? poseKey({ pan, tilt, crop }) : null;
@@ -6083,12 +6133,20 @@ function storeShot(n, shot, still) {
       }
       if (shotListConflict(e) && request.shotList === list)
         return invalidateShots(request, e);
-      if (!current()) return;
-      // Only this edit's frame went stale; the rest of the list still stands.
-      if (staleShotFrame(e)) retireFrame();
-      shots[index] = request.savedShots[index];
-      setStatus(`Shot not saved: ${e.message}`, true);
-      renderKeys();
+      if (current()) {
+        shots[index] = request.savedShots[index];
+        setStatus(`Shot not saved: ${e.message}`, true);
+        renderKeys();
+      }
+      if (staleShotFrame(e)) {
+        retireFrame();
+        atSlot = 0;
+        aimRun++;
+        request.shotAimStale = true;
+        renderKeys();
+        showPoseLabel();
+        await refreshShotAim(request);
+      }
       return;
     }
     request.savedShots[index] = shot;

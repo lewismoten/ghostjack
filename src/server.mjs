@@ -1625,13 +1625,15 @@ const server = createServer(async (req, res) => {
     }
     if (route === 'POST /api/shots/abandon')
       return json(res, 200, abandonWrite((await readBody(req))?.write));
-    const shotSlot = /^POST \/api\/shots\/([^/]+)$/.exec(route);
+    const shotSlot = /^POST \/api\/shots\/([^/]+)(\/frame)?$/.exec(route);
     if (shotSlot) {
       const write = url.searchParams.get('write');
       if (write !== null && !WRITE_ID.test(write))
         return json(res, 400, { error: 'write must be a short id' });
       const stamp = url.searchParams.get('stamp');
-      if (stamp !== null && (!stamp || stamp.length > 128))
+      // Older pages send a stamp on the plain slot route. Honor it there
+      // too, but always require it on the frame route (Q1578).
+      if ((shotSlot[2] || stamp !== null) && (!stamp || stamp.length > 128))
         return json(res, 400, { error: 'stamp must be a short pose stamp' });
       const shot = await readBody(req);
       // Check and apply in one synchronous step after the body is complete.

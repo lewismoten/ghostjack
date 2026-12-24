@@ -32,6 +32,7 @@ export async function withBridge(
     shotsSource,
     shotsMode,
     aimSource,
+    serverSource,
     observeBody = false,
   } = {},
 ) {
@@ -45,6 +46,8 @@ export async function withBridge(
     await cp(new URL('../src', import.meta.url), join(home, 'src'), {
       recursive: true,
     });
+    if (serverSource)
+      await writeFile(join(home, 'src', 'server.mjs'), serverSource);
     if (observeBody) {
       const server = join(home, 'src', 'server.mjs');
       const source = await readFile(server, 'utf8');
@@ -1512,7 +1515,7 @@ export const savedShotCases = [
           );
           let confirmSave;
           const committed = new Promise((resolve) => (confirmSave = resolve));
-          await page.route('**/api/shots/1?*', async (route) => {
+          await page.route('**/api/shots/1/frame?*', async (route) => {
             const reply = await route.fetch();
             confirmSave(reply.status());
             // Commit on the actual bridge, then lose only the HTTP response.
