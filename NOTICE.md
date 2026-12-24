@@ -1293,3 +1293,9 @@ write (Q1528). Only a step the camera accepted retires the pending target: a
 call refused before the motor command keeps it (Q1529). Bridge regressions
 cover the peer nudge, untracked move and travel, an open ticket with a restart
 and re-center, an older saved record, and both camera failure points.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed shared aim-cache repair after a peer
+settles a move or a legacy tab overwrites warning counters. The browser now
+pauses tracked movement at the bridge's 32-receipt window. Browser regressions
+cover settlement, reconnect warnings and outage recovery. Node regressions
+check receipt merge cost and convergence across bridge boots (Q1540–Q1543).
