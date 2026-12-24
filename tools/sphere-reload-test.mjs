@@ -71,6 +71,8 @@ globalThis.testRefreshRetention = () => ({
       appSource += `
 const filePicture = rememberShotPic;
 rememberShotPic = (...args) => (probe.filing = filePicture(...args));
+const fileVerified = filePose;
+filePose = (...args) => (probe.poseFilings ??= []).push(fileVerified(...args));
 `;
     } else if (isolate === 'ir-poll') {
       // Run the page's own infrared status poll on demand (Q1426).
@@ -6330,6 +6332,7 @@ export const reloadCases = [
               const finish = async () => {
                 await page.evaluate(async () => {
                   await globalThis.probe.pending;
+                  await Promise.all(globalThis.probe.poseFilings ?? []);
                   await globalThis.probe.filing;
                 });
                 await settleShotPics(page);
@@ -6345,16 +6348,39 @@ export const reloadCases = [
               };
               const duringDispatch = phase === 'camera dispatch';
               if (duringDispatch) {
+                // The runner's deadline cannot stop this callback, and the
+                // fixture bridge stops only after it returns. Bound each poll
+                // here and always release the camera's hold (Q1565).
+                const poll = async (check, what) => {
+                  const end = performance.now() + 5000;
+                  while (!(await check())) {
+                    if (performance.now() > end)
+                      throw new Error(`timed out waiting for ${what}`);
+                    await new Promise((r) => setTimeout(r, 10));
+                  }
+                };
                 await writeFile(join(home, 'hold'), '');
-                await nudgeRight(peer);
-                while ((await read()).motion === 0)
-                  await new Promise((r) => setTimeout(r, 10));
-                await snap();
-                // The bridge has dispatched. The camera waits to take its picture
-                // until it has physically moved, before the nudge reply returns.
-                while (!(await (await request('/api/info')).json()).capturing)
-                  await new Promise((r) => setTimeout(r, 10));
-                await rm(join(home, 'hold'));
+                try {
+                  // tools/dispatch-timeout-exit-test.mjs leaves this nudge
+                  // unsent, to prove a failed case still exits cleanly.
+                  if (process.env.GJ_FAULT !== 'Q1565-unsent-nudge')
+                    await nudgeRight(peer);
+                  await poll(
+                    async () => (await read()).motion !== 0,
+                    'the peer nudge to dispatch',
+                  );
+                  await snap();
+                  // The bridge has dispatched. The camera waits to take its
+                  // picture until it has physically moved, before the nudge
+                  // reply returns.
+                  await poll(
+                    async () =>
+                      (await (await request('/api/info')).json()).capturing,
+                    'the camera to start its capture',
+                  );
+                } finally {
+                  await rm(join(home, 'hold'), { force: true });
+                }
               } else {
                 await holdDecodes(page, phase === 'thumbnail encode');
                 await snap();
@@ -6433,6 +6459,129 @@ export const reloadCases = [
       20_000,
     ],
   ),
+  [
+    'Q1563: a held pose lookup neither delays a snapshot nor lets an older one win',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (a, _attach, _read, _replace, home) => {
+          await configureShots(
+            page,
+            nineShots((n) => (n - 1) * 10),
+          );
+          await a.connect();
+          await page.evaluate(() => {
+            document
+              .querySelector('input[name="keylabel"][value="pics"]')
+              .click();
+          });
+          // Synthetic scenes at the same pose, all served by the bridge.
+          const colors = { red: 'red', blue: 'blue', green: 'lime' };
+          for (const [name, color] of Object.entries(colors)) {
+            await colorSnapshots(page, color, 'image/jpeg');
+            const bytes = await page.evaluate(async () =>
+              Array.from(
+                new Uint8Array(
+                  await globalThis.probe.snapshotFrame.arrayBuffer(),
+                ),
+              ),
+            );
+            await writeFile(join(home, name), Buffer.from(bytes));
+          }
+          await page.evaluate(() => {
+            globalThis.probe.nativeFull =
+              location.origin + '/A/api/snapshot.jpg';
+          });
+          const scene = (name) => writeFile(join(home, 'scene'), name);
+          const snap = () =>
+            page.evaluate(() => {
+              globalThis.probe.pending = document
+                .getElementById('shot')
+                .onclick();
+            });
+          // Each filing awaits the bridge's pose lookup; the snapshot itself
+          // must not. The page clock is paused, so a held lookup never ends.
+          const snapshotDone = () =>
+            Promise.race([
+              page.evaluate(async () => !!(await globalThis.probe.pending)),
+              new Promise((r) => setTimeout(r, 3000, 'still waiting')),
+            ]);
+          const filed = (index) =>
+            page.evaluate(async (index) => {
+              await globalThis.probe.poseFilings[index];
+              await globalThis.probe.filing;
+            }, index);
+          const centerPicture = async () => {
+            await settleShotPics(page);
+            return (await shotPicRecords(page)).A?.[1];
+          };
+          const isGreen = (color) => {
+            const [r, g, b] = color.split(',').map(Number);
+            return g > 200 && r < 60 && b < 60;
+          };
+
+          await scene('red');
+          await snap();
+          assert.equal(await snapshotDone(), true);
+          await filed(0);
+          assert.equal(await stageColor(page), 'red');
+          assert.equal(await centerPicture(), 'red');
+
+          // Hold each capture's first lookup. Filing checks again before it
+          // writes a thumbnail, after the test stops holding.
+          const held = [];
+          let holding = true;
+          await page.route('**/A/api/snapshot-pose*', async (route) => {
+            if (holding) await new Promise((release) => held.push(release));
+            await route.fallback();
+          });
+          await scene('blue');
+          await snap();
+          assert.equal(await snapshotDone(), true);
+          assert.equal(await stageColor(page), 'blue');
+          assert.equal(held.length, 1);
+          assert.equal(await centerPicture(), 'red');
+
+          // A later capture supersedes it, then is confirmed first.
+          await scene('green');
+          await snap();
+          assert.equal(await snapshotDone(), true);
+          assert.ok(isGreen(String(await stageColor(page))));
+          await page.waitForFunction(
+            () => globalThis.probe.poseFilings.length === 3,
+          );
+          assert.equal(held.length, 2);
+          holding = false;
+          held[1]();
+          await filed(2);
+          assert.ok(isGreen(await centerPicture()));
+          held[0]();
+          await filed(1);
+          assert.ok(isGreen(await centerPicture()));
+          assert.ok(isGreen(String(await stageColor(page))));
+          // The still on stage, after its filing, at both widths and themes.
+          await page.clock.resume();
+          await checkNoticeAccessibility(page);
+        },
+        'snapshot-filing',
+        {
+          cameraSource: `
+            import { readFileSync } from 'node:fs';
+            import { homedir } from 'node:os';
+            import { join } from 'node:path';
+            export async function move() {}
+            export async function snapshot() {
+              const scene = readFileSync(join(homedir(), 'scene'), 'utf8');
+              return readFileSync(join(homedir(), scene));
+            }
+            export function shutdown() {}
+          `,
+        },
+      );
+    },
+    20_000,
+  ],
   ...['response', 'validation', 'cache decode'].flatMap((phase) =>
     [false, true].map((failedRefresh) => [
       `Q1048: an origin ${phase} arriving after a ${failedRefresh ? 'failed' : 'successful'} destination refresh is discarded`,

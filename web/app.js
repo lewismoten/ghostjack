@@ -1051,13 +1051,14 @@ async function snapshot(
         return false;
       }
     };
-    if (await verifyPose()) {
-      // Tape and live can take the stage while this camera capture is in flight.
-      if (!request.poseFrame || cap > request.poseFrame.cap)
-        request.poseFrame = { blob, ...capture, pose: capturePose };
-      rememberPose(blob, request, capture, poseCurrent, verifyPose);
-      if (!crop) paintBlob(blob, request, poseCurrent, cap);
-    }
+    // Only the filing waits for that proof. A slow lookup must not hold
+    // back the picture or the next still (Q1563).
+    filePose(blob, request, capture, {
+      pose: capturePose,
+      crop: sourceCrop,
+      poseCurrent,
+      verifyPose,
+    });
     // A valid background frame can update its caches while Live or Tape owns
     // the display. Only the current display owner may show it or report success.
     if (!captureCurrent() || !isCurrent()) return false;
@@ -1115,6 +1116,25 @@ async function snapshot(
         delete request.initialSnapshotSignal;
     }
   }
+}
+
+// File a displayed or background still under its settled pose (shot
+// thumbnails, the sphere and the frame Set saves) once the bridge confirms
+// that pose. Each step compares capture stamps, so a newer capture that is
+// verified first still wins (Q1563).
+async function filePose(
+  blob,
+  request,
+  capture,
+  { pose, crop, poseCurrent, verifyPose },
+) {
+  if (!(await verifyPose())) return;
+  const { cap } = capture;
+  // Tape and live can take the stage while this camera capture is in flight.
+  if (!request.poseFrame || cap > request.poseFrame.cap)
+    request.poseFrame = { blob, ...capture, pose };
+  rememberPose(blob, request, capture, poseCurrent, verifyPose);
+  if (!crop) paintBlob(blob, request, poseCurrent, cap);
 }
 
 const LIVE_START_TIMEOUT_MS = 20000;
