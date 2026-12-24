@@ -27382,6 +27382,7 @@ unmeasuredPoseCases.push(
         page,
         heldStart,
         async (client, attach, read, replace, home, request) => {
+          const origin = await read();
           await startSurveyFixture(page, client, 100);
           const release = await heldFirstPicture(page, client);
           await page.evaluate(() => {
@@ -27408,7 +27409,10 @@ unmeasuredPoseCases.push(
           await release();
           await page.waitForFunction(() => globalThis.releaseOldAim);
           const old = await page.evaluate(() => globalThis.heldAim);
-          assert.deepEqual([old.pan, old.revision, old.issued], [90, 1, 1]);
+          assert.deepEqual(
+            [old.pan, old.revision, old.issued],
+            [90, origin.revision + 1, 1],
+          );
           await new Promise((resolve) => setTimeout(resolve, 1150));
           assert.equal(await remoteUnmeasuredStep(request), 200);
           await page.clock.runFor(900);
@@ -27421,7 +27425,7 @@ unmeasuredPoseCases.push(
           const current = await read();
           assert.deepEqual(
             [current.pan, current.revision, current.unmeasured],
-            [100, 2, [2]],
+            [100, old.revision + 2, [2]],
           );
           await page.evaluate(() => globalThis.releaseOldAim());
           await page.waitForFunction(() => globalThis.releaseRetry);
@@ -29009,25 +29013,30 @@ const evictedSeed = {
   evictedUnmeasured: true,
 };
 // Observe after the page's own storage handler ran, even if it repaired the value.
-async function observeAimEvent(page, condition) {
-  await page.evaluate((condition) => {
-    globalThis.sawAimEvent = false;
-    function observe(event) {
-      if (event.key !== 'gm-aim:' + location.origin + '/A') return;
-      const record = JSON.parse(event.newValue);
-      const matches = {
-        pan: record?.pan === 40,
-        settled: record?.warningRevision === 2 && !record.moves?.length,
-        legacy: record && record.warningRevision === undefined,
-        deleted: record === null,
-      };
-      if (matches[condition]) {
-        globalThis.sawAimEvent = true;
-        removeEventListener('storage', observe);
+async function observeAimEvent(page, condition, settledRevision) {
+  await page.evaluate(
+    ([condition, settledRevision]) => {
+      globalThis.sawAimEvent = false;
+      function observe(event) {
+        if (event.key !== 'gm-aim:' + location.origin + '/A') return;
+        const record = JSON.parse(event.newValue);
+        const matches = {
+          pan: record?.pan === 40,
+          settled:
+            record?.warningRevision === settledRevision &&
+            !record?.moves?.length,
+          legacy: record && record.warningRevision === undefined,
+          deleted: record === null,
+        };
+        if (matches[condition]) {
+          globalThis.sawAimEvent = true;
+          removeEventListener('storage', observe);
+        }
       }
-    }
-    addEventListener('storage', observe);
-  }, condition);
+      addEventListener('storage', observe);
+    },
+    [condition, settledRevision],
+  );
 }
 const sharedRecordCases = [
   [
@@ -29052,11 +29061,12 @@ const sharedRecordCases = [
             page.clock.runFor(1200),
           ]);
           assert.equal(failed.request().method(), 'POST');
+          const issued = await read();
           const peer = await page.context().newPage();
           await peer.goto(new URL(page.url()).origin);
           const other = await attach(peer);
           await other.connect();
-          await observeAimEvent(page, 'settled');
+          await observeAimEvent(page, 'settled', issued.revision + 1);
           const [settled] = await Promise.all([
             peer.waitForResponse(
               (r) =>

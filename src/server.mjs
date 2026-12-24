@@ -123,6 +123,7 @@ const AIM_LENS = { fovH: [10, 170], fovV: [5, 120], tiltDegPerUnit: [0.01, 5] };
 // Shared aim state (estimated pan and tilt in move units, plus the neck's measured range), so agents and
 // other browsers see what the page learned. Kept in the owner's config folder, never in the repo.
 const AIM_FILE = join(homedir(), '.config', 'ghostjack', 'aim.json');
+const OPEN_MOVE_TIMEOUT_MS = 60_000;
 let aim = {
   updated: 0,
   revision: 0,
@@ -130,7 +131,7 @@ let aim = {
   motion: 0,
   untracked: 0,
   openMoves: [],
-  openMoveTimes: {},
+  moveTimers: {},
   unmeasured: [],
   journal: [],
   resets: [],
@@ -158,7 +159,7 @@ function loadAim(saved) {
     motion: 0,
     untracked: 0,
     openMoves: [],
-    openMoveTimes: {},
+    moveTimers: {},
     unmeasured: [],
     journal: [],
     resets: [],
@@ -196,15 +197,24 @@ function loadAim(saved) {
     if (tickets(k)) next[k] = [...saved[k]];
     else if (saved[k] !== undefined) evicted = true;
   }
-  // Older records have no per-ticket age. Give them one bounded grace
-  // period, persisted at startup so another restart cannot renew it (Q1545).
-  const now = Date.now();
-  next.openMoveTimes = Object.fromEntries(
-    next.openMoves.map((id) => {
-      const at = saved.openMoveTimes?.[id];
-      return [id, Number.isFinite(at) && at >= 0 ? Math.min(at, now) : now];
-    }),
-  );
+  // Grant each surviving ticket one replay window, including tickets from
+  // older bridges that stored wall-clock ages. Later clean stops save the
+  // unused grace. A crash during grace cannot grant the same window again.
+  const now = performance.now();
+  for (const id of next.openMoves) {
+    const timer = saved.moveTimers?.[id];
+    const left = timer?.graceGiven
+      ? (timer.remainingMs ?? 0)
+      : OPEN_MOVE_TIMEOUT_MS;
+    next.moveTimers[id] = {
+      graceGiven: true,
+      deadline:
+        now +
+        (Number.isFinite(left)
+          ? Math.max(0, Math.min(left, OPEN_MOVE_TIMEOUT_MS))
+          : 0),
+    };
+  }
   // Older records can still list an unmeasured ticket outside the open window.
   if (next.unmeasured.some((id) => !next.openMoves.includes(id))) {
     evicted = true;
@@ -250,10 +260,23 @@ try {
   // A record that exists but cannot be parsed is a position nobody knows.
   if (e.code !== 'ENOENT') aim = { ...aim, poseUnknown: true };
 }
-function persistAim(next) {
+function persistAim(next, saveRemainingGrace = false) {
   mkdirSync(dirname(AIM_FILE), { recursive: true, mode: 0o700 });
   const tmp = AIM_FILE + '.tmp';
-  writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
+  // Deadlines use this process's monotonic clock. Only granted grace and,
+  // at a clean stop, its remaining duration have meaning on another boot.
+  const moveTimers = {};
+  for (const [id, timer] of Object.entries(next.moveTimers)) {
+    if (timer.graceGiven) {
+      moveTimers[id] = { graceGiven: true };
+      if (saveRemainingGrace)
+        moveTimers[id].remainingMs = Math.max(
+          0,
+          timer.deadline - performance.now(),
+        );
+    }
+  }
+  writeFileSync(tmp, JSON.stringify({ ...next, moveTimers }), { mode: 0o600 });
   renameSync(tmp, AIM_FILE);
   aim = next;
   scheduleMoveExpiry();
@@ -273,7 +296,7 @@ function aimView(record) {
       .map(({ ticket, attempt }) => [ticket, attempt]),
   );
   delete shared.journal;
-  delete shared.openMoveTimes;
+  delete shared.moveTimers;
   delete shared.unconfirmedArrival;
   return shared;
 }
@@ -305,19 +328,30 @@ function retryAim() {
   aimRetry.unref();
 }
 const MAX_OPEN_MOVES = 32;
-const OPEN_MOVE_TIMEOUT_MS = 60_000;
+function timersFor(openMoves) {
+  return Object.fromEntries(
+    openMoves.map((id) => [
+      id,
+      aim.moveTimers[id] ?? {
+        deadline: performance.now() + OPEN_MOVE_TIMEOUT_MS,
+      },
+    ]),
+  );
+}
 let moveExpiry = null;
 function scheduleMoveExpiry() {
   clearTimeout(moveExpiry);
   moveExpiry = null;
   if (!aim.openMoves.length) return;
-  const oldest = Math.min(...Object.values(aim.openMoveTimes));
+  const oldest = Math.min(
+    ...aim.openMoves.map((id) => aim.moveTimers[id].deadline),
+  );
   moveExpiry = setTimeout(
     () => {
       moveExpiry = null;
       const expired = new Set(
         aim.openMoves.filter(
-          (id) => Date.now() - aim.openMoveTimes[id] >= OPEN_MOVE_TIMEOUT_MS,
+          (id) => performance.now() >= aim.moveTimers[id].deadline,
         ),
       );
       if (!expired.size) return scheduleMoveExpiry();
@@ -328,9 +362,7 @@ function scheduleMoveExpiry() {
       commitAim({
         ...aim,
         openMoves,
-        openMoveTimes: Object.fromEntries(
-          openMoves.map((id) => [id, aim.openMoveTimes[id]]),
-        ),
+        moveTimers: timersFor(openMoves),
         unmeasured: aim.unmeasured.filter((id) => !expired.has(id)),
         poseUnknown: true,
         updated: Date.now(),
@@ -338,7 +370,7 @@ function scheduleMoveExpiry() {
         writer: undefined,
       });
     },
-    Math.max(0, oldest + OPEN_MOVE_TIMEOUT_MS - Date.now()),
+    Math.max(0, Math.ceil(oldest - performance.now())),
   );
   moveExpiry.unref();
 }
@@ -348,6 +380,9 @@ if (aim.openMoves.length) commitAim(aim);
 const MAX_JOURNAL = 64;
 const journaled = (attempt) =>
   aim.journal?.find((entry) => entry.attempt === attempt);
+// Revisions in this interval differ only by newly issued nudge tickets.
+// The settled coordinates are identical throughout, within this boot.
+let nudgeRevisions;
 // Nudges leave a ticket open for the page's measured displacement. For travel
 // the bridge already knows the displacement it sent to the camera.
 function movementReceipt(b, accepted, travel) {
@@ -390,16 +425,23 @@ function movementReceipt(b, accepted, travel) {
   const evictedUnmeasured =
     aim.evictedUnmeasured || unmeasured.length < aim.unmeasured.length;
   if (b.unmeasured === true) unmeasured.push(ticket);
+  const evicted = aim.openMoves.length >= MAX_OPEN_MOVES;
+  const revision = aim.revision + 1;
+  const base =
+    nudgeRevisions?.latest === aim.revision
+      ? nudgeRevisions.base
+      : aim.revision;
+  nudgeRevisions = evicted ? undefined : { base, latest: revision };
   commitAim({
     ...aim,
     issued: ticket,
+    // A reset without a measured ticket boundary relies on this revision
+    // to prove no nudge was accepted after the caller read the pose.
+    revision,
+    writer: undefined,
     openMoves,
-    openMoveTimes: Object.fromEntries(
-      openMoves.map((id) => [
-        id,
-        id === ticket ? Date.now() : aim.openMoveTimes[id],
-      ]),
-    ),
+    moveTimers: timersFor(openMoves),
+    ...(evicted && { poseUnknown: true }),
     unmeasured,
     evictedUnmeasured,
     journal,
@@ -446,9 +488,17 @@ function setAim(b, arrival = null) {
   )
     throw Object.assign(new Error('invalid aim settlement'), { code: 400 });
   const tickets = new Set(settle?.tickets);
+  // A caller settling named, still-open receipts can use the same settled
+  // coordinates it observed before those nudges. Resets require the exact
+  // revision, since they can also retire tickets the caller never named.
+  const baseRevision =
+    tickets.size && !settle.reset && nudgeRevisions?.latest === aim.revision
+      ? nudgeRevisions.base
+      : aim.revision;
   if (
     settle &&
-    (settle.revision !== aim.revision ||
+    (settle.revision < baseRevision ||
+      settle.revision > aim.revision ||
       (settle.measuredThrough !== undefined &&
         settle.measuredThrough > aim.issued) ||
       ((tickets.size || settle.boot !== undefined) &&
@@ -486,9 +536,7 @@ function setAim(b, arrival = null) {
     unconfirmedArrival: arrival ?? aim.unconfirmedArrival,
     ...(settle?.writer && { writer: settle.writer }),
     openMoves,
-    openMoveTimes: Object.fromEntries(
-      openMoves.map((id) => [id, aim.openMoveTimes[id]]),
-    ),
+    moveTimers: timersFor(openMoves),
     unmeasured: aim.unmeasured.filter((id) => !tickets.has(id)),
     // Evicted tickets cannot be named again. Only Find limits measuring a
     // new origin clears this flag. Re-center also has a reset ID, and a
@@ -1695,6 +1743,16 @@ async function stop() {
     media.cleanup(),
     camera.shutdown(),
   ]);
+  if (Object.values(aim.moveTimers).some((timer) => timer.graceGiven)) {
+    try {
+      persistAim(aim, true);
+    } catch (e) {
+      console.error(
+        `could not save remaining ticket grace (${e.code ?? 'error'})`,
+      );
+      process.exit(1);
+    }
+  }
   process.exit(results.some((result) => result.status === 'rejected') ? 1 : 0);
 }
 process.on('SIGINT', stop);

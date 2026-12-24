@@ -2004,9 +2004,8 @@ function aimWarnings(state, stored) {
   )
     stored = state.lastWarnings;
   const record = {};
-  // Issuing a ticket advances issued without a revision bump. Settling it
-  // advances revision without issuing a ticket. An empty observation counts
-  // too, so a stale tab cannot undo either change with a local cache write.
+  // Older bridges advanced only issued on a nudge. Compare both counters,
+  // including empty observations, so a stale tab cannot undo either change.
   const shared = state.sharedAim;
   // Counters compare only within one run of the bridge. A bridge restarted
   // at this address, perhaps with a restored aim.json, can count from lower
@@ -2701,7 +2700,7 @@ $('recenter').onclick = () => {
     poseRequest.pose.reset = {
       id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
       revision: poseRequest.sharedAim?.revision,
-      measuredThrough: poseRequest.sharedAim?.issued,
+      measuredThrough: poseRequest.sharedAim?.issued ?? 0,
       writer: aimWriter,
     };
   showPose();

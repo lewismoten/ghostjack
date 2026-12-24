@@ -219,19 +219,19 @@ async function withSession(
     if (!page) throw new Error('no active camera session');
     return fn();
   }
-  if (!page) await signIn(remaining, signal);
-  signal?.throwIfAborted();
-  remaining?.();
-  try {
-    return await fn();
-  } catch (error) {
-    if (!retry()) throw error;
+  for (let attempt = 0; ; attempt++) {
+    if (!page) await signIn(remaining, signal);
     signal?.throwIfAborted();
     remaining?.();
-    await signIn(remaining, signal);
-    signal?.throwIfAborted();
-    remaining?.();
-    return fn();
+    const owner = session;
+    try {
+      return await fn();
+    } catch (error) {
+      await close(owner);
+      if (attempt || !retry()) throw error;
+      signal?.throwIfAborted();
+      remaining?.();
+    }
   }
 }
 
@@ -289,14 +289,19 @@ export function snapshot(profile = 'p0', { signal, deadline, cancel } = {}) {
   );
 }
 
-// A failure before the motor command reaches the page (sign-in, a closed
-// session, a queue that never ran it) carries `moveSent: false`: the camera
-// cannot have moved. Any later failure may follow an accepted step (Q1529).
+// moveSent stays false through queueing, sign-in and the read-only session
+// check. Once the motor call starts, a failure may follow an accepted step.
 export async function move(dx, dy, speed = 100) {
   let sent = false;
   try {
     await run(
       async () => {
+        const tab = page;
+        await tab.evaluate(() => {
+          if (!acs.ctrl({ type: 'get_info' })?.sid)
+            throw new Error('camera session is no longer signed in');
+        });
+        if (page !== tab) throw new Error('camera session closed');
         const sp = { x: speed, y: speed, space: '' };
         // Once dispatched, a missing reply cannot tell us whether the motor
         // queued the step. Sending it again can double a guarded trip (Q1546).
