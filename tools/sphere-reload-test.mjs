@@ -30489,6 +30489,237 @@ sharedRecordCases.push(
     60_000,
   ],
 );
+sharedRecordCases.push(
+  ...['acknowledged trip', 'completion'].map((phase) => [
+    `Q1552: a retired run's trip ${phase} poll waits for the current bridge`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, oldRequest) => {
+          const tab = await page.context().newPage();
+          await tab.goto(new URL(page.url()).origin);
+          const stale = await attach(tab);
+          await withAimBridge(
+            page,
+            { pan: 40, tilt: 0 },
+            async (fresh, attach, read, replace, home, request) => {
+              const third = await page.context().newPage();
+              await third.goto(new URL(page.url()).origin);
+              const offline = await attach(third);
+              offline.failRead = true;
+              let first = true,
+                releaseOld;
+              const oldHeld = new Promise((resolve) => {
+                tab.route('**/A/api/aim', async (route) => {
+                  if (route.request().method() !== 'GET')
+                    return route.fallback();
+                  const json = await (await oldRequest('/api/aim')).json();
+                  if (first) {
+                    first = false;
+                    json.trip = {
+                      travelId: 'old-trip',
+                      ...(phase === 'completion' ? { remainingMs: 250 } : {}),
+                    };
+                  } else {
+                    if (phase === 'acknowledged trip')
+                      json.trip = { travelId: 'old-trip', remainingMs: 250 };
+                    await new Promise((release) => {
+                      releaseOld = release;
+                      resolve();
+                    });
+                  }
+                  await route.fulfill({ status: 200, json }).catch(() => {});
+                });
+              });
+              await stale.connect();
+              await tab.clock.runFor(260);
+              await oldHeld;
+              assert.match(await tab.locator('#pose').textContent(), /moving/);
+              assert.equal(await remoteUnmeasuredStep(request), 200);
+              await fresh.connect();
+              const live = await read();
+              assert.deepEqual(live.unmeasured, [1]);
+              const peerCache = await cachedAim(page, 'A');
+              // The publishing peer departs before the old poll lands.
+              await jackOut(page);
+              let retries = 0,
+                releaseLive,
+                failedDelivered;
+              const failedRetry = new Promise((resolve) => {
+                failedDelivered = resolve;
+              });
+              const liveHeld = new Promise((resolve) => {
+                tab.route('**/A/api/aim', async (route) => {
+                  if (route.request().method() !== 'GET')
+                    return route.fallback();
+                  if (++retries === 1)
+                    return route.fulfill({
+                      status: 200,
+                      json: await (await oldRequest('/api/aim')).json(),
+                    });
+                  if (retries === 2) {
+                    await route.fulfill({ status: 503, json: {} });
+                    return failedDelivered();
+                  }
+                  const json = await (await request('/api/aim')).json();
+                  await new Promise((release) => {
+                    releaseLive = release;
+                    resolve();
+                  });
+                  await route.fulfill({ status: 200, json }).catch(() => {});
+                });
+              });
+              releaseOld();
+              for (let i = 0; i < 20 && retries < 2; i++) {
+                await tab.clock.runFor(100);
+                await tab.waitForTimeout(10);
+              }
+              assert.equal(retries, 2, 'repeated retired polls must retry');
+              await failedRetry;
+              for (let i = 0; i < 20 && retries < 3; i++) {
+                await tab.clock.runFor(100);
+                await tab.waitForTimeout(10);
+              }
+              assert.equal(
+                retries,
+                3,
+                'a failed live read must retain the guard and retry',
+              );
+              await liveHeld;
+              const kept = await cachedAim(tab, 'A');
+              assert.deepEqual(kept, peerCache);
+              assert.match(await tab.locator('#pose').textContent(), /moving/);
+              await assertArrowsDisabled(tab);
+              await offline.connect();
+              assert.match(
+                await third.locator('#pose').textContent(),
+                /Pan \+40 .*Strip scan step unmeasured/,
+              );
+              await third.close();
+              releaseLive();
+              await tab.waitForFunction(
+                () =>
+                  !document
+                    .getElementById('pose')
+                    .textContent.includes('moving'),
+              );
+              const arrived = await cachedAim(tab, 'A');
+              assert.deepEqual(
+                [arrived.warningBoot, arrived.pan, arrived.sharedUnmeasured],
+                [live.boot, 40, [1]],
+              );
+              assert.equal(retries, 3);
+            },
+          );
+        },
+      );
+    },
+    60_000,
+  ]),
+  [
+    "Q1553: a refused nudge keeps a peer's unknown pose until a confirmed re-center",
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (stale, attach, read, replace, home, request) => {
+          await stale.connect();
+          await settleFirstSnapshot(page);
+          const before = await read();
+          assert.equal(
+            (
+              await request('/api/move', {
+                method: 'POST',
+                body: JSON.stringify({ dx: 10, dy: 0 }),
+              })
+            ).status,
+            200,
+          );
+          const unknown = await read();
+          // This dispatch changes motion, but not revision or issued.
+          assert.deepEqual(
+            [
+              unknown.revision,
+              unknown.issued,
+              unknown.motion,
+              unknown.poseUnknown,
+            ],
+            [before.revision, before.issued, before.motion + 1, true],
+          );
+          const peer = await page.context().newPage();
+          await peer.goto(new URL(page.url()).origin);
+          const observer = await attach(peer);
+          await observer.connect();
+          assert.match(
+            await peer.locator('#pose').textContent(),
+            /^Position unknown/,
+          );
+          await peer.close();
+          await refuseMoves(page);
+          await nudgeRight(page);
+          await statusIs(page, /Move failed: rate limited/);
+          const kept = await cachedAim(page, 'A');
+          const third = await page.context().newPage();
+          await third.goto(new URL(page.url()).origin);
+          const offline = await attach(third);
+          offline.failRead = true;
+          await offline.connect();
+          assert.equal(
+            await third.locator('#pose').textContent(),
+            'Position unknown. Run Find limits to measure it.',
+          );
+          assert.deepEqual(kept.poseObservation, {
+            boot: unknown.boot,
+            motion: unknown.motion,
+            revision: unknown.revision,
+            unknown: true,
+          });
+          assert.equal((await read()).poseUnknown, true);
+          await third.close();
+          // A fresh observer re-centers and receives the bridge's successful
+          // settlement; only this later observation can clear uncertainty.
+          const recovery = await page.context().newPage();
+          await recovery.goto(new URL(page.url()).origin);
+          const current = await attach(recovery);
+          await current.connect();
+          await recovery.locator('#recenter').evaluate((b) => b.click());
+          assert.equal(
+            (await cachedAim(recovery, 'A')).poseObservation.unknown,
+            true,
+            'a local reset still needs the bridge to confirm recovery',
+          );
+          await current.flush();
+          const confirmed = await read();
+          assert.notEqual(confirmed.poseUnknown, true);
+          assert.ok(confirmed.revision > unknown.revision);
+          assert.equal(
+            (await cachedAim(recovery, 'A')).poseObservation.unknown,
+            false,
+          );
+          await recovery.close();
+          await page.clock.runFor(1200);
+          await nudgeRight(page);
+          await statusIs(page, /Move failed: rate limited/);
+          const final = await page.context().newPage();
+          await final.goto(new URL(page.url()).origin);
+          const reloaded = await attach(final);
+          reloaded.failRead = true;
+          await reloaded.connect();
+          assert.equal(
+            await final.locator('#pose').textContent(),
+            'Pan 0 · Tilt 0 (estimated)',
+          );
+          assert.equal(
+            (await cachedAim(final, 'A')).poseObservation.unknown,
+            false,
+          );
+        },
+      );
+    },
+    60_000,
+  ],
+);
 unmeasuredPoseCases.push(...sharedRecordCases);
 
 // Shared browser fixtures for the storage suite.

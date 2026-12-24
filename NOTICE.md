@@ -1369,3 +1369,19 @@ synchronous, microtask and no paint.
 OpenAI Codex (`gpt-6.2-astra`) found the cross-client saved-shot race in the
 adversarial review of `e3d3fa7`. OpenAI Codex (GPT-6) fixed Q1544 and added
 two-client regressions with a synthetic camera.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed the trip-completion poll and shared
+unknown-position warning from Claude Opus 5.5's adversarial review of `ed17d84`
+(Q1552, Q1553). Trip polls reject replies from a bridge run that a peer has
+superseded and retain the movement guard while checking the current run. Bridge
+pose uncertainty now carries its run, dispatch generation and revision through
+unrelated cache writes; a later bridge observation can confirm recovery.
+Browser regressions cover an acknowledged trip, completion, repeated stale
+polls, failed reads, a refused nudge and a confirmed re-center. Cache
+regressions cover observation ordering, storage repair and recovery across
+bridge runs.
+
+Claude Opus 5.5 (`claude-opus-5-5`) merged Q1552–Q1553 with Q1548–Q1551: a
+read's run (Q1551) and its freshness at receipt (Q1553) now pass together
+through `reconcileAim`, so the shared observation is taken with both in force,
+and trip polls carry the run they were sent under like every other aim read.
