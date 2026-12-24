@@ -71,6 +71,7 @@ globalThis.testRefreshRetention = () => ({
       appSource += `
 const filePicture = rememberShotPic;
 rememberShotPic = (...args) => (probe.filing = filePicture(...args));
+globalThis.testShotWrites = async () => { await bridgeRequest?.shotWrite; };
 `;
     } else if (isolate === 'ir-poll') {
       // Run the page's own infrared status poll on demand (Q1426).
@@ -283,7 +284,8 @@ rememberShotPic = (...args) => (probe.filing = filePicture(...args));
           : new Response(state.statusBody);
       if (
         state.realAimBridge === bridge &&
-        ['aim', 'move', 'travel'].includes(resource)
+        (['aim', 'move', 'travel'].includes(resource) ||
+          (state.realShots && resource === 'shots'))
       )
         return nativeFetch(url, options);
       if (
@@ -326,7 +328,8 @@ rememberShotPic = (...args) => (probe.filing = filePicture(...args));
         });
       }
       if (resource === 'snapshot-pose')
-        return state.realAimBridge === bridge && state.nativeFull
+        return state.realAimBridge === bridge &&
+          (state.nativeFull || state.nativeProfiled)
           ? nativeFetch(url, options)
           : Response.json('fixture');
       if (resource === 'snapshot.jpg') {
@@ -1672,6 +1675,7 @@ async function installFindRoom(page) {
         frame.getContext('2d').drawImage(source, -x, -y);
         return new Response(
           Uint8Array.fromBase64(frame.toDataURL().split(',')[1]),
+          { headers: { 'X-GJ-Snapshot-Pose': 'fixture' } },
         );
       }
       return fetch(url, options);
@@ -6512,11 +6516,24 @@ export const reloadCases = [
         // A failed refresh must not let SET fall back to the old origin frame.
         if (failedRefresh) {
           await keyboardSetOne(page);
-          await statusIs(page, /^Shot 1 saved/);
+          // Once the origin was displayed, SET needs a verified capture of
+          // the destination view, rather than silently saving its coordinates
+          // beside the old origin pixels (Q1562). Earlier held captures have
+          // shown no camera still, so coordinate-only SET remains supported.
+          await statusIs(
+            page,
+            phase === 'cache decode'
+              ? /^Shot 1 not saved.*verified position/
+              : /^Shot 1 saved/,
+          );
           await settleShotPics(page);
           assert.equal((await shotPicRecords(page)).A?.[1], undefined);
           // The next destination capture can still populate every matching slot.
           await page.locator('#shot').evaluate((b) => b.onclick());
+          if (phase === 'cache decode') {
+            await keyboardSetOne(page);
+            await statusIs(page, /^Shot 1 saved/);
+          }
           await page.waitForFunction(() => {
             const pics = JSON.parse(
               globalThis.testStoredPictures(
@@ -10038,7 +10055,7 @@ export const reloadCases = [
       await page.waitForFunction(() => globalThis.probe.resumeSnapshot);
       await trackFrameDecodes(page);
       await setSlot(page, 2, 'Uncropped');
-      await statusIs(page, /^Shot 2 saved/);
+      await statusIs(page, /^Shot 2 not saved.*verified position/);
       await settleFrameDecodes(page);
       await settleShotPics(page);
       assert.notEqual(
@@ -10046,6 +10063,15 @@ export const reloadCases = [
         '0,0,254',
         'an uncropped preset must not acquire a cropped picture',
       );
+      await page.evaluate(() => {
+        globalThis.probe.holdSnapshot = false;
+        globalThis.probe.resumeSnapshot();
+      });
+      await statusIs(page, /^Hold that frame\. Snapshot taken\./);
+      await setSlot(page, 2, 'Uncropped');
+      await statusIs(page, /^Shot 2 saved/);
+      await settleShotPics(page);
+      assert.ok(blueish((await shotPicRecords(page)).A[2]));
     },
   ],
   [
@@ -11093,12 +11119,13 @@ export const reloadCases = [
       await statusIs(page, /Snapshot taken/);
       assert.equal(await stageColor(page), 'blue');
       await keyboardSetOne(page);
-      await statusIs(page, /^Shot 1 saved/);
+      await statusIs(page, /^Shot 1 not saved.*verified position/);
       await settleFrameDecodes(page);
       await settleShotPics(page);
       assert.deepEqual(
-        await page.evaluate(() => globalThis.probe.shotPosts.at(-1)[1]),
-        { name: 'Shot 1', pan: 10, tilt: 0, crop: null },
+        await page.evaluate(() => globalThis.probe.shotPosts),
+        [],
+        'SET cannot save a displayed transit frame (Q1562)',
       );
       assert.notEqual(
         (await shotPicRecords(page)).A?.[1],
@@ -11122,6 +11149,12 @@ export const reloadCases = [
         3,
         'initial, manual and settled snapshots',
       );
+      await statusIs(page, /^Fresh frame/);
+      await trackFrameDecodes(page);
+      await keyboardSetOne(page);
+      await statusIs(page, /^Shot 1 saved/);
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
       const lime = (rgb) => {
         const [r, g, b] = String(rgb).split(',').map(Number);
         return r < 60 && g > 200 && b < 60;
@@ -11132,7 +11165,7 @@ export const reloadCases = [
         lime((await stageColor(page)).join?.(',')),
         'the settled frame takes the stage',
       );
-      await statusIs(page, /^Fresh frame/);
+      await statusIs(page, /^Shot 1 saved/);
     },
   ],
   // The settling window is timed on the monotonic clock. A wall-clock step
@@ -11178,13 +11211,13 @@ export const reloadCases = [
       await statusIs(page, /Snapshot taken/);
       assert.equal(await stageColor(page), 'blue');
       await keyboardSetOne(page);
-      await statusIs(page, /^Shot 1 saved/);
+      await statusIs(page, /^Shot 1 not saved.*verified position/);
       await settleFrameDecodes(page);
       await settleShotPics(page);
       assert.equal(
         (await shotPicRecords(page)).A?.[1],
-        undefined,
-        'a transit frame must not become the slot 1 thumbnail',
+        'red',
+        'a refused transit SET preserves the center thumbnail (Q1562)',
       );
       const paintedBefore = await page.evaluate(() =>
         globalThis.gjSpherePainted(),
@@ -11207,6 +11240,12 @@ export const reloadCases = [
         3,
         'initial, manual and settled snapshots',
       );
+      await statusIs(page, /^Fresh frame/);
+      await trackFrameDecodes(page);
+      await keyboardSetOne(page);
+      await statusIs(page, /^Shot 1 saved/);
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
       const lime = (rgb) => {
         const [r, g, b] = String(rgb).split(',').map(Number);
         return r < 60 && g > 200 && b < 60;
@@ -11222,7 +11261,7 @@ export const reloadCases = [
           paintedBefore,
         'the settled frame paints the panorama',
       );
-      await statusIs(page, /^Fresh frame/);
+      await statusIs(page, /^Shot 1 saved/);
 
       // Nothing is left owed: no refresh is pushed out by the step's size.
       await page.clock.runFor(Math.abs(step) + 1000);
@@ -22643,7 +22682,7 @@ export const surveyRaceCases = [
     },
   ],
   [
-    'Q1049: SET after the trip ceiling saves the pose and waits for a settled thumbnail',
+    'Q1049: SET after the trip ceiling waits for a verified arrival capture',
     async (page) => {
       await surveyApp(page, { shots: nineShots(30), paused: true });
       await settleFirstSnapshot(page);
@@ -22666,12 +22705,13 @@ export const surveyRaceCases = [
 
       await trackFrameDecodes(page);
       await setSlot(page, 5, 'arrival');
-      await statusIs(page, /^Shot 5 saved: arrival/);
+      await statusIs(page, /^Shot 5 not saved.*verified position/);
       await settleFrameDecodes(page);
       await settleShotPics(page);
-      assert.deepEqual(await page.evaluate(() => globalThis.probe.shotPosts), [
-        ['A', { name: 'arrival', pan: 30, tilt: 0, crop: null }, 5],
-      ]);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.shotPosts),
+        [],
+      );
       assert.equal(
         await page.evaluate(() => globalThis.probe.fullSignals.length),
         2,
@@ -22679,7 +22719,15 @@ export const surveyRaceCases = [
       assert.deepEqual((await cellState(page)).pics, []);
 
       await colorSnapshots(page, 'blue');
+      await trackFrameDecodes(page);
       await page.locator('#shot').evaluate((b) => b.onclick());
+      await setSlot(page, 5, 'arrival');
+      await statusIs(page, /^Shot 5 saved: arrival/);
+      await settleFrameDecodes(page);
+      await settleShotPics(page);
+      assert.deepEqual(await page.evaluate(() => globalThis.probe.shotPosts), [
+        ['A', { name: 'arrival', pan: 30, tilt: 0, crop: null }, 5],
+      ]);
       await page.waitForFunction(
         () =>
           JSON.parse(
@@ -27310,7 +27358,12 @@ const refreshedAimCases = [
         );
       }
       await page.locator('#keyAll').press('a');
-      assert.match(await surveyEnds(page), /^All shots taken/);
+      await surveyEnds(page);
+      // A changed lens paints a panorama. Its native checkpoint can outlast
+      // surveyEnds's simulated ticks, as with Q1406's final save.
+      await page.nativePhase('the legacy survey panorama save', () =>
+        statusIs(page, /^All shots taken/),
+      );
       await assertAim(page, destination, 0);
       const cached = await cachedAim(page, 'A');
       assert.equal(cached.limits.panMax, changed ? 120 : 100);
@@ -30883,6 +30936,330 @@ sharedRecordCases.push(
   ],
 );
 unmeasuredPoseCases.push(...sharedRecordCases);
+
+// A real disposable bridge owns the pose stamps and slot POSTs. The only
+// camera material is a pair of solid-color JPEGs generated in the browser.
+async function withPoseStampCamera(page, test) {
+  const processor = process.env.FFMPEG;
+  process.env.FFMPEG ??= 'ffmpeg';
+  try {
+    await withAimBridge(
+      page,
+      { pan: 0, tilt: 0 },
+      async (client, _attach, read, _replace, home, request) => {
+        for (const color of ['red', 'blue']) {
+          await colorSnapshots(page, color, 'image/jpeg');
+          const bytes = await page.evaluate(async () =>
+            Array.from(
+              new Uint8Array(
+                await globalThis.probe.snapshotFrame.arrayBuffer(),
+              ),
+            ),
+          );
+          await writeFile(join(home, color), Buffer.from(bytes));
+        }
+        const initial = nineShots((n) => (n === 3 ? 30 : 0));
+        assert.equal(
+          (
+            await request('/api/shots', {
+              method: 'POST',
+              body: JSON.stringify(initial),
+            })
+          ).status,
+          200,
+        );
+        await page.evaluate(() => {
+          globalThis.probe.realShots = true;
+          globalThis.probe.nativeFull = location.origin + '/A/api/snapshot.jpg';
+          globalThis.probe.nativeProfiled =
+            globalThis.probe.nativeFull + '?profile=p1';
+          globalThis.probe.nativeShots = {
+            A: location.origin + '/A/api/shots',
+          };
+        });
+        const capture = () =>
+          page.locator('#shot').evaluate((button) => button.onclick());
+        const stampAt = async (pan) =>
+          (await request(`/api/snapshot-pose?pan=${pan}&tilt=0`)).json();
+        const peerGoto = async (pan) => {
+          const deadline = Date.now() + 8000;
+          while (Date.now() < deadline) {
+            const response = await request('/api/goto', {
+              method: 'POST',
+              body: JSON.stringify({ pan, tilt: 0, width: 64 }),
+            });
+            await response.arrayBuffer();
+            if (response.status === 429) {
+              await new Promise((resolve) => setTimeout(resolve, 50));
+              continue;
+            }
+            assert.equal(response.status, 200);
+            // Busy hosts may exhaust the first pair-of-previews deadline.
+            // A same-target retry confirms arrival without another motor step.
+            if (response.headers.get('X-GJ-Settled') !== '1') continue;
+            // Goto can confirm matching previews before its remaining motor
+            // guard expires. Wait for the bridge's settled proof, with a bound.
+            while (!(await stampAt(pan))) {
+              assert.ok(Date.now() < deadline, 'peer pose proof timed out');
+              await new Promise((resolve) => setTimeout(resolve, 50));
+            }
+            return;
+          }
+          assert.fail('peer goto did not settle before its deadline');
+        };
+        await test({
+          client,
+          read,
+          request,
+          initial,
+          capture,
+          stampAt,
+          peerGoto,
+          home,
+        });
+      },
+      'snapshot-filing',
+      {
+        cameraSource: `
+        import { readFileSync } from 'node:fs';
+        import { homedir } from 'node:os';
+        import { join } from 'node:path';
+        let pan = 0;
+        export async function move(dx) { pan += dx; }
+        export async function snapshot() {
+          return readFileSync(join(homedir(), pan === 0 ? 'red' : 'blue'));
+        }
+        export function shutdown() {}
+      `,
+      },
+    );
+  } finally {
+    if (processor === undefined) delete process.env.FFMPEG;
+    else process.env.FFMPEG = processor;
+  }
+}
+
+surveyRaceCases.push(
+  ...['held response', 'held decode'].map((phase) => [
+    `Q1561: All shots rejects an out-and-back peer capture during ${phase}`,
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, request, capture, stampAt, peerGoto }) => {
+          assert.equal(
+            (
+              await request('/api/shots', {
+                method: 'POST',
+                body: JSON.stringify(nineShots(0)),
+              })
+            ).status,
+            200,
+          );
+          await client.connect();
+          await capture();
+          await page.evaluate(async () => {
+            await globalThis.probe.filing;
+          });
+          await settleShotPics(page);
+          const before = await shotPicRecords(page);
+          const painted = await page.evaluate(() =>
+            globalThis.gjSpherePainted(),
+          );
+          let retained, held, release;
+          const pending = new Promise((resolve) => (held = resolve));
+          const delivery = new Promise((resolve) => (release = resolve));
+          if (phase === 'held decode')
+            await holdDecodes(page, false, { profiledOnly: true });
+          await page.route(
+            '**/A/api/snapshot.jpg?profile=p1',
+            async (route) => {
+              held();
+              await delivery;
+              await route.fulfill(retained).catch(() => {});
+            },
+          );
+          try {
+            await page.locator('#keyAll').evaluate((button) => {
+              globalThis.probe.surveyDone = button.onclick({ detail: 0 });
+            });
+            await pending;
+            if (phase === 'held response') await peerGoto(10);
+            const response = await request('/api/snapshot.jpg?profile=p1');
+            const stamp = response.headers.get('X-GJ-Snapshot-Pose');
+            assert.equal(
+              stamp,
+              await stampAt(phase === 'held response' ? 10 : 0),
+            );
+            retained = {
+              status: response.status,
+              headers: Object.fromEntries(response.headers),
+              body: Buffer.from(await response.arrayBuffer()),
+            };
+            if (phase === 'held decode') {
+              release();
+              await page.waitForFunction(
+                () => globalThis.probe.heldDecodes === 1,
+              );
+              await peerGoto(10);
+            }
+            await peerGoto(0);
+            assert.notEqual(stamp, await stampAt(0));
+            release();
+            if (phase === 'held decode')
+              await page.evaluate(() => {
+                globalThis.probe.releaseDecodes();
+                globalThis.probe.restoreDecodes();
+              });
+            await page.evaluate(() => globalThis.probe.surveyDone);
+            assert.match(
+              await page.locator('#status').textContent(),
+              /^No shots taken/,
+            );
+            assert.equal(await page.locator('#grid .fresh').count(), 0);
+            await settleShotPics(page);
+            assert.deepEqual(await shotPicRecords(page), before);
+            assert.equal(
+              await page.evaluate(() => globalThis.gjSpherePainted()),
+              painted,
+            );
+          } finally {
+            release();
+            await page.unroute('**/A/api/snapshot.jpg?profile=p1');
+          }
+          // Positive control: a newly stamped center JPEG still fills all nine.
+          await page
+            .locator('#keyAll')
+            .evaluate((button) => button.onclick({ detail: 0 }));
+          assert.match(
+            await page.locator('#status').textContent(),
+            /^All shots taken/,
+          );
+          assert.equal(await page.locator('#grid .fresh').count(), 9);
+          await page.evaluate(async () => {
+            await globalThis.probe.filing;
+          });
+          await settleShotPics(page);
+          const pictures = (await shotPicRecords(page)).A;
+          for (let n = 1; n <= 9; n++) assert.equal(pictures[n], 'red');
+        },
+      );
+    },
+    30_000,
+  ]),
+  [
+    'Q1562: SET refuses the displayed mismatch, then saves a fresh verified view',
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, request, initial, capture, peerGoto, home }) => {
+          await client.connect();
+          await capture();
+          assert.equal(await stageColor(page), 'red');
+          await page.evaluate(async () => {
+            await globalThis.probe.filing;
+          });
+          await peerGoto(10);
+          await capture();
+          assert.equal(await stageColor(page), 'blue');
+          await setSlot(page, 3, 'Displayed view');
+          await page.evaluate(() => globalThis.testShotWrites());
+          assert.match(
+            await page.locator('#status').textContent(),
+            /^Shot 3 not saved.*verified position/,
+          );
+          const disk = () =>
+            readFile(join(home, '.config/ghostjack/shots.json'), 'utf8').then(
+              JSON.parse,
+            );
+          assert.deepEqual((await disk())[2], initial[2]);
+          assert.deepEqual(
+            (await (await request('/api/shots')).json())[2],
+            initial[2],
+          );
+          assert.equal((await shotPicRecords(page)).A?.[3], undefined);
+
+          // The new refusal stays readable in both themes and at phone width.
+          // Axe needs the page's timers while the pose fixture normally pauses them.
+          await page.clock.resume();
+          await checkNoticeAccessibility(page);
+          await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+          await client.connect();
+          await capture();
+          assert.equal(await stageColor(page), 'blue');
+          await setSlot(page, 3, 'Verified view');
+          await statusIs(page, /^Shot 3 saved: Verified view\.$/);
+          await page.evaluate(async () => {
+            await globalThis.probe.filing;
+          });
+          await settleShotPics(page);
+          assert.deepEqual((await disk())[2], {
+            name: 'Verified view',
+            pan: 10,
+            tilt: 0,
+            crop: null,
+          });
+          assert.ok(blueish((await shotPicRecords(page)).A[3]));
+        },
+      );
+    },
+    30_000,
+  ],
+  [
+    'Q1562: a queued SET rechecks its exact capture stamp before the slot POST',
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, request, initial, capture, peerGoto }) => {
+          await client.connect();
+          await capture();
+          await page.evaluate(async () => {
+            await globalThis.probe.filing;
+          });
+          let entered, release;
+          const pending = new Promise((resolve) => (entered = resolve));
+          const delivery = new Promise((resolve) => (release = resolve));
+          await page.route('**/A/api/shots/1?*', async (route) => {
+            entered();
+            await delivery;
+            await route.fallback().catch(() => {});
+          });
+          try {
+            // The first save holds the real write queue. Slot 3 is submitted
+            // with a verified red frame, before the peer's out-and-back move.
+            await setSlot(page, 1, 'Hold queue');
+            await pending;
+            await setSlot(page, 3, 'Queued view');
+            await peerGoto(10);
+            await peerGoto(0);
+            release();
+            await page.evaluate(() => globalThis.testShotWrites());
+            assert.match(
+              await page.locator('#status').textContent(),
+              /^Shot not saved: the view changed/,
+            );
+            assert.deepEqual(
+              (await (await request('/api/shots')).json())[2],
+              initial[2],
+            );
+            assert.equal((await shotPicRecords(page)).A?.[3], undefined);
+          } finally {
+            release();
+            await page.unroute('**/A/api/shots/1?*');
+          }
+          await capture();
+          await setSlot(page, 3, 'Fresh center');
+          await statusIs(page, /^Shot 3 saved: Fresh center\.$/);
+          await page.evaluate(async () => {
+            await globalThis.probe.filing;
+          });
+          await settleShotPics(page);
+          assert.equal((await shotPicRecords(page)).A[3], 'red');
+        },
+      );
+    },
+    30_000,
+  ],
+);
 
 // Shared browser fixtures for the storage suite.
 export {

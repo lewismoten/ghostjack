@@ -1399,3 +1399,12 @@ settled base (Q1554). A settled pose carries its range and lens through cache
 repair (Q1555). Each tracked nudge reserves room in the shared pending-ID
 journal before dispatch (Q1556). Synthetic browser tests cover failed-read
 reloads and concurrent senders at the journal limit.
+
+OpenAI Codex (`gpt-6.1-sol`) fixed Q1561 and Q1562 from the adversarial review
+of `3c0fe79`. All shots now verifies the response's bridge pose stamp after
+decoding, before publishing its pixels. SET retires rejected pose frames,
+requires the exact displayed camera capture, and rechecks its proof before
+saving the slot and filing its thumbnail. Regressions use a disposable bridge
+and synthetic red and blue JPEGs to cover peer moves away and back, delayed
+delivery and decoding, a displayed mismatch, queued saves, and fresh verified
+captures.
