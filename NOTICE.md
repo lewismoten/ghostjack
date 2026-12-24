@@ -1366,6 +1366,10 @@ subscription order. A clean restore still writes nothing (Q817). Browser
 regressions cover listeners subscribed before and after the keeper, with
 synchronous, microtask and no paint.
 
+OpenAI Codex (`gpt-6.2-astra`) found the cross-client saved-shot race in the
+adversarial review of `e3d3fa7`. OpenAI Codex (GPT-6) fixed Q1544 and added
+two-client regressions with a synthetic camera.
+
 OpenAI Codex (`gpt-6.2-astra`) fixed the trip-completion poll and shared
 unknown-position warning from Claude Opus 5.5's adversarial review of `ed17d84`
 (Q1552, Q1553). Trip polls reject replies from a bridge run that a peer has

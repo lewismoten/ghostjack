@@ -36,6 +36,7 @@ export async function snapshot(profile, { signal } = {}) {
     mark('snapshot-complete');
   } else {
     mark('full-snapshot-request');
+    while (existsSync(file('snapshot-gate'))) await sleep(10, null, { signal });
     await delay('full-snapshot-delay', signal);
   }
   return existsSync(file('still.jpg'))

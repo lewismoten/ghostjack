@@ -210,6 +210,38 @@ test('Q934 restart sweeps only bridge-generated capture names', async (t) => {
   ]);
 });
 
+test('Q1544 a capture stamp covers acquisition, coordinate revisions and bridge restarts', async (t) => {
+  const f = fixture(t);
+  const first = await f.bridge();
+  const check = 'snapshot-pose?pan=0&tilt=0';
+  const header = 'X-GJ-Snapshot-Pose';
+  const stamp = (await first.api('snapshot.jpg')).headers.get(header);
+  assert.ok(stamp);
+  assert.equal(await (await first.api(check)).json(), stamp);
+  assert.equal(
+    await (await first.api('snapshot-pose?pan=10&tilt=0')).json(),
+    null,
+  );
+  rmSync(f.path('full-snapshot-request'));
+  f.write('snapshot-gate', '');
+  const pending = first.api('snapshot.jpg');
+  await until(() => existsSync(f.path('full-snapshot-request')));
+  // The coordinates return to center before the camera finishes the read.
+  for (const pan of [10, 0])
+    assert.equal((await first.api('aim', { pan, tilt: 0 })).status, 200);
+  rmSync(f.path('snapshot-gate'));
+  const frame = await pending;
+  assert.equal(frame.status, 200);
+  assert.equal(frame.headers.get(header), null);
+  const next = (await first.api('snapshot.jpg')).headers.get(header);
+  assert.ok(next && next !== stamp);
+  assert.equal(await (await first.api(check)).json(), next);
+  await first.stop();
+  const restarted = await f.bridge();
+  const fresh = await (await restarted.api(check)).json();
+  assert.ok(fresh && fresh !== next);
+});
+
 test('Q935 goto owns movement through delayed dispatch and its cooldown', async (t) => {
   const f = fixture(t);
   f.write('move-delay', '1600');

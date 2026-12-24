@@ -66,6 +66,12 @@ globalThis.testRefreshRetention = () => ({
   disconnected: !connected,
 });
 `;
+    } else if (isolate === 'snapshot-filing') {
+      // Drain the actual thumbnail encoder and staging work before asserting absence.
+      appSource += `
+const filePicture = rememberShotPic;
+rememberShotPic = (...args) => (probe.filing = filePicture(...args));
+`;
     } else if (isolate === 'ir-poll') {
       // Run the page's own infrared status poll on demand (Q1426).
       appSource += '\nglobalThis.testPollIR = () => pollIR();\n';
@@ -319,6 +325,10 @@ globalThis.testRefreshRetention = () => ({
           headers: response.headers,
         });
       }
+      if (resource === 'snapshot-pose')
+        return state.realAimBridge === bridge && state.nativeFull
+          ? nativeFetch(url, options)
+          : Response.json('fixture');
       if (resource === 'snapshot.jpg') {
         state.snapshotCrop = new URL(url).searchParams.get('crop');
         let responseFrame = state.snapshotFrame ?? frame;
@@ -385,7 +395,12 @@ globalThis.testRefreshRetention = () => ({
         }
         if (state.failSnapshot)
           return Response.json({ error: 'failed' }, { status: 500 });
-        return state.snapshotResponse ?? new Response(responseFrame);
+        return (
+          state.snapshotResponse ??
+          new Response(responseFrame, {
+            headers: { 'X-GJ-Snapshot-Pose': 'fixture' },
+          })
+        );
       }
       if (resource === 'aim') {
         if (options.method === 'POST') {
@@ -1950,7 +1965,16 @@ async function withAimBridge(
         const client = { writes: [], movements: [], reconciles: [] };
         await p.route('**/A/api/**', async (route) => {
           const req = route.request();
-          const apiPath = new URL(req.url()).pathname.slice(2);
+          const url = new URL(req.url());
+          const apiPath = url.pathname.slice(2);
+          if (apiPath === '/api/snapshot.jpg') {
+            const res = await request(apiPath + url.search);
+            return route.fulfill({
+              status: res.status,
+              headers: Object.fromEntries(res.headers),
+              body: Buffer.from(await res.arrayBuffer()),
+            });
+          }
           const write = apiPath === path && req.method() === 'POST';
           if (apiPath === path && !write && client.failRead)
             return route.fulfill({ status: 503, json: {} });
@@ -1960,7 +1984,7 @@ async function withAimBridge(
           }
           let res, json;
           try {
-            res = await request(apiPath, {
+            res = await request(apiPath + url.search, {
               method: req.method(),
               body: req.postData() ?? undefined,
             });
@@ -6251,6 +6275,157 @@ export const reloadCases = [
       assert.equal((await shotPicRecords(page)).A?.[2], undefined);
     },
   ],
+  ...['camera dispatch', 'bitmap validation', 'thumbnail encode'].map(
+    (phase) => [
+      `Q1544: a peer nudge during ${phase} cannot file a snapshot under the stale center`,
+      async (page) => {
+        const context = await page.context().browser().newContext();
+        try {
+          const peer = await context.newPage();
+          await peer.goto(page.url());
+          await withAimBridge(
+            page,
+            { pan: 0, tilt: 0 },
+            async (a, attach, read, _replace, home, request) => {
+              const b = await attach(peer);
+              for (const p of [page, peer])
+                await configureShots(
+                  p,
+                  nineShots((n) => (n - 1) * 10),
+                );
+              await a.connect();
+              await b.connect();
+              await peer.evaluate(() => (globalThis.probe.holdSnapshot = true));
+              await page.evaluate(() => {
+                globalThis.probe.nativeFull =
+                  location.origin + '/A/api/snapshot.jpg';
+                document
+                  .querySelector('input[name="keylabel"][value="pics"]')
+                  .click();
+              });
+              for (const color of ['red', 'blue']) {
+                await colorSnapshots(page, color, 'image/jpeg');
+                const bytes = await page.evaluate(async () =>
+                  Array.from(
+                    new Uint8Array(
+                      await globalThis.probe.snapshotFrame.arrayBuffer(),
+                    ),
+                  ),
+                );
+                await writeFile(join(home, color), Buffer.from(bytes));
+              }
+              const snap = () =>
+                page.evaluate(() => {
+                  globalThis.probe.pending = document
+                    .getElementById('shot')
+                    .onclick();
+                });
+              const finish = async () => {
+                await page.evaluate(async () => {
+                  await globalThis.probe.pending;
+                  await globalThis.probe.filing;
+                });
+                await settleShotPics(page);
+              };
+              const centerEmpty = async () => {
+                assert.equal((await shotPicRecords(page)).A?.[1], undefined);
+                assert.equal(
+                  await page
+                    .locator('#keys [data-slot="1"]')
+                    .evaluate((b) => b.style.backgroundImage),
+                  '',
+                );
+              };
+              const duringDispatch = phase === 'camera dispatch';
+              if (duringDispatch) {
+                await writeFile(join(home, 'hold'), '');
+                await nudgeRight(peer);
+                while ((await read()).motion === 0)
+                  await new Promise((r) => setTimeout(r, 10));
+                await snap();
+                // The bridge has dispatched. The camera waits to take its picture
+                // until it has physically moved, before the nudge reply returns.
+                while (!(await (await request('/api/info')).json()).capturing)
+                  await new Promise((r) => setTimeout(r, 10));
+                await rm(join(home, 'hold'));
+              } else {
+                await holdDecodes(page, phase === 'thumbnail encode');
+                await snap();
+                await page.waitForFunction(
+                  () => globalThis.probe.heldDecodes > 0,
+                );
+                if (phase === 'thumbnail encode')
+                  await page.waitForFunction(() => !!globalThis.probe.filing);
+                await nudgeRight(peer);
+              }
+              await peer.waitForFunction(() =>
+                document
+                  .getElementById('pose')
+                  .textContent.startsWith('Pan +10 '),
+              );
+              await b.flush();
+              assert.equal((await read()).pan, 10);
+              await page.evaluate(() => {
+                globalThis.probe.releaseDecodes?.();
+                globalThis.probe.restoreDecodes?.();
+              });
+              await finish();
+              assert.equal(
+                await stageColor(page),
+                duringDispatch ? 'blue' : 'red',
+              );
+              await centerEmpty();
+
+              // A fresh blue frame from the settled bridge also fails A's stale
+              // coordinates. Reconnecting A supplies a verified +10 control.
+              await new Promise((r) => setTimeout(r, 1010));
+              await snap();
+              await finish();
+              assert.equal(await stageColor(page), 'blue');
+              await centerEmpty();
+              await a.connect();
+              await snap();
+              await finish();
+              const pictures = (await shotPicRecords(page)).A;
+              assert.ok(
+                blueish(pictures[2]),
+                'reconnected client files blue under +10',
+              );
+              await centerEmpty();
+            },
+            'snapshot-filing',
+            {
+              cameraSource: `
+            import { existsSync, readFileSync } from 'node:fs';
+            import { homedir } from 'node:os';
+            import { join } from 'node:path';
+            import { setTimeout as delay } from 'node:timers/promises';
+            const file = (name) => join(homedir(), name);
+            let pan = 0, capturing = false, moved;
+            export async function move(dx) {
+              moved = (async () => {
+                while (existsSync(file('hold'))) await delay(10);
+                pan += dx;
+              })();
+              await moved;
+            }
+            export async function snapshot() {
+              capturing = true;
+              await moved;
+              return readFileSync(file(pan === 0 ? 'red' : 'blue'));
+            }
+            export const info = () => ({ capturing });
+            export function shutdown() {}
+          `,
+            },
+          );
+        } finally {
+          await context.close();
+        }
+      },
+      20_000,
+    ],
+  ),
   ...['response', 'validation', 'cache decode'].flatMap((phase) =>
     [false, true].map((failedRefresh) => [
       `Q1048: an origin ${phase} arriving after a ${failedRefresh ? 'failed' : 'successful'} destination refresh is discarded`,

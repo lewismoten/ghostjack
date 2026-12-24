@@ -423,7 +423,7 @@ async function ownedRead(owner, read, timeoutMs) {
 // Jack out or a newer Jack-in closes it, and so does its deadline (Q1280).
 const lineJson = (request, path, timeoutMs, opts) =>
   ownedRead(
-    request.line.signal,
+    opts?.signal ?? request.line.signal,
     async (signal) => {
       const r = await cameraFetch(request, path, { ...opts, signal });
       const body = await r.json();
@@ -961,6 +961,7 @@ async function snapshot(
   const { cap } = capture;
   const capturePose =
     settling || request.pose.nudges?.size ? null : settledPose();
+  const poseCheck = `/api/snapshot-pose?pan=${pan}&tilt=${tilt}`;
   const captureView = poseKey({ pan, tilt, crop });
   const poseGeneration = request.poseGeneration;
   // Transit snapshots may be displayed, but cannot claim a settled pose for
@@ -1002,12 +1003,15 @@ async function snapshot(
     const readFrame = async (readSignal) => {
       const r = await api('/api/snapshot.jpg' + q, { signal: readSignal });
       if (!r.ok) throw new Error((await r.json()).error);
-      return r.blob();
+      return {
+        blob: await r.blob(),
+        stamp: r.headers.get('X-GJ-Snapshot-Pose'),
+      };
     };
     // Headers and body share one deadline, so a held or partial JPEG cannot
     // stall Stills: the timeout keeps the last good picture and the next tick
     // retries. Jack out or a newer capture still closes it at once (Q1492).
-    const blob = await ownedRead(
+    const { blob, stamp } = await ownedRead(
       signal,
       readFrame,
       afterArrival ? RECALL_FRAME_TIMEOUT_MS : SNAPSHOT_TIMEOUT_MS,
@@ -1035,16 +1039,27 @@ async function snapshot(
       ir: seenIr,
     };
     rememberFrame(blob, scanAt, request, frameOrderPromise, cap, frame);
-    if (poseCurrent()) {
+    // A peer can dispatch while the JPEG or its thumbnail is decoding.
+    // An unavailable proof leaves this image usable as an ordinary still.
+    const verifyPose = async () => {
+      if (!stamp || !poseCurrent()) return false;
+      try {
+        const current = await lineJson(request, poseCheck, 5000, { signal });
+        return current === stamp && poseCurrent();
+      } catch {
+        return false;
+      }
+    };
+    if (await verifyPose()) {
       // Tape and live can take the stage while this camera capture is in flight.
       if (!request.poseFrame || cap > request.poseFrame.cap)
         request.poseFrame = { blob, ...capture, pose: capturePose };
-      rememberPose(blob, request, capture, poseCurrent);
+      rememberPose(blob, request, capture, poseCurrent, verifyPose);
       if (!crop) paintBlob(blob, request, poseCurrent, cap);
     }
     // A valid background frame can update its caches while Live or Tape owns
     // the display. Only the current display owner may show it or report success.
-    if (!isCurrent()) return false;
+    if (!captureCurrent() || !isCurrent()) return false;
     showImage(blob, snapshotAlt, sourceCrop, frame);
     setFrameNotice();
     if (!(
@@ -5513,11 +5528,13 @@ async function rememberShotPic(
   request,
   capture,
   current = () => true,
+  verifyPose,
 ) {
   try {
     if (request.trip) return;
     const { cap, takenAt } = capture;
     const [u, order] = await Promise.all([thumbOf(blob, 320), capture.order]);
+    if (verifyPose && !(await verifyPose())) return;
     if (request !== bridgeRequest || !current()) return;
     // Captures label their own infrared state when validated (Q1426).
     const pic = {
@@ -5546,13 +5563,14 @@ async function rememberShotPic(
   }
 }
 // After a snapshot: if the camera is at one or more shots, refresh them.
-function rememberPose(blob, request, capture, current) {
+function rememberPose(blob, request, capture, current, verifyPose) {
   const slots = [];
   for (let n = 1; n <= 9; n++) {
     const s = shots[n - 1] ?? CENTER;
     if (atShotLocation(s)) slots.push(shotPicTarget(n));
   }
-  if (slots.length) rememberShotPic(slots, blob, request, capture, current);
+  if (slots.length)
+    rememberShotPic(slots, blob, request, capture, current, verifyPose);
 }
 // What the shot keys show: numbers (compact), names, or pictures.
 var keyLabel = store.get('gm-keylabel', 'numbers');

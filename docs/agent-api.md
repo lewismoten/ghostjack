@@ -35,6 +35,12 @@ curl -s -H "$H" "$B/api/snapshot.jpg?width=640" -o look.jpg
 curl -s -H "$H" "$B/api/snapshot.jpg?crop=0.5,0.25,0.4,0.4&width=800" -o zoom.jpg
 ```
 
+To file a snapshot under an estimated position, keep its `X-GJ-Snapshot-Pose`
+header. After processing the image, read `GET /api/snapshot-pose?pan=0&tilt=0`
+with the expected coordinates. File it only if the header is present and matches
+the returned JSON string. A missing header, a failed read, or a different value
+(including `null`) leaves the position unverified.
+
 ## Aim: `POST /api/goto`
 
 One fast move to an absolute pan and tilt in the shared estimated units, then a
