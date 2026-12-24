@@ -1216,6 +1216,18 @@ Find report a range saved with a step still unmeasured rather than announcing
 recovery (Q1501). Browser regressions cover the shared final stop and a remote
 ticket issued before and during Find.
 
+Codex (`gpt-6.2-astra`) bound All shots travel to the shared aim revision and
+movement counter checked before motor dispatch (Q1502). The page retries aim
+reads overtaken by a write or reconciliation (Q1503), stops while a peer nudge
+awaits settlement (Q1504), and checks the movement counter before filing a
+picture, including when a peer has returned to the same stop (Q1505). Browser
+regressions check motor calls, the aim warning and cache, and durable thumbnail
+pixels using a camera stand-in.
+
+Claude Opus 5.5 (`claude-opus-5-5`) merged that fix with the failed-read
+refusal (Q1499): All shots ends for either reason, and a run refused for both
+names both.
+
 Codex (`gpt-6.2-astra`) fixed aim settlement after a startup outage, refreshes
 from older bridges, ordering of shared Strip scan warnings across tabs, and
 motion feedback while All shots waits for a peer's trip. Browser regressions
@@ -1239,6 +1251,11 @@ and tested that an empty object or a stale trip ID preserves the movement guard
 (Q1514).
 
 Codex (`gpt-6.2-astra`) fixed eviction clears and peer-trip aim (Q1518, Q1519).
+
+Claude Opus 5.5 (`claude-opus-5-5`) kept the movement guard across a bridge
+restart: it is saved before each camera step and restored at startup (Q1520). A
+departed goto now gives up its active preview read so the next snapshot is not
+blocked (Q1521).
 
 OpenAI Codex (gpt-6.2-astra) fixed goto confirmation across bridge restarts and
 peer re-centers, the reconnect pose warning, and All shots recovery after a

@@ -519,6 +519,62 @@ const clamp = (n, lim) =>
   Math.max(-lim, Math.min(lim, Math.round(Number(n) || 0)));
 let movement = null;
 let lastDispatch = -Infinity;
+// The movement guard outlives a bridge restart (Q1520). The camera cannot
+// cancel a step it accepted, so the guard is written before every dispatch
+// with wall-clock times: while the acknowledgment is pending it has no end
+// yet, then it ends at the estimate. A restart restores what remains; a
+// pending record (the camera may have accepted the step at any moment before
+// the old process ended) restarts its full estimate from startup.
+const GUARD_FILE = join(dirname(AIM_FILE), 'movement-guard.json');
+function writeGuard(record) {
+  mkdirSync(dirname(GUARD_FILE), { recursive: true, mode: 0o700 });
+  const tmp = GUARD_FILE + '.tmp';
+  writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
+  renameSync(tmp, GUARD_FILE);
+}
+// Give the record a fixed end: `owner`'s, or just the dispatch cooldown when
+// nothing is moving. A failed write leaves the earlier record on disk, which
+// only guards longer after a restart.
+function saveGuard(owner) {
+  try {
+    writeGuard({
+      ms: owner?.ms ?? 0,
+      // The guard covers the one-second dispatch cooldown too.
+      until:
+        Date.now() +
+        Math.max(owner?.until ?? 0, lastDispatch + 1000, performance.now()) -
+        performance.now(),
+      ...(owner?.travelId && { travelId: owner.travelId }),
+    });
+  } catch (e) {
+    console.error(`movement guard write failed (${e.code ?? 'error'})`);
+  }
+}
+try {
+  const g = JSON.parse(readFileSync(GUARD_FILE, 'utf8'));
+  const ms = g?.ms;
+  if (
+    !Number.isSafeInteger(ms) ||
+    ms < 0 ||
+    ms > 600000 ||
+    (g.until !== null && !Number.isFinite(g.until)) ||
+    (g.travelId !== undefined &&
+      (typeof g.travelId !== 'string' || !/^[0-9a-f]{12}$/.test(g.travelId)))
+  )
+    throw new Error('invalid movement guard');
+  // Never longer than one full estimate from now, even if the clock moved.
+  const full = Math.max(ms, 1000);
+  const left =
+    g.until === null ? full : Math.min(full, Math.ceil(g.until - Date.now()));
+  if (left > 0) {
+    movement = { until: performance.now() + left, ms, travelId: g.travelId };
+    if (g.until === null) lastDispatch = performance.now();
+    // A pending record now has an end, so later restarts do not extend it.
+    if (g.until === null) saveGuard(movement);
+  }
+} catch (e) {
+  if (e.code !== 'ENOENT') throw e;
+}
 function checkMovement() {
   if (
     performance.now() - lastDispatch < 1000 ||
@@ -599,8 +655,16 @@ function reserveTravel(id) {
 
 async function dispatchMove(dx, dy, speed, ms, travelId, attempt) {
   checkMovement();
-  fenceDispatch(attempt);
-  const owner = { until: Infinity, travelId };
+  // Durable before the camera can accept the step; a failed write refuses it
+  // before the attempt is fenced, so it still reconciles as not-dispatched.
+  writeGuard({ ms, until: null, ...(travelId && { travelId }) });
+  try {
+    fenceDispatch(attempt);
+  } catch (e) {
+    saveGuard(movement); // Never dispatched: put back the earlier guard.
+    throw e;
+  }
+  const owner = { until: Infinity, ms, travelId };
   movement = owner;
   try {
     lastDispatch = performance.now();
@@ -608,13 +672,19 @@ async function dispatchMove(dx, dy, speed, ms, travelId, attempt) {
   } finally {
     // An uncertain acknowledgment can still mean the camera queued the move.
     owner.until = performance.now() + ms;
+    if (movement === owner) saveGuard(owner);
   }
   return owner;
 }
 
 function finishMovement(owner) {
-  if (owner && movement === owner && Number.isFinite(owner.until))
-    owner.until = Math.min(owner.until, performance.now() + 1000);
+  if (owner && movement === owner && Number.isFinite(owner.until)) {
+    const until = Math.min(owner.until, performance.now() + 1000);
+    if (until < owner.until) {
+      owner.until = until;
+      saveGuard(owner);
+    }
+  }
 }
 const sayTimes = []; // timestamps of recent say, play and ask requests (10 per minute, shared)
 // Counts one use of the speaker; false when ten were used in the last minute.
@@ -1021,6 +1091,20 @@ const server = createServer(async (req, res) => {
         return json(res, 409, { error: 'travel attempt already closed' });
       const ms = travelMs(dx, dy);
       const travelId = randomBytes(6).toString('hex');
+      // A survey's relative step is valid only at the origin it planned from.
+      // Keep this check and the motor dispatch in the same synchronous turn.
+      if (b.expectedAim !== undefined) {
+        const expected = b.expectedAim;
+        if (
+          expected?.revision !== aim.revision ||
+          expected.issued !== aim.issued ||
+          aim.evictedUnmeasured ||
+          aim.unmeasured.length ||
+          !Array.isArray(expected.accountedMoves) ||
+          aim.openMoves.some((id) => !expected.accountedMoves.includes(id))
+        )
+          return json(res, 409, { error: 'the shared position changed' });
+      }
       await dispatchMove(dx, dy, 100, ms, travelId, b.attempt);
       const receipt = {
         ok: true,

@@ -364,6 +364,76 @@ test('Q1511 a goto whose requester leaves stops taking previews but keeps the mo
   assert.equal(statSync(f.path('move-request')).size, 1);
 });
 
+test('Q1520 a restart keeps the guard of an acknowledged goto whose requester left', async (t) => {
+  const f = fixture(t);
+  f.write('fail-thumb', 'always');
+  const first = await f.bridge();
+  const client = new AbortController();
+  // A 14.5-second travel estimate, acknowledged before the first preview.
+  const trip = first
+    .api('goto', { pan: 200, tilt: 0 }, client.signal)
+    .catch((e) => e);
+  await until(() => existsSync(f.path('snapshot-request')));
+  client.abort();
+  assert.equal((await trip).name, 'AbortError');
+  assert.equal((await first.api('move', { dx: 10 })).status, 429);
+  assert.deepEqual(await first.stop('SIGTERM'), [0, null]);
+  const second = await f.bridge();
+  assert.equal((await second.api('move', { dx: 10 })).status, 429);
+  assert.equal((await second.api('travel', { dx: 10 })).status, 429);
+  assert.equal((await (await second.api('aim')).json()).pan, 200);
+  assert.equal(count(f, 'move-request'), 1);
+});
+
+test('Q1520 a restart before the camera acknowledges a trip guards its full estimate', async (t) => {
+  const f = fixture(t);
+  f.write('move-delay', '5000');
+  const first = await f.bridge();
+  const pending = first.api('travel', { dx: 20 }).catch((e) => e);
+  await until(() => existsSync(f.path('move-request')));
+  await first.stop('SIGKILL');
+  await pending;
+  rmSync(f.path('move-delay'));
+  const second = await f.bridge();
+  const started = performance.now();
+  // The camera may have taken the step just before the crash: dx 20 (an
+  // estimate of 1900 ms) is guarded again from the new process's startup.
+  assert.equal((await second.api('move', { dx: 10 })).status, 429);
+  const { trip } = await (await second.api('aim')).json();
+  assert.match(trip?.travelId ?? '', /^[0-9a-f]{12}$/);
+  assert.ok(trip.remainingMs > 500 && trip.remainingMs <= 1900);
+  assert.equal(count(f, 'move-request'), 1);
+  // Restoring gave it an end: another restart cannot extend it again.
+  assert.deepEqual(await second.stop('SIGTERM'), [0, null]);
+  const third = await f.bridge();
+  const again = (await (await third.api('aim')).json()).trip;
+  assert.ok(!again || again.remainingMs < trip.remainingMs);
+  // It expires on its own; nothing has to retire it by hand.
+  await sleep(Math.max(0, 2000 - (performance.now() - started)));
+  assert.equal((await third.api('move', { dx: 10 })).status, 200);
+  assert.equal(count(f, 'move-request'), 2);
+});
+
+test('Q1520 a trip restored after a restart ends on its matching arrival', async (t) => {
+  const f = fixture(t);
+  const first = await f.bridge();
+  const sent = await first.api('travel', { dx: 80 }); // a 6.1 s estimate
+  assert.equal(sent.status, 200);
+  const { travelId } = await sent.json();
+  assert.deepEqual(await first.stop('SIGTERM'), [0, null]);
+  const second = await f.bridge();
+  assert.equal((await second.api('move', { dx: 10 })).status, 429);
+  const { trip } = await (await second.api('aim')).json();
+  assert.equal(trip?.travelId, travelId);
+  await second.api('travel/done', { travelId: 'stale' });
+  await sleep(1100);
+  assert.equal((await second.api('move', { dx: 10 })).status, 429);
+  await second.api('travel/done', { travelId });
+  await sleep(1100);
+  assert.equal((await second.api('move', { dx: 10 })).status, 200);
+  assert.equal(count(f, 'move-request'), 2);
+});
+
 for (const leave of [true, false]) {
   test(`Q1512 a stalled final goto conversion ${leave ? 'dies with its departed requester' : 'times out for a waiting requester'}`, async (t) => {
     const f = fixture(t);
@@ -494,7 +564,7 @@ for (const endpoint of ['move', 'travel']) {
 test('Q1259 a failed durable dispatch fence never calls the camera and reconciles as not-dispatched', async (t) => {
   const f = fixture(t);
   mkdirSync(f.path('.config/ghostjack/movement-dispatches.json.tmp'));
-  const { api } = await f.bridge();
+  const { api, stop } = await f.bridge();
   const attempt = 'fence-write-failed';
   assert.equal(
     (await api('move', { dx: 10, trackAim: true, attempt })).status,
@@ -507,6 +577,11 @@ test('Q1259 a failed durable dispatch fence never calls the camera and reconcile
     outcome: 'not-dispatched',
     receipt: null,
   });
+  // The refused step leaves no movement guard behind, even after a restart.
+  assert.deepEqual(await stop('SIGTERM'), [0, null]);
+  const restarted = await f.bridge();
+  assert.equal((await restarted.api('move', { dx: 10 })).status, 200);
+  assert.equal(count(f, 'move-request'), 1);
 });
 
 test('Q1259 an accepted receipt is explicit and an unwritten receipt cannot retire its durable fence', async (t) => {
@@ -543,6 +618,8 @@ test('Q1259 an accepted receipt is explicit and an unwritten receipt cannot reti
   );
   await first.stop('SIGKILL');
   const second = await f.bridge();
+  // The second move's one-second guard survives the restart (Q1520).
+  await sleep(1100);
   const restored = await second.api('move/reconcile', {
     attempt: 'accepted-memory-only',
   });
@@ -900,6 +977,73 @@ test('Q1330 disconnected HTTP snapshots release queued and active camera reads',
   assert.equal(response.status, 200);
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), jpg);
   assert.deepEqual(profiles, ['p0', 'p0']);
+});
+
+test('Q1521 a departed goto gives up its active preview read to the next snapshot', async (t) => {
+  const f = fixture(t);
+  let closed = false;
+  const profiles = [];
+  const jpg = Buffer.alloc(1200, 1);
+  const camera = createHttpServer((req, res) => {
+    if (req.url === '/') {
+      res.setHeader('Content-Type', 'text/html');
+      return res.end(`<!doctype html>
+        <input id="signin_name"><button id="signin_show_pw"></button>
+        <input id="signin_pw"><button id="sign_in"></button>
+        <script>
+          window.g_ref = { server_device: location.host };
+          window.acs = {
+            ctrl: () => ({ sid: 'fixture' }), create_nid: () => 'fixture',
+            send_msg: (_, { token }, reply) => reply(null, { token }),
+          };
+        </script>`);
+    }
+    if (!req.url.startsWith('/ccm/')) return res.writeHead(404).end();
+    profiles.push(
+      new URL(req.url, 'http://fixture').searchParams.get('dtoken'),
+    );
+    res.writeHead(200, {
+      'Content-Type': 'image/jpeg',
+      'Content-Length': jpg.length,
+    });
+    if (profiles.length === 1) {
+      res.once('close', () => {
+        closed = true;
+      });
+      res.write(jpg.subarray(0, 16)); // Hold the p1 body; the test never ends it.
+    } else res.end(jpg);
+  });
+  camera.listen(0, '127.0.0.1');
+  await once(camera, 'listening');
+  t.after(() => {
+    camera.closeAllConnections();
+    return new Promise((resolve) => camera.close(resolve));
+  });
+  const { api } = await f.bridge(undefined, {
+    GJ_FAKE_CAMERA: new URL('./fixtures/snapshot-camera.mjs', import.meta.url)
+      .href,
+    GJ_TEST_CHROMIUM: chromium.executablePath(),
+    CAMERA_IP: '127.0.0.1:' + camera.address().port,
+  });
+  const client = new AbortController();
+  // A 14.5 s estimate: its preview deadline is far beyond this test's limits.
+  const trip = api('goto', { pan: 200, tilt: 0 }, client.signal).catch(
+    (e) => e,
+  );
+  await Promise.race([
+    until(() => profiles.length === 1, 15_000),
+    trip.then((r) => assert.fail('early goto result: ' + (r.status ?? r))),
+  ]);
+  assert.deepEqual(profiles, ['p1']);
+  client.abort();
+  assert.equal((await trip).name, 'AbortError');
+  // No one ends the held body: only the departed caller's cancellation can.
+  const replacement = api('snapshot.jpg', null, AbortSignal.timeout(12_000));
+  await until(() => closed, 3000);
+  const response = await replacement;
+  assert.equal(response.status, 200);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), jpg);
+  assert.deepEqual(profiles, ['p1', 'p0']);
 });
 
 test('Q940 expired camera reads skip sign-in in the shared queue', async (t) => {

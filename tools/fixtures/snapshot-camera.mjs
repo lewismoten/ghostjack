@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { chromium } from 'playwright-core';
 import * as camera from '../../src/camera.mjs';
 
-export { shutdown } from '../../src/camera.mjs';
+export { move, shutdown } from '../../src/camera.mjs';
 
 childProcess.execFile = (_cmd, _args, _options, done) =>
   done(null, '"acct"<blob>="fixture"');
