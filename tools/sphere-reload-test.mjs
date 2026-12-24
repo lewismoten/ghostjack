@@ -6467,6 +6467,86 @@ export const reloadCases = [
       20_000,
     ],
   ),
+  ...['invalid lens', 'disk error', 'control'].flatMap((reject) =>
+    ['frame stamp', 'open ticket'].map((check) => [
+      `Q1567: a refused aim write at the largest revision keeps the run ID (${reject}, ${check})`,
+      async () => {
+        const MAX = Number.MAX_SAFE_INTEGER;
+        const ticket = check === 'open ticket';
+        await withBridge(
+          async ({ request, home }) => {
+            const config = join(home, '.config', 'ghostjack');
+            const aim = async () => (await request('/api/aim')).json();
+            // Open tickets leave no verifiable frame, so each check has its
+            // own record, as in the review's reproduction.
+            const stamp = async () =>
+              (await request('/api/snapshot-pose?pan=0&tilt=0')).json();
+            const before = await aim();
+            const frame = await stamp();
+            assert.deepEqual(
+              [before.revision, before.openMoves],
+              [MAX, ticket ? [5] : []],
+            );
+            if (!ticket) assert.ok(frame);
+            if (reject === 'invalid lens') {
+              const r = await request('/api/aim', {
+                method: 'POST',
+                body: JSON.stringify({ pan: 0, tilt: 0, fovH: 999 }),
+              });
+              assert.equal(r.status, 400);
+            } else if (reject === 'disk error') {
+              // The bridge's atomic write needs this path for a file.
+              await mkdir(join(config, 'aim.json.tmp'));
+              const r = await request('/api/aim', {
+                method: 'POST',
+                body: JSON.stringify({ pan: 0, tilt: 0 }),
+              });
+              assert.ok(r.status >= 500, `status ${r.status}`);
+              await rm(join(config, 'aim.json.tmp'), { recursive: true });
+            }
+            // Nothing was committed: the same run, revision and frame stamp.
+            const after = await aim();
+            assert.deepEqual(
+              [after.boot, after.revision, after.openMoves],
+              [before.boot, MAX, before.openMoves],
+            );
+            assert.equal(await stamp(), frame);
+            // A write made from that read still lands. A page's open ticket
+            // from before settles (Q1567: 409 here while the refused write
+            // rotated the run ID).
+            const r = await request('/api/aim', {
+              method: 'POST',
+              body: JSON.stringify({
+                pan: 10,
+                tilt: 0,
+                ...(ticket && {
+                  settle: { revision: MAX, tickets: [5], boot: before.boot },
+                }),
+              }),
+            });
+            assert.equal(r.status, 200);
+            const now = await r.json();
+            // The successful write is the one that starts a new run (Q1566).
+            assert.notEqual(now.boot, before.boot);
+            assert.deepEqual([now.revision, now.openMoves], [1, []]);
+            const disk = JSON.parse(
+              await readFile(join(config, 'aim.json'), 'utf8'),
+            );
+            assert.deepEqual([disk.pan, disk.revision], [10, 1]);
+          },
+          null,
+          {
+            aimSource: JSON.stringify({
+              pan: 0,
+              tilt: 0,
+              revision: MAX,
+              ...(ticket && { issued: 5, openMoves: [5] }),
+            }),
+          },
+        );
+      },
+    ]),
+  ),
   [
     'Q1563: a held pose lookup neither delays a snapshot nor lets an older one win',
     async (page) => {

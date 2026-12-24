@@ -1424,3 +1424,12 @@ Claude Opus 5.5 (`claude-opus-5-5`) merged the Q1561–Q1562 and Q1563–Q1566
 fixes. A snapshot's pose proof is now recorded by its delayed filing, and SET
 on a still whose filing is still out waits for that still's own lookup before
 saving or refusing it.
+
+Claude Opus 5.5 (`claude-opus-5-5`) reviewed the c589230 merge and identified
+Q1567 and Q1568, then fixed Q1567. At the largest safe aim revision, a refused
+or unsaved aim write no longer starts a new bridge run ID: the new ID is
+adopted only once the write is committed, so earlier frame stamps still match
+and open nudge tickets still settle. Regressions cover an invalid lens value
+and a failed disk write against a disposable bridge. Q1568 (the Q1563 test's
+pose-filing wrapper returning a number instead of the filing promise) had
+already been fixed when the Q1561–Q1562 branch was merged.
