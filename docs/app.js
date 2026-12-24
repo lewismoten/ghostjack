@@ -1713,43 +1713,138 @@ function writeCachedPose(state) {
   const stored = readCachedAim(state.key);
   const { pan, tilt, limits, lens, moves, reset } = state;
   const record = { pan, tilt, limits, lens, trusted: state.trusted };
+  // Resolve the warnings first: they name the run of the bridge whose
+  // settled coordinates the record starts from (Q1539).
+  const fresh = state.aimFresh;
+  const warnings = aimWarnings(state, stored);
   // Another tab's accepted moves stay, with their displacement in the pose,
   // until a bridge read here shows their tickets settled. A tab whose own
   // move was refused cannot erase them (Q1517).
   const others = otherTabMoves(state, stored);
-  for (const move of others) {
-    if (move.unverified) continue;
-    if (Number.isFinite(record.pan)) record.pan += move.dx;
-    if (Number.isFinite(record.tilt)) record.tilt += move.dy;
+  const mine = settledBase(state);
+  const theirs = validBase(stored?.base);
+  if (theirs && !reset && newerBase(theirs, mine, warnings.warningBoot)) {
+    // A peer read a later revision: start from its settled coordinates, not
+    // this tab's older ones, and add each outstanding displacement once.
+    record.pan = theirs.pan;
+    record.tilt = theirs.tilt;
+    for (const move of [...moves, ...others]) {
+      if (move.unverified || baseSettled(theirs, move)) continue;
+      record.pan += move.dx;
+      record.tilt += move.dy;
+    }
+    record.base = theirs;
+  } else {
+    for (const move of others) {
+      if (move.unverified) continue;
+      if (Number.isFinite(record.pan)) record.pan += move.dx;
+      if (Number.isFinite(record.tilt)) record.tilt += move.dy;
+    }
+    if (mine) record.base = mine;
   }
   if (moves.length || others.length) record.moves = [...moves, ...others];
   // A stale tab may still hold receipts from a retired boot. Keep the
   // newer tab's pose and its receipts together when repairing the cache.
   if (
     state.sharedAim &&
-    !state.aimFresh &&
+    !fresh &&
     stored?.warningBoot &&
     stored.warningBoot !== state.sharedAim.boot
   ) {
     record.pan = stored.pan;
     record.tilt = stored.tilt;
     record.moves = stored.moves;
+    if (theirs) record.base = theirs;
+    else delete record.base;
   }
   if (reset) record.reset = reset;
   if (state.rejected) record.rejected = state.rejected;
   if (state.travelUnconfirmed)
     record.travelUnconfirmed = state.travelUnconfirmed;
-  if (state.pendingMoves.size) record.pendingMoves = [...state.pendingMoves];
+  const pending = pendingIds(state, stored);
+  if (pending.length) record.pendingMoves = pending;
   // Another tab's unmeasured steps in this browser's shared copy stay there
   // until the bridge closes their tickets: a tab that never sent them cannot
   // clear them by writing its own pose (Q1460).
   const stripSteps = [...state.stripSteps, ...otherTabSteps(state, stored)];
   if (stripSteps.length) record.stripSteps = stripSteps;
-  const warnings = aimWarnings(state, stored);
   if (state.cachedWarnings) state.cachedWarnings = warnings;
   Object.assign(record, warnings);
   if (state.findInterrupted) record.findInterrupted = true;
   store.set(state.key, JSON.stringify(record));
+}
+// The bridge coordinates this tab last read, before its outstanding moves,
+// with the run and counters that place them: { pan, tilt, boot, revision,
+// issued, open }, or null while no read (or a local re-center) defines them.
+function settledBase(state) {
+  const shared = state.sharedAim;
+  if (
+    !shared ||
+    state.reset ||
+    !Number.isSafeInteger(shared.revision) ||
+    !Number.isSafeInteger(shared.issued)
+  )
+    return null;
+  const origin = movementOrigin(state);
+  if (!Number.isFinite(origin.pan) || !Number.isFinite(origin.tilt))
+    return null;
+  const base = {
+    pan: origin.pan,
+    tilt: origin.tilt,
+    revision: shared.revision,
+    issued: shared.issued,
+    open: Array.isArray(shared.openMoves)
+      ? shared.openMoves.filter(Number.isSafeInteger)
+      : [],
+  };
+  if (shared.boot !== undefined) base.boot = shared.boot;
+  return base;
+}
+function validBase(base) {
+  return base &&
+    Number.isFinite(base.pan) &&
+    Number.isFinite(base.tilt) &&
+    Number.isSafeInteger(base.revision) &&
+    Number.isSafeInteger(base.issued) &&
+    Array.isArray(base.open) &&
+    base.open.every(Number.isSafeInteger)
+    ? base
+    : null;
+}
+// Within one run the later revision (then the later ticket) wins. Across
+// runs, the run the shared warnings now describe wins (Q1516, Q1539).
+function newerBase(theirs, mine, boot) {
+  if (!mine) return true;
+  if ((theirs.boot ?? null) === (mine.boot ?? null))
+    return (
+      theirs.revision > mine.revision ||
+      (theirs.revision === mine.revision && theirs.issued > mine.issued)
+    );
+  return boot !== undefined && theirs.boot === boot && mine.boot !== boot;
+}
+// A move whose ticket the base's own read showed closed is already in it.
+const baseSettled = (base, move) =>
+  Number.isSafeInteger(move.ticket) &&
+  move.boot === base.boot &&
+  move.ticket <= base.issued &&
+  !base.open.includes(move.ticket);
+// In-flight movement IDs are kept one by one. A writer adds its own and
+// removes only IDs it has seen definitively answered, so a peer repairing
+// the record cannot drop a nudge whose reply is still pending (Q1537).
+function pendingIds(state, stored) {
+  const ids = new Set(state.pendingMoves);
+  if (Array.isArray(stored?.pendingMoves))
+    for (const id of stored.pendingMoves)
+      if (typeof id === 'string' && !state.closedMoves?.has(id)) ids.add(id);
+  return [...ids].slice(-64);
+}
+// The bridge run this browser's shared record last described.
+const cachedBoot = (state) => readCachedAim(state.key)?.warningBoot;
+// A peer read a different run of the bridge while this reply was out: the
+// reply may come from the retired run and must not set the baseline (Q1538).
+function retiredReply(state, before, reply) {
+  const now = cachedBoot(state);
+  return now !== undefined && now !== before && reply?.boot !== now;
 }
 // Resolve the warning fields independently of the coordinates and movement tickets.
 function aimWarnings(state, stored) {
@@ -2060,6 +2155,7 @@ async function refreshSharedAim(request, current) {
     const known = request.sharedAim;
     // A write can start and finish before this response arrives (Q1503).
     const observed = request.pose.aimGeneration;
+    const before = cachedBoot(request.pose);
     let shared;
     try {
       shared = await bridgeJson('/api/aim', undefined, 5000);
@@ -2070,10 +2166,12 @@ async function refreshSharedAim(request, current) {
     if (!shared || typeof shared !== 'object' || Array.isArray(shared))
       return false;
     // A write that began during the read settles first; then read again.
+    // So does a peer's read of a newer bridge run (Q1538).
     if (
       request.pose.writing ||
       known !== request.sharedAim ||
-      observed !== request.pose.aimGeneration
+      observed !== request.pose.aimGeneration ||
+      retiredReply(request.pose, before, shared)
     )
       continue;
     const legacy = shared.revision === undefined && shared.issued === undefined;
@@ -2180,8 +2278,11 @@ async function flushAim(request) {
   state.aimGeneration++;
   state.writing = new Promise((resolve) => (finish = resolve));
   let saved = false;
+  const before = cachedBoot(state);
   try {
     const { r, shared } = await postAim(body);
+    // A reply from a run a peer has since replaced cannot set the baseline.
+    const retired = !!shared && retiredReply(state, before, shared);
     if (r.status === 400) {
       state.rejected = estimate;
       // Keep the displayed estimate until a reread. Close the rejected moves'
@@ -2206,11 +2307,12 @@ async function flushAim(request) {
     if (request !== poseRequest) return;
     if (r.status === 409 && shared) {
       reconcileAim(request, shared);
+      if (retired) state.aimFresh = false;
       showPose(true);
     } else if (r.ok) {
       if (shared) {
         state.sharedAim = request.sharedAim = shared;
-        state.aimFresh = true;
+        state.aimFresh = !retired;
         if (state.reset && state.reset !== reset)
           state.reset.revision = shared.revision;
       }
@@ -2273,12 +2375,20 @@ async function loadAim(request, current) {
   const controller = (request.aimController = new AbortController());
   const timeout = setTimeout(() => controller.abort(), 5000);
   try {
-    const r = await api('/api/aim', { signal: controller.signal });
-    if (!r.ok) throw new Error(`aim read failed: HTTP ${r.status}`);
-    const record = await r.json();
-    if (!record || typeof record !== 'object' || Array.isArray(record))
-      throw new Error('invalid aim record');
-    theirs = record;
+    for (let tries = 0; ; tries++) {
+      const before = cachedBoot(request.pose);
+      const r = await api('/api/aim', { signal: controller.signal });
+      if (!r.ok) throw new Error(`aim read failed: HTTP ${r.status}`);
+      const record = await r.json();
+      if (!record || typeof record !== 'object' || Array.isArray(record))
+        throw new Error('invalid aim record');
+      // A peer read a newer run meanwhile: read the live bridge again.
+      if (!retiredReply(request.pose, before, record)) {
+        theirs = record;
+        break;
+      }
+      if (tries === 2) throw new Error('aim read raced a bridge restart');
+    }
   } catch {
     // Unknown, not empty: never post a guess over the bridge's own copy.
     request.aimUnknown = true;
@@ -2891,7 +3001,16 @@ function closeMove(state, attempt, receipt) {
       });
     else state.stripSteps = state.stripSteps.filter((step) => step !== strip);
   }
-  if (state.pendingMoves.delete(attempt)) cachePose(state);
+  // This ID has its definitive answer: remove it from the shared record too.
+  state.closedMoves ??= new Set();
+  state.closedMoves.add(attempt);
+  if (state.closedMoves.size > 256)
+    state.closedMoves.delete(state.closedMoves.values().next().value);
+  if (
+    state.pendingMoves.delete(attempt) ||
+    readCachedAim(state.key)?.pendingMoves?.includes(attempt)
+  )
+    cachePose(state);
   state.moveReplies?.delete(attempt);
   if (bridgeRequest?.pose === state) {
     updateAimControls();
