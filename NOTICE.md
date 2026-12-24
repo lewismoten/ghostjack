@@ -1424,3 +1424,16 @@ Claude Opus 5.5 (`claude-opus-5-5`) merged the Q1561–Q1562 and Q1563–Q1566
 fixes. A snapshot's pose proof is now recorded by its delayed filing, and SET
 on a still whose filing is still out waits for that still's own lookup before
 saving or refusing it.
+
+OpenAI Codex (`gpt-6.2-astra`) found, and Claude Opus 5.5 (`claude-opus-5-5`)
+fixed, three SET pose-proof findings from the adversarial review of `9e99b31`
+(Q1569, Q1570, Q1573). A SET that waits for a still's position check stays
+bound to the still that was on stage when it was submitted, and is refused with
+feedback if that still's proof fails instead of saving a newer still under its
+name (Q1569). A frame-backed slot write now carries its capture's pose stamp,
+and the bridge applies it only if its settled stamp and coordinates still match
+once the body has arrived; a stale frame gets a distinct 412 `stale-frame`
+answer that rolls back just that edit (Q1570). A SET superseded by a newer edit
+of the same slot no longer retires the still's shared proof (Q1573).
+Disposable-bridge browser tests replace a held red still with a blue one, hold
+the slot POST across a peer move, and save three times from one still.

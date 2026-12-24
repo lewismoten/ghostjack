@@ -31492,6 +31492,238 @@ surveyRaceCases.push([
   30_000,
 ]);
 
+// Gate one page route: held requests wait until released. Released or not,
+// cleanup lets every held request continue so the fixture can unwind.
+async function gateRoute(page, pattern) {
+  const held = [];
+  const urls = [];
+  const gate = { holding: false, urls };
+  await page.route(pattern, async (route) => {
+    urls.push(route.request().url());
+    if (gate.holding) await new Promise((release) => held.push(release));
+    await route.fallback().catch(() => {});
+  });
+  gate.waitHeld = async (count = 1) => {
+    const deadline = Date.now() + 5000;
+    while (held.length < count) {
+      assert.ok(Date.now() < deadline, `${pattern} was not held`);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  gate.release = () => {
+    gate.holding = false;
+    held.splice(0).forEach((resume) => resume());
+  };
+  gate.close = async () => {
+    gate.release();
+    await page.unroute(pattern);
+  };
+  return gate;
+}
+
+surveyRaceCases.push(
+  [
+    'Q1569: a waiting SET never saves a newer still after its own proof expires',
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({
+          client,
+          request,
+          initial,
+          capture,
+          stampAt,
+          peerGoto,
+          home,
+        }) => {
+          await client.connect();
+          await capture();
+          const slot3 = async () =>
+            (await (await request('/api/shots')).json())[2];
+          const disk = () =>
+            readFile(join(home, '.config/ghostjack/shots.json'), 'utf8').then(
+              JSON.parse,
+            );
+          const red = await readFile(join(home, 'red'));
+          const lookups = await gateRoute(page, '**/A/api/snapshot-pose*');
+          try {
+            // A red still whose first pose lookup is held; SET waits for it.
+            lookups.holding = true;
+            await page.locator('#shot').evaluate(async (button) => {
+              await button.onclick();
+            });
+            await lookups.waitHeld();
+            assert.equal(await stageColor(page), 'red');
+            const redStamp = await stampAt(0);
+            assert.ok(redStamp);
+            await setSlot(page, 3, 'Selected red');
+            await statusIs(
+              page,
+              /^Shot 3 is waiting for this view's position check\.$/,
+            );
+            lookups.holding = false;
+            // A peer goes away and back: the red still's stamp has expired.
+            await peerGoto(10);
+            await peerGoto(0);
+            assert.notEqual(await stampAt(0), redStamp);
+            // A blue center still replaces it, and its own lookup wins.
+            await writeFile(
+              join(home, 'red'),
+              await readFile(join(home, 'blue')),
+            );
+            await page.locator('#shot').evaluate(async (button) => {
+              await button.onclick();
+              await globalThis.probe.poseFilings.at(-1);
+            });
+            assert.equal(await stageColor(page), 'blue');
+            assert.deepEqual(await slot3(), initial[2]);
+            // The red still's own lookup now fails. SET retires the submission
+            // instead of saving the blue still under the red still's name.
+            lookups.release();
+            await statusIs(page, /^Shot 3 not saved.*verified position/);
+            await page.evaluate(() => globalThis.testShotWrites());
+            assert.deepEqual(await slot3(), initial[2]);
+            assert.deepEqual((await disk())[2], initial[2]);
+            await settleShotPics(page);
+            assert.equal((await shotPicRecords(page)).A?.[3], undefined);
+          } finally {
+            await lookups.close();
+            await writeFile(join(home, 'red'), red);
+          }
+        },
+      );
+    },
+    30_000,
+  ],
+  [
+    'Q1570: the bridge refuses a SET whose stamp expired while its POST was held',
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({
+          client,
+          request,
+          initial,
+          capture,
+          stampAt,
+          peerGoto,
+          home,
+        }) => {
+          // The bridge itself: a stale stamp is refused with a distinct
+          // reason and leaves the slot alone; plain writes still apply.
+          const bogus = await request('/api/shots/5?stamp=not-the-stamp', {
+            method: 'POST',
+            body: JSON.stringify({ name: 'Bogus', pan: 0, tilt: 0 }),
+          });
+          assert.equal(bogus.status, 412);
+          assert.equal((await bogus.json()).reason, 'stale-frame');
+          assert.deepEqual(
+            (await (await request('/api/shots')).json())[4],
+            initial[4],
+          );
+          await client.connect();
+          await capture();
+          const disk = () =>
+            readFile(join(home, '.config/ghostjack/shots.json'), 'utf8').then(
+              JSON.parse,
+            );
+          const writes = await gateRoute(page, '**/A/api/shots/3?*');
+          try {
+            // The page's proof GET passes; only the POST itself is held.
+            writes.holding = true;
+            await setSlot(page, 3, 'Late write');
+            await writes.waitHeld();
+            assert.match(writes.urls[0], /[?&]stamp=[^&]+/);
+            await peerGoto(10);
+            assert.equal(await stampAt(0), null);
+            writes.release();
+            await page.evaluate(() => globalThis.testShotWrites());
+            assert.match(
+              await page.locator('#status').textContent(),
+              /^Shot not saved: the view changed/,
+            );
+            assert.deepEqual(
+              (await (await request('/api/shots')).json())[2],
+              initial[2],
+            );
+            assert.deepEqual((await disk())[2], initial[2]);
+            await settleShotPics(page);
+            assert.equal((await shotPicRecords(page)).A?.[3], undefined);
+          } finally {
+            await writes.close();
+          }
+          // Only that edit rolled back: the list stays loaded and a clear,
+          // which carries no frame, still works.
+          assert.equal(await page.locator('#shotsLoadStatus').isHidden(), true);
+          await page.evaluate(() => {
+            document.getElementById('keySet').click();
+            document.querySelector('#keys [data-slot="5"]').click();
+            document.getElementById('shotClear').click();
+          });
+          await statusIs(page, /^Shot 5 cleared\.$/);
+          assert.equal((await disk())[4], null);
+          // A fresh verified center still saves with its thumbnail.
+          await peerGoto(0);
+          await capture();
+          await setSlot(page, 3, 'Fresh center');
+          await statusIs(page, /^Shot 3 saved: Fresh center\.$/);
+          await page.evaluate(async () => {
+            await globalThis.probe.filing;
+          });
+          await settleShotPics(page);
+          assert.equal((await shotPicRecords(page)).A[3], 'red');
+          assert.equal((await disk())[2].name, 'Fresh center');
+        },
+      );
+    },
+    30_000,
+  ],
+  [
+    'Q1573: a superseded SET keeps the still proof for later saves',
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, capture, stampAt, home }) => {
+          await client.connect();
+          await capture();
+          const disk = () =>
+            readFile(join(home, '.config/ghostjack/shots.json'), 'utf8').then(
+              JSON.parse,
+            );
+          const stamp = await stampAt(0);
+          assert.ok(stamp);
+          const lookups = await gateRoute(page, '**/A/api/snapshot-pose*');
+          try {
+            // First's pre-POST lookup is held; Second takes the slot.
+            lookups.holding = true;
+            await setSlot(page, 3, 'First');
+            await lookups.waitHeld();
+            lookups.holding = false;
+            await setSlot(page, 3, 'Second');
+            lookups.release();
+            await statusIs(page, /^Shot 3 saved: Second\.$/);
+            await page.evaluate(() => globalThis.testShotWrites());
+            assert.equal((await disk())[2].name, 'Second');
+            assert.equal(await stampAt(0), stamp);
+            // The same still, with an unchanged stamp, still saves.
+            await setSlot(page, 3, 'Third');
+            await statusIs(page, /^Shot 3 saved: Third\.$/);
+            assert.equal((await disk())[2].name, 'Third');
+            await page.evaluate(async () => {
+              await globalThis.probe.filing;
+            });
+            await settleShotPics(page);
+            assert.equal((await shotPicRecords(page)).A[3], 'red');
+          } finally {
+            await lookups.close();
+          }
+        },
+      );
+    },
+    30_000,
+  ],
+);
+
 // Shared browser fixtures for the storage suite.
 export {
   openApp,
