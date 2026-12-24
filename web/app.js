@@ -35,6 +35,25 @@ const store = {
       /* private window */
     }
   },
+  remove: (k) => {
+    try {
+      localStorage.removeItem(k);
+    } catch {
+      /* private window */
+    }
+  },
+  keys: (prefix) => {
+    const found = [];
+    try {
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k?.startsWith(prefix)) found.push(k);
+      }
+    } catch {
+      /* private window */
+    }
+    return found;
+  },
 };
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
 $('addr').value = store.get(
@@ -1654,13 +1673,15 @@ function restoreLocalAim(request) {
       reset: mine?.reset,
       rejected: mine?.rejected,
       travelUnconfirmed: mine?.travelUnconfirmed,
-      pendingMoves: new Set(
-        Array.isArray(mine?.pendingMoves)
+      pendingMoves: new Set([
+        ...(Array.isArray(mine?.pendingMoves)
           ? mine.pendingMoves
           : mine?.moveUnconfirmed
             ? [mine.moveUnconfirmed] // single-ID caches from Q1227
-            : [],
-      ),
+            : []),
+        // An ID a peer's overlapping write dropped from the record (Q1549).
+        ...journaledMoves(key),
+      ]),
       stripSteps: Array.isArray(mine?.stripSteps) ? mine.stripSteps : [],
       cachedWarnings: {
         warningBoot: mine?.warningBoot,
@@ -1836,6 +1857,10 @@ function observeOverflow(state, stored) {
 }
 function writeCachedPose(state) {
   const stored = readCachedAim(state.key);
+  // A peer published another run after this tab's read went out: the read
+  // may describe the retired run and cannot replace that baseline (Q1551).
+  if (state.aimFresh && retiredReply(state, state.aimReadBoot, state.sharedAim))
+    state.aimFresh = false;
   retireCachedMoves(state, stored);
   const { pan, tilt, limits, lens, moves, reset } = state;
   const record = { pan, tilt, limits, lens, trusted: state.trusted };
@@ -1850,7 +1875,7 @@ function writeCachedPose(state) {
   // move was refused cannot erase them (Q1517).
   const others = otherTabMoves(state, stored);
   const mine = settledBase(state);
-  const theirs = validBase(stored?.base);
+  const { base: theirs, unsettled } = storedBase(stored, mine);
   if (theirs && !reset && newerBase(theirs, mine, warnings.warningBoot)) {
     // A peer read a later revision: start from its settled coordinates, not
     // this tab's older ones, and add each outstanding displacement once.
@@ -1862,6 +1887,23 @@ function writeCachedPose(state) {
       record.tilt += move.dy;
     }
     record.base = theirs;
+  } else if (
+    unsettled &&
+    !reset &&
+    newerBase(unsettled, mine, warnings.warningBoot)
+  ) {
+    // An older page's newer observation whose coordinates cannot be split
+    // from its displacements: keep its pose, add this tab's own accepted
+    // moves it does not list, and read the bridge again (Q1550).
+    const listed = new Set(stored.moves?.map(receiptIdentity));
+    record.pan = stored.pan;
+    record.tilt = stored.tilt;
+    for (const move of moves) {
+      if (move.unverified || listed.has(receiptIdentity(move))) continue;
+      record.pan += move.dx;
+      record.tilt += move.dy;
+    }
+    observeAgain(state);
   } else {
     for (const move of others) {
       if (move.unverified) continue;
@@ -1945,6 +1987,66 @@ function settledBase(state) {
   if (shared.boot !== undefined) base.boot = shared.boot;
   return base;
 }
+// The settled base a stored record carries. Pages from before Q1539 write
+// their read's counters and coordinates but no base: when this tab has its
+// own base to compare, recover one from the counters if every listed
+// displacement is a ticket that observation still shows open, so the
+// coordinates are the base plus exactly those moves. Otherwise return the
+// counters alone as `unsettled` (Q1550).
+function storedBase(stored, mine) {
+  const base = validBase(stored?.base);
+  if (
+    base ||
+    !mine ||
+    stored?.base !== undefined ||
+    !countedWarnings(stored) ||
+    stored.reset ||
+    stored.trusted !== true ||
+    !Number.isFinite(stored.pan) ||
+    !Number.isFinite(stored.tilt)
+  )
+    return { base };
+  const counted = {
+    pan: stored.pan,
+    tilt: stored.tilt,
+    revision: stored.warningRevision,
+    issued: stored.warningIssued,
+    open: Array.isArray(stored.warningOpenMoves)
+      ? stored.warningOpenMoves
+      : null,
+  };
+  if (stored.warningBoot !== undefined) counted.boot = stored.warningBoot;
+  const moves = Array.isArray(stored.moves) ? stored.moves : [];
+  if (
+    !validBase(counted) ||
+    !moves.every(
+      (move) =>
+        !move.unverified &&
+        Number.isFinite(move.dx) &&
+        Number.isFinite(move.dy) &&
+        Number.isSafeInteger(move.ticket) &&
+        move.boot === counted.boot &&
+        !baseSettled(counted, move),
+    )
+  )
+    return { base: null, unsettled: counted };
+  for (const move of moves) {
+    counted.pan -= move.dx;
+    counted.tilt -= move.dy;
+  }
+  return { base: counted };
+}
+// Ask the bridge for a fresh observation once, on the live connection.
+function observeAgain(state) {
+  const request = bridgeRequest;
+  if (request?.pose !== state || !request.ready || state.observing) return;
+  state.observing = true;
+  setTimeout(() =>
+    refreshSharedAim(request, () => request === bridgeRequest).finally(
+      () => delete state.observing,
+    ),
+  );
+}
 function validBase(base) {
   return base &&
     Number.isFinite(base.pan) &&
@@ -1981,8 +2083,23 @@ function pendingIds(state, stored) {
   if (Array.isArray(stored?.pendingMoves))
     for (const id of stored.pendingMoves)
       if (typeof id === 'string' && !state.closedMoves?.has(id)) ids.add(id);
+  for (const id of journaledMoves(state.key))
+    if (!state.closedMoves?.has(id)) ids.add(id);
   return [...ids].slice(-64);
 }
+// The shared record's pendingMoves list is a whole-record copy: a peer's write
+// built from an earlier read can replace it after this tab added an ID, while
+// this tab's reply is still out and it holds no receipt to repair it from.
+// Each unresolved nudge therefore also keeps its own entry, keyed by bridge
+// and attempt, written before the move is sent and removed only on a
+// definitive answer. No other write touches it (Q1549). The record's list
+// stays for pages from before this journal.
+const journalPrefix = (key) => `gm-aim-pending:${key.slice(7)}#`;
+const journaledMoves = (key) =>
+  store
+    .keys(journalPrefix(key))
+    .map((entry) => entry.slice(journalPrefix(key).length))
+    .filter((id) => /^[\w-]{1,64}$/.test(id));
 // The bridge run this browser's shared record last described.
 const cachedBoot = (state) => readCachedAim(state.key)?.warningBoot;
 // A peer read a different run of the bridge while this reply was out: the
@@ -2012,7 +2129,8 @@ function aimWarnings(state, stored) {
   // at this address, perhaps with a restored aim.json, can count from lower
   // numbers: the first tab to read it sets the new baseline, and tabs still
   // holding the old run's record cannot write over it (Q1516).
-  const fresh = state.aimFresh;
+  const fresh =
+    state.aimFresh && !retiredReply(state, state.aimReadBoot, shared);
   const sameRun = (shared?.boot ?? null) === (stored?.warningBoot ?? null);
   const current =
     countedAim(shared) &&
@@ -2200,12 +2318,17 @@ function resetConfirmed(state, reset, shared) {
     state.measuredOverflow = reset.receiptOverflow;
   return true;
 }
-function reconcileAim(request, shared) {
+// readBoot is the run this browser's shared record described when the read
+// was sent. The observation stays fresh only while no peer has published a
+// different run since then: publishing can wait (for the panorama restore,
+// say), and the check at receipt cannot speak for that wait (Q1551).
+function reconcileAim(request, shared, readBoot = cachedBoot(request.pose)) {
   const state = request.pose;
   state.aimGeneration++;
   const before = { pan: state.pan, tilt: state.tilt };
   state.sharedAim = request.sharedAim = shared;
   state.aimFresh = true;
+  state.aimReadBoot = readBoot;
   delete state.cachedWarnings;
   const origin = movementOrigin(state);
   if (
@@ -2372,7 +2495,7 @@ async function refreshSharedAim(request, current) {
       shared.issued !== known.issued ||
       (legacy && legacyAimFields.some((key) => shared[key] !== known[key]));
     if (changed) {
-      reconcileAim(request, shared);
+      reconcileAim(request, shared, before);
       const recover = request.aimUnknown;
       request.aimUnknown = false;
       if (recover && (request.pose.moves.length || request.pose.reset))
@@ -2492,13 +2615,14 @@ async function flushAim(request) {
     }
     if (request !== poseRequest) return;
     if (r.status === 409 && shared) {
-      reconcileAim(request, shared);
+      reconcileAim(request, shared, before);
       if (retired) state.aimFresh = false;
       showPose(true);
     } else if (r.ok) {
       if (shared) {
         state.sharedAim = request.sharedAim = shared;
         state.aimFresh = !retired;
+        state.aimReadBoot = before;
         if (state.reset && state.reset !== reset)
           state.reset.revision = shared.revision;
       }
@@ -2557,37 +2681,42 @@ async function postAim(body) {
 // read fails, the sphere still switches to its own key and only this browser's copy for that bridge is
 // used, so its frames can never be painted with, or saved under, the previous bridge's state.
 async function loadAim(request, current) {
-  let theirs = null;
-  // Keep the whole read bounded, including a body that stalls after headers.
-  // The connection token owns cancellation on reconnect, switch or jack out.
-  const controller = (request.aimController = new AbortController());
-  const timeout = setTimeout(() => controller.abort(), 5000);
-  try {
-    for (let tries = 0; ; tries++) {
-      const before = cachedBoot(request.pose);
-      const r = await api('/api/aim', { signal: controller.signal });
-      if (!r.ok) throw new Error(`aim read failed: HTTP ${r.status}`);
-      const record = await r.json();
-      if (!record || typeof record !== 'object' || Array.isArray(record))
-        throw new Error('invalid aim record');
-      // A peer read a newer run meanwhile: read the live bridge again.
-      if (!retiredReply(request.pose, before, record)) {
-        theirs = record;
-        break;
+  // At most three GETs in all, each bounded, including a body that stalls
+  // after headers. The connection token owns cancellation on reconnect,
+  // switch or jack out. Resolves with the record and the run this browser's
+  // shared record described when it was sent, or null.
+  let tries = 0;
+  const read = async () => {
+    const controller = (request.aimController = new AbortController());
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+      while (tries < 3) {
+        tries++;
+        const before = cachedBoot(request.pose);
+        const r = await api('/api/aim', { signal: controller.signal });
+        if (!r.ok) throw new Error(`aim read failed: HTTP ${r.status}`);
+        const record = await r.json();
+        if (!record || typeof record !== 'object' || Array.isArray(record))
+          throw new Error('invalid aim record');
+        // A peer read a newer run meanwhile: read the live bridge again.
+        if (!retiredReply(request.pose, before, record))
+          return { record, before };
       }
-      if (tries === 2) throw new Error('aim read raced a bridge restart');
+      throw new Error('aim read raced a bridge restart');
+    } catch {
+      // Unknown, not empty: never post a guess over the bridge's own copy.
+      request.aimUnknown = true;
+      return null;
+    } finally {
+      clearTimeout(timeout);
+      request.aimController = null;
     }
-  } catch {
-    // Unknown, not empty: never post a guess over the bridge's own copy.
-    request.aimUnknown = true;
-  } finally {
-    clearTimeout(timeout);
-    request.aimController = null;
-  }
+  };
+  let theirs = await read();
   if (!current()) return;
   if (theirs) {
-    reconcileAim(request, theirs);
-    if (theirs.trip) resumeTrip(request, theirs.trip);
+    reconcileAim(request, theirs.record, theirs.before);
+    if (theirs.record.trip) resumeTrip(request, theirs.record.trip);
   } else {
     const state = request.pose;
     state.cachedWarnings = aimWarnings(state, readCachedAim(state.key));
@@ -2616,6 +2745,30 @@ async function loadAim(request, current) {
     adoptSphereLens(storedLens);
   } catch {
     /* keep the estimate as it is */
+  }
+  // The panorama restore can wait on IndexedDB for any length of time, and
+  // the read is published only afterwards. If a peer published another run
+  // of the bridge meanwhile, this read may describe the retired run: read
+  // again within the same budget, or keep the peer's observation (Q1551).
+  const state = request.pose;
+  while (theirs && retiredReply(state, theirs.before, theirs.record)) {
+    theirs = await read();
+    if (!current()) return;
+    if (theirs) {
+      reconcileAim(request, theirs.record, theirs.before);
+      continue;
+    }
+    state.aimFresh = false;
+    const stored = readCachedAim(state.key);
+    state.cachedWarnings = aimWarnings(state, stored);
+    if (
+      stored?.trusted === true &&
+      Number.isFinite(stored.pan) &&
+      Number.isFinite(stored.tilt)
+    ) {
+      pan = state.pan = stored.pan;
+      tilt = state.tilt = stored.tilt;
+    }
   }
 }
 function showPoseLabel() {
@@ -3205,6 +3358,7 @@ function closeMove(state, attempt, receipt) {
   state.closedMoves.add(attempt);
   if (state.closedMoves.size > 256)
     state.closedMoves.delete(state.closedMoves.values().next().value);
+  store.remove(journalPrefix(state.key) + attempt);
   if (
     state.pendingMoves.delete(attempt) ||
     readCachedAim(state.key)?.pendingMoves?.includes(attempt)
@@ -3237,6 +3391,8 @@ async function trackedMove(request, dx, dy, stripStep) {
       state.knownSteps.delete(state.knownSteps.values().next().value);
   }
   state.pendingMoves.add(attempt);
+  // Journal the ID on its own before anything can send it (Q1549).
+  store.set(journalPrefix(state.key) + attempt, '1');
   cachePose(state);
   // Keep ownership through reconciliation so Jack in cannot apply it twice.
   let settle;
