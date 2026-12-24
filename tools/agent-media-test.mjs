@@ -483,6 +483,232 @@ test('Q1536 equal counters on a new boot reject relative survey travel before an
   assert.equal(count(f, 'move-request'), 1);
 });
 
+// The goto's private pending target, read straight from the fixture's disk.
+const diskAim = (f) =>
+  JSON.parse(readFileSync(f.path('.config/ghostjack/aim.json'), 'utf8'));
+const pending = (f) => {
+  const marker = diskAim(f).unconfirmedArrival;
+  return marker && { pan: marker.pan, tilt: marker.tilt };
+};
+async function gotoResult(api, pan, tilt) {
+  const response = await api('goto', { pan, tilt, width: 320 });
+  await response.arrayBuffer();
+  return {
+    status: response.status,
+    pan: response.headers.get('x-gj-pan'),
+    tilt: response.headers.get('x-gj-tilt'),
+    settled: response.headers.get('x-gj-settled'),
+  };
+}
+
+for (const previews of ['matching', 'timed out']) {
+  test(`Q1530 a re-center before the camera acknowledges a goto rebases its endpoint (${previews} previews)`, async (t) => {
+    const f = fixture(t);
+    if (previews === 'timed out') f.write('fail-thumb', 'always');
+    const { api } = await f.bridge();
+    assert.equal((await api('aim', { pan: 40, tilt: 20 })).status, 200);
+    f.write('move-delay', '600');
+    const trip = gotoResult(api, 50, 16);
+    await until(() => existsSync(f.path('move-request')));
+    const { revision } = await (await api('aim')).json();
+    const reset = await api('aim', {
+      pan: 0,
+      tilt: 0,
+      settle: { revision, tickets: [], reset: 'peer-center' },
+    });
+    assert.equal(reset.status, 200);
+    // The reset landed between dispatch and acknowledgment.
+    assert.equal(existsSync(f.path('move-ack')), false);
+    const result = await trip;
+    // The commanded (+10, -4) displacement, in the re-centered coordinates.
+    assert.deepEqual(result, {
+      status: 200,
+      pan: '10',
+      tilt: '-4',
+      settled: previews === 'matching' ? '1' : '0',
+    });
+    const shared = await (await api('aim')).json();
+    assert.deepEqual([shared.pan, shared.tilt], [10, -4]);
+    assert.ok(shared.resets.includes('peer-center'));
+    assert.deepEqual(
+      pending(f),
+      previews === 'matching' ? undefined : { pan: 10, tilt: -4 },
+    );
+    assert.equal(count(f, 'move-request'), 1);
+  });
+}
+
+test('Q1531 a delayed Find result cannot rename a spot a peer moved away from after a 409', async (t) => {
+  const f = fixture(t);
+  f.write('fail-thumb', 'always');
+  const { api } = await f.bridge();
+  // Find limits measured this center and read these counters at Start.
+  const measured = await (await api('aim', { pan: 0, tilt: 0 })).json();
+  const peer = await gotoResult(api, 10, 0);
+  assert.deepEqual([peer.status, peer.settled], [200, '0']);
+  await sleep(1150);
+  const find = (revision) =>
+    api('aim', {
+      pan: 0,
+      tilt: 0,
+      panMin: -100,
+      panMax: 100,
+      tiltMin: -40,
+      tiltMax: 40,
+      settle: {
+        revision,
+        boot: measured.boot,
+        tickets: [],
+        reset: 'find-1',
+        measuredThrough: measured.issued,
+        untracked: measured.untracked,
+      },
+    });
+  const first = await find(measured.revision);
+  assert.equal(first.status, 409);
+  const { revision } = await first.json();
+  // The page rebases its reset ID on the returned revision and tries again.
+  const retry = await find(revision);
+  assert.equal(retry.status, 409);
+  const shared = await retry.json();
+  assert.equal(shared.pan, 10);
+  assert.equal(shared.resets.includes('find-1'), false);
+  assert.deepEqual(pending(f), { pan: 10, tilt: 0 });
+  // The camera is still at the peer's target, not at a renamed center.
+  const back = await gotoResult(api, 0, 0);
+  assert.equal(back.status, 200);
+  assert.equal(count(f, 'move-request'), 2);
+});
+
+for (const axis of ['pan', 'tilt']) {
+  test(`Q1532 an out-of-range ${axis} goto is refused before the motor moves`, async (t) => {
+    const f = fixture(t);
+    f.write('fail-thumb', 'always');
+    const { api } = await f.bridge();
+    const at = (n) => (axis === 'pan' ? [n, 0] : [0, n]);
+    const [pan, tilt] = at(99990);
+    assert.equal((await api('aim', { pan, tilt })).status, 200);
+    const first = await gotoResult(api, ...at(100000));
+    assert.deepEqual([first.status, first.settled], [200, '0']);
+    const target = { pan: at(100000)[0], tilt: at(100000)[1] };
+    assert.deepEqual(pending(f), target);
+    await sleep(1150);
+    const beyond = await api('goto', {
+      pan: at(100001)[0],
+      tilt: at(100001)[1],
+    });
+    assert.equal(beyond.status, 400);
+    assert.equal(count(f, 'move-request'), 1);
+    assert.deepEqual(pending(f), target);
+    const previews = count(f, 'snapshot-request');
+    const retry = await gotoResult(api, ...at(100000));
+    assert.deepEqual([retry.status, retry.settled], [200, '0']);
+    assert.ok(count(f, 'snapshot-request') >= previews + 2);
+    assert.equal(count(f, 'move-request'), 1);
+  });
+}
+
+const legacyAim = {
+  updated: 1,
+  revision: 3,
+  issued: 0,
+  openMoves: [],
+  unmeasured: [],
+  journal: [],
+  resets: [],
+};
+for (const [saved, goal, expect] of [
+  [{ pan: '7', tilt: 0, unconfirmedArrival: true }, [7, 0], 'refused'],
+  [
+    { pan: 7, tilt: 0, unmeasured: null, unconfirmedArrival: true },
+    [8, 0],
+    'moved',
+  ],
+  [{ pan: 7, tilt: 0, unconfirmedArrival: { pan: 7 } }, [7, 0], 'waited'],
+  [{ pan: 7, unconfirmedArrival: true }, [7, 0], 'waited'],
+]) {
+  test(`Q1533 a saved aim record ${JSON.stringify(saved)} is validated before use`, async (t) => {
+    const f = fixture(t);
+    f.write('fail-thumb', 'always');
+    const record = { ...legacyAim, ...saved };
+    if (!('tilt' in saved)) delete record.tilt;
+    f.write('.config/ghostjack/aim.json', JSON.stringify(record));
+    const { api } = await f.bridge();
+    const shared = await (await api('aim')).json();
+    assert.equal(shared.unconfirmedArrival, undefined);
+    const result = await gotoResult(api, ...goal);
+    if (expect === 'refused') {
+      // An unusable saved coordinate is unknown, never a string to add to.
+      assert.equal(result.status, 409);
+      assert.equal(count(f, 'move-request'), 0);
+      assert.equal(count(f, 'snapshot-request'), 0);
+      assert.equal(shared.positionUnknown, true);
+      assert.equal(shared.pan, undefined);
+      // Publishing a position recovers it.
+      assert.equal((await api('aim', { pan: 7, tilt: 0 })).status, 200);
+      const after = await (await api('aim')).json();
+      assert.equal(after.positionUnknown, undefined);
+      const recovered = await gotoResult(api, 7, 0);
+      assert.deepEqual(
+        [recovered.status, recovered.pan, recovered.settled],
+        [200, '7', '1'],
+      );
+    } else if (expect === 'moved') {
+      assert.deepEqual(
+        [result.status, result.pan, result.settled],
+        [200, '8', '0'],
+      );
+      // Bad ticket metadata becomes an evicted (unmeasured) mark.
+      assert.deepEqual(shared.unmeasured, []);
+      assert.equal(shared.evictedUnmeasured, true);
+      assert.equal(count(f, 'move-request'), 1);
+    } else {
+      // An incomplete or legacy marker still waits at the saved pose.
+      assert.deepEqual(
+        [result.status, result.pan, result.tilt, result.settled],
+        [200, '7', '0', '0'],
+      );
+      assert.ok(count(f, 'snapshot-request') >= 2);
+      assert.equal(count(f, 'move-request'), 0);
+    }
+  });
+}
+
+test('Q1534 a failed aim write and restart cannot resurrect a retired pending target', async (t) => {
+  const f = fixture(t);
+  f.write('fail-thumb', 'always');
+  const first = await f.bridge();
+  const timedOut = await gotoResult(first.api, 10, 0);
+  assert.equal(timedOut.settled, '0');
+  assert.deepEqual(pending(f), { pan: 10, tilt: 0 });
+  mkdirSync(f.path('.config/ghostjack/aim.json.tmp'));
+  const sent = await first.api('travel', { dx: 10 });
+  assert.equal(sent.status, 200);
+  const { travelId } = await sent.json();
+  await first.stop('SIGKILL');
+  rmSync(f.path('.config/ghostjack/aim.json.tmp'), { recursive: true });
+  // The retired target is still on disk: the retry never landed.
+  assert.deepEqual(pending(f), { pan: 10, tilt: 0 });
+  const { api } = await f.bridge();
+  const restored = await (await api('aim')).json();
+  assert.equal(restored.trip?.travelId, travelId);
+  assert.equal(pending(f), undefined);
+  // The untracked trip's endpoint was never published: unknown, not pan 10.
+  assert.equal(restored.positionUnknown, true);
+  await sleep(1300);
+  const previews = count(f, 'snapshot-request');
+  const retry = await gotoResult(api, 10, 0);
+  assert.equal(retry.status, 409);
+  assert.equal(count(f, 'snapshot-request'), previews);
+  assert.equal(count(f, 'move-request'), 2);
+  // A newly published pose has no pending target to wait on.
+  assert.equal((await api('aim', { pan: 20, tilt: 0 })).status, 200);
+  const there = await gotoResult(api, 20, 0);
+  assert.deepEqual([there.status, there.settled], [200, '1']);
+  assert.equal(count(f, 'snapshot-request'), previews);
+  assert.equal(count(f, 'move-request'), 2);
+});
+
 test('Q1520 a restart keeps the guard of an acknowledged goto whose requester left', async (t) => {
   const f = fixture(t);
   f.write('fail-thumb', 'always');

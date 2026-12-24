@@ -117,6 +117,9 @@ async function readRaw(req, max) {
   return Buffer.concat(parts);
 }
 
+const AIM_KEYS = ['pan', 'tilt', 'panMin', 'panMax', 'tiltMin', 'tiltMax'];
+// Lens numbers from Find limits (degrees, degrees per move unit): decimals kept to 2 places.
+const AIM_LENS = { fovH: [10, 170], fovV: [5, 120], tiltDegPerUnit: [0.01, 5] };
 // Shared aim state (estimated pan and tilt in move units, plus the neck's measured range), so agents and
 // other browsers see what the page learned. Kept in the owner's config folder, never in the repo.
 const AIM_FILE = join(homedir(), '.config', 'ghostjack', 'aim.json');
@@ -124,37 +127,115 @@ let aim = {
   updated: 0,
   revision: 0,
   issued: 0,
+  motion: 0,
+  untracked: 0,
   openMoves: [],
   unmeasured: [],
   journal: [],
   resets: [],
 };
 // The target of a goto whose arrival two matching previews have not yet
-// confirmed: `{pan, tilt}` in the record's own coordinates, or absent.
+// confirmed: `{pan, tilt, motion}` in the record's own coordinates, where
+// `motion` is the dispatch that set it (Q1534), or absent.
 const samePose = (a, b) => !!a && a.pan === b.pan && a.tilt === b.tilt;
+const isCoordinate = (n) => Number.isSafeInteger(n) && Math.abs(n) <= 100000;
 const isPose = (v) =>
-  !!v &&
-  typeof v === 'object' &&
-  [v.pan, v.tilt].every(
-    (n) => Number.isSafeInteger(n) && Math.abs(n) <= 100000,
-  );
-try {
-  Object.assign(aim, JSON.parse(readFileSync(AIM_FILE, 'utf8')));
-  // Q1522 saved a bare flag for the pose it had just written (Q1526).
-  if (aim.unconfirmedArrival === true)
-    aim.unconfirmedArrival = { pan: aim.pan ?? 0, tilt: aim.tilt ?? 0 };
-  if (!isPose(aim.unconfirmedArrival)) delete aim.unconfirmedArrival;
-  // Older records can still list an unmeasured ticket outside the open window.
-  if (aim.unmeasured.some((id) => !aim.openMoves.includes(id))) {
-    aim.evictedUnmeasured = true;
-    aim.unmeasured = aim.unmeasured.filter((id) => aim.openMoves.includes(id));
+  !!v && typeof v === 'object' && [v.pan, v.tilt].every(isCoordinate);
+const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
+const isMarker = (v) =>
+  isPose(v) && (v.motion === undefined || isCount(v.motion));
+// Build the whole record from aim.json before installing any of it (Q1533).
+// Genuinely absent legacy fields take their defaults. A coordinate that is
+// present but unusable makes the position unknown until a writer publishes
+// one, bad ticket metadata becomes an evicted (unmeasured) mark, and a pending
+// target that cannot be read still waits at the saved pose.
+function loadAim(saved) {
+  const next = {
+    updated: 0,
+    revision: 0,
+    issued: 0,
+    motion: 0,
+    untracked: 0,
+    openMoves: [],
+    unmeasured: [],
+    journal: [],
+    resets: [],
+  };
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved))
+    return { ...next, positionUnknown: true };
+  const has = (k) => saved[k] !== undefined && saved[k] !== null;
+  if (Number.isFinite(saved.updated)) next.updated = saved.updated;
+  for (const k of ['revision', 'issued', 'motion', 'untracked'])
+    if (isCount(saved[k])) next[k] = saved[k];
+  if (typeof saved.writer === 'string' && /^[\w-]{1,64}$/.test(saved.writer))
+    next.writer = saved.writer;
+  for (const k of ['pan', 'tilt']) {
+    if (isCoordinate(saved[k])) next[k] = saved[k];
+    else if (has(k)) next.positionUnknown = true;
   }
-} catch {
-  /* none yet */
+  if (saved.positionUnknown === true) next.positionUnknown = true;
+  if (next.positionUnknown) {
+    delete next.pan;
+    delete next.tilt;
+  }
+  // Limits and lens numbers are optional: keep only the usable ones.
+  for (const k of ['panMin', 'panMax', 'tiltMin', 'tiltMax'])
+    if (isCoordinate(saved[k])) next[k] = saved[k];
+  for (const [k, [lo, hi]] of Object.entries(AIM_LENS))
+    if (Number.isFinite(saved[k]) && saved[k] >= lo && saved[k] <= hi)
+      next[k] = saved[k];
+  const tickets = (k) =>
+    Array.isArray(saved[k]) && saved[k].every(Number.isSafeInteger);
+  let evicted = saved.evictedUnmeasured === true;
+  for (const k of ['openMoves', 'unmeasured']) {
+    if (tickets(k)) next[k] = [...saved[k]];
+    else if (saved[k] !== undefined) evicted = true;
+  }
+  // Older records can still list an unmeasured ticket outside the open window.
+  if (next.unmeasured.some((id) => !next.openMoves.includes(id))) {
+    evicted = true;
+    next.unmeasured = next.unmeasured.filter((id) =>
+      next.openMoves.includes(id),
+    );
+  }
+  if (evicted) next.evictedUnmeasured = true;
+  else if (saved.evictedUnmeasured === false) next.evictedUnmeasured = false;
+  if (Array.isArray(saved.journal))
+    next.journal = saved.journal.filter(
+      (e) =>
+        e &&
+        typeof e.attempt === 'string' &&
+        /^[\w-]{1,64}$/.test(e.attempt) &&
+        [e.dx, e.dy].every(Number.isSafeInteger) &&
+        (e.ticket === undefined || Number.isSafeInteger(e.ticket)),
+    );
+  if (Array.isArray(saved.resets))
+    next.resets = saved.resets.filter((id) => typeof id === 'string');
+  const marker = saved.unconfirmedArrival;
+  if (isMarker(marker)) {
+    // A later dispatch retired it even if that write never landed (Q1534).
+    if ((marker.motion ?? next.motion) >= next.motion)
+      next.unconfirmedArrival = {
+        pan: marker.pan,
+        tilt: marker.tilt,
+        motion: marker.motion ?? next.motion,
+      };
+  } else if (marker !== undefined && marker !== null && marker !== false)
+    // Q1522 saved a bare flag for the pose it had just written (Q1526). An
+    // unreadable marker still means an arrival nobody confirmed.
+    next.unconfirmedArrival = {
+      pan: next.pan ?? 0,
+      tilt: next.tilt ?? 0,
+      motion: next.motion,
+    };
+  return next;
 }
-const AIM_KEYS = ['pan', 'tilt', 'panMin', 'panMax', 'tiltMin', 'tiltMax'];
-// Lens numbers from Find limits (degrees, degrees per move unit): decimals kept to 2 places.
-const AIM_LENS = { fovH: [10, 170], fovV: [5, 120], tiltDegPerUnit: [0.01, 5] };
+try {
+  aim = loadAim(JSON.parse(readFileSync(AIM_FILE, 'utf8')));
+} catch (e) {
+  // A record that exists but cannot be parsed is a position nobody knows.
+  if (e.code !== 'ENOENT') aim = { ...aim, positionUnknown: true };
+}
 function persistAim(next) {
   mkdirSync(dirname(AIM_FILE), { recursive: true, mode: 0o700 });
   const tmp = AIM_FILE + '.tmp';
@@ -273,7 +354,8 @@ function setAim(b, arrival = null) {
       !Array.isArray(settle.tickets) ||
       !settle.tickets.every(Number.isSafeInteger) ||
       (settle.reset !== undefined &&
-        (typeof settle.reset !== 'string' || !WRITE_ID.test(settle.reset))))
+        (typeof settle.reset !== 'string' || !WRITE_ID.test(settle.reset))) ||
+      (settle.untracked !== undefined && !isCount(settle.untracked)))
   )
     throw Object.assign(new Error('invalid aim settlement'), { code: 400 });
   const tickets = new Set(settle?.tickets);
@@ -282,13 +364,23 @@ function setAim(b, arrival = null) {
     (settle.revision !== aim.revision ||
       ((tickets.size || settle.boot !== undefined) &&
         settle.boot !== AIM_BOOT) ||
-      !settle.tickets.every((id) => aim.openMoves.includes(id)))
+      !settle.tickets.every((id) => aim.openMoves.includes(id)) ||
+      // A measured reset names the spot of its final observation. Tickets
+      // account for tracked moves since (measuredThrough), but once a
+      // dispatch without a ticket (a goto, an untracked step) has moved the
+      // camera, a revision rebase after a 409 cannot make it true again: the
+      // page has to measure anew (Q1531).
+      (settle.reset &&
+        settle.untracked !== undefined &&
+        settle.untracked !== aim.untracked))
   )
     throw Object.assign(new Error('aim changed'), { code: 409 });
   const n = {
     updated: Date.now(),
     revision: aim.revision + 1,
     issued: aim.issued,
+    motion: aim.motion,
+    untracked: aim.untracked,
     unconfirmedArrival: arrival ?? aim.unconfirmedArrival,
     ...(settle?.writer && { writer: settle.writer }),
     openMoves: aim.openMoves.filter((id) => !tickets.has(id)),
@@ -325,15 +417,20 @@ function setAim(b, arrival = null) {
       });
     n[k] = Math.round(v * 100) / 100;
   }
+  // An unknown position stays unknown until a writer publishes both axes
+  // (Q1533, Q1534).
+  if (aim.positionUnknown && !(isCoordinate(n.pan) && isCoordinate(n.tilt)))
+    n.positionUnknown = true;
   // A re-center names the current spot anew without moving: the pending
   // target moves into the new coordinates with it.
   const pending = n.unconfirmedArrival;
   if (!arrival && pending && settle?.reset)
     n.unconfirmedArrival = {
+      ...pending,
       pan: pending.pan + (n.pan ?? 0) - (aim.pan ?? 0),
       tilt: pending.tilt + (n.tilt ?? 0) - (aim.tilt ?? 0),
     };
-  if (!isPose(n.unconfirmedArrival)) delete n.unconfirmedArrival;
+  if (!isMarker(n.unconfirmedArrival)) delete n.unconfirmedArrival;
   return arrival ? commitAim(n) : persistAim(n);
 }
 
@@ -581,6 +678,7 @@ function saveGuard(owner) {
         Math.max(owner?.until ?? 0, lastDispatch + 1000, performance.now()) -
         performance.now(),
       ...(owner?.travelId && { travelId: owner.travelId }),
+      motion: owner?.motion ?? aim.motion,
     });
   } catch (e) {
     console.error(`movement guard write failed (${e.code ?? 'error'})`);
@@ -595,15 +693,31 @@ try {
     ms > 600000 ||
     (g.until !== null && !Number.isFinite(g.until)) ||
     (g.travelId !== undefined &&
-      (typeof g.travelId !== 'string' || !/^[0-9a-f]{12}$/.test(g.travelId)))
+      (typeof g.travelId !== 'string' || !/^[0-9a-f]{12}$/.test(g.travelId))) ||
+    (g.motion !== undefined && !isCount(g.motion))
   )
     throw new Error('invalid movement guard');
+  // Every dispatch numbers itself in the guard before calling the camera,
+  // and in aim.json together with retiring the previous pending target. A
+  // guard ahead of aim.json means that aim write never landed: the saved
+  // pending target is obsolete, and the endpoint of that dispatch was never
+  // published, so the position is unknown (Q1534).
+  if (g.motion > aim.motion) {
+    const next = { ...aim, motion: g.motion, positionUnknown: true };
+    for (const k of ['unconfirmedArrival', 'pan', 'tilt']) delete next[k];
+    commitAim(next);
+  }
   // Never longer than one full estimate from now, even if the clock moved.
   const full = Math.max(ms, 1000);
   const left =
     g.until === null ? full : Math.min(full, Math.ceil(g.until - Date.now()));
   if (left > 0) {
-    movement = { until: performance.now() + left, ms, travelId: g.travelId };
+    movement = {
+      until: performance.now() + left,
+      ms,
+      travelId: g.travelId,
+      motion: g.motion ?? aim.motion,
+    };
     if (g.until === null) lastDispatch = performance.now();
     // A pending record now has an end, so later restarts do not extend it.
     if (g.until === null) saveGuard(movement);
@@ -689,22 +803,33 @@ function reserveTravel(id) {
   return true;
 }
 
-async function dispatchMove(dx, dy, speed, ms, travelId, attempt) {
+// `tracked`: the movement gets a ticket (trackAim), so a page can account
+// for it; every other dispatch also advances `untracked` (Q1531).
+async function dispatchMove(dx, dy, speed, ms, travelId, attempt, tracked) {
   checkMovement();
+  // Each dispatch has a number (its movement generation), written with the
+  // guard and with the aim record (Q1531, Q1534).
+  const motion = aim.motion + 1;
   // Durable before the camera can accept the step; a failed write refuses it
   // before the attempt is fenced, so it still reconciles as not-dispatched.
-  writeGuard({ ms, until: null, ...(travelId && { travelId }) });
+  writeGuard({ ms, until: null, ...(travelId && { travelId }), motion });
   try {
     fenceDispatch(attempt);
   } catch (e) {
     saveGuard(movement); // Never dispatched: put back the earlier guard.
     throw e;
   }
-  const owner = { until: Infinity, ms, travelId };
+  const owner = { until: Infinity, ms, travelId, motion };
   movement = owner;
-  // A new step retires an earlier goto's unconfirmed arrival: the guard now
-  // covers this one, and a goto that moves records its own target (Q1526).
-  clearArrival();
+  // A new step retires an earlier goto's unconfirmed arrival in the same
+  // write that numbers it: the guard now covers this one, and a goto that
+  // moves records its own target (Q1526).
+  commitAim({
+    ...aim,
+    motion,
+    untracked: aim.untracked + (tracked ? 0 : 1),
+    unconfirmedArrival: undefined,
+  });
   try {
     lastDispatch = performance.now();
     await camera.move(dx, dy, speed);
@@ -848,13 +973,25 @@ async function goto(req, res) {
   const width = media.clampWidth(b.width, 1280);
   const lim = (v, lo, hi) =>
     Math.max(lo ?? -Infinity, Math.min(hi ?? Infinity, v));
+  // An absolute target needs a known starting point (Q1533, Q1534).
+  if (aim.positionUnknown)
+    return json(res, 409, {
+      error:
+        'the shared position is unknown: re-center or run Find limits first',
+    });
   tp = lim(tp, aim.panMin, aim.panMax);
   tt = lim(tt, aim.tiltMin, aim.tiltMax);
   const cur = { pan: aim.pan ?? 0, tilt: aim.tilt ?? 0 };
   const dx = clamp(tp - cur.pan, 480),
     dy = clamp(tt - cur.tilt, 190);
   const ms = travelMs(dx, dy);
-  const pose = { pan: cur.pan + dx, tilt: cur.tilt + dy };
+  let pose = { pan: cur.pan + dx, tilt: cur.tilt + dy };
+  // The aim record must be able to hold the endpoint: check before the motor
+  // moves or the pending target is retired, never after (Q1532).
+  if (!isPose(pose))
+    return json(res, 400, {
+      error: 'the target is outside the range the aim record can hold',
+    });
   // One signal covers settling, the final picture and its conversion: a
   // requester who leaves stops all of them. An unconfirmed trip keeps its full
   // movement guard either way.
@@ -863,9 +1000,23 @@ async function goto(req, res) {
     let owner;
     if (dx || dy) {
       owner = await dispatchMove(dx, dy, 100, ms);
+      // A peer can rename the spot (re-center or Find limits) or correct the
+      // estimate while the camera acknowledges the step. The camera took the
+      // displacement, so commit it from the record as it is now, the way a
+      // tracked trip does (Q1530).
+      pose = { pan: (aim.pan ?? 0) + dx, tilt: (aim.tilt ?? 0) + dy };
+      if (!isPose(pose)) {
+        // The step happened but its endpoint cannot be recorded.
+        const next = { ...aim, positionUnknown: true };
+        for (const k of ['unconfirmedArrival', 'pan', 'tilt']) delete next[k];
+        commitAim(next);
+        return json(res, 409, {
+          error: 'the shared position changed during the move; it is unknown',
+        });
+      }
       // The endpoint is only an estimate until two previews match. A restart
       // must recover both facts from the same movement receipt.
-      setAim({ ...aim, ...pose }, pose);
+      setAim({ ...aim, ...pose }, { ...pose, motion: owner.motion });
     } else checkMovement();
     const revision = aim.revision;
     const dispatch = lastDispatch;
@@ -1107,12 +1258,23 @@ const server = createServer(async (req, res) => {
       if (!dx && !dy) return json(res, 400, { error: 'dx or dy needed' });
       if (b.attempt !== undefined && !reserveTravel(b.attempt))
         return json(res, 409, { error: 'move attempt already closed' });
-      await dispatchMove(dx, dy, speed, 1000, undefined, b.attempt);
+      await dispatchMove(
+        dx,
+        dy,
+        speed,
+        1000,
+        undefined,
+        b.attempt,
+        b.trackAim === true,
+      );
+      // `untracked` counts dispatches without a ticket, so Find limits can
+      // bind its measured center to its own last step (Q1531).
       const receipt = {
         ok: true,
         dx,
         dy,
         speed,
+        untracked: aim.untracked,
         ...movementReceipt(b, { dx, dy }),
       };
       if (travelReplies.has(b.attempt)) travelReplies.set(b.attempt, receipt);
@@ -1152,13 +1314,22 @@ const server = createServer(async (req, res) => {
         )
           return json(res, 409, { error: 'the shared position changed' });
       }
-      await dispatchMove(dx, dy, 100, ms, travelId, b.attempt);
+      await dispatchMove(
+        dx,
+        dy,
+        100,
+        ms,
+        travelId,
+        b.attempt,
+        b.trackAim === true,
+      );
       const receipt = {
         ok: true,
         dx,
         dy,
         ms,
         travelId,
+        untracked: aim.untracked,
         ...movementReceipt(b, { dx, dy }, true),
       };
       if (travelReplies.has(b.attempt)) travelReplies.set(b.attempt, receipt);

@@ -69,6 +69,10 @@ globalThis.testRefreshRetention = () => ({
       appSource +=
         '\nglobalThis.testSayJobs = () => ({ pending: [...pendingSays.values()],' +
         ' outcomes: [...sayOutcomes] });\n';
+    } else if (isolate === 'aim-flush') {
+      // Publish the page's pending pose on demand, as its next nudge or
+      // reconnect would (Q1531).
+      appSource += '\nglobalThis.testFlushAim = () => saveAim(true);\n';
     } else if (isolate === 'find-bitmaps') {
       const marker = 'function runFrame(run, f, prov) {';
       assert.ok(appSource.includes(marker));
@@ -28844,6 +28848,117 @@ const finalStopFindCases = [
     },
     60_000,
   ]),
+  [
+    'Q1531: a Find result whose save meets a 409 after a peer moved is dropped, not rebased',
+    async (page) => {
+      const seed = {
+        pan: 0,
+        tilt: 0,
+        revision: 1,
+        issued: 0,
+        untracked: 0,
+        openMoves: [],
+        unmeasured: [],
+        resets: [],
+      };
+      await withBridge(
+        async ({ request }) => {
+          const connect = await openApp(page, false, false, 'aim-flush');
+          await page.clock.pauseAt(
+            await page.evaluate(() => Date.now() + 10000),
+          );
+          const writes = [];
+          let reads = 0;
+          await page.route('**/A/api/**', async (route) => {
+            const req = route.request();
+            const path = new URL(req.url()).pathname.slice(2);
+            let res, json;
+            try {
+              res = await request(path, {
+                method: req.method(),
+                body: req.postData() ?? undefined,
+              });
+              json = await res.json();
+            } catch {
+              return route.abort().catch(() => {});
+            }
+            if (path === '/api/aim' && req.method() === 'POST')
+              writes.push([req.postDataJSON(), res.status]);
+            if (path === '/api/aim' && req.method() === 'GET') reads++;
+            return route.fulfill({ status: res.status, json });
+          });
+          await page.evaluate(() => (globalThis.probe.realAimBridge = 'A'));
+          await connect('A');
+          await aimReady(page);
+          await settleFirstSnapshot(page);
+          await page.clock.runFor(1200);
+          const get = async () => (await request('/api/aim')).json();
+          const post = (path, body) =>
+            request(path, { method: 'POST', body: JSON.stringify(body) });
+          // Find's own steps drive the synthetic motor; only the peer's
+          // moves reach the production bridge.
+          await page.evaluate(() => {
+            const fetch = window.fetch;
+            window.fetch = (url, options) => {
+              const path = new URL(url).pathname;
+              if (
+                (path === '/A/api/move' || path === '/A/api/travel') &&
+                !JSON.parse(options.body).trackAim
+              ) {
+                const bridge = globalThis.probe.realAimBridge;
+                globalThis.probe.realAimBridge = undefined;
+                try {
+                  return fetch(url, options);
+                } finally {
+                  globalThis.probe.realAimBridge = bridge;
+                }
+              }
+              return fetch(url, options);
+            };
+            document.getElementById('limitsSweep').checked = false;
+          });
+          await installFindRoom(page);
+          const readsBefore = reads;
+          await page.locator('#limitsGo').evaluate((b) => b.click());
+          let moved = false;
+          const status = () => page.locator('#status').textContent();
+          await advanceFindUntil(page, async () => {
+            // After Start's read, a peer's goto: one trip, then its endpoint.
+            if (!moved && reads > readsBefore) {
+              moved = true;
+              const trip = await (await post('/api/travel', { dx: 10 })).json();
+              await post('/api/travel/done', { travelId: trip.travelId });
+              assert.equal(
+                (await post('/api/aim', { pan: 10, tilt: 0 })).status,
+                200,
+              );
+            }
+            return /range saved|Range measured/i.test(await status());
+          });
+          assert.ok(moved);
+          // The page's next publication, as a nudge or reconnect would send.
+          await page.evaluate(() => globalThis.testFlushAim());
+          const vouched = writes.filter(([body]) => body.settle?.reset);
+          assert.deepEqual(
+            vouched.map(([, code]) => code),
+            [409],
+          );
+          assert.equal(vouched[0][0].settle.untracked, 0);
+          const live = await get();
+          assert.equal(live.pan, 10);
+          assert.equal(live.resets.includes(vouched[0][0].settle.reset), false);
+          assert.match(await status(), /Run Find limits again\.$/);
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Position unknown/,
+          );
+        },
+        undefined,
+        { aimSource: JSON.stringify(seed) },
+      );
+    },
+    60_000,
+  ],
 ];
 surveyRaceCases.push(...finalStopFindCases);
 
