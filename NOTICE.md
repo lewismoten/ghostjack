@@ -1340,3 +1340,17 @@ Claude Opus 5.5 reviewed the 12d6771 merge and identified Q1557–Q1560. OpenAI
 Codex (`gpt-6.2-astra`) fixed camera session recovery before motor dispatch,
 stale re-centers after a nudge, ticket replay after bridge downtime, and
 unknown-pose reporting when the open-ticket window evicts a tracked move.
+
+OpenAI Codex (`gpt-6.2-astra`), in the adversarial review of ed17d84, found
+three shared aim-cache faults that Claude Opus 5.5 (`claude-opus-5-5`) fixed.
+Each unresolved nudge now also keeps its own bridge-scoped browser entry,
+written before the move is sent and removed only on a definitive answer, so an
+overlapping whole-record write from another tab can no longer erase its
+recovery ID (Q1549). A record from a page before Q1539, which carries counters
+but no settled base, now yields its base when its coordinates and listed
+displacements establish one; otherwise its newer pose is kept and the bridge is
+read again (Q1550). A page aim read now carries the bridge run it observed
+through to publication and is checked again after the panorama restore, so a
+peer's newer run is read again or kept rather than overwritten (Q1551). Browser
+regressions cover a held cleanup write, a real first-parent writer, an
+unsplittable older record and a held panorama transaction.
