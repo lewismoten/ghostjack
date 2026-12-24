@@ -420,23 +420,28 @@ function realMotorMoves(f, failure) {
   f.write(
     'camera.mjs',
     `import childProcess from 'node:child_process';
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { chromium } from ${JSON.stringify(import.meta.resolve('playwright-core'))};
 export { snapshot, streamUrl, talkUrl } from './fake-camera.mjs';
 const mark = (name) => appendFileSync(new URL(name, import.meta.url), '1');
+const flag = (name) => existsSync(new URL(name, import.meta.url));
 childProcess.execFile = (_cmd, args, _options, done) =>
   done(null, args.includes('-w') ? 'fixture' : '"acct"<blob>="fixture"');
 syncBuiltinESMExports();
 let motorCommands = 0;
+let launches = 0;
 const page = {
   goto() {}, waitForTimeout() {}, isEnabled() {}, click() {}, fill() {},
   waitForFunction() {},
   evaluate(_fn, args) {
+    if (flag('close-all-pages') || (this.first && flag('close-first-page')))
+      throw new Error('Target page, context or browser has been closed');
     if (!Array.isArray(args)) return;
+    if (args[1] === 'ccm_video_srcs_get') return { vss: [{ extension: { conf: {} } }] };
     if (args[1] !== 'ccm_ptz_ctl') return {};
     mark('move-request');
-    if (++motorCommands === 1) {
+    if (++motorCommands === 1 && ${JSON.stringify(failure)}) {
       if (${JSON.stringify(failure)} === 'throw')
         throw new Error('page lost after send');
       return { ret: { code: ${JSON.stringify(failure)} } };
@@ -446,9 +451,15 @@ const page = {
 };
 chromium.launch = async () => {
   mark('sign-ins');
-  return { newPage: () => page, close() {} };
+  const tab = { ...page, first: ++launches === 1 };
+  return { newPage: () => tab, close() { mark('closed-sessions'); } };
 };
-export { move, shutdown } from ${JSON.stringify(new URL('src/camera.mjs', root).href)};
+import * as adapter from ${JSON.stringify(new URL('src/camera.mjs', root).href)};
+export const { status, shutdown } = adapter;
+export async function move(...args) {
+  try { return await adapter.move(...args); }
+  catch (error) { mark('move-sent-' + error.moveSent); throw error; }
+}
 `,
   );
 }
@@ -541,29 +552,22 @@ test('Q1545 a measured reset supersedes tracked and unmeasured tickets but keeps
   assert.equal((await gotoAt(api, 11)).status, 200);
 });
 
-test('Q1545 an orphan expires into poseUnknown at its persisted deadline and re-center permits goto', async (t) => {
+test('Q1545 an orphan expires into poseUnknown after 60 seconds of uptime and re-center permits goto', async (t) => {
   const f = fixture(t);
-  let bridge = await f.bridge();
+  const bridge = await f.bridge();
   assert.equal(
     (await bridge.api('move', { dx: 10, trackAim: true })).status,
     200,
   );
-  const issuedAt = savedAim(f).openMoveTimes?.[1];
-  assert.ok(Number.isFinite(issuedAt));
-  assert.ok(Math.abs(Date.now() - issuedAt) < 4000);
-  await bridge.stop();
-  const saved = savedAim(f);
-  // Advance this ticket to just before its deadline without a minute's sleep.
-  // The restarted bridge must retain the deadline rather than renew its age.
-  saved.openMoveTimes[1] = Date.now() - 58_000;
-  f.write('.config/ghostjack/aim.json', JSON.stringify(saved));
-  bridge = await f.bridge();
+  const issued = await aimNow(bridge.api);
+  assert.deepEqual(issued.openMoves, [1]);
+  await sleep(58_000);
   assert.deepEqual((await aimNow(bridge.api)).openMoves, [1]);
   await until(() => savedAim(f).poseUnknown === true);
   const expired = await aimNow(bridge.api);
   assert.deepEqual([expired.openMoves, expired.poseUnknown], [[], true]);
-  assert.deepEqual(savedAim(f).openMoveTimes, {});
-  assert.ok(expired.revision > saved.revision);
+  assert.deepEqual(savedAim(f).moveTimers, {});
+  assert.ok(expired.revision > issued.revision);
   assert.equal((await gotoAt(bridge.api, 1)).status, 409);
   const centered = await bridge.api('aim', {
     pan: 0,
@@ -587,14 +591,18 @@ test('Q1545 a legacy ticket gets one persisted grace period across restarts', as
     JSON.stringify({ pan: 0, tilt: 0, issued: 1, openMoves: [1] }),
   );
   let bridge = await f.bridge();
-  const at = savedAim(f).openMoveTimes[1];
-  assert.ok(Number.isFinite(at) && Math.abs(Date.now() - at) < 4000);
+  assert.deepEqual(savedAim(f).moveTimers[1], { graceGiven: true });
+  await sleep(200);
   await bridge.stop();
+  const left = savedAim(f).moveTimers[1].remainingMs;
+  assert.ok(left > 0 && left <= 59_800);
   bridge = await f.bridge();
-  assert.equal(savedAim(f).openMoveTimes[1], at);
+  assert.deepEqual(savedAim(f).moveTimers[1], { graceGiven: true });
   const shared = await aimNow(bridge.api);
   assert.deepEqual(shared.openMoves, [1]);
   assert.equal(shared.poseUnknown, undefined);
+  await bridge.stop();
+  assert.ok(savedAim(f).moveTimers[1].remainingMs < left);
 });
 
 test('Q1545 expiration retires only old tickets and requires a reset covering the unknown pose', async (t) => {
@@ -607,10 +615,10 @@ test('Q1545 expiration retires only old tickets and requires a reset covering th
       issued: 3,
       openMoves: [1, 2, 3],
       unmeasured: [1, 2, 3],
-      openMoveTimes: {
-        1: Date.now() - 60_100,
-        2: Date.now(),
-        3: Date.now() - 60_100,
+      moveTimers: {
+        1: { graceGiven: true, remainingMs: 0 },
+        2: { graceGiven: true, remainingMs: 59_000 },
+        3: { graceGiven: true, remainingMs: 0 },
       },
     }),
   );
@@ -618,7 +626,7 @@ test('Q1545 expiration retires only old tickets and requires a reset covering th
   await until(() => savedAim(f).poseUnknown === true);
   const shared = await aimNow(api);
   assert.deepEqual([shared.openMoves, shared.unmeasured], [[2], [2]]);
-  assert.deepEqual(Object.keys(savedAim(f).openMoveTimes), ['2']);
+  assert.deepEqual(Object.keys(savedAim(f).moveTimers), ['2']);
   const settled = await api('aim', {
     pan: 10,
     tilt: 0,
@@ -709,6 +717,7 @@ for (const failure of ['timeout', 'empty', 'throw']) {
     assert.match((await response.json()).error, /ccm_ptz_ctl failed|page lost/);
     assert.equal(count(f, 'move-request'), 1);
     assert.equal(count(f, 'sign-ins'), 1);
+    assert.equal(count(f, 'closed-sessions'), 1);
     assert.equal(savedAim(f).poseUnknown, true);
     assert.equal((await bridge.api('move', { dx: 10 })).status, 429);
     await bridge.stop();
@@ -765,6 +774,147 @@ test('Q1546 real camera.move tags pre-send failures and read-only calls still re
     keychain.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+for (const recover of [true, false]) {
+  test(`Q1557 a closed camera page recovers on the ${recover ? 'retry' : 'next move after a failed retry'}`, async (t) => {
+    const f = fixture(t);
+    realMotorMoves(f, '');
+    const { api } = await f.bridge();
+    assert.equal((await api('status')).status, 200);
+    const flag = recover ? 'close-first-page' : 'close-all-pages';
+    f.write(flag, '');
+    const move = () => api('move', { dx: 10, trackAim: true });
+    if (!recover) {
+      const refused = await move();
+      assert.equal(refused.status, 502);
+      assert.match((await refused.json()).error, /page.*closed/);
+      assert.equal(count(f, 'move-sent-false'), 1);
+      assert.equal(count(f, 'move-request'), 0);
+      assert.equal((await aimNow(api)).poseUnknown, undefined);
+      rmSync(f.path(flag));
+      await sleep(1100);
+    }
+    assert.equal((await move()).status, 200);
+    assert.equal(count(f, 'sign-ins'), recover ? 2 : 3);
+    assert.equal(count(f, 'move-request'), 1);
+    assert.equal((await aimNow(api)).poseUnknown, undefined);
+  });
+}
+
+test('Q1558 a legacy reset cannot erase a ticket issued after its read', async (t) => {
+  const { api } = await fixture(t).bridge();
+  const read = await aimNow(api);
+  assert.equal((await api('move', { dx: 10, trackAim: true })).status, 200);
+  const reset = await api('aim', {
+    pan: 0,
+    tilt: 0,
+    settle: {
+      boot: read.boot,
+      revision: read.revision,
+      tickets: [],
+      reset: 'legacy-center',
+    },
+  });
+  assert.equal(reset.status, 409);
+  const current = await aimNow(api);
+  assert.ok(current.revision > read.revision);
+  assert.deepEqual(current.openMoves, [1]);
+  assert.equal((await gotoAt(api, 0)).status, 409);
+  // The same read still supplies the correct base for a named displacement.
+  const settlement = {
+    pan: 10,
+    tilt: 0,
+    settle: { boot: read.boot, revision: read.revision, tickets: [1] },
+  };
+  assert.equal((await api('aim', settlement)).status, 200);
+  await sleep(1100);
+  assert.equal((await api('move', { dx: 10, trackAim: true })).status, 200);
+  // A coordinate write between the two nudges ends that compatibility.
+  settlement.settle.tickets = [2];
+  assert.equal((await api('aim', settlement)).status, 409);
+  assert.deepEqual((await aimNow(api)).openMoves, [2]);
+});
+
+test('Q1559 downtime preserves a journaled ticket for replay at boot', async (t) => {
+  const f = fixture(t);
+  f.write(
+    '.config/ghostjack/aim.json',
+    JSON.stringify({
+      pan: 0,
+      tilt: 0,
+      issued: 1,
+      openMoves: [1],
+      openMoveTimes: { 1: Date.now() - 120_000 },
+      journal: [{ attempt: 'page-attempt-1', dx: 10, dy: 0, ticket: 1 }],
+    }),
+  );
+  const { api } = await f.bridge();
+  const read = await aimNow(api);
+  assert.deepEqual(read.openMoves, [1]);
+  assert.deepEqual(read.openAttempts, { 1: 'page-attempt-1' });
+  assert.equal(read.poseUnknown, undefined);
+  assert.equal(read.moveTimers, undefined);
+  const replay = await api('aim', {
+    pan: 10,
+    tilt: 0,
+    settle: { boot: read.boot, revision: read.revision, tickets: [1] },
+  });
+  assert.equal(replay.status, 200);
+  const settled = await replay.json();
+  assert.deepEqual([settled.pan, settled.openMoves], [10, []]);
+  assert.equal((await gotoAt(api, 10)).status, 200);
+  assert.equal(count(f, 'move-request'), 0);
+});
+
+test('Q1559 a second crash cannot renew grace and a newer ticket still gets its own replay window', async (t) => {
+  const f = fixture(t);
+  f.write(
+    '.config/ghostjack/aim.json',
+    JSON.stringify({ issued: 1, openMoves: [1] }),
+  );
+  let bridge = await f.bridge();
+  assert.deepEqual((await aimNow(bridge.api)).openMoves, [1]);
+  assert.equal(
+    (await bridge.api('move', { dx: 10, trackAim: true, attempt: 'newer' }))
+      .status,
+    200,
+  );
+  await bridge.stop('SIGKILL');
+  bridge = await f.bridge();
+  await until(() => savedAim(f).poseUnknown === true);
+  const read = await aimNow(bridge.api);
+  assert.deepEqual(read.openMoves, [2]);
+  assert.deepEqual(read.openAttempts, { 2: 'newer' });
+  assert.equal(read.poseUnknown, true);
+});
+
+test('Q1560 eviction of a tracked nudge keeps goto blocked after all remaining tickets settle', async (t) => {
+  const f = fixture(t);
+  const ids = Array.from({ length: 32 }, (_, i) => i + 1);
+  f.write(
+    '.config/ghostjack/aim.json',
+    JSON.stringify({ pan: 0, tilt: 0, issued: 32, openMoves: ids }),
+  );
+  const { api } = await f.bridge();
+  assert.equal((await api('move', { dx: 10, trackAim: true })).status, 200);
+  const read = await aimNow(api);
+  assert.deepEqual(read.openMoves, [...ids.slice(1), 33]);
+  assert.equal(read.poseUnknown, true);
+  const settle = await api('aim', {
+    pan: 320,
+    tilt: 0,
+    settle: {
+      boot: read.boot,
+      revision: read.revision,
+      tickets: read.openMoves,
+    },
+  });
+  assert.equal(settle.status, 200);
+  const after = await settle.json();
+  assert.deepEqual([after.openMoves, after.poseUnknown], [[], true]);
+  assert.equal((await gotoAt(api, 320)).status, 409);
+  assert.equal(count(f, 'move-request'), 1);
 });
 
 test('Q1527 a peer nudge still awaiting measurement blocks a goto planned from the old estimate', async (t) => {

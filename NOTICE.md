@@ -1335,3 +1335,8 @@ to resend a dispatched motor command and reports whether it was sent; safe
 session recovery for reads remains available. Regressions cover reset recovery,
 ticket boundaries and expiration, and the real adapter's lost-reply path with a
 synthetic transport.
+
+Claude Opus 5.5 reviewed the 12d6771 merge and identified Q1557–Q1560. OpenAI
+Codex (`gpt-6.2-astra`) fixed camera session recovery before motor dispatch,
+stale re-centers after a nudge, ticket replay after bridge downtime, and
+unknown-pose reporting when the open-ticket window evicts a tracked move.
