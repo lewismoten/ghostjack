@@ -242,6 +242,97 @@ test('Q1544 a capture stamp covers acquisition, coordinate revisions and bridge 
   assert.ok(fresh && fresh !== next);
 });
 
+test('Q1564 no stamp while the camera has moved but not acknowledged it', async (t) => {
+  const f = fixture(t);
+  const { api } = await f.bridge();
+  const header = 'X-GJ-Snapshot-Pose';
+  const lookup = async (pan) =>
+    (await api(`snapshot-pose?pan=${pan}&tilt=0`)).json();
+  assert.equal((await api('aim', { pan: 0, tilt: 0 })).status, 200);
+  const center = (await api('snapshot.jpg')).headers.get(header);
+  assert.ok(center);
+  assert.equal(await lookup(0), center);
+  f.write('move-gate', '');
+  try {
+    const step = api('move', { dx: 10 });
+    await until(() => existsSync(f.path('move-request')));
+    // The camera has taken the step but still owes its acknowledgment.
+    f.write('still.jpg', 'synthetic +10 view');
+    const aim = await (await api('aim')).json();
+    assert.deepEqual([aim.motion, aim.issued, aim.pan], [1, 0, 0]);
+    const during = await api('snapshot.jpg');
+    assert.equal(during.status, 200);
+    assert.equal(await during.text(), 'synthetic +10 view');
+    assert.equal(during.headers.get(header), null);
+    assert.equal(await lookup(0), null);
+    assert.equal(await lookup(10), null);
+    rmSync(f.path('move-gate'));
+    assert.equal((await step).status, 200);
+  } finally {
+    rmSync(f.path('move-gate'), { force: true });
+  }
+  // Untracked, the step leaves the position unknown until it is published.
+  assert.equal((await api('aim', { pan: 10, tilt: 0 })).status, 200);
+  // Still inside the step's movement time and dispatch cooldown.
+  assert.equal((await api('snapshot.jpg')).headers.get(header), null);
+  await sleep(1100);
+  const settled = (await api('snapshot.jpg')).headers.get(header);
+  assert.ok(settled && settled !== center);
+  assert.equal(await lookup(10), settled);
+  assert.equal(await lookup(0), null);
+});
+
+test('Q1566 the largest saved revision still gives each write a new stamp', async (t) => {
+  const f = fixture(t);
+  f.write(
+    '.config/ghostjack/aim.json',
+    JSON.stringify({ pan: 0, tilt: 0, revision: Number.MAX_SAFE_INTEGER }),
+  );
+  const { api } = await f.bridge();
+  const header = 'X-GJ-Snapshot-Pose';
+  const lookup = async () => (await api('snapshot-pose?pan=0&tilt=0')).json();
+  const publish = async (pan) => {
+    const r = await api('aim', { pan, tilt: 0 });
+    assert.equal(r.status, 200);
+    const { boot, revision } = await r.json();
+    assert.ok(Number.isSafeInteger(revision));
+    return `${boot}/${revision}`;
+  };
+  const writes = [await publish(0)];
+  const first = (await api('snapshot.jpg')).headers.get(header);
+  assert.ok(first);
+  assert.equal(await lookup(), first);
+  writes.push(await publish(10), await publish(0));
+  assert.equal(new Set(writes).size, 3);
+  // Out and back across the limit: the first frame no longer matches.
+  const centerNow = await lookup();
+  assert.ok(centerNow && centerNow !== first);
+  assert.equal((await api('snapshot.jpg')).headers.get(header), centerNow);
+  const saved = JSON.parse(
+    readFileSync(f.path('.config/ghostjack/aim.json'), 'utf8'),
+  );
+  assert.deepEqual([saved.pan, saved.revision], [0, 3]);
+});
+
+test('Q1566 an exhausted movement counter refuses the move before the camera', async (t) => {
+  const f = fixture(t);
+  f.write(
+    '.config/ghostjack/aim.json',
+    JSON.stringify({ pan: 0, tilt: 0, motion: Number.MAX_SAFE_INTEGER }),
+  );
+  const { api } = await f.bridge();
+  const before = (await api('snapshot.jpg')).headers.get('X-GJ-Snapshot-Pose');
+  assert.ok(before);
+  const r = await api('move', { dx: 10 });
+  assert.equal(r.status, 503);
+  assert.match((await r.json()).error, /counters are exhausted/);
+  assert.equal(existsSync(f.path('move-request')), false);
+  assert.equal(
+    (await (await api('aim')).json()).motion,
+    Number.MAX_SAFE_INTEGER,
+  );
+});
+
 test('Q935 goto owns movement through delayed dispatch and its cooldown', async (t) => {
   const f = fixture(t);
   f.write('move-delay', '1600');

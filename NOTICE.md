@@ -1399,3 +1399,14 @@ settled base (Q1554). A settled pose carries its range and lens through cache
 repair (Q1555). Each tracked nudge reserves room in the shared pending-ID
 journal before dispatch (Q1556). Synthetic browser tests cover failed-read
 reloads and concurrent senders at the journal limit.
+
+Claude Opus 5.5 (`claude-opus-5-5`) fixed four findings from the adversarial
+review of `3c0fe79` (Q1563–Q1566). An ordinary snapshot is shown as soon as it
+is validated; only its saved-shot and panorama filing waits for the bridge's
+pose lookup, and a newer capture still wins (Q1563). A bridge regression now
+holds the camera's move acknowledgment and requires no stamp and no center
+match until the move has settled (Q1564). The camera-dispatch case bounds its
+polls and always releases the fake camera, and a new test proves a dispatch
+that never happens fails the case and exits cleanly (Q1565). An aim revision at
+the largest safe integer starts a new bridge run ID instead of repeating, and
+an exhausted movement counter refuses the move (Q1566).
