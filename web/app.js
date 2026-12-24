@@ -2701,6 +2701,7 @@ $('recenter').onclick = () => {
     poseRequest.pose.reset = {
       id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
       revision: poseRequest.sharedAim?.revision,
+      measuredThrough: poseRequest.sharedAim?.issued,
       writer: aimWriter,
     };
   showPose();
