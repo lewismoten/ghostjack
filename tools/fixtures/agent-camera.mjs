@@ -12,6 +12,8 @@ async function delay(name, signal) {
 export async function move() {
   mark('move-request');
   await delay('move-delay');
+  // A gate holds the acknowledgment until the test removes it.
+  while (existsSync(file('move-gate'))) await sleep(10);
   mark('move-ack');
 }
 export async function streamUrl() {

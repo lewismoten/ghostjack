@@ -285,7 +285,17 @@ function persistAim(next, saveRemainingGrace = false) {
 // A random ID for this run of the bridge. Pages compare revision and issued
 // counters only within one run: a bridge restarted with an older or restored
 // aim.json can report lower counters than a browser remembers (Q1516).
-const AIM_BOOT = randomBytes(6).toString('hex');
+let AIM_BOOT = randomBytes(6).toString('hex');
+// The next aim revision. aim.json may hold any safe integer, and past the
+// largest one adding one repeats a value, so a snapshot stamp and a page's
+// revision check could not tell two positions apart. At that limit, start a
+// new run ID, as a restart would, and count again from one (Q1566).
+function nextRevision() {
+  if (aim.revision < Number.MAX_SAFE_INTEGER) return aim.revision + 1;
+  AIM_BOOT = randomBytes(6).toString('hex');
+  nudgeRevisions = undefined;
+  return 1;
+}
 // A page needs the journal owner of each still-open ticket after a restart.
 // Closed attempts and the movement history stay on the bridge.
 function aimView(record) {
@@ -366,7 +376,7 @@ function scheduleMoveExpiry() {
         unmeasured: aim.unmeasured.filter((id) => !expired.has(id)),
         poseUnknown: true,
         updated: Date.now(),
-        revision: aim.revision + 1,
+        revision: nextRevision(),
         writer: undefined,
       });
     },
@@ -407,7 +417,7 @@ function movementReceipt(b, accepted, travel) {
       pan: (aim.pan ?? b.origin?.pan ?? 0) + accepted.dx,
       tilt: (aim.tilt ?? b.origin?.tilt ?? 0) + accepted.dy,
       updated: Date.now(),
-      revision: aim.revision + 1,
+      revision: nextRevision(),
       writer: undefined,
       issued: ticket,
       journal,
@@ -426,11 +436,15 @@ function movementReceipt(b, accepted, travel) {
     aim.evictedUnmeasured || unmeasured.length < aim.unmeasured.length;
   if (b.unmeasured === true) unmeasured.push(ticket);
   const evicted = aim.openMoves.length >= MAX_OPEN_MOVES;
-  const revision = aim.revision + 1;
+  const boot = AIM_BOOT;
+  const revision = nextRevision();
+  // A new run ID starts a new interval at this revision (Q1566).
   const base =
-    nudgeRevisions?.latest === aim.revision
-      ? nudgeRevisions.base
-      : aim.revision;
+    boot !== AIM_BOOT
+      ? revision
+      : nudgeRevisions?.latest === aim.revision
+        ? nudgeRevisions.base
+        : aim.revision;
   nudgeRevisions = evicted ? undefined : { base, latest: revision };
   commitAim({
     ...aim,
@@ -529,7 +543,7 @@ function setAim(b, arrival = null) {
   const openMoves = aim.openMoves.filter((id) => !tickets.has(id));
   const n = {
     updated: Date.now(),
-    revision: aim.revision + 1,
+    revision: nextRevision(),
     issued: aim.issued,
     motion: aim.motion,
     untracked: aim.untracked,
@@ -984,6 +998,20 @@ function reserveTravel(id) {
 // for it; every other dispatch also advances `untracked` (Q1531).
 async function dispatchMove(dx, dy, speed, ms, travelId, attempt, tracked) {
   checkMovement();
+  // The movement counters number dispatches and tickets for every page and
+  // snapshot stamp. One that cannot advance any more would repeat a number,
+  // so refuse the move before it reaches the camera (Q1566).
+  if (
+    [aim.motion, aim.issued, aim.untracked].some(
+      (n) => n >= Number.MAX_SAFE_INTEGER,
+    )
+  )
+    throw Object.assign(
+      new Error(
+        'the saved movement counters are exhausted; reset them in aim.json',
+      ),
+      { code: 503 },
+    );
   // Each dispatch has a number (its movement generation), written with the
   // guard and with the aim record (Q1531, Q1534).
   const motion = aim.motion + 1;

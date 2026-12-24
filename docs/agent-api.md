@@ -39,7 +39,11 @@ To file a snapshot under an estimated position, keep its `X-GJ-Snapshot-Pose`
 header. After processing the image, read `GET /api/snapshot-pose?pan=0&tilt=0`
 with the expected coordinates. File it only if the header is present and matches
 the returned JSON string. A missing header, a failed read, or a different value
-(including `null`) leaves the position unverified.
+(including `null`) leaves the position unverified. Stamps and aim revisions are
+compared within one bridge run (`boot`); if a saved revision ever reaches the
+largest safe integer, the bridge starts a new run ID and counts again from one.
+A move whose dispatch or ticket counter can no longer advance is refused with
+503 before it reaches the camera.
 
 ## Aim: `POST /api/goto`
 

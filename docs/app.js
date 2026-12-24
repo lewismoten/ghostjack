@@ -754,6 +754,9 @@ let displayedCamera = null;
 // Capture proofs belong to the actual in-memory still, never its persisted
 // last-frame record. A decoded restore must obtain a new camera proof.
 const cameraPoseFrames = new WeakMap();
+// A still is shown before its pose is filed (Q1563). Its filing, while the
+// bounded lookup is out, so SET can wait for that still's own proof.
+const cameraPoseFilings = new WeakMap();
 // Keep a rollback observation across a failed Jack-in and restore of the same
 // capture. A different capture can have the same wall time (Q1356, Q1370).
 let lostAgeCapture = null;
@@ -1075,17 +1078,25 @@ async function snapshot(
       if (!verified && request.poseFrame?.cap <= cap) delete request.poseFrame;
       return verified;
     };
-    if (await verifyPose()) {
-      // Keep the displayed still's own proof even if a later scan retires
-      // the latest-pose cache. SET will recheck that exact capture's stamp.
-      const poseFrame = { blob, ...capture, pose: capturePose, stamp };
-      cameraPoseFrames.set(frame, poseFrame);
-      // Tape and live can take the stage while this camera capture is in flight.
-      if (!request.poseFrame || cap > request.poseFrame.cap)
-        request.poseFrame = poseFrame;
-      rememberPose(blob, request, capture, poseCurrent, verifyPose);
-      if (!crop) paintBlob(blob, request, poseCurrent, cap);
-    }
+    // Only the filing waits for that proof. A slow lookup must not hold
+    // back the picture or the next still (Q1563). SET on this still waits
+    // for this filing, never an older frame's proof (Q1562).
+    const filing = Promise.resolve(
+      filePose(blob, request, capture, {
+        frame,
+        stamp,
+        pose: capturePose,
+        crop: sourceCrop,
+        poseCurrent,
+        verifyPose,
+      }),
+    );
+    cameraPoseFilings.set(frame, filing);
+    const filed = () => {
+      if (cameraPoseFilings.get(frame) === filing)
+        cameraPoseFilings.delete(frame);
+    };
+    filing.then(filed, filed);
     // A valid background frame can update its caches while Live or Tape owns
     // the display. Only the current display owner may show it or report success.
     if (!captureCurrent() || !isCurrent()) return false;
@@ -1143,6 +1154,30 @@ async function snapshot(
         delete request.initialSnapshotSignal;
     }
   }
+}
+
+// File a displayed or background still under its settled pose (shot
+// thumbnails, the sphere and the frame Set saves) once the bridge confirms
+// that pose. Each step compares capture stamps, so a newer capture that is
+// verified first still wins (Q1563).
+async function filePose(
+  blob,
+  request,
+  capture,
+  { frame, stamp, pose, crop, poseCurrent, verifyPose },
+) {
+  // A failed proof also retires an older cached frame (see verifyPose).
+  if (!(await verifyPose())) return;
+  const { cap } = capture;
+  // Keep the displayed still's own proof even if a later scan retires
+  // the latest-pose cache. SET will recheck that exact capture's stamp.
+  const poseFrame = { blob, ...capture, pose, stamp };
+  cameraPoseFrames.set(frame, poseFrame);
+  // Tape and live can take the stage while this camera capture is in flight.
+  if (!request.poseFrame || cap > request.poseFrame.cap)
+    request.poseFrame = poseFrame;
+  rememberPose(blob, request, capture, poseCurrent, verifyPose);
+  if (!crop) paintBlob(blob, request, poseCurrent, cap);
 }
 
 const LIVE_START_TIMEOUT_MS = 20000;
@@ -5866,7 +5901,36 @@ function namingCurrent(n) {
 function storeShot(n, shot) {
   const request = bridgeRequest;
   if (!request?.shotsReady || !request.ready) return;
+  const index = n - 1;
+  // Any newer edit of this slot replaces one still waiting below.
+  const waits = (request.shotWaits ??= []);
+  delete waits[index];
   const displayed = displayedCamera && !$('snap').hidden;
+  // The still on stage can appear before its pose is filed (Q1563). SET
+  // waits for that still's own bounded lookup instead of refusing it or
+  // trusting an older frame (Q1562), then decides as usual.
+  const filing =
+    shot &&
+    displayed &&
+    !cameraPoseFrames.has(displayedCamera) &&
+    cameraPoseFilings.get(displayedCamera);
+  if (filing) {
+    const wait = { list: request.shotList };
+    waits[index] = wait;
+    setStatus(`Shot ${n} is waiting for this view's position check.`);
+    const resume = () => {
+      if (
+        request !== bridgeRequest ||
+        waits[index] !== wait ||
+        request.shotList !== wait.list
+      )
+        return;
+      delete waits[index];
+      storeShot(n, shot);
+    };
+    filing.then(resume, resume);
+    return;
+  }
   const candidate = displayed
     ? cameraPoseFrames.get(displayedCamera)
     : request.poseFrame;
@@ -5881,7 +5945,6 @@ function storeShot(n, shot) {
     );
     return;
   }
-  const index = n - 1;
   const list = request.shotList;
   const edit = { pending: !!shot, candidate: null };
   request.slotEdits[index] = edit;
