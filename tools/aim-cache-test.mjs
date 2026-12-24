@@ -67,6 +67,9 @@ function tab(store, boot, ticket) {
     crypto,
     bridgeRequest: null,
     poseRequest: null,
+    limits: null,
+    lens: null,
+    shiftRangeToFit() {},
     addEventListener: (_, handler) => {
       deliver = handler;
     },
@@ -75,13 +78,16 @@ function tab(store, boot, ticket) {
     section('const knownUnmeasured', 'const controls') +
       section('const bridgePoses', 'function invalidatePoseFrames') +
       section('function movementOrigin', 'function reconcileAim') +
-      '\nbridgePoses.set(state.key, state); ({writeCachedPose, otherTabMoves});',
+      section('function reconcileAim', 'const legacyAimFields') +
+      '\nbridgePoses.set(state.key, state); ({writeCachedPose, otherTabMoves, reconcileAim});',
     scope,
   );
   return {
     write: () => cache.writeCachedPose(state),
     receive: () => deliver({ key, newValue: store.get(key) }),
     merge: cache.otherTabMoves,
+    reconcile: (shared, fresh) =>
+      cache.reconcileAim({ pose: state }, shared, fresh),
     state,
   };
 }
@@ -183,4 +189,217 @@ test('Q1541 counterless coordinates do not authorize a repair from a different b
   check({ warningBoot: 'current' });
   delete observer.state.sharedAim;
   check({});
+});
+
+test('Q1553 dispatch generation preserves unknown pose at equal revision and ticket counters', () => {
+  const store = new Map();
+  const stale = tab(store, 'current', 1);
+  const observer = tab(store, 'current', 1);
+  stale.state.sharedAim.motion = 0;
+  observer.state.sharedAim.motion = 1;
+  observer.state.sharedAim.poseUnknown = true;
+  observer.write();
+  stale.write();
+  const { key } = stale.state;
+  const unknown = JSON.parse(store.get(key));
+  assert.deepEqual(unknown.poseObservation, {
+    boot: 'current',
+    motion: 1,
+    revision: 3,
+    unknown: true,
+  });
+  stale.state.sharedAim.motion = 1;
+  stale.write();
+  assert.equal(JSON.parse(store.get(key)).poseObservation.unknown, true);
+  // A peer that read recovery also leaves evidence for the older observer.
+  stale.state.sharedAim = {
+    ...stale.state.sharedAim,
+    motion: 1,
+    revision: 4,
+  };
+  stale.write();
+  observer.write();
+  assert.deepEqual(JSON.parse(store.get(key)).poseObservation, {
+    boot: 'current',
+    motion: 1,
+    revision: 4,
+    unknown: false,
+  });
+});
+
+test('Q1553 a storage listener repairs a dropped observation without reviving recovered uncertainty', () => {
+  const store = new Map();
+  const observer = tab(store, 'current', 1);
+  Object.assign(observer.state.sharedAim, { motion: 1, poseUnknown: true });
+  observer.write();
+  const { key } = observer.state;
+  const unknown = JSON.parse(store.get(key));
+  const dropped = { ...unknown };
+  delete dropped.poseObservation;
+  store.set(key, JSON.stringify(dropped));
+  observer.receive();
+  assert.deepEqual(
+    JSON.parse(store.get(key)).poseObservation,
+    unknown.poseObservation,
+  );
+  const recovered = {
+    ...unknown,
+    warningRevision: 4,
+    poseObservation: {
+      ...unknown.poseObservation,
+      revision: 4,
+      unknown: false,
+    },
+  };
+  store.set(key, JSON.stringify(recovered));
+  observer.receive();
+  assert.equal(store.get(key), JSON.stringify(recovered));
+  observer.write();
+  assert.equal(JSON.parse(store.get(key)).poseObservation.unknown, false);
+});
+
+test('Q1553 an old run cannot revive unknown pose after a fresh run confirms recovery', () => {
+  const store = new Map();
+  const stale = tab(store, 'retired', 1);
+  Object.assign(stale.state.sharedAim, { motion: 100, poseUnknown: true });
+  stale.write();
+  const current = tab(store, 'current', 1);
+  Object.assign(current.state.sharedAim, { motion: 0 });
+  current.state.aimFresh = true;
+  current.write();
+  stale.write();
+  assert.deepEqual(JSON.parse(store.get(stale.state.key)).poseObservation, {
+    boot: 'current',
+    motion: 0,
+    revision: 3,
+    unknown: false,
+  });
+});
+
+test('Q1552 trip polls reject repeated retired replies and can adopt another fresh run', async () => {
+  const state = { key: 'fixture' };
+  const request = {
+    pose: state,
+    sharedAim: { boot: 'old' },
+    snapshotController: {},
+  };
+  // The peer has already overtaken the local trip before its first poll.
+  let boot = 'peer';
+  const timers = [];
+  const reconciled = [];
+  const replies = [
+    () => {
+      boot = 'peer';
+      return { boot: 'old', trip: { remainingMs: 250 } };
+    },
+    () => ({ boot: 'old' }),
+    () => ({ boot: 'newest' }),
+  ];
+  const scope = {
+    request,
+    AbortController,
+    bridgeRequest: request,
+    pan: 0,
+    tilt: 0,
+    aim: null,
+    scene: null,
+    readCachedAim: () => ({ warningBoot: boot }),
+    setTimeout: (fn) => timers.push(fn),
+    clearTimeout() {},
+    bridgeJson: async () => replies.shift()(),
+    reconcileAim: (_, shared) => reconciled.push(shared.boot),
+    showPose() {},
+    updateAimControls() {},
+  };
+  runInNewContext(
+    section('const cachedBoot', '// Resolve the warning fields') +
+      section('function resumeTrip', '// A travel move:') +
+      '\nresumeTrip(request, { remainingMs: 250 });',
+    scope,
+  );
+  const trip = request.trip;
+  await timers.shift()();
+  assert.equal(request.trip, trip);
+  await timers.shift()();
+  assert.equal(request.trip, trip);
+  assert.deepEqual(reconciled, []);
+  // A further restart may be seen here before any peer has cached its boot.
+  // Remember retired runs rather than permanently pinning the peer's run.
+  await timers.shift()();
+  assert.equal(request.trip, undefined);
+  assert.deepEqual(reconciled, ['newest']);
+  await trip.finished;
+});
+
+test('Q1553 observation repair preserves peer coordinates and unrelated cache fields', () => {
+  const store = new Map();
+  const observer = tab(store, 'current', 1);
+  Object.assign(observer.state.sharedAim, { motion: 1, poseUnknown: true });
+  observer.write();
+  const { key } = observer.state;
+  const original = JSON.parse(store.get(key));
+  const peer = {
+    ...original,
+    pan: 40,
+    warningRevision: 4,
+    limits: { panMin: -100, panMax: 100, tiltMin: -20, tiltMax: 20 },
+  };
+  delete peer.poseObservation;
+  delete peer.base;
+  store.set(key, JSON.stringify(peer));
+  observer.receive();
+  assert.deepEqual(JSON.parse(store.get(key)), {
+    ...peer,
+    poseObservation: original.poseObservation,
+  });
+});
+
+test('Q1553 a retired conflict cannot clear the current warning before rendering', () => {
+  const store = new Map();
+  const observer = tab(store, 'current', 1);
+  Object.assign(observer.state.sharedAim, { motion: 1, poseUnknown: true });
+  observer.write();
+  observer.reconcile(
+    {
+      boot: 'retired',
+      revision: 99,
+      issued: 0,
+      motion: 100,
+      openMoves: [],
+      unmeasured: [],
+      pan: 10,
+      tilt: 0,
+    },
+    false,
+  );
+  assert.equal(observer.state.aimFresh, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(observer.state.poseObservation)), {
+    boot: 'current',
+    motion: 1,
+    revision: 3,
+    unknown: true,
+  });
+});
+
+test('Q1553 a counted bridge without motion can confirm unknown pose and later recovery', () => {
+  const store = new Map();
+  const observer = tab(store, 'current', 1);
+  observer.state.sharedAim.poseUnknown = true;
+  observer.write();
+  const { key } = observer.state;
+  assert.deepEqual(JSON.parse(store.get(key)).poseObservation, {
+    boot: 'current',
+    motion: -1,
+    revision: 3,
+    unknown: true,
+  });
+  delete observer.state.sharedAim.poseUnknown;
+  observer.state.sharedAim.revision++;
+  observer.write();
+  assert.deepEqual(JSON.parse(store.get(key)).poseObservation, {
+    boot: 'current',
+    motion: -1,
+    revision: 4,
+    unknown: false,
+  });
 });

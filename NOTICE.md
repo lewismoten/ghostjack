@@ -1340,3 +1340,14 @@ Claude Opus 5.5 reviewed the 12d6771 merge and identified Q1557–Q1560. OpenAI
 Codex (`gpt-6.2-astra`) fixed camera session recovery before motor dispatch,
 stale re-centers after a nudge, ticket replay after bridge downtime, and
 unknown-pose reporting when the open-ticket window evicts a tracked move.
+
+OpenAI Codex (GPT-6) fixed the trip-completion poll and shared unknown-position
+warning from Claude Opus 5.5's adversarial review of `ed17d84` (Q1552, Q1553).
+Trip polls reject replies from a bridge run that a peer has superseded and
+retain the movement guard while checking the current run. Bridge pose
+uncertainty now carries its run, dispatch generation and revision through
+unrelated cache writes; a later bridge observation can confirm recovery.
+Browser regressions cover an acknowledged trip, completion, repeated stale
+polls, failed reads, a refused nudge and a confirmed re-center. Cache
+regressions cover observation ordering, storage repair and recovery across
+bridge runs.
