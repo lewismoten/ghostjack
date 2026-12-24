@@ -435,6 +435,23 @@ const lineJson = (request, path, timeoutMs, opts) =>
     timeoutMs,
   );
 
+// A response belongs to a view only while the bridge still proves its own
+// capture stamp at that position. Coordinates alone miss an out-and-back move.
+async function snapshotPoseMatches(request, stamp, view, current, signal) {
+  if (!stamp || request !== bridgeRequest || !current()) return false;
+  try {
+    const proof = await lineJson(
+      request,
+      `/api/snapshot-pose?pan=${view.pan}&tilt=${view.tilt}`,
+      5000,
+      { signal },
+    );
+    return proof === stamp && request === bridgeRequest && current();
+  } catch {
+    return false;
+  }
+}
+
 async function connect(e) {
   e?.preventDefault();
   // A pending Jack-in has no working connection yet, so a resubmission
@@ -734,6 +751,12 @@ let displayedIR = null;
 // since Jack out keeps that same capture on stage without decoding the record
 // again (Q1365). While offline, a newer Forget in any tab clears the picture.
 let displayedCamera = null;
+// Capture proofs belong to the actual in-memory still, never its persisted
+// last-frame record. A decoded restore must obtain a new camera proof.
+const cameraPoseFrames = new WeakMap();
+// A still is shown before its pose is filed (Q1563). Its filing, while the
+// bounded lookup is out, so SET can wait for that still's own proof.
+const cameraPoseFilings = new WeakMap();
 // Keep a rollback observation across a failed Jack-in and restore of the same
 // capture. A different capture can have the same wall time (Q1356, Q1370).
 let lostAgeCapture = null;
@@ -962,7 +985,7 @@ async function snapshot(
   const { cap } = capture;
   const capturePose =
     settling || request.pose.nudges?.size ? null : settledPose();
-  const poseCheck = `/api/snapshot-pose?pan=${pan}&tilt=${tilt}`;
+  const capturePosition = { pan, tilt };
   const captureView = poseKey({ pan, tilt, crop });
   const poseGeneration = request.poseGeneration;
   // Transit snapshots may be displayed, but cannot claim a settled pose for
@@ -1043,22 +1066,37 @@ async function snapshot(
     // A peer can dispatch while the JPEG or its thumbnail is decoding.
     // An unavailable proof leaves this image usable as an ordinary still.
     const verifyPose = async () => {
-      if (!stamp || !poseCurrent()) return false;
-      try {
-        const current = await lineJson(request, poseCheck, 5000, { signal });
-        return current === stamp && poseCurrent();
-      } catch {
-        return false;
-      }
+      const verified = await snapshotPoseMatches(
+        request,
+        stamp,
+        capturePosition,
+        poseCurrent,
+        signal,
+      );
+      // A replacement with an unverified pose cannot leave an older frame
+      // available to SET as if it described the displayed view (Q1562).
+      if (!verified && request.poseFrame?.cap <= cap) delete request.poseFrame;
+      return verified;
     };
     // Only the filing waits for that proof. A slow lookup must not hold
-    // back the picture or the next still (Q1563).
-    filePose(blob, request, capture, {
-      pose: capturePose,
-      crop: sourceCrop,
-      poseCurrent,
-      verifyPose,
-    });
+    // back the picture or the next still (Q1563). SET on this still waits
+    // for this filing, never an older frame's proof (Q1562).
+    const filing = Promise.resolve(
+      filePose(blob, request, capture, {
+        frame,
+        stamp,
+        pose: capturePose,
+        crop: sourceCrop,
+        poseCurrent,
+        verifyPose,
+      }),
+    );
+    cameraPoseFilings.set(frame, filing);
+    const filed = () => {
+      if (cameraPoseFilings.get(frame) === filing)
+        cameraPoseFilings.delete(frame);
+    };
+    filing.then(filed, filed);
     // A valid background frame can update its caches while Live or Tape owns
     // the display. Only the current display owner may show it or report success.
     if (!captureCurrent() || !isCurrent()) return false;
@@ -1126,13 +1164,18 @@ async function filePose(
   blob,
   request,
   capture,
-  { pose, crop, poseCurrent, verifyPose },
+  { frame, stamp, pose, crop, poseCurrent, verifyPose },
 ) {
+  // A failed proof also retires an older cached frame (see verifyPose).
   if (!(await verifyPose())) return;
   const { cap } = capture;
+  // Keep the displayed still's own proof even if a later scan retires
+  // the latest-pose cache. SET will recheck that exact capture's stamp.
+  const poseFrame = { blob, ...capture, pose, stamp };
+  cameraPoseFrames.set(frame, poseFrame);
   // Tape and live can take the stage while this camera capture is in flight.
   if (!request.poseFrame || cap > request.poseFrame.cap)
-    request.poseFrame = { blob, ...capture, pose };
+    request.poseFrame = poseFrame;
   rememberPose(blob, request, capture, poseCurrent, verifyPose);
   if (!crop) paintBlob(blob, request, poseCurrent, cap);
 }
@@ -4681,16 +4724,16 @@ async function surveyPicture(
         const seenIr = ir;
         check();
         if (!blob.size) throw new Error('empty picture');
-        // The bridge's movement state, not only this tab's estimate, must
-        // still place the camera at the stop before anything is painted.
-        if (confirm) {
-          await confirm();
-          check();
-        }
         // Only a picture the browser can read counts as taken.
         const bmp = await createImageBitmap(blob);
         try {
           check();
+          // Decode can outlive a peer's move. Verify this response's stamp
+          // afterward, before the caller can paint or file any pixels (Q1561).
+          if (confirm) {
+            await confirm(r.headers?.get('X-GJ-Snapshot-Pose'));
+            check();
+          }
           return read(bmp, blob, seenIr);
         } finally {
           bmp.close();
@@ -4981,11 +5024,21 @@ async function survey(keyboard) {
           // Read the bridge before the picture is painted or filed: another
           // tab's stopped step, trip or write invalidates it (Q1479). Without
           // that read the picture is not filed (Q1499).
-          async () => {
+          async (stamp) => {
             if (!(await refreshSharedAim(request, current)))
               throw Object.assign(new Error(aimUnavailable), {
                 aimUnavailable: true,
               });
+            if (
+              !(await snapshotPoseMatches(
+                request,
+                stamp,
+                st,
+                atStop,
+                ctl.signal,
+              ))
+            )
+              throw new Error(leftStop);
           },
         );
         if (!current()) return;
@@ -5849,11 +5902,71 @@ function storeShot(n, shot) {
   const request = bridgeRequest;
   if (!request?.shotsReady || !request.ready) return;
   const index = n - 1;
+  // Any newer edit of this slot replaces one still waiting below.
+  const waits = (request.shotWaits ??= []);
+  delete waits[index];
+  const displayed = displayedCamera && !$('snap').hidden;
+  // The still on stage can appear before its pose is filed (Q1563). SET
+  // waits for that still's own bounded lookup instead of refusing it or
+  // trusting an older frame (Q1562), then decides as usual.
+  const filing =
+    shot &&
+    displayed &&
+    !cameraPoseFrames.has(displayedCamera) &&
+    cameraPoseFilings.get(displayedCamera);
+  if (filing) {
+    const wait = { list: request.shotList };
+    waits[index] = wait;
+    setStatus(`Shot ${n} is waiting for this view's position check.`);
+    const resume = () => {
+      if (
+        request !== bridgeRequest ||
+        waits[index] !== wait ||
+        request.shotList !== wait.list
+      )
+        return;
+      delete waits[index];
+      storeShot(n, shot);
+    };
+    filing.then(resume, resume);
+    return;
+  }
+  const candidate = displayed
+    ? cameraPoseFrames.get(displayedCamera)
+    : request.poseFrame;
+  const frame = shot && candidate?.pose === poseKey(shot) ? candidate : null;
+  // SET names the camera still on stage. A verified frame of a different
+  // still, or a still whose pose could not be verified, cannot stand in for it.
+  // Before any camera still is shown, coordinate-only presets remain usable.
+  if (shot && displayed && (!frame || frame.blob !== displayedShot)) {
+    setStatus(
+      `Shot ${n} not saved. Take a fresh Snapshot with a verified position before saving this view.`,
+      true,
+    );
+    return;
+  }
   const list = request.shotList;
   const edit = { pending: !!shot, candidate: null };
   request.slotEdits[index] = edit;
   const current = () =>
     request === bridgeRequest && request.slotEdits[index] === edit;
+  const verifyFrame = async () => {
+    const verified = await snapshotPoseMatches(
+      request,
+      frame.stamp,
+      shot,
+      // The submitted crop is already bound to this frame. A later digital
+      // zoom does not change the physical pose its bridge stamp proves (Q890).
+      () => current() && !request.trip && poseIsSettled(),
+      request.line.signal,
+    );
+    if (!verified) {
+      if (request.poseFrame === frame) delete request.poseFrame;
+      if (displayedCamera && cameraPoseFrames.get(displayedCamera) === frame)
+        cameraPoseFrames.delete(displayedCamera);
+    }
+    return verified;
+  };
   // Compare readback with what the bridge stores, including its name cleanup
   // and coordinate rounding, so normalization alone is not supersession.
   const definition = shot && {
@@ -5864,10 +5977,6 @@ function storeShot(n, shot) {
   };
   // Bind the submitted position to its camera capture before queuing the POST.
   // Its original stamp lets a newer matching frame win during the write (Q792).
-  const frame =
-    shot && request.poseFrame?.pose === poseKey(shot)
-      ? request.poseFrame
-      : null;
   // Without a frame, keep the submit time for the conditional cleanup.
   const cap = frame?.cap ?? captureStamp();
   // ALL planned its route from the old slots, including empty slots at center.
@@ -5903,6 +6012,13 @@ function storeShot(n, shot) {
     const previousRecord = JSON.stringify(readEdit(picsKey(), n));
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
     try {
+      // Queueing a SET is not proof at commit: a peer may have moved since
+      // this exact frame was shown, even if it returned to the same coordinates.
+      if (frame && !(await verifyFrame()))
+        throw new Error(
+          'the view changed; take a fresh Snapshot before saving this view',
+        );
+      if (!current() || request.shotList !== list) return;
       const applied = await saveShot(n, shot, id);
       if (request !== bridgeRequest) return;
       // Another tab published this slot while our response was in flight.
@@ -6038,6 +6154,7 @@ function storeShot(n, shot) {
         request,
         frame,
         () => !request.trip && current(),
+        verifyFrame,
       );
     } else {
       if (shot && candidate) stageShotPic(n, candidate);

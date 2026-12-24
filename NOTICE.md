@@ -1400,6 +1400,15 @@ repair (Q1555). Each tracked nudge reserves room in the shared pending-ID
 journal before dispatch (Q1556). Synthetic browser tests cover failed-read
 reloads and concurrent senders at the journal limit.
 
+OpenAI Codex (`gpt-6.1-sol`) fixed Q1561 and Q1562 from the adversarial review
+of `3c0fe79`. All shots now verifies the response's bridge pose stamp after
+decoding, before publishing its pixels. SET retires rejected pose frames,
+requires the exact displayed camera capture, and rechecks its proof before
+saving the slot and filing its thumbnail. Regressions use a disposable bridge
+and synthetic red and blue JPEGs to cover peer moves away and back, delayed
+delivery and decoding, a displayed mismatch, queued saves, and fresh verified
+captures.
+
 Claude Opus 5.5 (`claude-opus-5-5`) fixed four findings from the adversarial
 review of `3c0fe79` (Q1563–Q1566). An ordinary snapshot is shown as soon as it
 is validated; only its saved-shot and panorama filing waits for the bridge's
@@ -1410,3 +1419,8 @@ polls and always releases the fake camera, and a new test proves a dispatch
 that never happens fails the case and exits cleanly (Q1565). An aim revision at
 the largest safe integer starts a new bridge run ID instead of repeating, and
 an exhausted movement counter refuses the move (Q1566).
+
+Claude Opus 5.5 (`claude-opus-5-5`) merged the Q1561–Q1562 and Q1563–Q1566
+fixes. A snapshot's pose proof is now recorded by its delayed filing, and SET
+on a still whose filing is still out waits for that still's own lookup before
+saving or refusing it.
