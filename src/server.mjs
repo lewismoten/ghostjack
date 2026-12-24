@@ -144,6 +144,8 @@ try {
   if (aim.unconfirmedArrival === true)
     aim.unconfirmedArrival = { pan: aim.pan ?? 0, tilt: aim.tilt ?? 0 };
   if (!isPose(aim.unconfirmedArrival)) delete aim.unconfirmedArrival;
+  if (aim.poseUnknown !== undefined && aim.poseUnknown !== true)
+    aim.poseUnknown = true; // Only a published pose clears it (Q1527).
   // Older records can still list an unmeasured ticket outside the open window.
   if (aim.unmeasured.some((id) => !aim.openMoves.includes(id))) {
     aim.evictedUnmeasured = true;
@@ -209,7 +211,12 @@ const journaled = (attempt) =>
 // Nudges leave a ticket open for the page's measured displacement. For travel
 // the bridge already knows the displacement it sent to the camera.
 function movementReceipt(b, accepted, travel) {
-  if (b.trackAim !== true) return {};
+  if (b.trackAim !== true) {
+    // The camera moved, but nobody will settle its displacement here: the
+    // shared estimate is stale until a pose is published again (Q1527).
+    markPoseUnknown();
+    return {};
+  }
   const ticket = aim.issued + 1;
   const journal = [
     ...(aim.journal ?? []),
@@ -254,6 +261,23 @@ function movementReceipt(b, accepted, travel) {
   return { ticket };
 }
 const MAX_RESETS = 32;
+// The camera may stand anywhere relative to the shared estimate: after an
+// untracked step, or a motor command whose acknowledgment was lost. Goto
+// refuses to plan from it until a re-center or Find limits (a write with a
+// reset ID) or a direct pose write without settlement publishes a new pose.
+function markPoseUnknown() {
+  if (!aim.poseUnknown) commitAim({ ...aim, poseUnknown: true });
+}
+// Why goto cannot plan an absolute trip from the shared estimate, or null.
+function aimUnusable() {
+  if (aim.poseUnknown)
+    return 'the shared position is unknown after an untracked or unacknowledged move; re-center or run Find limits first';
+  if (aim.evictedUnmeasured)
+    return 'a Strip scan step left the shared position unmeasured; run Find limits first';
+  if (aim.openMoves.length)
+    return 'the shared position omits unsettled moves; retry after they are saved';
+  return null;
+}
 // `arrival` is the target of the goto that just dispatched: its endpoint
 // stays unconfirmed until two previews match there.
 function setAim(b, arrival = null) {
@@ -299,6 +323,12 @@ function setAim(b, arrival = null) {
       ...(settle?.reset ? [settle.reset] : []),
     ].slice(-MAX_RESETS),
   };
+  // A re-center, Find limits or a direct pose write names where the camera
+  // is now; an ordinary page save can still omit an untracked step (Q1527).
+  const published =
+    (!settle || settle.reset) &&
+    ![b.pan, b.tilt].some((v) => v === null || v === undefined);
+  if (aim.poseUnknown && (arrival || !published)) n.poseUnknown = true;
   for (const k of AIM_KEYS) {
     if (b[k] === null || b[k] === undefined) continue;
     const v = Number(b[k]);
@@ -318,9 +348,12 @@ function setAim(b, arrival = null) {
     n[k] = Math.round(v * 100) / 100;
   }
   // A re-center names the current spot anew without moving: the pending
-  // target moves into the new coordinates with it.
+  // target moves into the new coordinates with it. So does settling an older
+  // move's ticket: the correction belongs to the same physical arrival, and
+  // must reach the pending target in this same write (Q1528). Later moves
+  // have already retired the target when the camera accepted them.
   const pending = n.unconfirmedArrival;
-  if (!arrival && pending && settle?.reset)
+  if (!arrival && pending && (settle?.reset || tickets.size))
     n.unconfirmedArrival = {
       pan: pending.pan + (n.pan ?? 0) - (aim.pan ?? 0),
       tilt: pending.tilt + (n.tilt ?? 0) - (aim.tilt ?? 0),
@@ -694,17 +727,24 @@ async function dispatchMove(dx, dy, speed, ms, travelId, attempt) {
   }
   const owner = { until: Infinity, ms, travelId };
   movement = owner;
-  // A new step retires an earlier goto's unconfirmed arrival: the guard now
-  // covers this one, and a goto that moves records its own target (Q1526).
-  clearArrival();
   try {
     lastDispatch = performance.now();
     await camera.move(dx, dy, speed);
+  } catch (e) {
+    // Refused before the motor command went out: nothing moved, so the
+    // earlier uncertainty stands (Q1529). Otherwise the camera may have
+    // queued the step: the guard below holds and the position is unknown.
+    if (e?.moveSent !== false) markPoseUnknown();
+    throw e;
   } finally {
     // An uncertain acknowledgment can still mean the camera queued the move.
     owner.until = performance.now() + ms;
     if (movement === owner) saveGuard(owner);
   }
+  // The accepted step retires an earlier goto's unconfirmed arrival: the guard
+  // now covers this one, and a goto that moves records its own target (Q1526).
+  // Only an accepted step does: a failed call keeps it (Q1529).
+  clearArrival();
   return owner;
 }
 
@@ -837,6 +877,11 @@ async function goto(req, res) {
     if (!crop)
       return json(res, 400, { error: 'crop is [x, y, w, h] as fractions' });
   }
+  // An absolute trip is planned from the shared estimate. One that omits a
+  // move (open ticket, untracked or unacknowledged step) would aim wrong and
+  // could take that stale estimate as proof of arrival (Q1527, Q1528).
+  const unusable = aimUnusable();
+  if (unusable) return json(res, 409, { error: unusable });
   const width = media.clampWidth(b.width, 1280);
   const lim = (v, lo, hi) =>
     Math.max(lo ?? -Infinity, Math.min(hi ?? Infinity, v));
