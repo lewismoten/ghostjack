@@ -16550,6 +16550,14 @@ export const surveyRaceCases = [
           localStorage.setItem('gm-pan', '10');
         }, key);
         await other.close();
+        // The two keys reach this page as separate storage updates: wait for
+        // both before taking the snapshot.
+        await page.waitForFunction(
+          (key) =>
+            JSON.parse(localStorage.getItem(key))?.pan === 10 &&
+            localStorage.getItem('gm-pan') === '10',
+          key,
+        );
         expected = await saved();
         assert.equal(expected.pan, 10);
       } else expected = await saved();
@@ -29468,8 +29476,13 @@ const sharedRecordCases = [
           const offline = await attach(peer);
           offline.failRead = true;
           await configureShots(peer, nineShots(0));
-          await offline.connect();
-          await peer.clock.runFor(1200);
+          // A's held write landed after A closed its refused nudge, so the
+          // record still lists that ID. Since Q1537 a peer keeps an ID it has
+          // not seen answered: the reload asks the bridge about it, with the
+          // page's retry delays, before it reads the aim.
+          const connected = offline.connect();
+          for (let i = 0; i < 5; i++) await peer.clock.runFor(1200);
+          await connected;
           if (change === 'calibration') {
             assert.equal(live.evictedUnmeasured, false);
             assert.doesNotMatch(
@@ -29700,6 +29713,257 @@ sharedRecordCases.push([
   },
   60_000,
 ]);
+// ---- Q1537-Q1539: in-flight IDs, retired-boot reads and settled bases ----
+
+// Answer page's aim saves with 503 while its reads still reach the bridge.
+const failAimSaves = (p) =>
+  p.route('**/A/api/aim', (route) =>
+    route.request().method() === 'POST'
+      ? route.fulfill({ status: 503, json: { error: 'offline' } })
+      : route.fallback(),
+  );
+// Forward page's bridge calls to another bridge from now on.
+const forwardTo = (p, request) =>
+  p.route('**/A/api/**', async (route) => {
+    const req = route.request();
+    try {
+      const res = await request(new URL(req.url()).pathname.slice(2), {
+        method: req.method(),
+        body: req.postData() ?? undefined,
+      });
+      await route.fulfill({ status: res.status, json: await res.json() });
+    } catch {
+      await route.abort().catch(() => {});
+    }
+  });
+// The bridge's real one-second movement guard.
+const moveGap = () => new Promise((resolve) => setTimeout(resolve, 1100));
+sharedRecordCases.push(
+  [
+    "Q1537: a peer's cache repair keeps an accepted nudge's pending ID",
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read) => {
+          // A nudges +10; the bridge accepts ticket 1 but A's save fails.
+          await client.connect();
+          await settleFirstSnapshot(page);
+          await failAimSaves(page);
+          await nudgeRight(page);
+          await statusIs(page, /^Nudged/);
+          await page.clock.runFor(1500);
+          assert.deepEqual((await read()).openMoves, [1]);
+          assert.equal((await cachedAim(page, 'A')).moves[0].ticket, 1);
+          // B reloads, picks up ticket 1 and settles it.
+          const peer = await page.context().newPage();
+          await peer.goto(new URL(page.url()).origin);
+          const other = await attach(peer);
+          await other.connect();
+          await settleFirstSnapshot(peer);
+          await peer.clock.runFor(1500);
+          assert.deepEqual((await read()).openMoves, []);
+          // B nudges again; the bridge accepts ticket 2 and B's reply is held.
+          await moveGap();
+          other.holdMove = true;
+          const held = new Promise((resolve) => (other.held = resolve));
+          await nudgeRight(peer);
+          await held;
+          const live = await read();
+          assert.deepEqual(live.openMoves, [2]);
+          const attempt = live.openAttempts[2];
+          assert.ok(attempt);
+          // A rewrites the whole record while B's reply is out: its own
+          // nudge is refused, which closes A's ID and stores A's pose. B's
+          // in-flight ID must survive that write. (Before Q1540 an idle A
+          // also rewrote it here to restore ticket 1; that repair is gone.)
+          await page.waitForFunction((attempt) => {
+            const key = 'gm-aim:' + location.origin + '/A';
+            const record = JSON.parse(localStorage.getItem(key));
+            return record?.pendingMoves?.includes(attempt);
+          }, attempt);
+          await refuseMoves(page);
+          await moveGap();
+          // Count A's own stores of the shared record from here on.
+          await page.evaluate(() => {
+            const key = 'gm-aim:' + location.origin + '/A';
+            const set = Storage.prototype.setItem;
+            globalThis.aimWrites = 0;
+            Storage.prototype.setItem = function (name, value) {
+              if (name === key) globalThis.aimWrites++;
+              return set.call(this, name, value);
+            };
+          });
+          await nudgeRight(page);
+          await statusIs(page, /Move failed: rate limited/);
+          assert.ok(
+            await page.evaluate(() => globalThis.aimWrites > 0),
+            'A stored its pose while B was waiting',
+          );
+          const repaired = await cachedAim(page, 'A');
+          // B leaves before its reply arrives; a new tab reloads.
+          await peer.close();
+          const third = await page.context().newPage();
+          await third.goto(new URL(page.url()).origin);
+          const fresh = await attach(third);
+          await fresh.connect();
+          await settleFirstSnapshot(third);
+          assert.deepEqual(
+            [
+              repaired.pendingMoves,
+              fresh.reconciles.length,
+              await third.locator('#pose').textContent(),
+            ],
+            [[attempt], 1, 'Pan +20 · Tilt 0 (estimated)'],
+          );
+        },
+      );
+    },
+    60_000,
+  ],
+  [
+    "Q1538: a retired bridge's delayed aim read keeps the live warning",
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace, home, oldRequest) => {
+          // A connects to the old run of the bridge.
+          const tab = await page.context().newPage();
+          await tab.goto(new URL(page.url()).origin);
+          const stale = await attach(tab);
+          await stale.connect();
+          await settleFirstSnapshot(tab);
+          const old = await read();
+          // The bridge comes back at this address with an unmeasured step.
+          await withAimBridge(
+            page,
+            { pan: 0, tilt: 0 },
+            async (fresh, attach, read, replace, home, request) => {
+              assert.equal(await remoteUnmeasuredStep(request), 200);
+              const live = await read();
+              assert.notEqual(live.boot, old.boot);
+              assert.deepEqual(live.unmeasured, [1]);
+              // A reconnects. The old run answers its aim read, and the
+              // reply is held (the browser clock is shared by every tab, so
+              // this starts after the last attach moved it forward).
+              let releaseRead;
+              const readHeld = new Promise((resolve) => {
+                tab
+                  .route('**/A/api/aim', async (route) => {
+                    if (route.request().method() !== 'GET')
+                      return route.fallback();
+                    const res = await oldRequest('/api/aim');
+                    const json = await res.json();
+                    await new Promise((release) => {
+                      releaseRead = release;
+                      resolve();
+                    });
+                    await route
+                      .fulfill({ status: res.status, json })
+                      .catch(() => {});
+                  })
+                  .then(() => (reconnect = stale.connect().catch(() => {})));
+              });
+              let reconnect;
+              await readHeld;
+              // B reads the live bridge and publishes its warning.
+              await fresh.connect();
+              await page.clock.runFor(1200);
+              const current = await cachedAim(page, 'A');
+              assert.deepEqual(
+                [current.warningBoot, current.sharedUnmeasured],
+                [live.boot, [1]],
+              );
+              // A's later reads reach the live bridge; its old reply lands
+              // within its read deadline.
+              await forwardTo(tab, request);
+              releaseRead();
+              await reconnect;
+              await tab.clock.runFor(1200);
+              const after = await cachedAim(page, 'A');
+              // A third tab reloads while only GET aim fails.
+              const third = await page.context().newPage();
+              await third.goto(new URL(page.url()).origin);
+              const offline = await attach(third);
+              offline.failRead = true;
+              await offline.connect();
+              await third.clock.runFor(1200);
+              assert.deepEqual(
+                [
+                  after.warningBoot === live.boot,
+                  after.sharedUnmeasured,
+                  (await third.locator('#pose').textContent()).replace(
+                    /\. Run Find.*/,
+                    '',
+                  ),
+                ],
+                [
+                  true,
+                  [1],
+                  'Pan 0 · Tilt 0 (last estimate). Strip scan step unmeasured',
+                ],
+              );
+            },
+          );
+        },
+      );
+    },
+    60_000,
+  ],
+  [
+    "Q1539: a stale tab's write keeps a peer's newer settled base",
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read, replace) => {
+          // A reads pan 0; the bridge then moves to 40 and B reads that.
+          await client.connect();
+          await settleFirstSnapshot(page);
+          assert.equal((await replace({ pan: 40, tilt: 0 })).status, 200);
+          const peer = await page.context().newPage();
+          await peer.goto(new URL(page.url()).origin);
+          const other = await attach(peer);
+          await other.connect();
+          await settleFirstSnapshot(peer);
+          // B nudges +10 and its save fails.
+          await failAimSaves(peer);
+          await nudgeRight(peer);
+          await statusIs(peer, /^Nudged/);
+          await peer.clock.runFor(1500);
+          const accepted = await cachedAim(peer, 'A');
+          assert.deepEqual(
+            [accepted.pan, accepted.moves.map((move) => move.ticket)],
+            [50, [1]],
+          );
+          // A's next nudge is refused.
+          await refuseMoves(page);
+          await nudgeRight(page);
+          await statusIs(page, /Move failed: rate limited/);
+          const kept = await cachedAim(page, 'A');
+          // A fresh tab reloads while only GET aim fails.
+          const third = await page.context().newPage();
+          await third.goto(new URL(page.url()).origin);
+          const offline = await attach(third);
+          offline.failRead = true;
+          await offline.connect();
+          await third.clock.runFor(1200);
+          assert.deepEqual(
+            [
+              kept.pan,
+              kept.moves.map((move) => move.ticket),
+              kept.warningRevision,
+              (await third.locator('#pose').textContent()).replace(/ \(.*/, ''),
+            ],
+            [50, [1], accepted.warningRevision, 'Pan +50 · Tilt 0'],
+          );
+        },
+      );
+    },
+    60_000,
+  ],
+);
 unmeasuredPoseCases.push(...sharedRecordCases);
 
 // Shared browser fixtures for the storage suite.
