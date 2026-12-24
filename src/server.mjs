@@ -130,6 +130,7 @@ let aim = {
   motion: 0,
   untracked: 0,
   openMoves: [],
+  openMoveTimes: {},
   unmeasured: [],
   journal: [],
   resets: [],
@@ -157,6 +158,7 @@ function loadAim(saved) {
     motion: 0,
     untracked: 0,
     openMoves: [],
+    openMoveTimes: {},
     unmeasured: [],
     journal: [],
     resets: [],
@@ -194,6 +196,15 @@ function loadAim(saved) {
     if (tickets(k)) next[k] = [...saved[k]];
     else if (saved[k] !== undefined) evicted = true;
   }
+  // Older records have no per-ticket age. Give them one bounded grace
+  // period, persisted at startup so another restart cannot renew it (Q1545).
+  const now = Date.now();
+  next.openMoveTimes = Object.fromEntries(
+    next.openMoves.map((id) => {
+      const at = saved.openMoveTimes?.[id];
+      return [id, Number.isFinite(at) && at >= 0 ? Math.min(at, now) : now];
+    }),
+  );
   // Older records can still list an unmeasured ticket outside the open window.
   if (next.unmeasured.some((id) => !next.openMoves.includes(id))) {
     evicted = true;
@@ -245,6 +256,7 @@ function persistAim(next) {
   writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
   renameSync(tmp, AIM_FILE);
   aim = next;
+  scheduleMoveExpiry();
   return aim;
 }
 // A random ID for this run of the bridge. Pages compare revision and issued
@@ -261,6 +273,7 @@ function aimView(record) {
       .map(({ ticket, attempt }) => [ticket, attempt]),
   );
   delete shared.journal;
+  delete shared.openMoveTimes;
   delete shared.unconfirmedArrival;
   return shared;
 }
@@ -273,6 +286,7 @@ function commitAim(next) {
     return persistAim(next);
   } catch (e) {
     aim = next;
+    scheduleMoveExpiry();
     console.error(`aim write failed (${e.code ?? 'error'}); retrying`);
     retryAim();
     return aim;
@@ -291,6 +305,44 @@ function retryAim() {
   aimRetry.unref();
 }
 const MAX_OPEN_MOVES = 32;
+const OPEN_MOVE_TIMEOUT_MS = 60_000;
+let moveExpiry = null;
+function scheduleMoveExpiry() {
+  clearTimeout(moveExpiry);
+  moveExpiry = null;
+  if (!aim.openMoves.length) return;
+  const oldest = Math.min(...Object.values(aim.openMoveTimes));
+  moveExpiry = setTimeout(
+    () => {
+      moveExpiry = null;
+      const expired = new Set(
+        aim.openMoves.filter(
+          (id) => Date.now() - aim.openMoveTimes[id] >= OPEN_MOVE_TIMEOUT_MS,
+        ),
+      );
+      if (!expired.size) return scheduleMoveExpiry();
+      const openMoves = aim.openMoves.filter((id) => !expired.has(id));
+      // Silence cannot confirm a displacement. Retire the receipt but keep
+      // goto blocked until a new origin is published, with a fresh revision
+      // so an older in-flight save cannot erase the uncertainty (Q1545).
+      commitAim({
+        ...aim,
+        openMoves,
+        openMoveTimes: Object.fromEntries(
+          openMoves.map((id) => [id, aim.openMoveTimes[id]]),
+        ),
+        unmeasured: aim.unmeasured.filter((id) => !expired.has(id)),
+        poseUnknown: true,
+        updated: Date.now(),
+        revision: aim.revision + 1,
+        writer: undefined,
+      });
+    },
+    Math.max(0, oldest + OPEN_MOVE_TIMEOUT_MS - Date.now()),
+  );
+  moveExpiry.unref();
+}
+if (aim.openMoves.length) commitAim(aim);
 // Accepted movements by the page's movement ID, so a page whose reply was lost
 // can still learn the displacement and ticket, even after a restart (Q1227).
 const MAX_JOURNAL = 64;
@@ -327,8 +379,8 @@ function movementReceipt(b, accepted, travel) {
     });
     return { ticket, aim: aimView(shared) };
   }
-  // A receipt whose reply was lost is never settled (Q1210). Keep only the
-  // newest tickets so the record stays bounded; a page still holding a pruned
+  // A receipt whose reply was lost may never be settled (Q1210). Bound its
+  // age as well as the ticket window (Q1545); a page still holding a retired
   // ticket drops it on its next read instead of replaying it.
   // A Strip scan step's displacement is known only once a picture measures
   // it. Its ticket stays unmeasured here, for every browser and device, until
@@ -342,6 +394,12 @@ function movementReceipt(b, accepted, travel) {
     ...aim,
     issued: ticket,
     openMoves,
+    openMoveTimes: Object.fromEntries(
+      openMoves.map((id) => [
+        id,
+        id === ticket ? Date.now() : aim.openMoveTimes[id],
+      ]),
+    ),
     unmeasured,
     evictedUnmeasured,
     journal,
@@ -382,6 +440,8 @@ function setAim(b, arrival = null) {
       !settle.tickets.every(Number.isSafeInteger) ||
       (settle.reset !== undefined &&
         (typeof settle.reset !== 'string' || !WRITE_ID.test(settle.reset))) ||
+      (settle.measuredThrough !== undefined &&
+        (!settle.reset || !isCount(settle.measuredThrough))) ||
       (settle.untracked !== undefined && !isCount(settle.untracked)))
   )
     throw Object.assign(new Error('invalid aim settlement'), { code: 400 });
@@ -389,6 +449,8 @@ function setAim(b, arrival = null) {
   if (
     settle &&
     (settle.revision !== aim.revision ||
+      (settle.measuredThrough !== undefined &&
+        settle.measuredThrough > aim.issued) ||
       ((tickets.size || settle.boot !== undefined) &&
         settle.boot !== AIM_BOOT) ||
       !settle.tickets.every((id) => aim.openMoves.includes(id)) ||
@@ -402,6 +464,19 @@ function setAim(b, arrival = null) {
         settle.untracked !== aim.untracked))
   )
     throw Object.assign(new Error('aim changed'), { code: 409 });
+  // A reset only supersedes displacements when it actually names a pose.
+  const published =
+    (!settle || settle.reset) &&
+    ![b.pan, b.tilt].some((v) => v === null || v === undefined);
+  const resetThrough = settle?.reset
+    ? (settle.measuredThrough ?? aim.issued)
+    : null;
+  // A new origin supersedes every older displacement, including a tracked
+  // nudge whose reply nobody received. A measured reset covers only its
+  // observed ticket prefix; a legacy re-center covers the current read.
+  if (settle?.reset && published)
+    for (const id of aim.openMoves) if (id <= resetThrough) tickets.add(id);
+  const openMoves = aim.openMoves.filter((id) => !tickets.has(id));
   const n = {
     updated: Date.now(),
     revision: aim.revision + 1,
@@ -410,7 +485,10 @@ function setAim(b, arrival = null) {
     untracked: aim.untracked,
     unconfirmedArrival: arrival ?? aim.unconfirmedArrival,
     ...(settle?.writer && { writer: settle.writer }),
-    openMoves: aim.openMoves.filter((id) => !tickets.has(id)),
+    openMoves,
+    openMoveTimes: Object.fromEntries(
+      openMoves.map((id) => [id, aim.openMoveTimes[id]]),
+    ),
     unmeasured: aim.unmeasured.filter((id) => !tickets.has(id)),
     // Evicted tickets cannot be named again. Only Find limits measuring a
     // new origin clears this flag. Re-center also has a reset ID, and a
@@ -428,10 +506,16 @@ function setAim(b, arrival = null) {
   };
   // A re-center, Find limits or a direct pose write names where the camera
   // is now; an ordinary page save can still omit an untracked step (Q1527).
-  const published =
-    (!settle || settle.reset) &&
-    ![b.pan, b.tilt].some((v) => v === null || v === undefined);
-  if (aim.poseUnknown && (arrival || !published)) n.poseUnknown = true;
+  // An expired ticket is no longer in openMoves. A reset measured before
+  // later tickets were issued cannot vouch for their displacement even if
+  // they have expired in the meantime (Q1545).
+  if (
+    aim.poseUnknown &&
+    (arrival ||
+      !published ||
+      (resetThrough !== null && resetThrough < aim.issued))
+  )
+    n.poseUnknown = true;
   for (const k of AIM_KEYS) {
     if (b[k] === null || b[k] === undefined) continue;
     const v = Number(b[k]);

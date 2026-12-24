@@ -1324,3 +1324,14 @@ stores the settled coordinates with their run, revision and tickets, and a
 writer starts from the latest of these before adding outstanding displacements
 once each (Q1539). Browser regressions cover a held peer reply, a delayed read
 from a retired run and unequal tab starting positions.
+
+Claude Opus 5.5 (`claude-opus-5-5`), in the adversarial review of dc7fa7b,
+found that orphaned nudge tickets permanently blocked goto and that the real
+camera adapter retried motor commands after a lost acknowledgment. OpenAI Codex
+(GPT-6) fixed both (Q1545, Q1546). An origin reset retires all covered tickets,
+and open tickets expire after 60 seconds into an unknown pose that a re-center
+can clear. Ticket deadlines persist across restarts. The camera adapter refuses
+to resend a dispatched motor command and reports whether it was sent; safe
+session recovery for reads remains available. Regressions cover reset recovery,
+ticket boundaries and expiration, and the real adapter's lost-reply path with a
+synthetic transport.

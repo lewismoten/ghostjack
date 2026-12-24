@@ -412,6 +412,361 @@ function failingMoves(f) {
   f.write('camera.mjs', patched);
 }
 
+// Keep the real adapter's enqueue/withSession/run/call/move chain. Only the
+// Keychain and Chromium transport are synthetic; a second motor send would
+// succeed, exposing a blind retry as a false successful bridge response.
+function realMotorMoves(f, failure) {
+  copyFileSync(f.path('camera.mjs'), f.path('fake-camera.mjs'));
+  f.write(
+    'camera.mjs',
+    `import childProcess from 'node:child_process';
+import { appendFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { chromium } from ${JSON.stringify(import.meta.resolve('playwright-core'))};
+export { snapshot, streamUrl, talkUrl } from './fake-camera.mjs';
+const mark = (name) => appendFileSync(new URL(name, import.meta.url), '1');
+childProcess.execFile = (_cmd, args, _options, done) =>
+  done(null, args.includes('-w') ? 'fixture' : '"acct"<blob>="fixture"');
+syncBuiltinESMExports();
+let motorCommands = 0;
+const page = {
+  goto() {}, waitForTimeout() {}, isEnabled() {}, click() {}, fill() {},
+  waitForFunction() {},
+  evaluate(_fn, args) {
+    if (!Array.isArray(args)) return;
+    if (args[1] !== 'ccm_ptz_ctl') return {};
+    mark('move-request');
+    if (++motorCommands === 1) {
+      if (${JSON.stringify(failure)} === 'throw')
+        throw new Error('page lost after send');
+      return { ret: { code: ${JSON.stringify(failure)} } };
+    }
+    return {};
+  },
+};
+chromium.launch = async () => {
+  mark('sign-ins');
+  return { newPage: () => page, close() {} };
+};
+export { move, shutdown } from ${JSON.stringify(new URL('src/camera.mjs', root).href)};
+`,
+  );
+}
+
+for (const reset of ['re-center', 'Find limits']) {
+  for (const restart of [false, true]) {
+    test(`Q1545 ${reset} clears an orphaned tracked ticket${restart ? ' after restart' : ''} and permits goto`, async (t) => {
+      const f = fixture(t);
+      let bridge = await f.bridge();
+      const response = await bridge.api('move', { dx: 10, trackAim: true });
+      assert.equal(response.status, 200);
+      const { ticket } = await response.json();
+      assert.equal(ticket, 1);
+      // Nobody settles this receipt, as when its reply never reaches a page.
+      if (restart) {
+        await bridge.stop();
+        bridge = await f.bridge();
+      }
+      const shared = await aimNow(bridge.api);
+      assert.deepEqual(shared.openMoves, [ticket]);
+      const refused = await gotoAt(bridge.api, 1);
+      assert.equal(refused.status, 409);
+      const centered = await bridge.api('aim', {
+        pan: 0,
+        tilt: 0,
+        settle: {
+          boot: shared.boot,
+          revision: shared.revision,
+          tickets: [],
+          reset: 'new-center',
+          ...(reset === 'Find limits' && {
+            measuredThrough: shared.issued,
+            untracked: shared.untracked,
+          }),
+        },
+      });
+      assert.equal(centered.status, 200);
+      assert.deepEqual((await centered.json()).openMoves, []);
+      await bridge.stop();
+      bridge = await f.bridge();
+      await sleep(1100);
+      assert.deepEqual((await aimNow(bridge.api)).openMoves, []);
+      assert.equal((await gotoAt(bridge.api, 1)).status, 200);
+      assert.equal(count(f, 'move-request'), 2);
+    });
+  }
+}
+
+test('Q1545 a measured reset supersedes tracked and unmeasured tickets but keeps later tickets', async (t) => {
+  const f = fixture(t);
+  const { api } = await f.bridge();
+  for (const unmeasured of [false, true, false]) {
+    assert.equal(
+      (await api('move', { dx: 10, trackAim: true, unmeasured })).status,
+      200,
+    );
+    await sleep(1100);
+  }
+  const shared = await aimNow(api);
+  const centered = await api('aim', {
+    pan: 0,
+    tilt: 0,
+    settle: {
+      boot: shared.boot,
+      revision: shared.revision,
+      tickets: [],
+      reset: 'measured-center',
+      measuredThrough: 2,
+      untracked: shared.untracked,
+    },
+  });
+  assert.equal(centered.status, 200);
+  const remaining = await centered.json();
+  assert.deepEqual([remaining.openMoves, remaining.unmeasured], [[3], []]);
+  assert.equal((await gotoAt(api, 1)).status, 409);
+  assert.equal(
+    (
+      await api('aim', {
+        pan: 10,
+        tilt: 0,
+        settle: {
+          boot: remaining.boot,
+          revision: remaining.revision,
+          tickets: [3],
+        },
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await gotoAt(api, 11)).status, 200);
+});
+
+test('Q1545 an orphan expires into poseUnknown at its persisted deadline and re-center permits goto', async (t) => {
+  const f = fixture(t);
+  let bridge = await f.bridge();
+  assert.equal(
+    (await bridge.api('move', { dx: 10, trackAim: true })).status,
+    200,
+  );
+  const issuedAt = savedAim(f).openMoveTimes?.[1];
+  assert.ok(Number.isFinite(issuedAt));
+  assert.ok(Math.abs(Date.now() - issuedAt) < 4000);
+  await bridge.stop();
+  const saved = savedAim(f);
+  // Advance this ticket to just before its deadline without a minute's sleep.
+  // The restarted bridge must retain the deadline rather than renew its age.
+  saved.openMoveTimes[1] = Date.now() - 58_000;
+  f.write('.config/ghostjack/aim.json', JSON.stringify(saved));
+  bridge = await f.bridge();
+  assert.deepEqual((await aimNow(bridge.api)).openMoves, [1]);
+  await until(() => savedAim(f).poseUnknown === true);
+  const expired = await aimNow(bridge.api);
+  assert.deepEqual([expired.openMoves, expired.poseUnknown], [[], true]);
+  assert.deepEqual(savedAim(f).openMoveTimes, {});
+  assert.ok(expired.revision > saved.revision);
+  assert.equal((await gotoAt(bridge.api, 1)).status, 409);
+  const centered = await bridge.api('aim', {
+    pan: 0,
+    tilt: 0,
+    settle: {
+      boot: expired.boot,
+      revision: expired.revision,
+      tickets: [],
+      reset: 'expired-center',
+    },
+  });
+  assert.equal(centered.status, 200);
+  assert.equal((await centered.json()).poseUnknown, undefined);
+  assert.equal((await gotoAt(bridge.api, 1)).status, 200);
+});
+
+test('Q1545 a legacy ticket gets one persisted grace period across restarts', async (t) => {
+  const f = fixture(t);
+  f.write(
+    '.config/ghostjack/aim.json',
+    JSON.stringify({ pan: 0, tilt: 0, issued: 1, openMoves: [1] }),
+  );
+  let bridge = await f.bridge();
+  const at = savedAim(f).openMoveTimes[1];
+  assert.ok(Number.isFinite(at) && Math.abs(Date.now() - at) < 4000);
+  await bridge.stop();
+  bridge = await f.bridge();
+  assert.equal(savedAim(f).openMoveTimes[1], at);
+  const shared = await aimNow(bridge.api);
+  assert.deepEqual(shared.openMoves, [1]);
+  assert.equal(shared.poseUnknown, undefined);
+});
+
+test('Q1545 expiration retires only old tickets and requires a reset covering the unknown pose', async (t) => {
+  const f = fixture(t);
+  f.write(
+    '.config/ghostjack/aim.json',
+    JSON.stringify({
+      pan: 0,
+      tilt: 0,
+      issued: 3,
+      openMoves: [1, 2, 3],
+      unmeasured: [1, 2, 3],
+      openMoveTimes: {
+        1: Date.now() - 60_100,
+        2: Date.now(),
+        3: Date.now() - 60_100,
+      },
+    }),
+  );
+  const { api } = await f.bridge();
+  await until(() => savedAim(f).poseUnknown === true);
+  const shared = await aimNow(api);
+  assert.deepEqual([shared.openMoves, shared.unmeasured], [[2], [2]]);
+  assert.deepEqual(Object.keys(savedAim(f).openMoveTimes), ['2']);
+  const settled = await api('aim', {
+    pan: 10,
+    tilt: 0,
+    settle: { boot: shared.boot, revision: shared.revision, tickets: [2] },
+  });
+  assert.equal(settled.status, 200);
+  const remaining = await settled.json();
+  assert.deepEqual([remaining.openMoves, remaining.poseUnknown], [[], true]);
+  assert.equal((await gotoAt(api, 11)).status, 409);
+  // The later ticket already expired, but an older measurement still cannot
+  // account for it by rebasing its revision. A current re-center can.
+  const oldReset = await api('aim', {
+    pan: 0,
+    tilt: 0,
+    settle: {
+      boot: remaining.boot,
+      revision: remaining.revision,
+      tickets: [],
+      reset: 'older-measurement',
+      measuredThrough: 1,
+    },
+  });
+  assert.equal(oldReset.status, 200);
+  const stale = await oldReset.json();
+  assert.equal(stale.poseUnknown, true);
+  assert.equal((await gotoAt(api, 1)).status, 409);
+  assert.equal(
+    (
+      await api('aim', {
+        pan: 0,
+        tilt: 0,
+        settle: {
+          boot: remaining.boot,
+          revision: stale.revision,
+          tickets: [],
+          reset: 'old-center',
+        },
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await gotoAt(api, 1)).status, 200);
+});
+
+test('Q1545 reset ticket boundaries are validated and zero never supersedes a later ticket', async (t) => {
+  const f = fixture(t);
+  const { api } = await f.bridge();
+  assert.equal((await api('move', { dx: 10, trackAim: true })).status, 200);
+  const shared = await aimNow(api);
+  const body = {
+    pan: 0,
+    tilt: 0,
+    settle: {
+      boot: shared.boot,
+      revision: shared.revision,
+      tickets: [],
+      reset: 'bounded-center',
+    },
+  };
+  for (const measuredThrough of [-1, 1.5, '1', null, 2]) {
+    assert.equal(
+      (
+        await api('aim', {
+          ...body,
+          settle: { ...body.settle, measuredThrough },
+        })
+      ).status,
+      measuredThrough === 2 ? 409 : 400,
+    );
+    assert.deepEqual(await aimNow(api), shared);
+  }
+  const reset = await api('aim', {
+    ...body,
+    settle: { ...body.settle, measuredThrough: 0 },
+  });
+  assert.equal(reset.status, 200);
+  assert.deepEqual((await reset.json()).openMoves, [1]);
+  assert.equal((await gotoAt(api, 1)).status, 409);
+});
+
+for (const failure of ['timeout', 'empty', 'throw']) {
+  test(`Q1546 real camera.move never retries a sent motor command after ${failure}`, async (t) => {
+    const f = fixture(t);
+    realMotorMoves(f, failure);
+    let bridge = await f.bridge();
+    const response = await bridge.api('travel', { dx: 80, trackAim: true });
+    assert.equal(response.status, 502);
+    assert.match((await response.json()).error, /ccm_ptz_ctl failed|page lost/);
+    assert.equal(count(f, 'move-request'), 1);
+    assert.equal(count(f, 'sign-ins'), 1);
+    assert.equal(savedAim(f).poseUnknown, true);
+    assert.equal((await bridge.api('move', { dx: 10 })).status, 429);
+    await bridge.stop();
+    bridge = await f.bridge();
+    assert.equal((await aimNow(bridge.api)).poseUnknown, true);
+    assert.equal((await gotoAt(bridge.api, 1)).status, 409);
+    assert.equal(count(f, 'move-request'), 1);
+  });
+}
+
+test('Q1546 real camera.move tags pre-send failures and read-only calls still retry safely', async (t) => {
+  let signIns = 0;
+  let motorCommands = 0;
+  let reads = 0;
+  const page = {
+    goto() {},
+    waitForTimeout() {},
+    isEnabled() {},
+    click() {},
+    fill() {},
+    waitForFunction() {},
+    evaluate(_fn, args) {
+      if (!Array.isArray(args)) return;
+      if (args[1] === 'ccm_ptz_ctl') motorCommands++;
+      if (args[1] === 'ccm_info_get' && ++reads === 1)
+        return { ret: { code: 'timeout' } };
+      return {};
+    },
+  };
+  const keychain = t.mock.method(
+    childProcess,
+    'execFile',
+    (_cmd, args, _options, done) =>
+      done(null, args.includes('-w') ? 'fixture' : '"acct"<blob>="fixture"'),
+  );
+  syncBuiltinESMExports();
+  t.mock.method(chromium, 'launch', async () => {
+    if (++signIns === 1) throw new Error('sign-in unavailable');
+    return { newPage: () => page, close() {} };
+  });
+  const camera = await import(new URL('src/camera.mjs', root));
+  try {
+    await assert.rejects(camera.move(10, 0), (e) => e.moveSent === false);
+    assert.equal(motorCommands, 0);
+    // An explicit later move can acquire a session after the failed sign-in.
+    await camera.move(10, 0);
+    assert.equal(motorCommands, 1);
+    await camera.raw('ccm_info_get');
+    assert.equal(reads, 2);
+    assert.equal(signIns, 3);
+    assert.equal(motorCommands, 1);
+  } finally {
+    await camera.shutdown();
+    keychain.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test('Q1527 a peer nudge still awaiting measurement blocks a goto planned from the old estimate', async (t) => {
   const f = fixture(t);
   f.write('fail-thumb', 'always');
