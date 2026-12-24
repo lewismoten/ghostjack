@@ -1088,8 +1088,14 @@ const assertArrowsDisabled = async (page) => {
 const emptySnapshotFailed = () =>
   document.getElementById('status').textContent ===
   'Lost the angle. Snapshot failed: empty snapshot response';
+// A click queues admission before dispatch. Wait for the short reservation,
+// independently of the movement response, which a case can hold or drop.
 const nudgeRight = (page) =>
-  page.locator('.pad [data-dx="10"][data-dy="0"]').evaluate((b) => b.click());
+  page.locator('.pad [data-dx="10"][data-dy="0"]').evaluate(async (button) => {
+    button.click();
+    const bridge = document.getElementById('addr').value.replace(/\/+$/, '');
+    await navigator.locks?.request('gm-aim-pending:' + bridge + '#', () => {});
+  });
 // A readable, still Live picture: white left half, black right half. Frame
 // callbacks are held so a test can choose which attempt's picture "arrives".
 // probe.liveShift (0 to 127) moves both halves that many gray levels toward
@@ -2141,7 +2147,7 @@ const aimReconciliationCases = [
         assert.equal(await focused(expectedFocus), true);
 
         await page.keyboard.press('Enter');
-        assert.equal(await page.evaluate(() => globalThis.probe.moves), 2);
+        await page.waitForFunction(() => globalThis.probe.moves === 2);
         assert.equal(await focused(expectedFocus), true);
       },
     ]),
@@ -2191,6 +2197,7 @@ const aimReconciliationCases = [
         // A fresh press on the now-available arrow still nudges once.
         const step = target === 'same arrow' ? [10, 0] : [0, -10];
         await page.keyboard.press('Space');
+        await page.waitForFunction(() => globalThis.probe.moves === 2);
         assert.deepEqual(await moves(), [[10, 0], step]);
         assert.equal(await focused(), true);
       },
@@ -30105,17 +30112,31 @@ sharedRecordCases.push(
     },
     60_000,
   ],
-  [
-    "Q1539: a stale tab's write keeps a peer's newer settled base",
+  ...[true, false].map((calibrated) => [
+    `Q1539/Q1555: a stale tab keeps the newer settled base ${calibrated ? 'with' : 'without'} calibration`,
     async (page) => {
       await withAimBridge(
         page,
-        { pan: 0, tilt: 0 },
+        { ...measuredAim, pan: 0, tilt: 0, panMin: -10, panMax: 10, fovH: 50 },
         async (client, attach, read, replace) => {
           // A reads pan 0; the bridge then moves to 40 and B reads that.
           await client.connect();
           await settleFirstSnapshot(page);
-          assert.equal((await replace({ pan: 40, tilt: 0 })).status, 200);
+          const limits = calibrated
+            ? {
+                panMin: -100,
+                panMax: 100,
+                tiltMin: -20,
+                tiltMax: 20,
+              }
+            : null;
+          const lens = calibrated
+            ? { fovH: 70, fovV: 40, tiltDegPerUnit: 1 }
+            : null;
+          assert.equal(
+            (await replace({ pan: 40, tilt: 0, ...limits, ...lens })).status,
+            200,
+          );
           const peer = await page.context().newPage();
           await peer.goto(new URL(page.url()).origin);
           const other = await attach(peer);
@@ -30131,6 +30152,7 @@ sharedRecordCases.push(
             [accepted.pan, accepted.moves.map((move) => move.ticket)],
             [50, [1]],
           );
+          await peer.close();
           // A's next nudge is refused.
           await refuseMoves(page);
           await nudgeRight(page);
@@ -30148,15 +30170,142 @@ sharedRecordCases.push(
               kept.pan,
               kept.moves.map((move) => move.ticket),
               kept.warningRevision,
+              kept.limits,
+              kept.lens,
               (await third.locator('#pose').textContent()).replace(/ \(.*/, ''),
             ],
-            [50, [1], accepted.warningRevision, 'Pan +50 · Tilt 0'],
+            [
+              50,
+              [1],
+              accepted.warningRevision,
+              limits,
+              lens,
+              'Pan +50 · Tilt 0',
+            ],
           );
+          assert.equal(await third.locator('#range').isHidden(), !calibrated);
+          if (calibrated)
+            assert.match(
+              await third.locator('#range').getAttribute('aria-label'),
+              /Estimated pan 75 percent across\./,
+            );
         },
       );
     },
     60_000,
+  ]),
+  [
+    'Q1554: a successful legacy aim read supplies the cached and reloaded pose',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 40, tilt: 0 },
+        async (client, attach) => {
+          await client.connect();
+          assert.equal((await cachedAim(page, 'A')).base.pan, 40);
+          await page.route('**/A/api/aim', (route) =>
+            route.fulfill({ json: { pan: 7, tilt: 3, updated: 1 } }),
+          );
+          await client.connect();
+          await assertAim(page, 7, 3);
+          assert.equal((await cachedAim(page, 'A')).base, null);
+          const third = await page.context().newPage();
+          await third.goto(new URL(page.url()).origin);
+          const offline = await attach(third);
+          offline.failRead = true;
+          await offline.connect();
+          await assertAim(third, 7, 3);
+        },
+      );
+    },
   ],
+  ...[
+    [63, 1],
+    [64, 1],
+    [63, 2],
+    [63, 2, true],
+  ].map(([count, senders, withoutLocks]) => [
+    `Q1556: ${senders} sender(s) reserve capacity with ${count} pending IDs${withoutLocks ? ' without Web Locks' : ''}`,
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read) => {
+          await client.connect();
+          await settleFirstSnapshot(page);
+          const peer = await page.context().newPage();
+          await peer.goto(new URL(page.url()).origin);
+          const tabs = [page],
+            clients = [client];
+          if (senders === 2) {
+            const other = await attach(peer);
+            await other.connect();
+            await settleFirstSnapshot(peer);
+            tabs.push(peer);
+            clients.push(other);
+          }
+          if (withoutLocks) {
+            for (const tab of tabs)
+              await tab.evaluate(() => {
+                Object.defineProperty(navigator, 'locks', { value: undefined });
+              });
+          }
+          const ids = Array.from({ length: count }, (_, i) => 'pending-' + i);
+          await peer.evaluate((ids) => {
+            const key = 'gm-aim:' + location.origin + '/A';
+            const stored = JSON.parse(localStorage.getItem(key));
+            localStorage.setItem(
+              key,
+              JSON.stringify({ ...stored, pendingMoves: ids }),
+            );
+          }, ids);
+          const held = clients.map((c, i) => {
+            c.holdMove = true;
+            return new Promise((resolve) => (c.held = () => resolve(i)));
+          });
+          try {
+            await Promise.all(tabs.map(nudgeRight));
+            const winner = count === 64 ? -1 : await Promise.race(held);
+            for (const [i, tab] of tabs.entries()) {
+              if (i !== winner)
+                await statusIs(tab, /pending nudge journal is full/i);
+            }
+            const live = await read();
+            const admitted = winner >= 0;
+            assert.deepEqual(live.openMoves, admitted ? [1] : []);
+            assert.deepEqual(
+              clients.flatMap((c) => c.movements),
+              admitted ? [['/api/move', 200]] : [],
+            );
+            const kept = await cachedAim(page, 'A');
+            const attempt = live.openAttempts?.[1];
+            assert.deepEqual(
+              kept.pendingMoves.toSorted(),
+              (admitted ? [...ids, attempt] : ids).toSorted(),
+            );
+            const journal = await page.evaluate(() =>
+              Object.keys(localStorage).filter((k) =>
+                k.startsWith('gm-aim-pending:'),
+              ),
+            );
+            assert.deepEqual(
+              journal,
+              admitted
+                ? [
+                    'gm-aim-pending:' +
+                      new URL(page.url()).origin +
+                      '/A#' +
+                      attempt,
+                  ]
+                : [],
+            );
+          } finally {
+            for (const c of clients) c.release?.();
+          }
+        },
+      );
+    },
+  ]),
   [
     "Q1549: an overlapping cleanup write keeps an accepted nudge's recovery ID",
     async (page) => {

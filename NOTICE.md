@@ -1385,3 +1385,10 @@ Claude Opus 5.5 (`claude-opus-5-5`) merged Q1552–Q1553 with Q1548–Q1551: a
 read's run (Q1551) and its freshness at receipt (Q1553) now pass together
 through `reconcileAim`, so the shared observation is taken with both in force,
 and trip polls carry the run they were sent under like every other aim read.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed three aim-cache findings from the
+adversarial review of `ed17d84`. A successful legacy read retires the old
+settled base (Q1554). A settled pose carries its range and lens through cache
+repair (Q1555). Each tracked nudge reserves room in the shared pending-ID
+journal before dispatch (Q1556). Synthetic browser tests cover failed-read
+reloads and concurrent senders at the journal limit.
