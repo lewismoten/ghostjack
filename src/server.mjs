@@ -291,11 +291,18 @@ let AIM_BOOT = randomBytes(6).toString('hex');
 // largest one adding one repeats a value, so a snapshot stamp and a page's
 // revision check could not tell two positions apart. At that limit, start a
 // new run ID, as a restart would, and count again from one (Q1566).
+// This only proposes the pair: a write that is refused or fails to save must
+// leave the run ID alone, so callers adopt the boot once the write has been
+// committed (Q1567).
 function nextRevision() {
-  if (aim.revision < Number.MAX_SAFE_INTEGER) return aim.revision + 1;
-  AIM_BOOT = randomBytes(6).toString('hex');
+  if (aim.revision < Number.MAX_SAFE_INTEGER)
+    return { revision: aim.revision + 1, boot: AIM_BOOT };
+  return { revision: 1, boot: randomBytes(6).toString('hex') };
+}
+function adoptBoot(boot) {
+  if (boot === AIM_BOOT) return;
+  AIM_BOOT = boot;
   nudgeRevisions = undefined;
-  return 1;
 }
 // A page needs the journal owner of each still-open ticket after a restart.
 // Closed attempts and the movement history stay on the bridge.
@@ -370,6 +377,7 @@ function scheduleMoveExpiry() {
       // Silence cannot confirm a displacement. Retire the receipt but keep
       // goto blocked until a new origin is published, with a fresh revision
       // so an older in-flight save cannot erase the uncertainty (Q1545).
+      const { revision, boot } = nextRevision();
       commitAim({
         ...aim,
         openMoves,
@@ -377,9 +385,10 @@ function scheduleMoveExpiry() {
         unmeasured: aim.unmeasured.filter((id) => !expired.has(id)),
         poseUnknown: true,
         updated: Date.now(),
-        revision: nextRevision(),
+        revision,
         writer: undefined,
       });
+      adoptBoot(boot);
     },
     Math.max(0, Math.ceil(oldest - performance.now())),
   );
@@ -413,16 +422,18 @@ function movementReceipt(b, accepted, travel) {
   if (travel) {
     // Travel has a known, clamped displacement. Commit the endpoint and its
     // ticket together before replying, even if the page has already gone away.
+    const { revision, boot } = nextRevision();
     const shared = commitAim({
       ...aim,
       pan: (aim.pan ?? b.origin?.pan ?? 0) + accepted.dx,
       tilt: (aim.tilt ?? b.origin?.tilt ?? 0) + accepted.dy,
       updated: Date.now(),
-      revision: nextRevision(),
+      revision,
       writer: undefined,
       issued: ticket,
       journal,
     });
+    adoptBoot(boot);
     return { ticket, aim: aimView(shared) };
   }
   // A receipt whose reply was lost may never be settled (Q1210). Bound its
@@ -437,8 +448,7 @@ function movementReceipt(b, accepted, travel) {
     aim.evictedUnmeasured || unmeasured.length < aim.unmeasured.length;
   if (b.unmeasured === true) unmeasured.push(ticket);
   const evicted = aim.openMoves.length >= MAX_OPEN_MOVES;
-  const boot = AIM_BOOT;
-  const revision = nextRevision();
+  const { revision, boot } = nextRevision();
   // A new run ID starts a new interval at this revision (Q1566).
   const base =
     boot !== AIM_BOOT
@@ -446,7 +456,6 @@ function movementReceipt(b, accepted, travel) {
       : nudgeRevisions?.latest === aim.revision
         ? nudgeRevisions.base
         : aim.revision;
-  nudgeRevisions = evicted ? undefined : { base, latest: revision };
   commitAim({
     ...aim,
     issued: ticket,
@@ -461,6 +470,8 @@ function movementReceipt(b, accepted, travel) {
     evictedUnmeasured,
     journal,
   });
+  adoptBoot(boot);
+  nudgeRevisions = evicted ? undefined : { base, latest: revision };
   return { ticket, boot: AIM_BOOT };
 }
 const MAX_RESETS = 32;
@@ -542,9 +553,11 @@ function setAim(b, arrival = null) {
   if (settle?.reset && published)
     for (const id of aim.openMoves) if (id <= resetThrough) tickets.add(id);
   const openMoves = aim.openMoves.filter((id) => !tickets.has(id));
+  // Rotating the run ID waits until this write is saved (Q1567).
+  const { revision, boot } = nextRevision();
   const n = {
     updated: Date.now(),
-    revision: nextRevision(),
+    revision,
     issued: aim.issued,
     motion: aim.motion,
     untracked: aim.untracked,
@@ -610,7 +623,9 @@ function setAim(b, arrival = null) {
       tilt: pending.tilt + (n.tilt ?? 0) - (aim.tilt ?? 0),
     };
   if (!isMarker(n.unconfirmedArrival)) delete n.unconfirmedArrival;
-  return arrival ? commitAim(n) : persistAim(n);
+  const saved = arrival ? commitAim(n) : persistAim(n);
+  adoptBoot(boot);
+  return saved;
 }
 
 // Saved shots: nine numbered slots of pan, tilt and zoom, like the preset
