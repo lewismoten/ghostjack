@@ -167,9 +167,15 @@ function persistAim(next) {
 // counters only within one run: a bridge restarted with an older or restored
 // aim.json can report lower counters than a browser remembers (Q1516).
 const AIM_BOOT = randomBytes(6).toString('hex');
-// What pages see: the movement journal stays on the bridge.
+// A page needs the journal owner of each still-open ticket after a restart.
+// Closed attempts and the movement history stay on the bridge.
 function aimView(record) {
   const shared = { ...record, boot: AIM_BOOT };
+  shared.openAttempts = Object.fromEntries(
+    (record.journal ?? [])
+      .filter(({ ticket }) => record.openMoves.includes(ticket))
+      .map(({ ticket, attempt }) => [ticket, attempt]),
+  );
   delete shared.journal;
   delete shared.unconfirmedArrival;
   return shared;
@@ -251,7 +257,7 @@ function movementReceipt(b, accepted, travel) {
     evictedUnmeasured,
     journal,
   });
-  return { ticket };
+  return { ticket, boot: AIM_BOOT };
 }
 const MAX_RESETS = 32;
 // `arrival` is the target of the goto that just dispatched: its endpoint
@@ -274,6 +280,8 @@ function setAim(b, arrival = null) {
   if (
     settle &&
     (settle.revision !== aim.revision ||
+      ((tickets.size || settle.boot !== undefined) &&
+        settle.boot !== AIM_BOOT) ||
       !settle.tickets.every((id) => aim.openMoves.includes(id)))
   )
     throw Object.assign(new Error('aim changed'), { code: 409 });
@@ -1135,6 +1143,7 @@ const server = createServer(async (req, res) => {
         const expected = b.expectedAim;
         if (
           expected?.revision !== aim.revision ||
+          (expected.boot !== undefined && expected.boot !== AIM_BOOT) ||
           expected.issued !== aim.issued ||
           aim.evictedUnmeasured ||
           aim.unmeasured.length ||

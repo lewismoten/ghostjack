@@ -145,10 +145,14 @@ remains. A matching `travel/done` shortens it on disk as well. A restored trip
 keeps its `travelId`.
 
 To save an estimate, send its fields to `POST /api/aim` with
-`settle: { revision, tickets }`. The bridge writes the pose and consumes those
-tickets together. HTTP 409 returns the current record. On a conflict or a lost
-response, use the current coordinates and add only movements whose tickets are
-still open or were issued after that record was read. A page may include a
+`settle: { boot, revision, tickets }`. Copy `boot` from the aim record used to
+calculate the estimate. Settling any ticket requires the current boot. The
+bridge writes the pose and consumes those tickets together. HTTP 409 returns the
+current record. After a restart, replay a cached displacement only if
+`openAttempts[ticket]` matches the original movement attempt ID. A missing or
+different ID leaves the open ticket unresolved. On a same-boot conflict or a
+lost response, use the current coordinates and add only movements whose tickets
+are still open or were issued after that record was read. A page may include a
 `writer` identifier in `settle` (1–64 letters, digits, underscores or hyphens).
 The committed record echoes it so a page can recognize its own preceding write
 when a re-center overlaps a lost response. A re-center or Find limits also sends
