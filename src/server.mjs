@@ -1630,10 +1630,28 @@ const server = createServer(async (req, res) => {
       const write = url.searchParams.get('write');
       if (write !== null && !WRITE_ID.test(write))
         return json(res, 400, { error: 'write must be a short id' });
+      const stamp = url.searchParams.get('stamp');
+      if (stamp !== null && (!stamp || stamp.length > 128))
+        return json(res, 400, { error: 'stamp must be a short pose stamp' });
       const shot = await readBody(req);
       // Check and apply in one synchronous step after the body is complete.
       if (write !== null && abandonedWrites.has(write))
         return json(res, 409, { error: 'the page abandoned this save' });
+      // A frame-backed write names the capture it saves. Apply it only while
+      // the settled pose still has that stamp at the shot's coordinates: a
+      // peer may have moved since the page checked (Q1570).
+      if (
+        stamp !== null &&
+        (!shot ||
+          snapshotPose() !== stamp ||
+          Number(shot.pan) !== (aim.pan ?? 0) ||
+          Number(shot.tilt) !== (aim.tilt ?? 0))
+      )
+        return json(res, 412, {
+          error:
+            'the view changed; take a fresh Snapshot before saving this view',
+          reason: 'stale-frame',
+        });
       const list = setShot(Number(shotSlot[1]), shot);
       if (write !== null) remember(appliedWrites, write);
       return json(res, 200, list);
