@@ -1312,3 +1312,15 @@ unreadable coordinates reported as an unknown position (`poseUnknown`) (Q1533);
 and the movement guard and aim record share a dispatch generation, so a restart
 after a failed aim write cannot revive a retired pending target (Q1534). Bridge
 and page regressions cover each case.
+
+Claude Opus 5.5 (`claude-opus-5-5`) fixed three shared aim cache faults found
+in the adversarial review of 66b1ff9. Pending nudge IDs in the browser's shared
+record are now kept one by one: a tab adds its own and removes only those it
+has seen answered, so a peer's automatic repair can no longer drop a nudge
+whose reply is still pending (Q1537). A page aim read or save that a peer
+overtook by reading a newer bridge run is read again, or left out of the
+baseline, before it can replace that run's warnings (Q1538). The record now
+stores the settled coordinates with their run, revision and tickets, and a
+writer starts from the latest of these before adding outstanding displacements
+once each (Q1539). Browser regressions cover a held peer reply, a delayed read
+from a retired run and unequal tab starting positions.
