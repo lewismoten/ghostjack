@@ -1299,3 +1299,16 @@ settles a move or a legacy tab overwrites warning counters. The browser now
 pauses tracked movement at the bridge's 32-receipt window. Browser regressions
 cover settlement, reconnect warnings and outage recovery. Node regressions
 check receipt merge cost and convergence across bridge boots (Q1540–Q1543).
+
+OpenAI Codex (gpt-6.2-astra), in an adversarial review of the Q1526 merge,
+found five goto and aim-record faults. Claude Opus 5.5 (`claude-opus-5-5`)
+fixed them: a goto commits its accepted displacement from the record as it
+stands after the camera acknowledges, so a re-center during that wait is kept
+(Q1530); a Find limits reset carries the count of ticketless steps at its final
+observation, and the bridge and page refuse to rebase it once such a step has
+moved the camera (Q1531); a goto checks its endpoint against the record's
+bounds before moving (Q1532); aim.json is validated as a whole before use, with
+unreadable coordinates reported as an unknown position (`poseUnknown`) (Q1533);
+and the movement guard and aim record share a dispatch generation, so a restart
+after a failed aim write cannot revive a retired pending target (Q1534). Bridge
+and page regressions cover each case.

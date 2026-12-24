@@ -148,6 +148,26 @@ holds the estimated arrival time, and a restart keeps only the time that
 remains. A matching `travel/done` shortens it on disk as well. A restored trip
 keeps its `travelId`.
 
+Each camera step also gets a number, `motion`, the bridge's movement generation.
+It is written to the guard and to `aim.json` before the camera call, and shown
+in every aim record. An earlier goto's pending target is carried into the new
+number and retired only once the camera accepts the step. A restart that finds
+the guard ahead of `aim.json` knows that write never landed: the old pending
+target is dropped, and because that step's endpoint was never published the
+record drops `pan` and `tilt` and reports `poseUnknown: true`. The bridge also
+sets `poseUnknown` when a saved coordinate cannot be read. It is the same flag
+as for an untracked step: `goto` answers HTTP 409 without moving, and only a
+re-center, Find limits or a pose write without `settle` clears it. A goto checks
+its endpoint against the record's limits (±100000) before moving, and commits
+its accepted displacement from the record as it stands after the camera
+acknowledges, so a re-center during that wait is not overwritten. The record
+also counts `untracked` steps, those without a ticket (gotos and moves or trips
+without `trackAim`), and `move` and `travel` return the count after their own
+step. Find limits sends `settle.untracked` from its final observation: if a step
+without a ticket has moved the camera since, the reset gets HTTP 409 even on the
+current revision, and the page asks for a new Find instead of rebasing the old
+measurement. Tracked moves stay covered by `measuredThrough`.
+
 To save an estimate, send its fields to `POST /api/aim` with
 `settle: { boot, revision, tickets }`. Copy `boot` from the aim record used to
 calculate the estimate. Settling any ticket requires the current boot. The

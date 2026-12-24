@@ -2145,7 +2145,19 @@ function reconcileAim(request, shared) {
     // reply was lost. Any other newer revision is an independent write (from
     // another browser, or this page's own earlier save): rebase onto it.
     if (resetConfirmed(state, state.reset, shared)) delete state.reset;
-    else state.reset.revision = shared.revision;
+    else if (
+      state.reset.untracked !== undefined &&
+      Number.isSafeInteger(shared.untracked) &&
+      shared.untracked !== state.reset.untracked
+    ) {
+      // A measured center is true only until the camera moves. Another
+      // client moved it without a ticket (a goto or an untracked step) after
+      // Find limits' last step, so the measurement cannot be rebased: the
+      // position needs a fresh Find (Q1531).
+      delete state.reset;
+      state.findInterrupted = true;
+      limits = lens = null;
+    } else state.reset.revision = shared.revision;
   } else if (state.reset) {
     // Older bridges and caches have no reset IDs.
     // A timed-out write from this page may have won the preceding revision.
@@ -2159,6 +2171,11 @@ function reconcileAim(request, shared) {
     state.reset.revision ??= shared.revision;
     if (state.reset.revision !== shared.revision) delete state.reset;
   }
+  // The bridge no longer knows where the camera stands: an untracked or
+  // unacknowledged step (Q1527, Q1529), a step whose record was lost across a
+  // restart (Q1534) or an unreadable saved record (Q1533). Only a re-center or
+  // Find limits publishes a pose it will plan from again.
+  if (!state.reset && shared.poseUnknown === true) state.findInterrupted = true;
   if (!state.reset) {
     pan = shared.pan ?? origin.pan;
     tilt = shared.tilt ?? origin.tilt;
@@ -2339,6 +2356,7 @@ async function flushAim(request) {
     body.settle.reset = reset.id;
     if (reset.measuredThrough !== undefined)
       body.settle.measuredThrough = reset.measuredThrough;
+    if (reset.untracked !== undefined) body.settle.untracked = reset.untracked;
   }
 
   // A Find finishing during an older write waits for its queued calibration
@@ -7203,7 +7221,8 @@ async function sendStep(axis, dir, current, signal) {
     if (!current()) throw new Error('connection changed');
     if (r.status !== 429) {
       if (!r.ok) throw new Error((await r.json()).error);
-      return;
+      // The bridge counts dispatches without a ticket (Q1531).
+      return (await r.json().catch(() => null))?.untracked;
     }
     await sleep(400); // one move a second
   }
@@ -7228,7 +7247,7 @@ async function travelFind(axis, units, current, run) {
   });
   check();
   if (!r.ok) throw new Error((await r.json()).error);
-  const { ms, travelId } = await r.json();
+  const { ms, travelId, untracked } = await r.json();
   check();
   const end = Date.now() + ms;
   await sleep(500);
@@ -7248,6 +7267,7 @@ async function travelFind(axis, units, current, run) {
     method: 'POST',
     body: JSON.stringify({ travelId }),
   }).catch(() => {});
+  return untracked;
 }
 let findRun = null;
 $('limitsSweep').checked = store.get('gm-limits-sweep', '1') === '1';
@@ -7277,6 +7297,14 @@ $('limitsGo').onclick = async (event) => {
   // Start, not copied from this connection's last shared record: an idle tab's
   // copy can predate tickets issued before Find began (Q1501).
   let measuredThrough;
+  // The bridge's count of dispatches without a ticket at this run's final
+  // observation: its own last step, or Start's read if it never moved. A
+  // peer's later goto or untracked step voids the measurement even after a
+  // revision rebase; tracked moves stay with measuredThrough (Q1531).
+  let measuredUntracked;
+  const observe = (untracked) => {
+    if (Number.isSafeInteger(untracked)) measuredUntracked = untracked;
+  };
   const run = (findRun = {
     sphere: sph.createSphere(),
     controller: new AbortController(),
@@ -7330,8 +7358,10 @@ $('limitsGo').onclick = async (event) => {
   try {
     // A failed read vouches for nothing, so the bridge keeps any evicted
     // uncertainty until a later Find reads it.
-    if (await Promise.race([refreshSharedAim(request, current), gone]))
+    if (await Promise.race([refreshSharedAim(request, current), gone])) {
       measuredThrough = request.sharedAim?.issued;
+      observe(request.sharedAim?.untracked);
+    }
     if (!current()) throw new Error('stopped');
     const result = await Promise.race([
       lim.findLimits({
@@ -7352,13 +7382,13 @@ $('limitsGo').onclick = async (event) => {
         },
         // Any step or trip this run issues may move the neck (Q1216).
         send: (axis, dir) =>
-          owned(() => {
+          owned(async () => {
             run.moved = true;
-            return sendStep(axis, dir, current, run.controller.signal);
+            observe(await sendStep(axis, dir, current, run.controller.signal));
           }),
-        travel: (axis, units) => {
+        travel: async (axis, units) => {
           if (units && current()) run.moved = true;
-          return travelFind(axis, units, current, run);
+          observe(await travelFind(axis, units, current, run));
         },
         cancelled: () => !current(),
         wait: sleep,
@@ -7444,6 +7474,7 @@ $('limitsGo').onclick = async (event) => {
     request.pose.reset = {
       receiptOverflow: request.pose.receiptOverflow,
       measuredThrough,
+      untracked: measuredUntracked,
       id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
       revision: request.sharedAim?.revision,
       writer: aimWriter,
@@ -7463,7 +7494,9 @@ $('limitsGo').onclick = async (event) => {
     if (!sameBridge() || generation !== scanGeneration) return;
     if (!saved)
       return setStatus(
-        'Range measured, but the bridge did not confirm the save.',
+        request.pose.findInterrupted
+          ? 'Range measured, but another connection moved the camera before the save. Run Find limits again.'
+          : 'Range measured, but the bridge did not confirm the save.',
         true,
       );
     // Success is announced only as far as the bridge confirmed recovery: a
