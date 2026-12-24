@@ -164,6 +164,7 @@ const awaitingMoveOrigin = (request) =>
 const poseLost = (request) =>
   !!(
     request?.pose?.findInterrupted ||
+    receiptProblem(request?.pose) ||
     stripUnmeasured(request?.pose) ||
     awaitingMoveOrigin(request)
   );
@@ -1592,6 +1593,18 @@ function showRange() {
 // A connection owns its reads and timers. Its bridge owns the displacements,
 // including acceptances that arrive after another connection has taken over.
 const bridgePoses = new Map();
+// The bridge can reconcile at most its last 32 open movement tickets.
+const receiptLimit = 32;
+function receiptProblem(state) {
+  if (state?.receiptOverflow)
+    return 'Position unknown. Run Find limits to measure it.';
+  if (
+    state?.moves.length >= receiptLimit ||
+    state?.cachedMoveCount >= receiptLimit
+  )
+    return 'Position unknown. Jack in to reconcile the pending moves.';
+  return '';
+}
 const aimWriter = crypto.getRandomValues(new Uint32Array(4)).join('-');
 const validCachedStep = (step) =>
   typeof step?.attempt === 'string' &&
@@ -1632,7 +1645,12 @@ function restoreLocalAim(request) {
       tilt: mine?.tilt ?? 0,
       limits: mine?.limits ?? null,
       lens: mine?.lens ?? null,
-      moves: mine?.moves ?? [],
+      moves: Array.isArray(mine?.moves) ? mine.moves.slice(-receiptLimit) : [],
+      receiptOverflow:
+        mine?.receiptOverflow ??
+        (mine?.moves?.length > receiptLimit
+          ? crypto.getRandomValues(new Uint32Array(4)).join('-')
+          : undefined),
       reset: mine?.reset,
       rejected: mine?.rejected,
       travelUnconfirmed: mine?.travelUnconfirmed,
@@ -1672,45 +1690,153 @@ function cachePose(state) {
 // counter or an accepted move that this tab knows is newer (Q1515).
 addEventListener('storage', (event) => {
   const state = event.key && bridgePoses.get(event.key);
-  if (!state || event.newValue === null) return;
-  if (cacheRegressed(state, readCachedAim(state.key))) writeCachedPose(state);
-  if (
-    bridgeRequest?.pose === state &&
-    bridgeRequest.aimUnknown &&
-    bridgeRequest.ready
-  ) {
-    state.cachedWarnings = aimWarnings(state, readCachedAim(state.key));
-    if (!moveReplyPending(bridgeRequest)) showPoseLabel();
+  if (!state) return;
+  if (event.newValue === null) {
+    delete state.lastWarnings;
+    return;
+  }
+  const stored = readCachedAim(state.key);
+  if (!stored) return;
+  const previousProblem = receiptProblem(state);
+  const retired = retireCachedMoves(state, stored);
+  state.cachedMoveCount = stored.moves?.length ?? 0;
+  observeOverflow(state, stored);
+  if (cacheRegressed(state, stored)) writeCachedPose(state);
+  else {
+    const warnings = aimWarnings(state, stored);
+    // A legacy writer can have a nudge in flight. Repair just the missing
+    // observation, leaving the attempt ID for the reconnect that owns it.
+    if (
+      !countedWarnings(stored) &&
+      countedWarnings(warnings) &&
+      stored.trusted === true &&
+      Number.isFinite(stored.pan) &&
+      Number.isFinite(stored.tilt) &&
+      (stored.warningBoot === undefined ||
+        stored.warningBoot === warnings.warningBoot)
+    ) {
+      const repaired = { ...stored, ...warnings };
+      if (!warnings.evictedUnmeasured) delete repaired.evictedUnmeasured;
+      if (!warnings.warningOpenMoves) delete repaired.warningOpenMoves;
+      store.set(state.key, JSON.stringify(repaired));
+    }
+  }
+  if (bridgeRequest?.pose === state && bridgeRequest.ready) {
+    if (bridgeRequest.aimUnknown)
+      state.cachedWarnings = aimWarnings(state, readCachedAim(state.key));
+    if (
+      (retired ||
+        bridgeRequest.aimUnknown ||
+        previousProblem !== receiptProblem(state)) &&
+      !moveReplyPending(bridgeRequest)
+    )
+      showPoseLabel();
   }
 });
+const countedWarnings = (record) =>
+  Number.isSafeInteger(record?.warningRevision) &&
+  Number.isSafeInteger(record.warningIssued) &&
+  Array.isArray(record.sharedUnmeasured);
+const countedAim = (shared) =>
+  Number.isSafeInteger(shared?.revision) &&
+  Number.isSafeInteger(shared.issued) &&
+  Array.isArray(shared.unmeasured);
+// An attempt can survive a restart. A bare ticket number only names a
+// movement within the boot that issued it.
+const receiptIdentity = (move) =>
+  move?.attempt ?? `${move?.boot ?? ''}:${move?.ticket}`;
 function cacheRegressed(state, stored) {
-  if (!stored) return false;
   const shared = state.sharedAim;
   if (
-    Number.isSafeInteger(shared?.revision) &&
-    Number.isSafeInteger(shared.issued) &&
-    Array.isArray(shared.unmeasured) &&
-    Number.isSafeInteger(stored.warningRevision) &&
+    countedWarnings(stored) &&
+    countedAim(shared) &&
     (shared.boot ?? null) === (stored.warningBoot ?? null) &&
     (shared.revision > stored.warningRevision ||
       (shared.revision === stored.warningRevision &&
         shared.issued > stored.warningIssued))
   )
     return true;
+  if (
+    stored.receiptOverflow ||
+    (shared?.boot && stored.warningBoot && shared.boot !== stored.warningBoot)
+  )
+    return false;
   const kept = new Set(
-    (Array.isArray(stored.moves) ? stored.moves : []).map(
-      (m) => m?.attempt ?? m?.ticket,
-    ),
+    (Array.isArray(stored.moves) ? stored.moves : []).map(receiptIdentity),
   );
   return state.moves.some(
     (move) =>
       Number.isSafeInteger(move.ticket) &&
       move.boot === stored.warningBoot &&
-      !kept.has(move.attempt ?? move.ticket),
+      !kept.has(receiptIdentity(move)),
   );
+}
+// A missing receipt is conclusive only with its issuing boot, the issued
+// watermark and the open list from one observation. Rebase remaining local
+// displacements once, excluding any peer deltas already in its coordinates.
+function retireCachedMoves(state, stored) {
+  if (
+    !stored?.warningBoot ||
+    !countedWarnings(stored) ||
+    !Array.isArray(stored.warningOpenMoves) ||
+    !state.moves.length ||
+    (state.sharedAim?.boot && state.sharedAim.boot !== stored.warningBoot)
+  )
+    return;
+  const open = new Set(stored.warningOpenMoves);
+  const pending = state.moves.filter(
+    (move) =>
+      move.boot !== stored.warningBoot ||
+      !Number.isSafeInteger(move.ticket) ||
+      move.ticket > stored.warningIssued ||
+      open.has(move.ticket),
+  );
+  if (pending.length === state.moves.length) return;
+  state.moves = pending;
+  state.aimGeneration++;
+  if (
+    state.reset ||
+    !Number.isFinite(stored.pan) ||
+    !Number.isFinite(stored.tilt)
+  )
+    return true;
+  const before = { pan: state.pan, tilt: state.tilt };
+  const origin = movementOrigin({
+    pan: stored.pan,
+    tilt: stored.tilt,
+    moves: stored.moves ?? [],
+  });
+  state.pan = origin.pan;
+  state.tilt = origin.tilt;
+  for (const move of pending) {
+    if (move.unverified) continue;
+    state.pan += move.dx;
+    state.tilt += move.dy;
+  }
+  if (poseRequest?.pose === state) {
+    pan = state.pan;
+    tilt = state.tilt;
+    if (pan !== before.pan || tilt !== before.tilt) {
+      invalidatePoseFrames(poseRequest);
+      shiftRangeToFit(state.limits, pan, tilt);
+    }
+  }
+  return true;
+}
+// A stale writer can retain an overflow after another tab has calibrated.
+// Only the Find that acknowledged this particular loss clears its marker.
+function observeOverflow(state, stored) {
+  if (stored?.receiptOverflow) state.receiptOverflow = stored.receiptOverflow;
+  if (
+    state.receiptOverflow &&
+    (stored?.measuredOverflow === state.receiptOverflow ||
+      state.measuredOverflow === state.receiptOverflow)
+  )
+    delete state.receiptOverflow;
 }
 function writeCachedPose(state) {
   const stored = readCachedAim(state.key);
+  retireCachedMoves(state, stored);
   const { pan, tilt, limits, lens, moves, reset } = state;
   const record = { pan, tilt, limits, lens, trusted: state.trusted };
   // Another tab's accepted moves stay, with their displacement in the pose,
@@ -1735,6 +1861,23 @@ function writeCachedPose(state) {
     record.tilt = stored.tilt;
     record.moves = stored.moves;
   }
+  // Old installations or concurrent accepts can already exceed the window.
+  // Keep the recoverable tail and require a measurement before publishing.
+  observeOverflow(state, stored);
+  record.measuredOverflow = state.measuredOverflow ?? stored?.measuredOverflow;
+  delete state.measuredOverflow;
+  if (moves.length > receiptLimit) state.moves = moves.slice(-receiptLimit);
+  if (
+    record.moves?.length > receiptLimit ||
+    stored?.moves?.length > receiptLimit
+  ) {
+    state.receiptOverflow ??= crypto
+      .getRandomValues(new Uint32Array(4))
+      .join('-');
+    if (record.moves) record.moves = record.moves.slice(-receiptLimit);
+  }
+  state.cachedMoveCount = record.moves?.length ?? 0;
+  if (state.receiptOverflow) record.receiptOverflow = state.receiptOverflow;
   if (reset) record.reset = reset;
   if (state.rejected) record.rejected = state.rejected;
   if (state.travelUnconfirmed)
@@ -1746,6 +1889,7 @@ function writeCachedPose(state) {
   const stripSteps = [...state.stripSteps, ...otherTabSteps(state, stored)];
   if (stripSteps.length) record.stripSteps = stripSteps;
   const warnings = aimWarnings(state, stored);
+  state.aimFresh = false;
   if (state.cachedWarnings) state.cachedWarnings = warnings;
   Object.assign(record, warnings);
   if (state.findInterrupted) record.findInterrupted = true;
@@ -1753,6 +1897,16 @@ function writeCachedPose(state) {
 }
 // Resolve the warning fields independently of the coordinates and movement tickets.
 function aimWarnings(state, stored) {
+  if (
+    stored &&
+    !countedWarnings(stored) &&
+    !stored.sharedUnmeasured?.length &&
+    !evictedMark(stored) &&
+    countedWarnings(state.lastWarnings) &&
+    (stored.warningBoot === undefined ||
+      stored.warningBoot === state.lastWarnings.warningBoot)
+  )
+    stored = state.lastWarnings;
   const record = {};
   // Issuing a ticket advances issued without a revision bump. Settling it
   // advances revision without issuing a ticket. An empty observation counts
@@ -1763,13 +1917,11 @@ function aimWarnings(state, stored) {
   // numbers: the first tab to read it sets the new baseline, and tabs still
   // holding the old run's record cannot write over it (Q1516).
   const fresh = state.aimFresh;
-  state.aimFresh = false;
   const sameRun = (shared?.boot ?? null) === (stored?.warningBoot ?? null);
   const current =
-    Number.isSafeInteger(shared?.revision) &&
-    Number.isSafeInteger(shared.issued) &&
-    Array.isArray(shared.unmeasured) &&
-    (!Number.isSafeInteger(stored?.warningRevision) ||
+    countedAim(shared) &&
+    ((!countedWarnings(stored) &&
+      (stored?.warningBoot === undefined || sameRun)) ||
       (sameRun
         ? shared.revision > stored.warningRevision ||
           (shared.revision === stored.warningRevision &&
@@ -1778,6 +1930,8 @@ function aimWarnings(state, stored) {
   if (current) {
     record.warningRevision = shared.revision;
     record.warningIssued = shared.issued;
+    if (Array.isArray(shared.openMoves))
+      record.warningOpenMoves = shared.openMoves;
     if (shared.boot !== undefined) record.warningBoot = shared.boot;
     // An older cache has no counters. Its tickets beyond this observation
     // stay pending until a bridge read can speak for them.
@@ -1791,6 +1945,8 @@ function aimWarnings(state, stored) {
   } else if (Array.isArray(stored?.sharedUnmeasured)) {
     record.warningRevision = stored.warningRevision;
     record.warningIssued = stored.warningIssued;
+    if (Array.isArray(stored.warningOpenMoves))
+      record.warningOpenMoves = stored.warningOpenMoves;
     if (stored.warningBoot !== undefined)
       record.warningBoot = stored.warningBoot;
     record.sharedUnmeasured = stored.sharedUnmeasured;
@@ -1803,6 +1959,7 @@ function aimWarnings(state, stored) {
   // later calibration seen by any tab can clear it (Q1498, Q1518).
   const evicted = cachedEvictedMark(state, stored, current, sameRun);
   if (evicted) record.evictedUnmeasured = evicted;
+  if (countedWarnings(record)) state.lastWarnings = record;
   return record;
 }
 // A stored evicted-uncertainty mark: { revision } of the bridge record that
@@ -1855,6 +2012,7 @@ const ticketClosed = (state, ticket) =>
 // Accepted moves another tab stored with their tickets. This tab drops one
 // only when its own bridge read shows the ticket settled (Q1517).
 function otherTabMoves(state, stored) {
+  const mine = new Set(state.moves.map(receiptIdentity));
   return (Array.isArray(stored?.moves) ? stored.moves : []).filter(
     (move) =>
       Number.isSafeInteger(move?.ticket) &&
@@ -1862,10 +2020,7 @@ function otherTabMoves(state, stored) {
       Number.isFinite(move.dx) &&
       Number.isFinite(move.dy) &&
       (!state.sharedAim || canReplayMove(move, state.sharedAim)) &&
-      !state.moves.some(
-        (mine) =>
-          (mine.attempt ?? mine.ticket) === (move.attempt ?? move.ticket),
-      ) &&
+      !mine.has(receiptIdentity(move)) &&
       !ticketClosed(state, move.ticket),
   );
 }
@@ -1943,6 +2098,12 @@ function movementOrigin(state) {
   }
   return origin;
 }
+function resetConfirmed(state, reset, shared) {
+  if (!reset?.id || !shared?.resets?.includes(reset.id)) return false;
+  if (reset.receiptOverflow && Number.isSafeInteger(reset.measuredThrough))
+    state.measuredOverflow = reset.receiptOverflow;
+  return true;
+}
 function reconcileAim(request, shared) {
   const state = request.pose;
   state.aimGeneration++;
@@ -1983,7 +2144,7 @@ function reconcileAim(request, shared) {
     // Q1228: only a write carrying this reset's ID commits it, even if its
     // reply was lost. Any other newer revision is an independent write (from
     // another browser, or this page's own earlier save): rebase onto it.
-    if (shared.resets.includes(state.reset.id)) delete state.reset;
+    if (resetConfirmed(state, state.reset, shared)) delete state.reset;
     else state.reset.revision = shared.revision;
   } else if (state.reset) {
     // Older bridges and caches have no reset IDs.
@@ -2129,6 +2290,12 @@ function saveAim(now, request = poseRequest) {
 async function flushAim(request) {
   if (request !== bridgeRequest || !connected || request.aimUnknown) return;
   const state = request.pose;
+  if (
+    state.receiptOverflow &&
+    (state.reset?.measuredThrough === undefined ||
+      state.reset.receiptOverflow !== state.receiptOverflow)
+  )
+    return;
   if (state.writing) {
     state.queued = request;
     return state.writing;
@@ -2214,7 +2381,9 @@ async function flushAim(request) {
         if (state.reset && state.reset !== reset)
           state.reset.revision = shared.revision;
       }
-      state.moves.splice(0, moves.length);
+      const settled = new Set(moves);
+      state.moves = state.moves.filter((move) => !settled.has(move));
+      resetConfirmed(state, reset, shared);
       if (state.reset === reset) delete state.reset;
       delete state.rejected;
       saved = true;
@@ -2334,6 +2503,11 @@ function showPoseLabel() {
         poseRequest?.pose?.pendingMoves.size))
   ) {
     $('pose').textContent = 'Position unknown';
+    return;
+  }
+  const backlog = receiptProblem(poseRequest?.pose);
+  if (backlog) {
+    $('pose').textContent = backlog;
     return;
   }
   if (poseRequest?.pose?.findInterrupted) {
@@ -2490,6 +2664,11 @@ function scheduleSnapshot(
 async function move(dx, dy, quiet, afterArrival = false) {
   if (!aimReady()) return false;
   const request = bridgeRequest;
+  const backlog = receiptProblem(request.pose);
+  if (backlog) {
+    if (!quiet) setStatus(backlog, true);
+    return false;
+  }
   stopSurvey(); // moving stops the survey, even a capture still on its way
   closeGrid();
   if (finding || stripping || Date.now() - lastMove < 1100) return false;
@@ -2906,6 +3085,8 @@ function closeMove(state, attempt, receipt) {
 // nudge before moving, or UnconfirmedMove while the outcome is unknown.
 async function trackedMove(request, dx, dy, stripStep) {
   const state = request.pose;
+  const backlog = receiptProblem(state);
+  if (backlog) throw new Error(backlog);
   const attempt = crypto.getRandomValues(new Uint32Array(4)).join('-');
   if (stripStep) {
     Object.assign(stripStep, { attempt, dx, dy });
@@ -3171,6 +3352,8 @@ async function travel(
   const belongs = current;
   current = () => request === bridgeRequest && connected && belongs();
   if (!aimReady() || finding) return { reached: false };
+  const backlog = receiptProblem(request.pose);
+  if (backlog) return { reached: false, error: backlog };
   if (!dx && !dy) return { reached: false }; // already there (the bridge refuses an empty move)
   const targetPan = surveyStop?.pan ?? pan + dx,
     targetTilt = surveyStop?.tilt ?? tilt + dy;
@@ -7239,7 +7422,16 @@ $('limitsGo').onclick = async (event) => {
     // Steps another tab or device left unmeasured close the same way. The
     // reset drops any the bridge's open list has already pruned (Q1460).
     const open = request.pose.sharedAim?.openMoves ?? [];
-    for (const ticket of sharedUnmeasured(request.pose))
+    // After a receipt overflow the measurement supersedes all open nudges
+    // present at Start, including one whose displacement no longer fits.
+    const tickets = request.pose.receiptOverflow
+      ? open.filter(
+          (ticket) =>
+            ticket <= measuredThrough &&
+            !request.pose.moves.some((move) => move.ticket === ticket),
+        )
+      : sharedUnmeasured(request.pose);
+    for (const ticket of tickets)
       if (open.includes(ticket))
         request.pose.moves.push({
           dx: 0,
@@ -7250,6 +7442,7 @@ $('limitsGo').onclick = async (event) => {
         });
     request.pose.stripSteps = [];
     request.pose.reset = {
+      receiptOverflow: request.pose.receiptOverflow,
       measuredThrough,
       id: crypto.getRandomValues(new Uint32Array(4)).join('-'),
       revision: request.sharedAim?.revision,

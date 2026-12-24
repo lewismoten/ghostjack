@@ -1281,3 +1281,9 @@ a goto to that target waits, and the next camera step or an observed trip
 arrival retires it. A re-center carries the pending target into its new
 coordinates, and an older saved flag applies to the saved pose (Q1526). Bridge
 regressions cover a trip after a timed-out goto and an older saved flag.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed shared aim-cache repair after a peer
+settles a move or a legacy tab overwrites warning counters. The browser now
+pauses tracked movement at the bridge's 32-receipt window. Browser regressions
+cover settlement, reconnect warnings and outage recovery. Node regressions
+check receipt merge cost and convergence across bridge boots (Q1540–Q1543).

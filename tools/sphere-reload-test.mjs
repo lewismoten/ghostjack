@@ -1645,6 +1645,30 @@ async function installFindRoom(page) {
   });
 }
 
+async function installBridgeFindRoom(page) {
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    window.fetch = (url, options) => {
+      const path = new URL(url).pathname;
+      if (
+        (path === '/A/api/move' || path === '/A/api/travel') &&
+        !JSON.parse(options.body).trackAim
+      ) {
+        const bridge = globalThis.probe.realAimBridge;
+        globalThis.probe.realAimBridge = undefined;
+        try {
+          return fetch(url, options);
+        } finally {
+          globalThis.probe.realAimBridge = bridge;
+        }
+      }
+      return fetch(url, options);
+    };
+    document.getElementById('limitsSweep').checked = false;
+  });
+  await installFindRoom(page);
+}
+
 // Decode and HTTP run on real time between the fake motor's timer ticks.
 async function advanceFindUntil(page, ready) {
   for (let i = 0; i < 250; i++) {
@@ -28778,27 +28802,7 @@ const finalStopFindCases = [
           assert.equal((await get()).evictedUnmeasured, true);
           // The real Find algorithm drives the textured synthetic motor;
           // its aim reads and writes reach the production bridge.
-          await page.evaluate(() => {
-            const fetch = window.fetch;
-            window.fetch = (url, options) => {
-              const path = new URL(url).pathname;
-              if (
-                (path === '/A/api/move' || path === '/A/api/travel') &&
-                !JSON.parse(options.body).trackAim
-              ) {
-                const bridge = globalThis.probe.realAimBridge;
-                globalThis.probe.realAimBridge = undefined;
-                try {
-                  return fetch(url, options);
-                } finally {
-                  globalThis.probe.realAimBridge = bridge;
-                }
-              }
-              return fetch(url, options);
-            };
-            document.getElementById('limitsSweep').checked = false;
-          });
-          await installFindRoom(page);
+          await installBridgeFindRoom(page);
           const readsBefore = reads;
           await page.locator('#limitsGo').evaluate((b) => b.click());
           let issued = false;
@@ -28881,7 +28885,262 @@ const evictedSeed = {
   unmeasured: [],
   evictedUnmeasured: true,
 };
+// Observe after the page's own storage handler ran, even if it repaired the value.
+async function observeAimEvent(page, condition) {
+  await page.evaluate((condition) => {
+    globalThis.sawAimEvent = false;
+    function observe(event) {
+      if (event.key !== 'gm-aim:' + location.origin + '/A') return;
+      const record = JSON.parse(event.newValue);
+      const matches = {
+        pan: record?.pan === 40,
+        settled: record?.warningRevision === 2 && !record.moves?.length,
+        legacy: record && record.warningRevision === undefined,
+        deleted: record === null,
+      };
+      if (matches[condition]) {
+        globalThis.sawAimEvent = true;
+        removeEventListener('storage', observe);
+      }
+    }
+    addEventListener('storage', observe);
+  }, condition);
+}
 const sharedRecordCases = [
+  [
+    "Q1540: an idle sender respects a peer's settlement and later coordinates",
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (sender, attach, read, replace) => {
+          await sender.connect();
+          await page.route('**/A/api/aim', (route) =>
+            route.request().method() === 'POST'
+              ? route.fulfill({ status: 503, json: {} })
+              : route.fallback(),
+          );
+          await nudgeRight(page);
+          await statusIs(page, /^Nudged/);
+          const [failed] = await Promise.all([
+            page.waitForResponse(
+              (r) => r.url().endsWith('/A/api/aim') && r.status() === 503,
+            ),
+            page.clock.runFor(1200),
+          ]);
+          assert.equal(failed.request().method(), 'POST');
+          const peer = await page.context().newPage();
+          await peer.goto(new URL(page.url()).origin);
+          const other = await attach(peer);
+          await other.connect();
+          await observeAimEvent(page, 'settled');
+          const [settled] = await Promise.all([
+            peer.waitForResponse(
+              (r) =>
+                r.url().endsWith('/A/api/aim') &&
+                r.request().method() === 'POST',
+            ),
+            peer.clock.runFor(1200),
+          ]);
+          assert.equal(settled.status(), 200);
+          await page.waitForFunction(() => globalThis.sawAimEvent);
+          const atSettlement = await cachedAim(peer, 'A');
+          assert.deepEqual((await read()).openMoves, []);
+          assert.equal((await replace({ pan: 40, tilt: 0 })).status, 200);
+          await observeAimEvent(page, 'pan');
+          await other.connect();
+          await page.waitForFunction(() => globalThis.sawAimEvent);
+          const cached = await cachedAim(peer, 'A');
+          assert.deepEqual(atSettlement.moves ?? [], []);
+          assert.deepEqual([cached.pan, cached.moves ?? []], [40, []]);
+          const offline = await attach(peer);
+          offline.failRead = true;
+          await offline.connect();
+          await assertAim(peer, 40, 0);
+        },
+      );
+    },
+    60_000,
+  ],
+  [
+    'Q1541: a departing legacy writer cannot erase a live warning',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (stale, attach, read, replace, home, request) => {
+          await page.evaluate(() =>
+            localStorage.setItem(
+              'gm-aim:' + location.origin + '/A',
+              JSON.stringify({ pan: 0, tilt: 0, trusted: true }),
+            ),
+          );
+          stale.failRead = true;
+          await stale.connect();
+          await holdPendingCacheWrite(page);
+          let release;
+          const held = new Promise((resolve) => {
+            release = resolve;
+          });
+          await page.route('**/A/api/move', async (route) => {
+            await held;
+            await route.abort().catch(() => {});
+          });
+          try {
+            await nudgeRight(page);
+            await page.waitForFunction(() => globalThis.releaseAimCache);
+            assert.equal(await remoteUnmeasuredStep(request), 200);
+            const peer = await page.context().newPage();
+            await peer.goto(new URL(page.url()).origin);
+            const live = await attach(peer);
+            await live.connect();
+            assert.deepEqual(
+              (await cachedAim(peer, 'A')).sharedUnmeasured,
+              [1],
+            );
+            await observeAimEvent(peer, 'legacy');
+            await page.evaluate(() => globalThis.releaseAimCache());
+            await peer.waitForFunction(() => globalThis.sawAimEvent);
+            await page.close();
+            const third = await peer.context().newPage();
+            await third.goto(new URL(peer.url()).origin);
+            const offline = await attach(third);
+            offline.failRead = true;
+            await offline.connect();
+            assert.deepEqual((await read()).unmeasured, [1]);
+            assert.match(
+              await third.locator('#pose').textContent(),
+              /Strip scan step unmeasured/,
+            );
+            await observeAimEvent(peer, 'deleted');
+            await third.evaluate(() =>
+              localStorage.removeItem('gm-aim:' + location.origin + '/A'),
+            );
+            await peer.waitForFunction(() => globalThis.sawAimEvent);
+            assert.equal(await cachedAim(peer, 'A'), null);
+          } finally {
+            release();
+          }
+        },
+        'aim-cache-barrier',
+      );
+    },
+    60_000,
+  ],
+  [
+    'Q1542: an aim outage stops nudges at the bridge window and reconnect settles them',
+    async (page) => {
+      const tickets = Array.from({ length: 32 }, (_, i) => i + 1);
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read) => {
+          const { boot } = await read();
+          await page.evaluate(() =>
+            localStorage.setItem(
+              'gm-aim:' + location.origin + '/A',
+              JSON.stringify({ pan: 0, tilt: 0, trusted: true }),
+            ),
+          );
+          client.failRead = true;
+          await client.connect();
+          let issued = 0;
+          await page.route('**/A/api/move', (route) =>
+            route.fulfill({ json: { dx: 10, dy: 0, ticket: ++issued, boot } }),
+          );
+          for (let i = 0; i < 64; i++) {
+            await nudgeRight(page);
+            await statusIs(page, /^Nudged|Position unknown/);
+            await page.clock.runFor(1200);
+          }
+          const full = await cachedAim(page, 'A');
+          assert.equal(full.moves.length, 32);
+          assert.equal(issued, 32);
+          assert.deepEqual(
+            full.moves.map((m) => m.ticket),
+            tickets,
+          );
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Position unknown/,
+          );
+          const offline = await attach(page);
+          offline.failRead = true;
+          await offline.connect();
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Position unknown/,
+          );
+          await page.clock.resume();
+          await checkNoticeAccessibility(page);
+          await page.clock.pauseAt(
+            await page.evaluate(() => Date.now() + 1000),
+          );
+          offline.failRead = false;
+          await offline.connect();
+          await offline.flush();
+          assert.deepEqual((await read()).openMoves, []);
+          await assertAim(page, 320, 0);
+        },
+        '',
+        { aimSource: JSON.stringify({ issued: 32, openMoves: tickets }) },
+      );
+    },
+    90_000,
+  ],
+
+  [
+    'Q1542: an oversized older cache requires one confirmed Find limits',
+    async (page) => {
+      await withAimBridge(
+        page,
+        { pan: 0, tilt: 0 },
+        async (client, attach, read) => {
+          const { boot } = await read();
+          await page.evaluate((boot) => {
+            const moves = Array.from({ length: 64 }, (_, i) => ({
+              dx: 1,
+              dy: 0,
+              ticket: i + 1,
+              attempt: 'move-' + i,
+              boot,
+            }));
+            localStorage.setItem(
+              'gm-aim:' + location.origin + '/A',
+              JSON.stringify({ trusted: true, pan: 64, tilt: 0, moves }),
+            );
+          }, boot);
+          client.failRead = true;
+          await client.connect();
+          const full = await cachedAim(page, 'A');
+          assert.equal(full.moves.length, 32);
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Position unknown.*Find limits/,
+          );
+          const live = await attach(page);
+          await live.connect();
+          await page.clock.runFor(1200);
+          assert.equal(live.writes.length, 0);
+          assert.match(
+            await page.locator('#pose').textContent(),
+            /Position unknown.*Find limits/,
+          );
+          await installBridgeFindRoom(page);
+          await page.locator('#limitsGo').evaluate((b) => b.click());
+          await advanceFindUntil(page, async () =>
+            /range saved/i.test(await page.locator('#status').textContent()),
+          );
+          await assertAim(page, 0, 0);
+          assert.deepEqual((await read()).openMoves, []);
+          assert.equal((await cachedAim(page, 'A')).receiptOverflow, undefined);
+        },
+        'strip-guard',
+        { aimSource: JSON.stringify({ issued: 64, openMoves: [1, 64] }) },
+      );
+    },
+    60_000,
+  ],
   ...['retained', 'reused', 'unjournaled', 'legacy'].map((kind) => [
     `Q1535: browser and disk agree after restart (${kind} ticket)`,
     async (page) => {
