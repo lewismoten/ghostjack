@@ -16550,6 +16550,14 @@ export const surveyRaceCases = [
           localStorage.setItem('gm-pan', '10');
         }, key);
         await other.close();
+        // The two keys reach this page as separate storage updates: wait for
+        // both before taking the snapshot.
+        await page.waitForFunction(
+          (key) =>
+            JSON.parse(localStorage.getItem(key))?.pan === 10 &&
+            localStorage.getItem('gm-pan') === '10',
+          key,
+        );
         expected = await saved();
         assert.equal(expected.pan, 10);
       } else expected = await saved();
@@ -29468,8 +29476,13 @@ const sharedRecordCases = [
           const offline = await attach(peer);
           offline.failRead = true;
           await configureShots(peer, nineShots(0));
-          await offline.connect();
-          await peer.clock.runFor(1200);
+          // A's held write landed after A closed its refused nudge, so the
+          // record still lists that ID. Since Q1537 a peer keeps an ID it has
+          // not seen answered: the reload asks the bridge about it, with the
+          // page's retry delays, before it reads the aim.
+          const connected = offline.connect();
+          for (let i = 0; i < 5; i++) await peer.clock.runFor(1200);
+          await connected;
           if (change === 'calibration') {
             assert.equal(live.evictedUnmeasured, false);
             assert.doesNotMatch(
@@ -29760,14 +29773,33 @@ sharedRecordCases.push(
           assert.deepEqual(live.openMoves, [2]);
           const attempt = live.openAttempts[2];
           assert.ok(attempt);
-          // A, idle, sees B's write and repairs the record it thinks lost
-          // ticket 1. B's in-flight ID must survive that repair.
-          await page.waitForFunction(() => {
+          // A rewrites the whole record while B's reply is out: its own
+          // nudge is refused, which closes A's ID and stores A's pose. B's
+          // in-flight ID must survive that write. (Before Q1540 an idle A
+          // also rewrote it here to restore ticket 1; that repair is gone.)
+          await page.waitForFunction((attempt) => {
             const key = 'gm-aim:' + location.origin + '/A';
             const record = JSON.parse(localStorage.getItem(key));
-            return record?.moves?.some((move) => move.ticket === 1);
+            return record?.pendingMoves?.includes(attempt);
+          }, attempt);
+          await refuseMoves(page);
+          await moveGap();
+          // Count A's own stores of the shared record from here on.
+          await page.evaluate(() => {
+            const key = 'gm-aim:' + location.origin + '/A';
+            const set = Storage.prototype.setItem;
+            globalThis.aimWrites = 0;
+            Storage.prototype.setItem = function (name, value) {
+              if (name === key) globalThis.aimWrites++;
+              return set.call(this, name, value);
+            };
           });
-          await page.clock.runFor(200);
+          await nudgeRight(page);
+          await statusIs(page, /Move failed: rate limited/);
+          assert.ok(
+            await page.evaluate(() => globalThis.aimWrites > 0),
+            'A stored its pose while B was waiting',
+          );
           const repaired = await cachedAim(page, 'A');
           // B leaves before its reply arrives; a new tab reloads.
           await peer.close();
