@@ -92,9 +92,9 @@ const json = (res, code, obj) => {
   res.end(JSON.stringify(obj));
 };
 
-async function readBody(req) {
+async function readBody(req, emptyBody = {}) {
   const body = await readRaw(req, 4096);
-  if (!body.length) return {};
+  if (!body.length) return emptyBody;
   try {
     return JSON.parse(body.toString('utf8'));
   } catch {
@@ -158,6 +158,7 @@ const AIM_BOOT = randomBytes(6).toString('hex');
 function aimView(record) {
   const shared = { ...record, boot: AIM_BOOT };
   delete shared.journal;
+  delete shared.unconfirmedArrival;
   return shared;
 }
 // A movement receipt describes a move the camera has already accepted. If the
@@ -240,7 +241,7 @@ function movementReceipt(b, accepted, travel) {
   return { ticket };
 }
 const MAX_RESETS = 32;
-function setAim(b) {
+function setAim(b, awaitingArrival = false) {
   const { settle } = b;
   if (
     settle &&
@@ -265,6 +266,7 @@ function setAim(b) {
     updated: Date.now(),
     revision: aim.revision + 1,
     issued: aim.issued,
+    unconfirmedArrival: awaitingArrival || aim.unconfirmedArrival,
     ...(settle?.writer && { writer: settle.writer }),
     openMoves: aim.openMoves.filter((id) => !tickets.has(id)),
     unmeasured: aim.unmeasured.filter((id) => !tickets.has(id)),
@@ -300,7 +302,7 @@ function setAim(b) {
       });
     n[k] = Math.round(v * 100) / 100;
   }
-  return persistAim(n);
+  return awaitingArrival ? commitAim(n) : persistAim(n);
 }
 
 // Saved shots: nine numbered slots of pan, tilt and zoom, like the preset
@@ -521,6 +523,62 @@ const clamp = (n, lim) =>
   Math.max(-lim, Math.min(lim, Math.round(Number(n) || 0)));
 let movement = null;
 let lastDispatch = -Infinity;
+// The movement guard outlives a bridge restart (Q1520). The camera cannot
+// cancel a step it accepted, so the guard is written before every dispatch
+// with wall-clock times: while the acknowledgment is pending it has no end
+// yet, then it ends at the estimate. A restart restores what remains; a
+// pending record (the camera may have accepted the step at any moment before
+// the old process ended) restarts its full estimate from startup.
+const GUARD_FILE = join(dirname(AIM_FILE), 'movement-guard.json');
+function writeGuard(record) {
+  mkdirSync(dirname(GUARD_FILE), { recursive: true, mode: 0o700 });
+  const tmp = GUARD_FILE + '.tmp';
+  writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
+  renameSync(tmp, GUARD_FILE);
+}
+// Give the record a fixed end: `owner`'s, or just the dispatch cooldown when
+// nothing is moving. A failed write leaves the earlier record on disk, which
+// only guards longer after a restart.
+function saveGuard(owner) {
+  try {
+    writeGuard({
+      ms: owner?.ms ?? 0,
+      // The guard covers the one-second dispatch cooldown too.
+      until:
+        Date.now() +
+        Math.max(owner?.until ?? 0, lastDispatch + 1000, performance.now()) -
+        performance.now(),
+      ...(owner?.travelId && { travelId: owner.travelId }),
+    });
+  } catch (e) {
+    console.error(`movement guard write failed (${e.code ?? 'error'})`);
+  }
+}
+try {
+  const g = JSON.parse(readFileSync(GUARD_FILE, 'utf8'));
+  const ms = g?.ms;
+  if (
+    !Number.isSafeInteger(ms) ||
+    ms < 0 ||
+    ms > 600000 ||
+    (g.until !== null && !Number.isFinite(g.until)) ||
+    (g.travelId !== undefined &&
+      (typeof g.travelId !== 'string' || !/^[0-9a-f]{12}$/.test(g.travelId)))
+  )
+    throw new Error('invalid movement guard');
+  // Never longer than one full estimate from now, even if the clock moved.
+  const full = Math.max(ms, 1000);
+  const left =
+    g.until === null ? full : Math.min(full, Math.ceil(g.until - Date.now()));
+  if (left > 0) {
+    movement = { until: performance.now() + left, ms, travelId: g.travelId };
+    if (g.until === null) lastDispatch = performance.now();
+    // A pending record now has an end, so later restarts do not extend it.
+    if (g.until === null) saveGuard(movement);
+  }
+} catch (e) {
+  if (e.code !== 'ENOENT') throw e;
+}
 function checkMovement() {
   if (
     performance.now() - lastDispatch < 1000 ||
@@ -601,8 +659,16 @@ function reserveTravel(id) {
 
 async function dispatchMove(dx, dy, speed, ms, travelId, attempt) {
   checkMovement();
-  fenceDispatch(attempt);
-  const owner = { until: Infinity, travelId };
+  // Durable before the camera can accept the step; a failed write refuses it
+  // before the attempt is fenced, so it still reconciles as not-dispatched.
+  writeGuard({ ms, until: null, ...(travelId && { travelId }) });
+  try {
+    fenceDispatch(attempt);
+  } catch (e) {
+    saveGuard(movement); // Never dispatched: put back the earlier guard.
+    throw e;
+  }
+  const owner = { until: Infinity, ms, travelId };
   movement = owner;
   try {
     lastDispatch = performance.now();
@@ -610,13 +676,19 @@ async function dispatchMove(dx, dy, speed, ms, travelId, attempt) {
   } finally {
     // An uncertain acknowledgment can still mean the camera queued the move.
     owner.until = performance.now() + ms;
+    if (movement === owner) saveGuard(owner);
   }
   return owner;
 }
 
 function finishMovement(owner) {
-  if (owner && movement === owner && Number.isFinite(owner.until))
-    owner.until = Math.min(owner.until, performance.now() + 1000);
+  if (owner && movement === owner && Number.isFinite(owner.until)) {
+    const until = Math.min(owner.until, performance.now() + 1000);
+    if (until < owner.until) {
+      owner.until = until;
+      saveGuard(owner);
+    }
+  }
 }
 const sayTimes = []; // timestamps of recent say, play and ask requests (10 per minute, shared)
 // Counts one use of the speaker; false when ten were used in the last minute.
@@ -697,17 +769,17 @@ async function stream(req, res, profile) {
 
 // Only an unfinished response owns camera work. A normal keep-alive request
 // can finish reading its request body long before the picture is ready.
-async function snapshotForResponse(res, profile) {
+// Call release() once the response no longer needs the signal.
+function responseSignal(res) {
   const client = new AbortController();
   const abort = () => client.abort();
   res.once('close', abort);
-  try {
-    if (res.destroyed) abort();
-    return await camera.snapshot(profile, { signal: client.signal });
-  } finally {
-    res.off('close', abort);
-  }
+  if (res.destroyed) abort();
+  return { signal: client.signal, release: () => res.off('close', abort) };
 }
+
+// A same-target retry looks for two matching pictures for at most this long.
+const CONFIRM_MS = 1500;
 
 // Go to an absolute pan/tilt (or a saved shot) in one travel move, wait for the picture to settle and
 // answer with a snapshot. Headers: X-GJ-Pan, X-GJ-Tilt, X-GJ-Settled.
@@ -742,22 +814,52 @@ async function goto(req, res) {
   const dx = clamp(tp - cur.pan, 480),
     dy = clamp(tt - cur.tilt, 190);
   const ms = travelMs(dx, dy);
-  let settled = true;
-  if (dx || dy) {
-    const owner = await dispatchMove(dx, dy, 100, ms);
-    setAim({ ...aim, pan: cur.pan + dx, tilt: cur.tilt + dy });
-    settled = await media.waitSettled(ms);
-    if (settled) finishMovement(owner);
-  } else checkMovement();
-  const jpg = await media.reshapeJpeg(await snapshotForResponse(res, 'p0'), {
-    crop,
-    width,
-  });
+  const pose = { pan: cur.pan + dx, tilt: cur.tilt + dy };
+  // One signal covers settling, the final picture and its conversion: a
+  // requester who leaves stops all of them. An unconfirmed trip keeps its full
+  // movement guard either way.
+  const { signal, release } = responseSignal(res);
+  try {
+    let owner;
+    if (dx || dy) {
+      owner = await dispatchMove(dx, dy, 100, ms);
+      // The endpoint is only an estimate until two previews match. A restart
+      // must recover both facts from the same movement receipt.
+      setAim({ ...aim, ...pose }, true);
+    } else checkMovement();
+    const revision = aim.revision;
+    const dispatch = lastDispatch;
+    const sameOrigin = () =>
+      aim.revision === revision && lastDispatch === dispatch;
+    let settled = true;
+    if (aim.unconfirmedArrival) {
+      settled = await media.waitSettled(owner ? ms : CONFIRM_MS, {
+        signal,
+        startMs: owner ? undefined : 0,
+      });
+      if (settled && sameOrigin()) finishMovement(owner);
+    }
+    signal.throwIfAborted();
+    const jpg = await media.reshapeJpeg(
+      await camera.snapshot('p0', { signal }),
+      { crop, width, signal },
+    );
+    signal.throwIfAborted();
+    // A peer can re-center without moving, even during the final snapshot.
+    settled = settled && sameOrigin();
+    if (settled && aim.unconfirmedArrival)
+      commitAim({ ...aim, unconfirmedArrival: undefined });
+    respondGoto(res, jpg, pose, settled);
+  } finally {
+    release();
+  }
+}
+function respondGoto(res, jpg, pose, settled) {
   res.writeHead(200, {
     'Content-Type': 'image/jpeg',
     'Cache-Control': 'no-store',
-    'X-GJ-Pan': String(cur.pan + dx),
-    'X-GJ-Tilt': String(cur.tilt + dy),
+    'X-GJ-Pan': String(pose.pan),
+    'X-GJ-Tilt': String(pose.tilt),
     'X-GJ-Settled': settled ? '1' : '0',
     'Access-Control-Expose-Headers':
       'X-GJ-Pan, X-GJ-Tilt, X-GJ-Settled, Content-Length',
@@ -910,24 +1012,31 @@ const server = createServer(async (req, res) => {
     }
     if (route === 'GET /api/snapshot.jpg') {
       const q = url.searchParams;
-      const jpg = await snapshotForResponse(res, q.get('profile') || 'p0');
-      if (res.destroyed || res.writableEnded) return;
-      const crop = media.parseCrop(
-        (q.get('crop') || '').split(',').map(Number),
-      );
-      // The old behavior stays: a crop alone is scaled to 1280 wide; no crop and no width is untouched.
-      const width = q.has('width')
-        ? media.clampWidth(q.get('width'), 1280)
-        : crop
-          ? 1280
-          : 0;
-      const image = await media.reshapeJpeg(jpg, { crop, width });
-      if (res.destroyed || res.writableEnded) return;
-      res.writeHead(200, {
-        'Content-Type': 'image/jpeg',
-        'Cache-Control': 'no-store',
-      });
-      return res.end(image);
+      const { signal, release } = responseSignal(res);
+      try {
+        const jpg = await camera.snapshot(q.get('profile') || 'p0', {
+          signal,
+        });
+        if (res.destroyed || res.writableEnded) return;
+        const crop = media.parseCrop(
+          (q.get('crop') || '').split(',').map(Number),
+        );
+        // The old behavior stays: a crop alone is scaled to 1280 wide; no crop and no width is untouched.
+        const width = q.has('width')
+          ? media.clampWidth(q.get('width'), 1280)
+          : crop
+            ? 1280
+            : 0;
+        const image = await media.reshapeJpeg(jpg, { crop, width, signal });
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(200, {
+          'Content-Type': 'image/jpeg',
+          'Cache-Control': 'no-store',
+        });
+        return res.end(image);
+      } finally {
+        release();
+      }
     }
     if (route === 'POST /api/goto') return await goto(req, res);
     if (route === 'POST /api/clip' || route === 'POST /api/listen')
@@ -986,6 +1095,20 @@ const server = createServer(async (req, res) => {
         return json(res, 409, { error: 'travel attempt already closed' });
       const ms = travelMs(dx, dy);
       const travelId = randomBytes(6).toString('hex');
+      // A survey's relative step is valid only at the origin it planned from.
+      // Keep this check and the motor dispatch in the same synchronous turn.
+      if (b.expectedAim !== undefined) {
+        const expected = b.expectedAim;
+        if (
+          expected?.revision !== aim.revision ||
+          expected.issued !== aim.issued ||
+          aim.evictedUnmeasured ||
+          aim.unmeasured.length ||
+          !Array.isArray(expected.accountedMoves) ||
+          aim.openMoves.some((id) => !expected.accountedMoves.includes(id))
+        )
+          return json(res, 409, { error: 'the shared position changed' });
+      }
       await dispatchMove(dx, dy, 100, ms, travelId, b.attempt);
       const receipt = {
         ok: true,
@@ -1016,7 +1139,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { outcome, receipt });
     }
     if (route === 'POST /api/travel/done') {
-      const body = await readBody(req);
+      const body = await readBody(req, null);
       if (!body || typeof body !== 'object' || Array.isArray(body))
         return json(res, 400, { error: 'JSON object needed' });
       const { travelId } = body;
@@ -1204,7 +1327,9 @@ const server = createServer(async (req, res) => {
     if (!res.headersSent)
       json(
         res,
-        [400, 404, 409, 413, 415, 429, 503].includes(e.code) ? e.code : 502,
+        [400, 404, 409, 413, 415, 429, 503, 504].includes(e.code)
+          ? e.code
+          : 502,
         {
           error: String(e.message || e).slice(0, 200),
         },
