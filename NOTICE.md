@@ -1341,13 +1341,43 @@ Codex (`gpt-6.2-astra`) fixed camera session recovery before motor dispatch,
 stale re-centers after a nudge, ticket replay after bridge downtime, and
 unknown-pose reporting when the open-ticket window evicts a tracked move.
 
-OpenAI Codex (GPT-6) fixed the trip-completion poll and shared unknown-position
-warning from Claude Opus 5.5's adversarial review of `ed17d84` (Q1552, Q1553).
-Trip polls reject replies from a bridge run that a peer has superseded and
-retain the movement guard while checking the current run. Bridge pose
-uncertainty now carries its run, dispatch generation and revision through
+OpenAI Codex (`gpt-6.2-astra`), in the adversarial review of ed17d84, found
+three shared aim-cache faults that Claude Opus 5.5 (`claude-opus-5-5`) fixed.
+Each unresolved nudge now also keeps its own bridge-scoped browser entry,
+written before the move is sent and removed only on a definitive answer, so an
+overlapping whole-record write from another tab can no longer erase its
+recovery ID (Q1549). A record from a page before Q1539, which carries counters
+but no settled base, now yields its base when its coordinates and listed
+displacements establish one; otherwise its newer pose is kept and the bridge is
+read again (Q1550). A page aim read now carries the bridge run it observed
+through to publication and is checked again after the panorama restore, so a
+peer's newer run is read again or kept rather than overwritten (Q1551). Browser
+regressions cover a held cleanup write, a real first-parent writer, an
+unsplittable older record and a held panorama transaction.
+
+Claude Opus 5.5 (`claude-opus-5-5`), in an adversarial review of the Q997 merge
+(19cbebf), found that a restore listener subscribed before `keep()` could paint
+during the restore notification and then have its autosave timers cleared by
+the keeper's own restore cleanup. Claude Opus 5.5 (`claude-opus-5-5`) fixed it
+(Q1548): the sphere counts restores before notifying listeners, and the keeper
+runs its restore cleanup on the first notification it receives after a restore
+began, so a paint made during that notification keeps its timers whatever the
+subscription order. A clean restore still writes nothing (Q817). Browser
+regressions cover listeners subscribed before and after the keeper, with
+synchronous, microtask and no paint.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed the trip-completion poll and shared
+unknown-position warning from Claude Opus 5.5's adversarial review of `ed17d84`
+(Q1552, Q1553). Trip polls reject replies from a bridge run that a peer has
+superseded and retain the movement guard while checking the current run. Bridge
+pose uncertainty now carries its run, dispatch generation and revision through
 unrelated cache writes; a later bridge observation can confirm recovery.
 Browser regressions cover an acknowledged trip, completion, repeated stale
 polls, failed reads, a refused nudge and a confirmed re-center. Cache
 regressions cover observation ordering, storage repair and recovery across
 bridge runs.
+
+Claude Opus 5.5 (`claude-opus-5-5`) merged Q1552–Q1553 with Q1548–Q1551: a
+read's run (Q1551) and its freshness at receipt (Q1553) now pass together
+through `reconcileAim`, so the shared observation is taken with both in force,
+and trip polls carry the run they were sent under like every other aim read.

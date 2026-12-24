@@ -116,7 +116,8 @@ export function createSphere() {
   // Allocate the map only for canvases that are actually painted.
   let edits,
     edit = 0,
-    cleared = 0;
+    cleared = 0,
+    restores = 0;
   const me = {
     canvas,
     ages,
@@ -125,6 +126,10 @@ export function createSphere() {
     onChange: (fn) => listeners.add(fn),
     get edit() {
       return edit;
+    },
+    // Counts restore notifications, raised before any listener sees one.
+    get restores() {
+      return restores;
     },
     get cleared() {
       return cleared;
@@ -440,6 +445,7 @@ export function createSphere() {
       // Finalize saved edits and fallback footprints before listeners can paint
       // (synchronously or in a microtask before the awaiting keeper resumes).
       onRestored?.(edit);
+      restores++;
       changed('restore');
     },
   };
@@ -1080,7 +1086,8 @@ export function keep(sphere) {
     deadline = 0,
     waiting,
     journalRetry = false,
-    retryAvailable = false;
+    retryAvailable = false,
+    seenRestores = sphere.restores;
   const cancel = () => {
     clearTimeout(timer);
     clearTimeout(deadline);
@@ -1229,6 +1236,17 @@ export function keep(sphere) {
   sphere.onChange((reason) => {
     if (reason === 'merge') return;
     // Restore refreshes the view, but must not queue a write of old data (Q817).
+    // Listeners run in subscription order, so one that subscribed before this
+    // keeper can paint during a restore before the keeper sees it. Clean up on
+    // the first notification after the restore began, never after that paint
+    // has armed its own timers (Q1548).
+    if (sphere.restores !== seenRestores) {
+      seenRestores = sphere.restores;
+      journalRetry = false;
+      retryAvailable = false;
+      cancel();
+    }
+    if (reason === 'restore') return;
     journalRetry = reason === 'paint';
     if (reason !== 'paint') {
       retryAvailable = false;

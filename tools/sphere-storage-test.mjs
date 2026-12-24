@@ -427,6 +427,83 @@ const autosaveCases = [
       },
     ],
   ]),
+  // Q1548: listeners run in subscription order. A restore listener that
+  // subscribed before keep() and paints synchronously arms the keeper's
+  // timers before the keeper sees the restore; that restore must not erase
+  // them. 'no' paint keeps Q817: a clean restore still writes nothing.
+  ...['before', 'after'].flatMap((order) =>
+    ['synchronous', 'microtask', 'no'].map((timing) => [
+      `Q1548: restore listener subscribed ${order} keep(), ${timing} paint, autosaves exactly as needed`,
+      async (page) => {
+        await clockPainter(page);
+        await page.evaluate(async () => {
+          const { painter } = globalThis;
+          painter.paint('red', 0, 11);
+          await painter.storage.save();
+        });
+        assert.equal(await storedSequence(page), 1);
+        await page.evaluate(
+          async ([order, timing]) => {
+            const { createSphere, keep, EPOCH } = await import('/sphere.js');
+            const sphere = createSphere();
+            const tile = document.createElement('canvas');
+            const brush = tile.getContext('2d');
+            const listen = () =>
+              sphere.onChange((reason) => {
+                if (reason !== 'restore' || timing === 'no') return;
+                const paint = () => {
+                  brush.fillStyle = 'blue';
+                  brush.fillRect(0, 0, tile.width, tile.height);
+                  sphere.paint(tile, 90, 0, 60, 40, (EPOCH + 22) * 1000);
+                };
+                if (timing === 'microtask') queueMicrotask(paint);
+                else paint();
+              });
+            if (order === 'before') listen();
+            const storage = keep(sphere);
+            if (order === 'after') listen();
+            const pack = sphere.pack;
+            const fresh = (globalThis.fresh = { sphere, packs: [] });
+            sphere.pack = (...args) => {
+              const packing = pack(...args);
+              fresh.packs.push(packing);
+              return packing;
+            };
+            await storage.use('A');
+          },
+          [order, timing],
+        );
+        const painted = timing !== 'no';
+        assert.deepEqual(
+          await page.evaluate(() =>
+            globalThis.painter.samples([1024, 1536], globalThis.fresh.sphere),
+          ),
+          [['red', 11], painted ? ['blue', 22] : ['empty', 0]],
+        );
+        const packs = () =>
+          page.evaluate(async () => {
+            await Promise.all(globalThis.fresh.packs);
+            return globalThis.fresh.packs.length;
+          });
+        await page.clock.runFor(3999);
+        assert.equal(await packs(), 0);
+        await page.clock.runFor(1);
+        await waitForAttempt(page);
+        assert.equal(await packs(), painted ? 1 : 0);
+        // Past the ten-second ceiling: no duplicate or late extra writes.
+        await page.clock.runFor(56000);
+        await waitForAttempt(page);
+        assert.equal(await packs(), painted ? 1 : 0);
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.painter.stored([1024, 1536])),
+          {
+            sequence: painted ? 2 : 1,
+            samples: [['red', 11], painted ? ['blue', 22] : ['empty', 0]],
+          },
+        );
+      },
+    ]),
+  ),
   [
     'Q945: a one-second capture during encoding reaches disk as soon as the encoder is free',
     async (page) => {

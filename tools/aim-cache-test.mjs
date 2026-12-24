@@ -86,8 +86,9 @@ function tab(store, boot, ticket) {
     write: () => cache.writeCachedPose(state),
     receive: () => deliver({ key, newValue: store.get(key) }),
     merge: cache.otherTabMoves,
+    // readBoot (Q1551) keeps its default: the run the record described.
     reconcile: (shared, fresh) =>
-      cache.reconcileAim({ pose: state }, shared, fresh),
+      cache.reconcileAim({ pose: state }, shared, undefined, fresh),
     state,
   };
 }
@@ -265,7 +266,10 @@ test('Q1553 an old run cannot revive unknown pose after a fresh run confirms rec
   stale.write();
   const current = tab(store, 'current', 1);
   Object.assign(current.state.sharedAim, { motion: 0 });
+  // A fresh read always carries the run the record described when it was
+  // sent (Q1551); here that is the retired run the stale tab published.
   current.state.aimFresh = true;
+  current.state.aimReadBoot = 'retired';
   current.write();
   stale.write();
   assert.deepEqual(JSON.parse(store.get(stale.state.key)).poseObservation, {
