@@ -15,6 +15,7 @@ import {
   readPictureSlot,
   reservePictureOrder,
   serializePictureWrite,
+  withBrowserWriteLock,
   deferredPictureEdit,
   deferPictureEdit,
 } from './shot-pics.js';
@@ -1907,12 +1908,24 @@ function writeCachedPose(state) {
   // move was refused cannot erase them (Q1517).
   const others = otherTabMoves(state, stored);
   const mine = settledBase(state);
-  const { base: theirs, unsettled } = storedBase(stored, mine);
+  // A fresh legacy read supplies coordinates without comparable counters.
+  // Keep its base explicitly empty so old warning counters cannot rebuild it.
+  const legacy =
+    fresh &&
+    state.sharedAim &&
+    state.sharedAim.revision === undefined &&
+    state.sharedAim.issued === undefined;
+  const { base: theirs, unsettled } = legacy ? {} : storedBase(stored, mine);
+  const adoptStoredPose = (pose) => {
+    record.pan = pose.pan;
+    record.tilt = pose.tilt;
+    record.limits = stored.limits ?? null;
+    record.lens = stored.lens ?? null;
+  };
   if (theirs && !reset && newerBase(theirs, mine, warnings.warningBoot)) {
     // A peer read a later revision: start from its settled coordinates, not
     // this tab's older ones, and add each outstanding displacement once.
-    record.pan = theirs.pan;
-    record.tilt = theirs.tilt;
+    adoptStoredPose(theirs);
     for (const move of [...moves, ...others]) {
       if (move.unverified || baseSettled(theirs, move)) continue;
       record.pan += move.dx;
@@ -1928,8 +1941,7 @@ function writeCachedPose(state) {
     // from its displacements: keep its pose, add this tab's own accepted
     // moves it does not list, and read the bridge again (Q1550).
     const listed = new Set(stored.moves?.map(receiptIdentity));
-    record.pan = stored.pan;
-    record.tilt = stored.tilt;
+    adoptStoredPose(stored);
     for (const move of moves) {
       if (move.unverified || listed.has(receiptIdentity(move))) continue;
       record.pan += move.dx;
@@ -1942,7 +1954,8 @@ function writeCachedPose(state) {
       if (Number.isFinite(record.pan)) record.pan += move.dx;
       if (Number.isFinite(record.tilt)) record.tilt += move.dy;
     }
-    if (mine) record.base = mine;
+    if (mine || stored?.base === null || (legacy && countedWarnings(warnings)))
+      record.base = mine;
   }
   if (moves.length || others.length) record.moves = [...moves, ...others];
   // A stale tab may still hold receipts from a retired boot. Keep the
@@ -1953,10 +1966,9 @@ function writeCachedPose(state) {
     stored?.warningBoot &&
     stored.warningBoot !== state.sharedAim.boot
   ) {
-    record.pan = stored.pan;
-    record.tilt = stored.tilt;
+    adoptStoredPose(stored);
     record.moves = stored.moves;
-    if (theirs) record.base = theirs;
+    if (theirs || stored.base === null) record.base = theirs ?? null;
     else delete record.base;
   }
   // Old installations or concurrent accepts can already exceed the window.
@@ -2117,7 +2129,7 @@ function pendingIds(state, stored) {
       if (typeof id === 'string' && !state.closedMoves?.has(id)) ids.add(id);
   for (const id of journaledMoves(state.key))
     if (!state.closedMoves?.has(id)) ids.add(id);
-  return [...ids].slice(-64);
+  return [...ids];
 }
 // The shared record's pendingMoves list is a whole-record copy: a peer's write
 // built from an earlier read can replace it after this tab added an ID, while
@@ -2468,6 +2480,16 @@ function reconcileAim(
       pan += move.dx;
       tilt += move.dy;
     }
+  }
+  // A complete counted pose can also report that it has no calibration.
+  if (
+    !state.reset &&
+    countedAim(shared) &&
+    Number.isFinite(shared.pan) &&
+    Number.isFinite(shared.tilt)
+  ) {
+    if (shared.panMax === undefined) limits = null;
+    if (!(shared.fovH > 0)) lens = null;
   }
   if (!state.reset && shared.panMax !== undefined)
     limits = {
@@ -3443,24 +3465,47 @@ function closeMove(state, attempt, receipt) {
 // so a lost or failed reply (or a reload) is looked up instead of guessed.
 // Resolves with the receipt. Throws with a status when the bridge refused the
 // nudge before moving, or UnconfirmedMove while the outcome is unknown.
-async function trackedMove(request, dx, dy, stripStep) {
+async function trackedMove(request, dx, dy, stripStep, signal) {
   const state = request.pose;
   const backlog = receiptProblem(state);
   if (backlog) throw new Error(backlog);
   const attempt = crypto.getRandomValues(new Uint32Array(4)).join('-');
-  if (stripStep) {
-    Object.assign(stripStep, { attempt, dx, dy });
-    state.stripSteps.push(stripStep);
-    // Steps this tab sent are its own to clear from the shared cache.
-    state.knownSteps ??= new Set();
-    state.knownSteps.add(attempt);
-    if (state.knownSteps.size > 256)
-      state.knownSteps.delete(state.knownSteps.values().next().value);
+  (state.moveReplies ??= new Set()).add(attempt);
+  updateAimControls();
+  let reserved = false;
+  try {
+    // Only admission holds the lock. Other tabs can reserve the next slot
+    // while this tab is still waiting for its movement receipt.
+    await withBrowserWriteLock(journalPrefix(state.key), () => {
+      if (pendingIds(state, readCachedAim(state.key)).length >= 64)
+        throw new Error(
+          'The pending nudge journal is full. Reload to reconcile pending moves.',
+        );
+      // A failed reservation must never send a move without a recovery ID.
+      localStorage.setItem(journalPrefix(state.key) + attempt, '1');
+      reserved = true;
+    });
+    if (request !== bridgeRequest || signal?.aborted)
+      throw new DOMException('Stopped', 'AbortError');
+    if (stripStep) {
+      Object.assign(stripStep, { attempt, dx, dy });
+      state.stripSteps.push(stripStep);
+      // Steps this tab sent are its own to clear from the shared cache.
+      state.knownSteps ??= new Set();
+      state.knownSteps.add(attempt);
+      if (state.knownSteps.size > 256)
+        state.knownSteps.delete(state.knownSteps.values().next().value);
+    }
+    state.pendingMoves.add(attempt);
+    cachePose(state);
+  } catch (error) {
+    if (reserved) closeMove(state, attempt);
+    else {
+      state.moveReplies.delete(attempt);
+      if (bridgeRequest?.pose === state) updateAimControls();
+    }
+    throw error;
   }
-  state.pendingMoves.add(attempt);
-  // Journal the ID on its own before anything can send it (Q1549).
-  store.set(journalPrefix(state.key) + attempt, '1');
-  cachePose(state);
   // Keep ownership through reconciliation so Jack in cannot apply it twice.
   let settle;
   const flight = {
@@ -3478,8 +3523,6 @@ async function trackedMove(request, dx, dy, stripStep) {
 async function moveReceipt(request, flight, attempt, dx, dy, unmeasured) {
   const state = request.pose;
   let receipt, failure;
-  (state.moveReplies ??= new Set()).add(attempt);
-  updateAimControls();
   try {
     receipt = await bridgeJson('/api/move', {
       method: 'POST',
@@ -7286,7 +7329,7 @@ async function sendMove(dx, dy, signal, belongs, stripStep) {
     if (!current()) throw new DOMException('Stopped', 'AbortError');
     lastMove = Date.now();
     try {
-      return await trackedMove(bridgeRequest, dx, dy, stripStep);
+      return await trackedMove(bridgeRequest, dx, dy, stripStep, signal);
     } catch (e) {
       if (e.status !== 429) throw e;
     }

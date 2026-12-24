@@ -187,3 +187,10 @@ export const serializePictureWrite = (key, write, webLocked = false) =>
     },
     webLocked ? write : undefined,
   );
+
+// A page outside a secure context may have IndexedDB without Web Locks.
+// The same readwrite store can serialize a short, synchronous reservation.
+export const withBrowserWriteLock = (key, write) =>
+  navigator.locks
+    ? navigator.locks.request(key, write)
+    : withPictureCounter(key, write);

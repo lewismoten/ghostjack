@@ -1392,3 +1392,10 @@ scroll the phone viewport until the All-shots grid sits above it, so Q1355 now
 hit-tests the middle cell after scrolling it into view. The panorama save can
 take several seconds of real time on a loaded host, so `savedSphere` now waits
 up to the runner's native budget as a native phase.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed three aim-cache findings from the
+adversarial review of `ed17d84`. A successful legacy read retires the old
+settled base (Q1554). A settled pose carries its range and lens through cache
+repair (Q1555). Each tracked nudge reserves room in the shared pending-ID
+journal before dispatch (Q1556). Synthetic browser tests cover failed-read
+reloads and concurrent senders at the journal limit.
