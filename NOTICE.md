@@ -1433,3 +1433,9 @@ and open nudge tickets still settle. Regressions cover an invalid lens value
 and a failed disk write against a disposable bridge. Q1568 (the Q1563 test's
 pose-filing wrapper returning a number instead of the filing promise) had
 already been fixed when the Q1561–Q1562 branch was merged.
+
+OpenAI Codex fixed Q1572 and Q1574–Q1576 from the adversarial review
+`review-gj-9e99b31` by OpenAI Codex (`gpt-6.2-astra`). Saved-shot writes
+preserve the previous list after a short write. All shots distinguishes a
+failed position check from a changed position. The disposable camera fixture
+bounds its route waits and uses its existing shot forwarding.
