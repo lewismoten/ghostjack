@@ -1324,3 +1324,14 @@ stores the settled coordinates with their run, revision and tickets, and a
 writer starts from the latest of these before adding outstanding displacements
 once each (Q1539). Browser regressions cover a held peer reply, a delayed read
 from a retired run and unequal tab starting positions.
+
+Claude Opus 5.5 (`claude-opus-5-5`), in an adversarial review of the Q997 merge
+(19cbebf), found that a restore listener subscribed before `keep()` could paint
+during the restore notification and then have its autosave timers cleared by
+the keeper's own restore cleanup. Claude Opus 5.5 (`claude-opus-5-5`) fixed it
+(Q1548): the sphere counts restores before notifying listeners, and the keeper
+runs its restore cleanup on the first notification it receives after a restore
+began, so a paint made during that notification keeps its timers whatever the
+subscription order. A clean restore still writes nothing (Q817). Browser
+regressions cover listeners subscribed before and after the keeper, with
+synchronous, microtask and no paint.
