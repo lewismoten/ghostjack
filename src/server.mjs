@@ -79,7 +79,7 @@ function cors(req, res) {
     res.setHeader('Access-Control-Max-Age', '600');
     res.setHeader(
       'Access-Control-Expose-Headers',
-      'Content-Disposition, Content-Length, X-Recording-Capped',
+      'Content-Disposition, Content-Length, X-Recording-Capped, X-GJ-Snapshot-Pose',
     );
   }
 }
@@ -897,6 +897,18 @@ function checkMovement() {
   )
     throw Object.assign(new Error('still moving'), { code: 429 });
 }
+// Identify only frames taken at one settled bridge position. The dispatch
+// counter advances before the motor call, and the revision covers a re-center
+// or other change of coordinates without movement.
+function snapshotPose() {
+  if (
+    (movement && performance.now() < movement.until) ||
+    aimUnusable() ||
+    aim.unconfirmedArrival
+  )
+    return null;
+  return `${AIM_BOOT}/${aim.motion}/${aim.revision}`;
+}
 function activeTrip() {
   if (!movement?.travelId || performance.now() >= movement.until) return null;
   return {
@@ -1379,9 +1391,17 @@ const server = createServer(async (req, res) => {
       if (res.destroyed) return;
       return json(res, 200, status);
     }
+    if (route === 'GET /api/snapshot-pose') {
+      const q = url.searchParams;
+      const matches =
+        q.get('pan') === String(aim.pan ?? 0) &&
+        q.get('tilt') === String(aim.tilt ?? 0);
+      return json(res, 200, matches ? snapshotPose() : null);
+    }
     if (route === 'GET /api/snapshot.jpg') {
       const q = url.searchParams;
       const { signal, release } = responseSignal(res);
+      const stamp = snapshotPose();
       try {
         const jpg = await camera.snapshot(q.get('profile') || 'p0', {
           signal,
@@ -1401,6 +1421,8 @@ const server = createServer(async (req, res) => {
         res.writeHead(200, {
           'Content-Type': 'image/jpeg',
           'Cache-Control': 'no-store',
+          ...(stamp &&
+            stamp === snapshotPose() && { 'X-GJ-Snapshot-Pose': stamp }),
         });
         return res.end(image);
       } finally {

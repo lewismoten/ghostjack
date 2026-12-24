@@ -174,7 +174,7 @@ async function openClient(
   // Other API calls cannot reach the camera, including automatic snapshots.
   await page.route('**/api/**', (route) => {
     const path = new URL(route.request().url()).pathname;
-    if (/^\/api\/(shots(?:\/.*)?|aim|hello)$/.test(path))
+    if (/^\/api\/(shots(?:\/.*)?|aim|hello|snapshot-pose)$/.test(path))
       return route.fallback();
     if (path === '/api/status')
       return route.fulfill({ json: { night: 'auto', inNightVision: false } });
@@ -194,6 +194,12 @@ async function openClient(
     },
     [base, token],
   );
+}
+// These synthetic frames stand in for a snapshot of the center. Use the
+// disposable bridge's actual position and movement stamp at capture time.
+async function centerFrameHeaders(request) {
+  const stamp = await (await request('/api/snapshot-pose?pan=0&tilt=0')).json();
+  return stamp ? { 'X-GJ-Snapshot-Pose': stamp } : {};
 }
 const ready = (page) =>
   page.waitForFunction(() => !document.getElementById('keySet').disabled);
@@ -741,6 +747,7 @@ export const savedShotCases = [
           const transitHeld = new Promise((resolve) => (held = resolve));
           await page.route('**/api/snapshot.jpg*', async (route) => {
             const captured = frame;
+            const headers = await centerFrameHeaders(request);
             if (!new URL(route.request().url()).searchParams.has('profile'))
               fullSnapshots++;
             if (holdTransit) {
@@ -752,6 +759,7 @@ export const savedShotCases = [
             }
             await route.fulfill({
               contentType: 'image/png',
+              headers,
               body: Buffer.from(captured),
             });
           });
@@ -1489,9 +1497,10 @@ export const savedShotCases = [
             g.fillRect(0, 0, 16, 16);
             return canvas.toDataURL('image/png').split(',')[1];
           });
-          await page.route('**/api/snapshot.jpg*', (route) =>
+          await page.route('**/api/snapshot.jpg*', async (route) =>
             route.fulfill({
               contentType: 'image/png',
+              headers: await centerFrameHeaders(request),
               body: Buffer.from(frame, 'base64'),
             }),
           );
