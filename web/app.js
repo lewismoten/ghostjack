@@ -180,9 +180,11 @@ const stripUnmeasured = (state) =>
 // Find limits and Strip scan both need pictures to establish where the neck is.
 const awaitingMoveOrigin = (request) =>
   request?.pose?.moves.some((move) => move.unverified);
+const positionUnknown = (state) =>
+  !!(state?.findInterrupted || state?.poseObservation?.unknown);
 const poseLost = (request) =>
   !!(
-    request?.pose?.findInterrupted ||
+    positionUnknown(request?.pose) ||
     receiptProblem(request?.pose) ||
     stripUnmeasured(request?.pose) ||
     awaitingMoveOrigin(request)
@@ -1691,6 +1693,7 @@ function restoreLocalAim(request) {
         evictedUnmeasured: evictedMark(mine),
       },
       findInterrupted: mine?.findInterrupted === true || undefined,
+      poseObservation: mine?.poseObservation,
     });
     // This tab now holds the restored steps and clears them itself (Q1460).
     const state = bridgePoses.get(key);
@@ -1719,12 +1722,14 @@ addEventListener('storage', (event) => {
   const stored = readCachedAim(state.key);
   if (!stored) return;
   const previousProblem = receiptProblem(state);
+  const previousUnknown = positionUnknown(state);
   const retired = retireCachedMoves(state, stored);
   state.cachedMoveCount = stored.moves?.length ?? 0;
   observeOverflow(state, stored);
+  const warningsNow = aimWarnings(state, stored);
   if (cacheRegressed(state, stored)) writeCachedPose(state);
   else {
-    const warnings = aimWarnings(state, stored);
+    const warnings = warningsNow;
     // A legacy writer can have a nudge in flight. Repair just the missing
     // observation, leaving the attempt ID for the reconnect that owns it.
     if (
@@ -1740,6 +1745,17 @@ addEventListener('storage', (event) => {
       if (!warnings.evictedUnmeasured) delete repaired.evictedUnmeasured;
       if (!warnings.warningOpenMoves) delete repaired.warningOpenMoves;
       store.set(state.key, JSON.stringify(repaired));
+    } else if (
+      JSON.stringify(warnings.poseObservation) !==
+      JSON.stringify(stored.poseObservation)
+    ) {
+      // Repair only this observation: the peer's coordinates and other
+      // fields may come from a newer serializer or a newer settled pose.
+      const repaired = { ...stored };
+      if (warnings.poseObservation)
+        repaired.poseObservation = warnings.poseObservation;
+      else delete repaired.poseObservation;
+      store.set(state.key, JSON.stringify(repaired));
     }
   }
   if (bridgeRequest?.pose === state && bridgeRequest.ready) {
@@ -1748,6 +1764,7 @@ addEventListener('storage', (event) => {
     if (
       (retired ||
         bridgeRequest.aimUnknown ||
+        previousUnknown !== positionUnknown(state) ||
         previousProblem !== receiptProblem(state)) &&
       !moveReplyPending(bridgeRequest)
     )
@@ -2172,6 +2189,37 @@ function aimWarnings(state, stored) {
   // later calibration seen by any tab can clear it (Q1498, Q1518).
   const evicted = cachedEvictedMark(state, stored, current, sameRun);
   if (evicted) record.evictedUnmeasured = evicted;
+  // Unlike a canceled Find, bridge uncertainty belongs to an observation.
+  // A refused nudge cannot clear it. Dispatches can advance motion without
+  // advancing revision, and only a later bridge observation proves recovery.
+  const observations = [stored?.poseObservation, state.poseObservation];
+  if (
+    shared &&
+    (countedAim(shared) ||
+      Number.isSafeInteger(shared.motion) ||
+      shared.poseUnknown === true)
+  )
+    observations.push({
+      boot: shared.boot,
+      motion: Number.isSafeInteger(shared.motion) ? shared.motion : -1,
+      revision: Number.isSafeInteger(shared.revision) ? shared.revision : -1,
+      unknown: shared.poseUnknown === true,
+    });
+  const eligible = observations.filter(
+    (observation) =>
+      observation &&
+      observation.boot === record.warningBoot &&
+      Number.isSafeInteger(observation.motion) &&
+      Number.isSafeInteger(observation.revision),
+  );
+  eligible.sort(
+    (a, b) =>
+      b.motion - a.motion ||
+      b.revision - a.revision ||
+      Number(b.unknown) - Number(a.unknown),
+  );
+  state.poseObservation = eligible[0];
+  if (state.poseObservation) record.poseObservation = state.poseObservation;
   if (countedWarnings(record)) state.lastWarnings = record;
   return record;
 }
@@ -2320,15 +2368,24 @@ function resetConfirmed(state, reset, shared) {
 // readBoot is the run this browser's shared record described when the read
 // was sent. The observation stays fresh only while no peer has published a
 // different run since then: publishing can wait (for the panorama restore,
-// say), and the check at receipt cannot speak for that wait (Q1551).
-function reconcileAim(request, shared, readBoot = cachedBoot(request.pose)) {
+// say), and the check at receipt cannot speak for that wait (Q1551). A reply
+// from a run already retired at receipt passes fresh = false: it still
+// settles the pose and its observation, but cannot set a new baseline
+// (Q1553).
+function reconcileAim(
+  request,
+  shared,
+  readBoot = cachedBoot(request.pose),
+  fresh = true,
+) {
   const state = request.pose;
   state.aimGeneration++;
   const before = { pan: state.pan, tilt: state.tilt };
   state.sharedAim = request.sharedAim = shared;
-  state.aimFresh = true;
+  state.aimFresh = fresh;
   state.aimReadBoot = readBoot;
   delete state.cachedWarnings;
+  aimWarnings(state, readCachedAim(state.key));
   const origin = movementOrigin(state);
   if (
     state.rejected &&
@@ -2389,11 +2446,6 @@ function reconcileAim(request, shared, readBoot = cachedBoot(request.pose)) {
     state.reset.revision ??= shared.revision;
     if (state.reset.revision !== shared.revision) delete state.reset;
   }
-  // The bridge no longer knows where the camera stands: an untracked or
-  // unacknowledged step (Q1527, Q1529), a step whose record was lost across a
-  // restart (Q1534) or an unreadable saved record (Q1533). Only a re-center or
-  // Find limits publishes a pose it will plan from again.
-  if (!state.reset && shared.poseUnknown === true) state.findInterrupted = true;
   if (!state.reset) {
     pan = shared.pan ?? origin.pan;
     tilt = shared.tilt ?? origin.tilt;
@@ -2492,6 +2544,8 @@ async function refreshSharedAim(request, current) {
       shared.boot !== known.boot ||
       shared.revision !== known.revision ||
       shared.issued !== known.issued ||
+      shared.motion !== known.motion ||
+      shared.poseUnknown !== known.poseUnknown ||
       (legacy && legacyAimFields.some((key) => shared[key] !== known[key]));
     if (changed) {
       reconcileAim(request, shared, before);
@@ -2614,8 +2668,7 @@ async function flushAim(request) {
     }
     if (request !== poseRequest) return;
     if (r.status === 409 && shared) {
-      reconcileAim(request, shared, before);
-      if (retired) state.aimFresh = false;
+      reconcileAim(request, shared, before, !retired);
       showPose(true);
     } else if (r.ok) {
       if (shared) {
@@ -2791,7 +2844,7 @@ function showPoseLabel() {
     $('pose').textContent = backlog;
     return;
   }
-  if (poseRequest?.pose?.findInterrupted) {
+  if (positionUnknown(poseRequest?.pose)) {
     $('pose').textContent = 'Position unknown. Run Find limits to measure it.';
     return;
   }
@@ -3573,6 +3626,7 @@ function resumeTrip(request, active) {
     controller: new AbortController(),
   };
   let finishTrip, timer;
+  const retiredBoots = new Set();
   trip.finished = new Promise((resolve) => (finishTrip = resolve));
   request.trip = aim = trip;
   const current = () =>
@@ -3587,8 +3641,26 @@ function resumeTrip(request, active) {
   const check = async () => {
     if (!current()) return;
     try {
+      const before = cachedBoot(request.pose);
+      // The peer may have replaced the run before this poll even started.
+      if (
+        before !== undefined &&
+        request.sharedAim?.boot !== undefined &&
+        request.sharedAim.boot !== before
+      )
+        retiredBoots.add(request.sharedAim.boot);
       const shared = await bridgeJson('/api/aim');
       if (!current()) return;
+      // The poll can outlive this bridge run just like a reconnect read.
+      // Keep the trip guard until another bounded poll checks the live run.
+      if (
+        retiredReply(request.pose, before, shared) ||
+        retiredBoots.has(shared?.boot)
+      ) {
+        retiredBoots.add(shared?.boot);
+        wait(250);
+        return;
+      }
       if (shared.trip) {
         // Before acknowledgment the trip has an ID but aim is still its origin.
         // Adopt the committed estimate as soon as the bridge times the trip.
@@ -3597,7 +3669,7 @@ function resumeTrip(request, active) {
           (active.remainingMs == null ||
             active.travelId !== shared.trip.travelId)
         ) {
-          reconcileAim(request, shared);
+          reconcileAim(request, shared, before);
           trip.p = pan;
           trip.t = tilt;
           cachePose(request.pose);
@@ -3607,7 +3679,7 @@ function resumeTrip(request, active) {
         wait(shared.trip.remainingMs);
         return;
       }
-      reconcileAim(request, shared);
+      reconcileAim(request, shared, before);
       delete request.trip;
       if (aim === trip) aim = null;
       finishTrip();
@@ -4577,7 +4649,7 @@ async function survey(keyboard) {
     bridgeRequest.picsRefreshing
   )
     return;
-  if (bridgeRequest.pose.findInterrupted)
+  if (positionUnknown(bridgeRequest.pose))
     return setStatus(
       'Position unknown. Run Find limits before All shots, so each picture lands on its shot.',
       true,
