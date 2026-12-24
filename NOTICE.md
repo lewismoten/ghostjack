@@ -1385,3 +1385,10 @@ Claude Opus 5.5 (`claude-opus-5-5`) merged Q1552–Q1553 with Q1548–Q1551: a
 read's run (Q1551) and its freshness at receipt (Q1553) now pass together
 through `reconcileAim`, so the shared observation is taken with both in force,
 and trip polls carry the run they were sent under like every other aim read.
+
+Claude Opus 5.5 (`claude-opus-5-5`) traced two suite-only browser test flakes
+(Q1355, Q1406) to the tests, not the page. A retried Playwright click can
+scroll the phone viewport until the All-shots grid sits above it, so Q1355 now
+hit-tests the middle cell after scrolling it into view. The panorama save can
+take several seconds of real time on a loaded host, so `savedSphere` now waits
+up to the runner's native budget as a native phase.

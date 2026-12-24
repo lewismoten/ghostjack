@@ -8,7 +8,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import axe from 'axe-core';
-import { runSphereTests } from './sphere-test-runner.mjs';
+import { NATIVE_BUDGET_MS, runSphereTests } from './sphere-test-runner.mjs';
 import { withBridge } from './shots-test.mjs';
 
 const cameraStatus = { night: 'auto', inNightVision: false };
@@ -13904,13 +13904,22 @@ function readSphere(page, bridge, yaw = 0) {
 }
 // A bridge's saved sphere once it reaches storage (real time: the save is an
 // encode and a transaction, which the paused page clock does not drive).
+// On a loaded host a save that usually lands in about a second can take
+// about seven, so wait up to the native budget, as a native phase that
+// stretches the case deadline to match (Q1406 suite flake, 2026-12-24).
 async function savedSphere(page, bridge) {
-  for (let i = 0; i < 40; i++) {
-    const stored = await readSphere(page, bridge);
-    if (stored) return stored;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error(`no saved sphere for ${bridge}`);
+  const poll = async () => {
+    const until = performance.now() + NATIVE_BUDGET_MS;
+    do {
+      const stored = await readSphere(page, bridge);
+      if (stored) return stored;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    } while (performance.now() < until);
+    throw new Error(`no saved sphere for ${bridge}`);
+  };
+  return page.nativePhase
+    ? page.nativePhase(`the saved sphere for ${bridge}`, poll)
+    : poll();
 }
 const storedPics = async (page) => JSON.parse((await rawPics(page)) || '{}');
 const rawPics = (page, bridge = 'A') =>
@@ -16512,8 +16521,12 @@ export const surveyRaceCases = [
         ),
         [['A', 10, 0]],
       );
+      // Hit-test the cell where it is on screen: a retried click scrolls the
+      // page by its own rule (block: start on the fourth try), which can
+      // leave the grid above the phone viewport. Scrolling moves no focus.
       assert.ok(
         await page.locator('#grid [data-cell="5"]').evaluate((cell) => {
+          cell.scrollIntoView({ block: 'center', inline: 'center' });
           const r = cell.getBoundingClientRect();
           return cell.contains(
             document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2),
