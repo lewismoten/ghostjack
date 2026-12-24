@@ -169,6 +169,48 @@ esac
   return { path, write, bridge, load };
 }
 
+test('Q1572 a short slot write leaves all nine saved shots readable', async (t) => {
+  const f = fixture(t);
+  const config = '.config/ghostjack';
+  const file = config + '/shots.json';
+  const slots = Array.from({ length: 9 }, (_, i) => ({
+    name: 'S' + i,
+    pan: 0,
+    tilt: 0,
+    crop: null,
+  }));
+  const seed = JSON.stringify(slots);
+  f.write(file, seed);
+  // Simulate a filesystem accepting only the first 388 bytes. Intercept the
+  // replacement by its contents so this also exercises a direct live write.
+  f.write(
+    'short-write.cjs',
+    `const fs = require('node:fs');
+const write = fs.writeFileSync;
+fs.writeFileSync = (file, data, options) => {
+  if (typeof data === 'string' && data.includes('"Longer name"')) {
+    write(file, data.slice(0, ${seed.length}), options);
+    throw new Error('injected short write');
+  }
+  return write(file, data, options);
+};
+require('node:module').syncBuiltinESMExports();`,
+  );
+  const { api } = await f.bridge(undefined, {
+    NODE_OPTIONS: `--require "${f.path('short-write.cjs')}"`,
+  });
+  assert.deepEqual(await (await api('shots')).json(), slots);
+  const entries = readdirSync(f.path(config)).sort();
+  const failed = await api('shots/1', { ...slots[0], name: 'Longer name' });
+  assert.equal(failed.status, 502);
+  assert.equal((await failed.json()).error, 'injected short write');
+  assert.equal(readFileSync(f.path(file), 'utf8'), seed);
+  assert.deepEqual(readdirSync(f.path(config)).sort(), entries);
+  const saved = await api('shots');
+  assert.equal(saved.status, 200);
+  assert.deepEqual(await saved.json(), slots);
+});
+
 test('Q934 shutdown removes an interrupted nonempty microphone capture', async (t) => {
   const f = fixture(t);
   f.write('recording', '');

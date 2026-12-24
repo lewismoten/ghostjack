@@ -6467,6 +6467,86 @@ export const reloadCases = [
       20_000,
     ],
   ),
+  ...['invalid lens', 'disk error', 'control'].flatMap((reject) =>
+    ['frame stamp', 'open ticket'].map((check) => [
+      `Q1567: a refused aim write at the largest revision keeps the run ID (${reject}, ${check})`,
+      async () => {
+        const MAX = Number.MAX_SAFE_INTEGER;
+        const ticket = check === 'open ticket';
+        await withBridge(
+          async ({ request, home }) => {
+            const config = join(home, '.config', 'ghostjack');
+            const aim = async () => (await request('/api/aim')).json();
+            // Open tickets leave no verifiable frame, so each check has its
+            // own record, as in the review's reproduction.
+            const stamp = async () =>
+              (await request('/api/snapshot-pose?pan=0&tilt=0')).json();
+            const before = await aim();
+            const frame = await stamp();
+            assert.deepEqual(
+              [before.revision, before.openMoves],
+              [MAX, ticket ? [5] : []],
+            );
+            if (!ticket) assert.ok(frame);
+            if (reject === 'invalid lens') {
+              const r = await request('/api/aim', {
+                method: 'POST',
+                body: JSON.stringify({ pan: 0, tilt: 0, fovH: 999 }),
+              });
+              assert.equal(r.status, 400);
+            } else if (reject === 'disk error') {
+              // The bridge's atomic write needs this path for a file.
+              await mkdir(join(config, 'aim.json.tmp'));
+              const r = await request('/api/aim', {
+                method: 'POST',
+                body: JSON.stringify({ pan: 0, tilt: 0 }),
+              });
+              assert.ok(r.status >= 500, `status ${r.status}`);
+              await rm(join(config, 'aim.json.tmp'), { recursive: true });
+            }
+            // Nothing was committed: the same run, revision and frame stamp.
+            const after = await aim();
+            assert.deepEqual(
+              [after.boot, after.revision, after.openMoves],
+              [before.boot, MAX, before.openMoves],
+            );
+            assert.equal(await stamp(), frame);
+            // A write made from that read still lands. A page's open ticket
+            // from before settles (Q1567: 409 here while the refused write
+            // rotated the run ID).
+            const r = await request('/api/aim', {
+              method: 'POST',
+              body: JSON.stringify({
+                pan: 10,
+                tilt: 0,
+                ...(ticket && {
+                  settle: { revision: MAX, tickets: [5], boot: before.boot },
+                }),
+              }),
+            });
+            assert.equal(r.status, 200);
+            const now = await r.json();
+            // The successful write is the one that starts a new run (Q1566).
+            assert.notEqual(now.boot, before.boot);
+            assert.deepEqual([now.revision, now.openMoves], [1, []]);
+            const disk = JSON.parse(
+              await readFile(join(config, 'aim.json'), 'utf8'),
+            );
+            assert.deepEqual([disk.pan, disk.revision], [10, 1]);
+          },
+          null,
+          {
+            aimSource: JSON.stringify({
+              pan: 0,
+              tilt: 0,
+              revision: MAX,
+              ...(ticket && { issued: 5, openMoves: [5] }),
+            }),
+          },
+        );
+      },
+    ]),
+  ),
   [
     'Q1563: a held pose lookup neither delays a snapshot nor lets an older one win',
     async (page) => {
@@ -31126,9 +31206,6 @@ async function withPoseStampCamera(page, test) {
           globalThis.probe.nativeFull = location.origin + '/A/api/snapshot.jpg';
           globalThis.probe.nativeProfiled =
             globalThis.probe.nativeFull + '?profile=p1';
-          globalThis.probe.nativeShots = {
-            A: location.origin + '/A/api/shots',
-          };
         });
         // A still is shown before its pose filing finishes (Q1563). These
         // cases start from a filed capture unless they hold the lookup.
@@ -31198,6 +31275,25 @@ async function withPoseStampCamera(page, test) {
   }
 }
 
+// The browser context closing cannot settle a promise owned by Node. Give
+// the fixture time to release its held route and stop the disposable bridge.
+async function waitForRouteEntry(entered, label) {
+  let timer;
+  try {
+    await Promise.race([
+      entered,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(label + ' did not arrive')),
+          5000,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 surveyRaceCases.push(
   ...['held response', 'held decode'].map((phase) => [
     `Q1561: All shots rejects an out-and-back peer capture during ${phase}`,
@@ -31234,14 +31330,15 @@ surveyRaceCases.push(
             async (route) => {
               held();
               await delivery;
-              await route.fulfill(retained).catch(() => {});
+              if (retained) await route.fulfill(retained).catch(() => {});
+              else await route.abort().catch(() => {});
             },
           );
           try {
             await page.locator('#keyAll').evaluate((button) => {
               globalThis.probe.surveyDone = button.onclick({ detail: 0 });
             });
-            await pending;
+            await waitForRouteEntry(pending, 'survey picture request');
             if (phase === 'held response') await peerGoto(10);
             const response = await request('/api/snapshot.jpg?profile=p1');
             const stamp = response.headers.get('X-GJ-Snapshot-Pose');
@@ -31272,7 +31369,7 @@ surveyRaceCases.push(
             await page.evaluate(() => globalThis.probe.surveyDone);
             assert.match(
               await page.locator('#status').textContent(),
-              /^No shots taken/,
+              /^No shots taken.*the position changed before its picture arrived/,
             );
             assert.equal(await page.locator('#grid .fresh').count(), 0);
             await settleShotPics(page);
@@ -31305,6 +31402,54 @@ surveyRaceCases.push(
     },
     30_000,
   ]),
+  [
+    'Q1575: All shots reports an unavailable proof at a stationary center',
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, request, capture, stampAt, home }) => {
+          assert.equal(
+            (
+              await request('/api/shots', {
+                method: 'POST',
+                body: JSON.stringify(nineShots(0)),
+              })
+            ).status,
+            200,
+          );
+          await client.connect();
+          await capture();
+          await page.evaluate(() => globalThis.probe.filing);
+          await settleShotPics(page);
+          const before = await shotPicRecords(page);
+          const stamp = await stampAt(0);
+          assert.ok(stamp);
+          // Give the survey different pixels so an accidental filing is visible.
+          await writeFile(
+            join(home, 'red'),
+            await readFile(join(home, 'blue')),
+          );
+          await page.route('**/A/api/snapshot-pose*', (route) =>
+            route.fulfill({ status: 503, json: { error: 'offline' } }),
+          );
+          await page
+            .locator('#keyAll')
+            .evaluate((button) => button.onclick({ detail: 0 }));
+          assert.equal(
+            await page.locator('#status').textContent(),
+            "No shots taken. 9 failed (shots 1, 2, 3, 4, 5, 6, 7, 8, 9): the bridge could not verify the picture's position.",
+          );
+          assert.equal(await stampAt(0), stamp);
+          assert.equal(await page.locator('#grid .fresh').count(), 0);
+          await settleShotPics(page);
+          assert.deepEqual(await shotPicRecords(page), before);
+          await page.clock.resume();
+          await checkNoticeAccessibility(page);
+        },
+      );
+    },
+    30_000,
+  ],
   [
     'Q1562: SET refuses the displayed mismatch, then saves a fresh verified view',
     async (page) => {
@@ -31385,8 +31530,15 @@ surveyRaceCases.push(
           try {
             // The first save holds the real write queue. Slot 3 is submitted
             // with a verified red frame, before the peer's out-and-back move.
+            if (process.env.GJ_FAULT === 'Q1574-missing-slot-post')
+              await page.route('**/A/api/snapshot-pose*', (route) =>
+                route.fulfill({
+                  body: 'null',
+                  contentType: 'application/json',
+                }),
+              );
             await setSlot(page, 1, 'Hold queue');
-            await pending;
+            await waitForRouteEntry(pending, 'slot 1 POST');
             await setSlot(page, 3, 'Queued view');
             await peerGoto(10);
             await peerGoto(0);
