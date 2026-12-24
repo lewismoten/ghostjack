@@ -11,6 +11,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  unlinkSync,
   writeFileSync,
   chmodSync,
   createReadStream,
@@ -712,7 +713,19 @@ function writeShots(list) {
     };
   });
   mkdirSync(dirname(SHOTS_FILE), { recursive: true, mode: 0o700 });
-  writeFileSync(SHOTS_FILE, JSON.stringify(next), { mode: 0o600 });
+  const tmp = SHOTS_FILE + '.' + randomBytes(8).toString('hex') + '.tmp';
+  const fd = openSync(tmp, 'wx', 0o600);
+  try {
+    try {
+      writeFileSync(fd, JSON.stringify(next));
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, SHOTS_FILE);
+  } catch (error) {
+    unlinkSync(tmp);
+    throw error;
+  }
   shots = next;
   return shots;
 }

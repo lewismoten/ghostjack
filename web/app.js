@@ -437,8 +437,9 @@ const lineJson = (request, path, timeoutMs, opts) =>
 
 // A response belongs to a view only while the bridge still proves its own
 // capture stamp at that position. Coordinates alone miss an out-and-back move.
-async function snapshotPoseMatches(request, stamp, view, current, signal) {
-  if (!stamp || request !== bridgeRequest || !current()) return false;
+async function snapshotPoseStatus(request, stamp, view, current, signal) {
+  if (request !== bridgeRequest || !current()) return 'changed';
+  if (!stamp) return 'unavailable';
   try {
     const proof = await lineJson(
       request,
@@ -446,10 +447,19 @@ async function snapshotPoseMatches(request, stamp, view, current, signal) {
       5000,
       { signal },
     );
-    return proof === stamp && request === bridgeRequest && current();
+    return proof === stamp && request === bridgeRequest && current()
+      ? 'matched'
+      : 'changed';
   } catch {
-    return false;
+    return 'unavailable';
   }
+}
+
+async function snapshotPoseMatches(request, stamp, view, current, signal) {
+  return (
+    (await snapshotPoseStatus(request, stamp, view, current, signal)) ===
+    'matched'
+  );
 }
 
 async function connect(e) {
@@ -5029,16 +5039,18 @@ async function survey(keyboard) {
               throw Object.assign(new Error(aimUnavailable), {
                 aimUnavailable: true,
               });
-            if (
-              !(await snapshotPoseMatches(
-                request,
-                stamp,
-                st,
-                atStop,
-                ctl.signal,
-              ))
-            )
-              throw new Error(leftStop);
+            const proof = await snapshotPoseStatus(
+              request,
+              stamp,
+              st,
+              atStop,
+              ctl.signal,
+            );
+            if (proof === 'unavailable')
+              throw new Error(
+                "the bridge could not verify the picture's position",
+              );
+            if (proof !== 'matched') throw new Error(leftStop);
           },
         );
         if (!current()) return;

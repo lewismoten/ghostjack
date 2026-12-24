@@ -1424,3 +1424,9 @@ Claude Opus 5.5 (`claude-opus-5-5`) merged the Q1561–Q1562 and Q1563–Q1566
 fixes. A snapshot's pose proof is now recorded by its delayed filing, and SET
 on a still whose filing is still out waits for that still's own lookup before
 saving or refusing it.
+
+OpenAI Codex fixed Q1572 and Q1574–Q1576 from the adversarial review
+`review-gj-9e99b31` by OpenAI Codex (`gpt-6.2-astra`). Saved-shot writes
+preserve the previous list after a short write. All shots distinguishes a
+failed position check from a changed position. The disposable camera fixture
+bounds its route waits and uses its existing shot forwarding.
