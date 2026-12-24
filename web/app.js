@@ -5516,6 +5516,7 @@ function mergeShotPics(key, persist, verified) {
     }
     for (const [i, marker] of edits) request.knownShotEdits[i] = marker;
     request.rereadShots = false;
+    dropChangedShotWaits(request, edits);
   }
   const pending = pendingPics.get(key);
   for (let n = 1; n <= 9; n++) {
@@ -5918,6 +5919,40 @@ function namingCurrent(n) {
   renderNaming();
   return !namingHeld && sameShot(shots[n - 1] ?? null, namingSeen);
 }
+// True when a waiting SET's slot changed under it (Q1571): `edits` holds the
+// peer edit markers a bridge check just confirmed, a confirmed definition
+// differs from the one the user saw, or another tab published an edit this
+// tab has not checked yet. This tab's own writes change neither.
+function shotWaitChanged(request, n, wait, edits) {
+  const i = n - 1;
+  return (
+    !!edits?.has(i) ||
+    (wait.seen !== undefined &&
+      !request.pendingShots?.[i] &&
+      !sameShot(shots[i] ?? null, wait.seen)) ||
+    peerEditUnverified(n)
+  );
+}
+function cancelShotWait(n) {
+  const current = shots[n - 1];
+  setStatus(
+    current
+      ? `Shot ${n} not saved. It was changed in another window: now ${current.name}. Save again to replace it.`
+      : `Shot ${n} not saved. It was cleared in another window. Save again to use it.`,
+    true,
+  );
+}
+// Cancel waiting SETs whose slot a reconciled edit replaced.
+function dropChangedShotWaits(request, edits) {
+  const waits = request.shotWaits;
+  if (!waits) return;
+  for (let i = 0; i < MAX_SHOTS; i++) {
+    const wait = waits[i];
+    if (!wait || !shotWaitChanged(request, i + 1, wait, edits)) continue;
+    delete waits[i];
+    cancelShotWait(i + 1);
+  }
+}
 // `still` is the camera still SET named when it was submitted; a resumed
 // submission passes it back so a later still can never stand in (Q1569).
 function storeShot(n, shot, still) {
@@ -5941,7 +5976,16 @@ function storeShot(n, shot, still) {
     !cameraPoseFrames.has(still.camera) &&
     cameraPoseFilings.get(still.camera);
   if (filing) {
-    const wait = { list: request.shotList };
+    // Like the form, the wait is bound to the slot the user saw: a peer edit
+    // this tab reconciles meanwhile cancels it instead of being overwritten
+    // (Q1571).
+    // An earlier edit of this slot from this tab may still be writing; its
+    // optimistic value is not a confirmed definition, so only a peer's edit
+    // marker can cancel the wait then.
+    const wait = {
+      list: request.shotList,
+      seen: request.pendingShots?.[index] ? undefined : (shots[index] ?? null),
+    };
     waits[index] = wait;
     setStatus(`Shot ${n} is waiting for this view's position check.`);
     const resume = () => {
@@ -5952,6 +5996,10 @@ function storeShot(n, shot, still) {
       )
         return;
       delete waits[index];
+      if (shotWaitChanged(request, n, wait)) {
+        cancelShotWait(n);
+        return;
+      }
       storeShot(n, shot, still);
     };
     filing.then(resume, resume);
