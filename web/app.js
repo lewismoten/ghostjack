@@ -6303,7 +6303,9 @@ function storeShot(n, shot, still) {
         // fresh fence identity and restarts the bounded retry backoff.
         // Q1589: a held key or pad repeats on its own timer, which never
         // checks aimRun, so it has to be released here too. Clearing heldKey
-        // makes the still-held key wait for a fresh press.
+        // makes the still-held key wait for a fresh press. Q1590: a Sweep's
+        // stalled picture read never checks aimRun either, so it is closed
+        // here, and a survey stops even when its list was replaced.
         const stopped =
           aim ||
           request.trip ||
@@ -6314,6 +6316,7 @@ function storeShot(n, shot, still) {
         holdStop();
         heldKey = null;
         cancelAim(request);
+        cancelSweep();
         request.shotAimStale = {};
         delete request.shotAimRetryDelay;
         const stoppedStatus =
@@ -6353,6 +6356,8 @@ function storeShot(n, shot, still) {
             if (request === bridgeRequest) renderKeys();
           }
         } else {
+          stopSurvey();
+          closeGrid();
           renderKeys();
           showPoseLabel();
         }

@@ -1508,3 +1508,10 @@ Claude Opus 5.5 (`claude-opus-5-5`) fixed Q1589 from the adversarial review
 a held arrow key or pad, so the camera stops nudging and the status says
 movement stopped. New disposable-bridge tests hold a key and a pad across the
 refusal.
+
+Claude Opus 5.5 (`claude-opus-5-5`) fixed Q1590 from the adversarial review
+`review-gj-b5b039a` (Claude Opus 5.5). A stale-frame refusal that arrives
+during a Sweep now closes the Sweep's picture read at once instead of leaving
+it open until its 20-second deadline, and stops an All shots run even when its
+shot list was replaced. A new stalled-sweep test holds a SET's refusal until
+the Sweep is running.
