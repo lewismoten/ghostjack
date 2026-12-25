@@ -1642,10 +1642,16 @@ const server = createServer(async (req, res) => {
       // peer may have moved since the page checked (Q1570).
       if (
         stamp !== null &&
-        (!shot ||
-          snapshotPose() !== stamp ||
-          Number(shot.pan) !== (aim.pan ?? 0) ||
-          Number(shot.tilt) !== (aim.tilt ?? 0))
+        (!Number.isFinite(shot?.pan) || !Number.isFinite(shot?.tilt))
+      )
+        return json(res, 400, {
+          error: 'stamped shots need numeric pan and tilt',
+        });
+      if (
+        stamp !== null &&
+        (snapshotPose() !== stamp ||
+          shot.pan !== (aim.pan ?? 0) ||
+          shot.tilt !== (aim.tilt ?? 0))
       )
         return json(res, 412, {
           error:

@@ -1452,3 +1452,10 @@ answer that rolls back just that edit (Q1570). A SET superseded by a newer edit
 of the same slot no longer retires the still's shared proof (Q1573).
 Disposable-bridge browser tests replace a held red still with a blue one, hold
 the slot POST across a peer move, and save three times from one still.
+
+OpenAI Codex fixed Q1579–Q1583 from the adversarial review `review-gj-08b1554`
+by OpenAI Codex (`gpt-6.2-astra`). SET reads back a rejected slot,
+distinguishes an unconfirmed save from a lost success reply, and keeps the
+still for an explicit retry after a position-check outage. Disposable bridge
+tests cover numeric stamped coordinates and a pose change after the bridge has
+received the first ten bytes of a slot write.
