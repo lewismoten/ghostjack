@@ -1237,37 +1237,84 @@ export const savedShotCases = [
     },
   ],
   [
-    'Q1197: abandoning a slot write during its partial body leaves shots.json unchanged',
+    'Q1582: stamped slots require finite numeric coordinates, including at center',
+    async () => {
+      await withBridge(async ({ request, file, persisted }) => {
+        const original = await readFile(file);
+        const stamp = await (
+          await request('/api/snapshot-pose?pan=0&tilt=0')
+        ).json();
+        assert.ok(stamp);
+        // Both stamped routes are checked: the frame route current pages use
+        // (Q1578) and the stamped plain route older pages still send.
+        const save = (pan, tilt, route = '/api/shots/1') =>
+          request(route + '?stamp=' + encodeURIComponent(stamp), {
+            method: 'POST',
+            body: JSON.stringify({ ...shot('Center'), pan, tilt }),
+          });
+        for (const route of ['/api/shots/1', '/api/shots/1/frame']) {
+          for (const [pan, tilt] of [
+            [null, null],
+            ['', ''],
+            [[], false],
+            [0, false],
+            ['0', 0],
+            [0, undefined],
+          ]) {
+            assert.equal((await save(pan, tilt, route)).status, 400, route);
+            assert.deepEqual(await readFile(file), original);
+          }
+          const mismatch = await save(10, 0, route);
+          assert.equal(mismatch.status, 412, route);
+          assert.equal((await mismatch.json()).reason, 'stale-frame');
+          assert.deepEqual(await readFile(file), original);
+        }
+        assert.equal((await save(0, 0, '/api/shots/1/frame')).status, 200);
+        assert.deepEqual((await persisted())[0], shot('Center'));
+      });
+    },
+  ],
+  ...[
+    [
+      'Q1197: abandoning a slot write during its partial body leaves shots.json unchanged',
+      false,
+    ],
+    [
+      'Q1583: a pose change during a partial stamped slot body leaves shots.json unchanged',
+      true,
+    ],
+    [
+      'Q1583: a pose change during a partial frame-route slot body leaves shots.json unchanged',
+      true,
+      '/frame',
+    ],
+  ].map(([name, stamped, suffix = '']) => [
+    name,
     async () => {
       await withBridge(
         async ({ base, home, request, file }) => {
           const original = await readFile(file);
-          const path = '/api/shots/1?write=partial-1197';
+          let path = `/api/shots/1${suffix}?write=partial-body`;
+          if (stamped) {
+            const stamp = await (
+              await request('/api/snapshot-pose?pan=0&tilt=0')
+            ).json();
+            assert.ok(stamp);
+            path += '&stamp=' + encodeURIComponent(stamp);
+          }
           const body = JSON.stringify(shot('Late partial write'));
-          let upload;
-          const reply = new Promise((resolve, reject) => {
-            upload = httpRequest(
-              base + path,
-              {
-                method: 'POST',
-                headers: {
-                  Authorization: `Bearer ${token}`,
-                  'Content-Type': 'application/json',
-                  'Content-Length': Buffer.byteLength(body),
-                },
-              },
-              (response) => {
-                response.resume();
-                response.on('end', () => resolve(response.statusCode));
-              },
-            );
-            upload.on('error', reject);
+          const upload = httpRequest(base + path, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+              'Content-Length': Buffer.byteLength(body),
+            },
           });
+          const reply = once(upload, 'response');
           try {
-            upload.flushHeaders();
-            upload.write(body.slice(0, 8));
+            upload.write(body.slice(0, 10));
             // Observe a consumed chunk, so the handler has reached readBody.
-            // A fence incorrectly moved before readBody has already run here.
             let started = false;
             for (let i = 0; i < 100; i++) {
               try {
@@ -1281,14 +1328,27 @@ export const savedShotCases = [
               await new Promise((resolve) => setTimeout(resolve, 10));
             }
             assert.ok(started, 'bridge did not start reading the partial body');
-            const abandoned = await request('/api/shots/abandon', {
-              method: 'POST',
-              body: JSON.stringify({ write: 'partial-1197' }),
-            });
-            assert.equal(abandoned.status, 200);
-            assert.deepEqual(await abandoned.json(), { applied: false });
-            upload.end(body.slice(8));
-            assert.equal(await reply, 409);
+            if (stamped) {
+              const moved = await request('/api/aim', {
+                method: 'POST',
+                body: JSON.stringify({ pan: 10, tilt: 0 }),
+              });
+              assert.equal(moved.status, 200);
+              assert.equal((await moved.json()).pan, 10);
+            } else {
+              const abandoned = await request('/api/shots/abandon', {
+                method: 'POST',
+                body: JSON.stringify({ write: 'partial-body' }),
+              });
+              assert.equal(abandoned.status, 200);
+              assert.deepEqual(await abandoned.json(), { applied: false });
+            }
+            upload.end(body.slice(10));
+            const [response] = await reply;
+            assert.equal(response.statusCode, stamped ? 412 : 409);
+            let result = '';
+            for await (const chunk of response) result += chunk;
+            if (stamped) assert.equal(JSON.parse(result).reason, 'stale-frame');
             assert.deepEqual(await readFile(file), original);
           } finally {
             upload.destroy();
@@ -1299,7 +1359,7 @@ export const savedShotCases = [
         { observeBody: true },
       );
     },
-  ],
+  ]),
   [
     'Q1195: an abandoned write stays refused after 256 newer abandons',
     async () => {
