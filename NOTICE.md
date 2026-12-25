@@ -1468,3 +1468,11 @@ cancelled and the status names the slot's new contents instead of saving over
 it. A disposable-bridge test with two tabs in one browser context holds the
 first tab's pose lookups while the second saves the slot, then checks the peer
 edit survives.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed Q1584 and Q1585 from `review-gj-8f8343c`
+by Claude Opus 5.5. Canceling a stale snapshot save now releases any canceled
+short-motion target and explains why movement stopped. Position checks retry
+with bounded backoff on the current connection and recover after a failed read
+or an open peer nudge, without recalling a shot. Disposable-bridge regressions
+cover a drag, a short move, a single failed aim read, and a peer nudge that
+settles later.

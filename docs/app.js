@@ -722,7 +722,10 @@ async function pollIR(request = connected) {
   request.irPolling = true;
   try {
     const status = await lineJson(request, '/api/status', IR_POLL_TIMEOUT_MS);
-    if (request === connected) setIR(status.inNightVision);
+    if (request === connected) {
+      setIR(status.inNightVision);
+      if (request.shotAimStale) refreshShotAim(request);
+    }
   } catch {
     /* next time */
   } finally {
@@ -2619,6 +2622,7 @@ async function refreshSharedAim(request, current) {
     if (request.pose.writing) await request.pose.writing;
     if (!current()) return false;
     const known = request.sharedAim;
+    const staleShotAim = request.shotAimStale;
     // A write can start and finish before this response arrives (Q1503).
     const observed = request.pose.aimGeneration;
     const before = cachedBoot(request.pose);
@@ -2677,6 +2681,7 @@ async function refreshSharedAim(request, current) {
     if (adoptTrip) resumeTrip(request, shared.trip);
     if (changed || adoptTrip) showPose(true, false);
     if (adoptTrip) updateAimControls();
+    confirmShotAim(request, staleShotAim);
     return true;
   }
   return false;
@@ -2942,8 +2947,14 @@ function showPoseLabel() {
     renderKeys();
   }
   // Offline, a timed-out trip's pose is unknown until a reconnect checks it.
+  if (poseRequest?.shotAimStale) {
+    $('pose').textContent =
+      poseRequest === bridgeRequest
+        ? 'Position unknown. Checking with the bridge…'
+        : 'Position unknown. Jack in to check with the bridge.';
+    return;
+  }
   if (
-    poseRequest?.shotAimStale ||
     moveReplyPending(poseRequest) ||
     awaitingMoveOrigin(poseRequest) ||
     (!bridgeRequest &&
@@ -3127,7 +3138,7 @@ async function move(dx, dy, quiet, afterArrival = false) {
     return false;
   }
   if (sweeping === aimRun) {
-    aimRun++;
+    cancelAim();
     cancelSweep();
   }
   lastMove = Date.now();
@@ -3395,11 +3406,21 @@ let dropModelDrag = () => {};
 // camera is sent toward that orientation as small queued steps, one a second; the model is amber from
 // then until the estimated arrival (the last step sent, plus a guess at its travel time).
 let aimRun = 0; // a new drag cancels the steps still waiting to be sent
+// Cancel unsent steps without leaving their target marked as moving. A trip
+// already accepted by the bridge keeps its own physical guard and animation.
+function cancelAim(request = bridgeRequest) {
+  aimRun++;
+  if (!request?.trip) {
+    aim = null;
+    scene?.setMoving(false);
+  }
+}
 // A held key, pointer or Sweep may still have work queued when the line changes.
 function leaveAimSession() {
   dropModelDrag(true); // a drag held across Jack out ends with its line (Q1378)
+  clearTimeout(bridgeRequest?.shotAimRetryTimer);
   scanGeneration++;
-  aimRun++;
+  cancelAim();
   bridgeRequest?.trip?.controller.abort();
   holdStop();
   heldKey = null;
@@ -4325,22 +4346,49 @@ async function saveShot(n, shot, write, stamp) {
     throw e;
   }
 }
+// Only a successful observation begun after this refusal may release its
+// fence. An open peer nudge still omits its displacement from shared aim.
+function confirmShotAim(request, stale) {
+  if (
+    !stale ||
+    request !== bridgeRequest ||
+    request.shotAimStale !== stale ||
+    hasPeerMove(request.pose)
+  )
+    return;
+  request.shotAimStale = false;
+  clearTimeout(request.shotAimRetryTimer);
+  delete request.shotAimRetryDelay;
+  showPoseLabel();
+}
 // A 412 invalidates the recall origin even when the saved slot itself is
-// unchanged. Keep recall fenced across a failed read or an open peer nudge.
+// unchanged. Retry failed reads and open peer nudges on this connection only,
+// one check at a time, with a 1s-to-30s backoff. Polls and Find can check sooner.
 async function refreshShotAim(request) {
+  if (
+    request !== bridgeRequest ||
+    !request.ready ||
+    !request.shotAimStale ||
+    request.checkingShotAim
+  )
+    return;
+  clearTimeout(request.shotAimRetryTimer);
   const check = (request.checkingShotAim = {});
   const current = () =>
     request === bridgeRequest && request.checkingShotAim === check;
   try {
-    if (
-      (await refreshSharedAim(request, current)) &&
-      current() &&
-      !hasPeerMove(request.pose)
-    )
-      request.shotAimStale = false;
+    await refreshSharedAim(request, current);
   } finally {
     if (current()) {
       delete request.checkingShotAim;
+      if (request.shotAimStale) {
+        const delay = request.shotAimRetryDelay ?? 1000;
+        request.shotAimRetryDelay = Math.min(delay * 2, 30000);
+        request.shotAimRetryTimer = setTimeout(
+          () => refreshShotAim(request),
+          delay,
+        );
+      }
       showPoseLabel();
     }
   }
@@ -4479,7 +4527,7 @@ async function pressSlot(n) {
     // The destination may be changing, so stay put, but a press on a running
     // survey's grid still ends that survey and its next stop (Q1213).
     if (surveyController) {
-      aimRun++;
+      cancelAim();
       stopSurvey();
       closeGrid();
     }
@@ -5197,7 +5245,7 @@ $('keyAll').onclick = (e) => survey(e.detail === 0);
 for (const b of document.querySelectorAll('#grid [data-cell]'))
   b.onclick = () => pressSlot(+b.dataset.cell);
 $('gridClose').onclick = () => {
-  aimRun++; // stop a survey still running
+  cancelAim(); // stop a survey still running
   stopSurvey();
   closeGrid();
   setStatus('Grid closed.');
@@ -5522,7 +5570,7 @@ function checkPeerShotEdits(records) {
   // ALL planned its route from the old destinations. Stop it before a GET
   // or picture-lock wait lets the route advance to a retired stop (Q1298).
   if (edits.size && !$('grid').hidden) {
-    aimRun++;
+    cancelAim();
     stopSurvey();
     closeGrid();
   }
@@ -6189,11 +6237,19 @@ function storeShot(n, shot, still) {
       if (staleShotFrame(e)) {
         retireFrame();
         atSlot = 0;
-        aimRun++;
-        request.shotAimStale = true;
+        const stopped =
+          aim || request.trip || heldKey || sweeping || surveyController;
+        cancelAim(request);
+        request.shotAimStale = {};
+        delete request.shotAimRetryDelay;
+        if (stopped)
+          setStatus(
+            'Shot not saved: the view changed. Remaining movement stopped; any move already sent will finish. Take a fresh Snapshot after the position check.',
+            true,
+          );
         renderKeys();
         showPoseLabel();
-        await refreshShotAim(request);
+        refreshShotAim(request);
       }
       return;
     }
@@ -6444,11 +6500,7 @@ document.addEventListener('keydown', (e) => {
     const stepping = !lineEnded && modelRun !== null && modelRun === aimRun;
     modelRun = null;
     if (lineEnded) return; // leaving the line ends its steps and redraws
-    if (stepping) {
-      aimRun++;
-      aim = null;
-      scene?.setMoving(false);
-    }
+    if (stepping) cancelAim();
     if (held) endPreview(held);
     else if (stepping) renderPose(true);
   };
@@ -6487,15 +6539,14 @@ document.addEventListener('keydown', (e) => {
         moveReplyPending(bridgeRequest) &&
         aim
       ) {
-        aimRun++;
-        aim = null;
-        scene?.setMoving(false);
+        cancelAim();
         capture(e);
         showPose(true);
       }
       return;
     }
-    aimRun++; // stop sending the steps of an earlier drag
+    const previousAim = aim;
+    cancelAim(); // stop sending the steps of an earlier drag
     from = {
       pointerId: e.pointerId,
       request: bridgeRequest,
@@ -6504,8 +6555,8 @@ document.addEventListener('keydown', (e) => {
       tilt,
       x: e.clientX,
       y: e.clientY,
-      p: aim ? aim.p : pan,
-      t: aim ? aim.t : tilt,
+      p: previousAim ? previousAim.p : pan,
+      t: previousAim ? previousAim.t : tilt,
     };
     capture(e);
   });
@@ -7311,7 +7362,7 @@ async function loadSphereView() {
     goto: gotoSphere,
     sweep,
     stopSweep: () => {
-      aimRun++;
+      cancelAim();
       cancelSweep();
     },
     stopFind: cancelFind,
@@ -7354,7 +7405,7 @@ async function openSphere(keyboard = false, find = null) {
   dropModelDrag();
   // Retire the route at the request. A trip already sent keeps its own guard.
   if (surveyController) {
-    aimRun++;
+    cancelAim();
     stopSurvey();
     closeGrid();
     if ($('grid').contains(request.opener))
@@ -7402,7 +7453,7 @@ function closeSphere() {
   sphereWanted = false;
   sphereOpenRequest = null;
   if (sweeping) {
-    aimRun++;
+    cancelAim();
     cancelSweep();
   }
   const wasOpen = sphereView?.isOpen;
@@ -7581,7 +7632,7 @@ async function openStrips() {
 }
 function stopStrips() {
   if (stripping) {
-    aimRun++;
+    cancelAim();
     stripController?.abort();
   }
 }
@@ -8183,6 +8234,7 @@ $('limitsGo').onclick = async (event) => {
     showPose(true, false);
     const saved = await saveAim(true, request);
     if (!sameBridge() || generation !== scanGeneration) return;
+    if (request.shotAimStale) refreshShotAim(request);
     if (!saved)
       return setStatus(
         request.pose.findInterrupted
@@ -8206,6 +8258,7 @@ $('limitsGo').onclick = async (event) => {
     }
     return;
   }
+  if (request.shotAimStale) refreshShotAim(request);
   const lost = run.moved
     ? ' Position unknown: Snapshot and Download still work, but shot pictures and the sphere wait until Find limits runs again.'
     : '';

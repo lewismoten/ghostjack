@@ -31904,6 +31904,13 @@ surveyRaceCases.push(
             await statusIs(page, /^Checking camera position/);
             assert.deepEqual(client.movements, []);
             aim.release();
+            // Position recovery runs outside the shot-write queue (Q1585).
+            // Wait for the bridge observation itself before inspecting it.
+            await page.waitForFunction(
+              () =>
+                document.getElementById('pose').textContent ===
+                'Pan +10 · Tilt 0 (estimated)',
+            );
             await page.evaluate(() => globalThis.testShotWrites());
             await assertAim(page, 10, 0);
           } finally {
@@ -31940,6 +31947,200 @@ surveyRaceCases.push(
     },
     30_000,
   ],
+  ...['drag', 'short move'].map((motion) => [
+    `Q1584: a stale SET cancels a ${motion} with a settled pose and visible feedback`,
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, request, read, initial, capture, peerGoto }) => {
+          await page.setViewportSize({ width: 1024, height: 768 });
+          await client.connect();
+          await capture();
+          const writes = await gateRoute(page, '**/A/api/shots/3/frame?*');
+          try {
+            writes.holding = true;
+            await setSlot(page, 3, 'Stale center');
+            await writes.waitHeld();
+            await peerGoto(10);
+            // A released drag sends the first step immediately. The paused
+            // clock holds its next step (or short move's arrival) until 412.
+            const box = await page.locator('#model').boundingBox();
+            const x = box.x + box.width / 2,
+              y = box.y + box.height / 2;
+            await page.mouse.move(x, y);
+            await page.mouse.down();
+            await page.mouse.move(x + (motion === 'drag' ? 135 : 30), y);
+            await page.mouse.up();
+            await page.waitForFunction(() =>
+              /estimated, moving/.test(
+                document.getElementById('pose').textContent,
+              ),
+            );
+            await page.waitForFunction(() => {
+              const key = 'gm-aim:' + location.origin + '/A';
+              return JSON.parse(localStorage.getItem(key))?.moves?.length === 1;
+            });
+            assert.deepEqual(client.movements, [['/api/move', 200]]);
+            writes.release();
+            await statusIs(
+              page,
+              /^Shot not saved: the view changed.*Remaining movement stopped/,
+            );
+            await page.evaluate(() => globalThis.testShotWrites());
+            await page.clock.runFor(3000);
+            await page.waitForFunction(
+              () =>
+                document.getElementById('pose').textContent ===
+                'Pan +20 · Tilt 0 (estimated)',
+            );
+            await assertAim(page, 20, 0);
+            const settled = await read();
+            assert.deepEqual(
+              [settled.pan, settled.openMoves, settled.trip ?? null],
+              [20, [], null],
+            );
+            await page.clock.runFor(12000);
+            assert.deepEqual(
+              client.movements,
+              [['/api/move', 200]],
+              'no unsent steps resume',
+            );
+            await assertAim(page, 20, 0);
+            assert.deepEqual(
+              (await (await request('/api/shots')).json())[2],
+              initial[2],
+            );
+            await capture();
+            await setSlot(page, 2, 'Recovered move');
+            await statusIs(page, /^Shot 2 saved: Recovered move\.$/);
+            const saved = (await (await request('/api/shots')).json())[1];
+            assert.deepEqual([saved.pan, saved.tilt], [20, 0]);
+            await page.evaluate(() => globalThis.probe.filing);
+            await settleShotPics(page);
+            assert.ok(blueish((await shotPicRecords(page)).A[2]));
+          } finally {
+            await writes.close();
+          }
+        },
+      );
+    },
+    30_000,
+  ]),
+  ...['one failed read', 'open peer nudge'].map((obstacle) => [
+    `Q1585: a stale SET recovers automatically after ${obstacle}`,
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, request, read, initial, capture, peerGoto }) => {
+          await client.connect();
+          await capture();
+          const writes = await gateRoute(page, '**/A/api/shots/3/frame?*');
+          let reads = 0;
+          const check = async (route) => {
+            if (route.request().method() === 'GET') {
+              reads++;
+              if (obstacle === 'one failed read' && reads === 1)
+                return route.fulfill({
+                  status: 503,
+                  json: { error: 'try again' },
+                });
+            }
+            return route.fallback();
+          };
+          try {
+            writes.holding = true;
+            await setSlot(page, 3, 'Stale center');
+            await writes.waitHeld();
+            let ticket;
+            if (obstacle === 'one failed read') await peerGoto(10);
+            else ticket = await peerNudge(request, 10);
+            await page.route('**/A/api/aim', check);
+            const firstRead = page.waitForResponse(
+              (r) =>
+                r.url().endsWith('/A/api/aim') &&
+                r.request().method() === 'GET',
+            );
+            writes.release();
+            await (await firstRead).finished();
+            await statusIs(page, /^Shot not saved: the view changed/);
+            await page.evaluate(() => globalThis.testShotWrites());
+            await page.waitForFunction(
+              () =>
+                document.getElementById('pose').textContent ===
+                'Position unknown. Checking with the bridge…',
+            );
+            // No user action or recall is needed. The first retry is 1 s;
+            // if the peer remains open, the next retry waits another 2 s.
+            await page.clock.runFor(1000);
+            if (ticket) {
+              assert.equal(
+                await page.locator('#pose').textContent(),
+                'Position unknown. Checking with the bridge…',
+              );
+              assert.equal(
+                reads,
+                2,
+                'one check and one paced retry while the peer is open',
+              );
+              await settlePeer(
+                read,
+                (pose) =>
+                  request('/api/aim', {
+                    method: 'POST',
+                    body: JSON.stringify(pose),
+                  }),
+                10,
+                ticket,
+              );
+              await page.clock.runFor(2000);
+            }
+            await page.waitForFunction(
+              () =>
+                document.getElementById('pose').textContent ===
+                'Pan +10 · Tilt 0 (estimated)',
+            );
+            await assertAim(page, 10, 0);
+            assert.equal(
+              reads,
+              ticket ? 3 : 2,
+              'the check stops after recovery',
+            );
+            await page.clock.runFor(8000);
+            assert.equal(
+              reads,
+              ticket ? 3 : 2,
+              'no retry remains after success',
+            );
+            assert.deepEqual(
+              client.movements,
+              [],
+              'position checking never moves the camera',
+            );
+            assert.deepEqual(
+              (await (await request('/api/shots')).json())[2],
+              initial[2],
+            );
+            await capture();
+            await setSlot(page, 2, 'Recovered check');
+            await statusIs(page, /^Shot 2 saved: Recovered check\.$/);
+            const saved = (await (await request('/api/shots')).json())[1];
+            assert.deepEqual([saved.pan, saved.tilt], [10, 0]);
+            await page.evaluate(() => globalThis.probe.filing);
+            await settleShotPics(page);
+            assert.ok(blueish((await shotPicRecords(page)).A[2]));
+            if (!ticket) {
+              await page.clock.resume();
+              await checkNoticeAccessibility(page);
+            }
+          } finally {
+            await page.unroute('**/A/api/aim', check);
+            await writes.close();
+          }
+        },
+      );
+    },
+    60_000,
+  ]),
   [
     'Q1578: the hosted page refuses a stamped SET on the 923a56a bridge',
     async (page) => {
