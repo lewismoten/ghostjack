@@ -32026,6 +32026,65 @@ surveyRaceCases.push(
     },
     30_000,
   ]),
+  ...['key', 'pad'].map((held) => [
+    `Q1589: a stale SET stops a held ${held} and says so`,
+    async (page) => {
+      await withPoseStampCamera(page, async ({ client, capture, peerGoto }) => {
+        await page.setViewportSize({ width: 1024, height: 768 });
+        await client.connect();
+        await capture();
+        const writes = await gateRoute(page, '**/A/api/shots/3/frame?*');
+        let holding = false;
+        try {
+          writes.holding = true;
+          await setSlot(page, 3, 'Stale center');
+          await writes.waitHeld();
+          await peerGoto(10);
+          await page.evaluate(() => document.activeElement?.blur());
+          holding = true;
+          if (held === 'key') await page.keyboard.down('ArrowRight');
+          else {
+            const pad = await page.locator('.pad [data-dx="10"]').boundingBox();
+            await page.mouse.move(
+              pad.x + pad.width / 2,
+              pad.y + pad.height / 2,
+            );
+            await page.mouse.down();
+          }
+          await page.waitForFunction(() => {
+            const key = 'gm-aim:' + location.origin + '/A';
+            return JSON.parse(localStorage.getItem(key))?.moves?.length >= 1;
+          });
+          const before = client.movements.length;
+          writes.release();
+          await statusIs(
+            page,
+            /^Shot not saved: the view changed.*Remaining movement stopped/,
+          );
+          await page.evaluate(() => globalThis.testShotWrites());
+          for (let i = 0; i < 6; i++) await page.clock.runFor(1200);
+          assert.equal(
+            client.movements.length,
+            before,
+            'no step is sent after the 412 while the control stays held',
+          );
+          // Releasing the control afterwards sends nothing either.
+          holding = false;
+          if (held === 'key') await page.keyboard.up('ArrowRight');
+          else await page.mouse.up();
+          await page.clock.runFor(2400);
+          assert.equal(client.movements.length, before);
+        } finally {
+          if (holding) {
+            if (held === 'key') await page.keyboard.up('ArrowRight');
+            else await page.mouse.up();
+          }
+          await writes.close();
+        }
+      });
+    },
+    30_000,
+  ]),
   ...['one failed read', 'open peer nudge'].map((obstacle) => [
     `Q1585: a stale SET recovers automatically after ${obstacle}`,
     async (page) => {

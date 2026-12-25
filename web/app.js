@@ -6301,8 +6301,18 @@ function storeShot(n, shot, still) {
         // Q1584: stop unsent steps before anything else can send them, and
         // say so when there was movement to stop. Q1585: each refusal gets a
         // fresh fence identity and restarts the bounded retry backoff.
+        // Q1589: a held key or pad repeats on its own timer, which never
+        // checks aimRun, so it has to be released here too. Clearing heldKey
+        // makes the still-held key wait for a fresh press.
         const stopped =
-          aim || request.trip || heldKey || sweeping || surveyController;
+          aim ||
+          request.trip ||
+          heldKey ||
+          holdTimer ||
+          sweeping ||
+          surveyController;
+        holdStop();
+        heldKey = null;
         cancelAim(request);
         request.shotAimStale = {};
         delete request.shotAimRetryDelay;
