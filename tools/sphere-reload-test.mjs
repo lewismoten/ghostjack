@@ -103,6 +103,11 @@ filePose = (...args) => {
         marker +
           '\n  (globalThis.probe.renderedFindBitmaps ??= []).push(f.bmp);',
       );
+    } else if (isolate === 'concurrent-shot-writes') {
+      // This tab normally serializes SETs. Let a second slot's real save
+      // receive its conflict while the first slot's response is still held.
+      appSource +=
+        '\nglobalThis.testAllowConcurrentSave = () => { delete bridgeRequest.shotWrite; };\n';
     } else if (isolate === 'reject-shot-write') {
       // A rejection outside the post-acknowledgment picture work exercises
       // the queue's own recovery, independently of the picture error handler.
@@ -1086,6 +1091,30 @@ async function setSlot(page, slot, name) {
     },
     [slot, name],
   );
+}
+
+async function holdStaleSet(page) {
+  await page.evaluate(() => {
+    const probe = globalThis.probe;
+    const fetch = window.fetch;
+    const held = new Promise((r) => (probe.releaseStaleSet = r));
+    window.fetch = async (url, options) => {
+      if (
+        options?.method === 'POST' &&
+        /\/A\/api\/shots\/2(\/frame)?$/.test(new URL(url).pathname)
+      ) {
+        probe.staleSetHeld = true;
+        await held;
+        return Response.json(
+          { error: 'stale frame', reason: 'stale-frame' },
+          { status: 412 },
+        );
+      }
+      return fetch(url, options);
+    };
+  });
+  await setSlot(page, 2, 'Stale during sweep');
+  await page.waitForFunction(() => globalThis.probe.staleSetHeld);
 }
 
 const aimReady = (page) =>
@@ -24324,31 +24353,61 @@ export const surveyRaceCases = [
         async () => {
           // Choosing a slot ends a running sweep, so the SET is submitted
           // first and its POST is held until the sweep is running.
-          await page.evaluate(() => {
-            const probe = globalThis.probe;
-            const fetch = window.fetch;
-            const held = new Promise((r) => (probe.releaseStaleSet = r));
-            window.fetch = async (url, options) => {
-              if (
-                options?.method === 'POST' &&
-                /\/A\/api\/shots\/2(\/frame)?$/.test(new URL(url).pathname)
-              ) {
-                probe.staleSetHeld = true;
-                await held;
-                return Response.json(
-                  { error: 'stale frame', reason: 'stale-frame' },
-                  { status: 412 },
-                );
-              }
-              return fetch(url, options);
-            };
-          });
-          await setSlot(page, 2, 'Stale during sweep');
-          await page.waitForFunction(() => globalThis.probe.staleSetHeld);
+          await holdStaleSet(page);
         },
       );
     },
     15000,
+  ],
+  [
+    'Q1591: a stale SET stops All Shots and closes the grid after a concurrent save replaces the list',
+    async (page) => {
+      await surveyApp(page, {
+        shots: nineShots((n) => (n === 1 ? 0 : 30)),
+        paused: true,
+        isolate: 'concurrent-shot-writes',
+      });
+      await settleFirstSnapshot(page);
+      // Submit both SETs before All Shots so selecting a slot cannot stop it.
+      await holdStaleSet(page);
+      await page.evaluate(() => {
+        globalThis.testAllowConcurrentSave();
+        globalThis.probe.holdShotPost = 'A';
+      });
+      await setSlot(page, 3, 'Conflicting save');
+      await page.waitForFunction(() => globalThis.probe.finishShotPost);
+      await page.evaluate(() => {
+        globalThis.probe.stallProfiled = 'body';
+        document.getElementById('keyAll').click();
+      });
+      await page.waitForFunction(() => globalThis.probe.profiledPending);
+      await page.evaluate(() => {
+        globalThis.probe.shots[2].name = 'Replacement';
+        globalThis.probe.finishShotPost(409);
+      });
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#keys [data-slot="3"]').title ===
+          '3: Replacement',
+      );
+
+      const surveyState = () =>
+        page.evaluate(() => ({
+          gridVisible: document.getElementById('grid').checkVisibility(),
+          pictureAborted: globalThis.probe.profiledSignals[0].aborted,
+        }));
+      assert.deepEqual(await surveyState(), {
+        gridVisible: true,
+        pictureAborted: false,
+      });
+      // The clock stays paused. Only the stale refusal can abort the picture.
+      await page.evaluate(() => globalThis.probe.releaseStaleSet());
+      await statusIs(page, /^Shot not saved: the view changed/);
+      assert.deepEqual(await surveyState(), {
+        gridVisible: false,
+        pictureAborted: true,
+      });
+    },
   ],
   ...['dark', 'light'].map((theme) => [
     `Q1202: at 320px in ${theme}, the Sweep button lies inside the stage and a tap starts the sweep`,
