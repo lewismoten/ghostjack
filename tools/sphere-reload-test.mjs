@@ -32306,6 +32306,119 @@ surveyRaceCases.push([
   30_000,
 ]);
 
+// Q1587/Q1588: the waiting SET's own lookup finishes while this tab's check
+// of the peer's edit is still held, so only the `resume` re-check stands
+// between the peer's marker and an overwrite (Q1588). The cancel line must
+// not name the slot's replaced contents; it names the peer's shot once the
+// bridge confirms it (Q1587). `empty` starts from a cleared slot, where the
+// stale line would have said "cleared".
+const unverifiedPeerEditCase = (empty) => async (page) => {
+  await withPoseStampCamera(
+    page,
+    async ({ client, attach, request, capture, home }) => {
+      const peer = await page.context().newPage();
+      await peer.goto(page.url());
+      const peerClient = await attach(peer);
+      await peer.evaluate(() => {
+        globalThis.probe.realShots = true;
+        globalThis.probe.nativeFull = location.origin + '/A/api/snapshot.jpg';
+        globalThis.probe.nativeProfiled =
+          globalThis.probe.nativeFull + '?profile=p1';
+      });
+      await client.connect();
+      await peerClient.connect();
+      await capture();
+      await peer.locator('#shot').evaluate(async (button) => {
+        await button.onclick();
+        await Promise.all(globalThis.probe.poseFilings ?? []);
+      });
+      const slot3 = async () => (await (await request('/api/shots')).json())[2];
+      const disk = () =>
+        readFile(join(home, '.config/ghostjack/shots.json'), 'utf8').then(
+          JSON.parse,
+        );
+      const titleIs = (tab, title) =>
+        tab.waitForFunction(
+          (want) =>
+            document
+              .querySelector('#keys [data-slot="3"]')
+              ?.getAttribute('title') === want,
+          title,
+          { timeout: 5000 },
+        );
+      if (empty) {
+        await clearShotSlot(page, 3);
+        await statusIs(page, /^Shot 3 cleared\.$/);
+        assert.equal(await slot3(), null);
+        await titleIs(peer, '3: center (empty)');
+      }
+      const lookups = await gateRoute(page, '**/A/api/snapshot-pose*');
+      const reads = await gateRoute(page, '**/A/api/shots');
+      try {
+        lookups.holding = true;
+        await page.locator('#shot').evaluate(async (button) => {
+          await button.onclick();
+        });
+        await lookups.waitHeld();
+        await setSlot(page, 3, 'Earlier edit');
+        await statusIs(
+          page,
+          /^Shot 3 is waiting for this view's position check\.$/,
+        );
+        // Hold this tab's check of the peer's edit, then let the peer save.
+        reads.holding = true;
+        await setSlot(peer, 3, 'Peer edit');
+        await statusIs(peer, /^Shot 3 saved: Peer edit\.$/);
+        await reads.waitHeld();
+        assert.equal(
+          await page.locator('#keys [data-slot="3"]').getAttribute('title'),
+          empty ? '3: center (empty)' : '3: s3',
+        );
+        // The lookup finishes first: the resume check alone must cancel.
+        lookups.release();
+        await page.evaluate(async () => {
+          await Promise.all(globalThis.probe.poseFilings ?? []);
+        });
+        // Wait for any outcome, so an overwrite fails here by name.
+        await statusIs(page, /^Shot 3 (not )?saved/);
+        const atResume = await page.locator('#status').textContent();
+        assert.equal(
+          atResume,
+          'Shot 3 not saved. It was changed in another window. Checking the bridge for its new contents.',
+        );
+        await page.evaluate(() => globalThis.testShotWrites());
+        assert.equal((await slot3()).name, 'Peer edit');
+        // Once the check lands, the line names the peer's shot.
+        reads.release();
+        await titleIs(page, '3: Peer edit');
+        await statusIs(
+          page,
+          /^Shot 3 not saved\. It was changed in another window: now Peer edit\. Save again to replace it\.$/,
+        );
+        await page.evaluate(() => globalThis.testShotWrites());
+        assert.equal((await slot3()).name, 'Peer edit');
+        assert.equal((await disk())[2].name, 'Peer edit');
+      } finally {
+        await reads.close();
+        await lookups.close();
+        await peer.close();
+      }
+    },
+  );
+};
+surveyRaceCases.push(
+  [
+    'Q1588: a waiting SET whose lookup beats the peer check never overwrites it',
+    unverifiedPeerEditCase(false),
+    30_000,
+  ],
+  [
+    "Q1587: the cancel line names an empty slot's new shot after the check",
+    unverifiedPeerEditCase(true),
+    30_000,
+  ],
+);
+
 surveyRaceCases.push(
   [
     'Q1579: a stale SET reads back only its slot before recall',
