@@ -1495,3 +1495,10 @@ Claude Opus 5.5 (`claude-opus-5-5`) integrated Q1584 and Q1585 with the
 Q1579–Q1583 merge. A stale-frame refusal now stops any unsent movement and says
 so, starts a fresh bounded-backoff position check, and still reads back only
 the affected slot alongside that check.
+
+Claude Opus 5.5 (`claude-opus-5-5`) fixed Q1587 and Q1588 from the adversarial
+review `review-gj-6fcaa08` (Claude Opus 5.5). When a waiting SET is cancelled
+before this tab has checked a peer's edit against the bridge, the status now
+says the check is running instead of naming the slot's replaced contents, and
+names the peer's shot once the check lands. New disposable-bridge tests release
+the position lookup while that check is held, for a filled and an empty slot.

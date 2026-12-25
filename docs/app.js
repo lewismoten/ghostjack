@@ -5626,6 +5626,7 @@ function mergeShotPics(key, persist, verified) {
     }
     for (const [i, marker] of edits) request.knownShotEdits[i] = marker;
     request.rereadShots = false;
+    announceVerifiedShotCancels(request);
     dropChangedShotWaits(request, edits);
   }
   const pending = pendingPics.get(key);
@@ -6043,14 +6044,41 @@ function shotWaitChanged(request, n, wait, edits) {
     peerEditUnverified(n)
   );
 }
-function cancelShotWait(n) {
+// Name what the slot holds when the line is written, not what it held when
+// the wait began (Q1587). Until this tab checks a peer's edit against the
+// bridge, its copy of the slot still holds the replaced definition, so the
+// line says the check is running and the verified merge names the result.
+function cancelShotWait(request, n) {
+  if (peerEditUnverified(n)) {
+    setStatus(
+      `Shot ${n} not saved. It was changed in another window. Checking the bridge for its new contents.`,
+      true,
+    );
+    (request.shotCancelNews ??= new Map()).set(n - 1, statusWrites);
+    return;
+  }
+  request.shotCancelNews?.delete(n - 1);
+  announceShotCancel(n, true);
+}
+function announceShotCancel(n, bad) {
   const current = shots[n - 1];
   setStatus(
     current
       ? `Shot ${n} not saved. It was changed in another window: now ${current.name}. Save again to replace it.`
       : `Shot ${n} not saved. It was cleared in another window. Save again to use it.`,
-    true,
+    bad,
   );
+}
+// After a verified merge, finish each "Checking the bridge" line whose slot
+// is now confirmed, unless a newer line has replaced it.
+function announceVerifiedShotCancels(request) {
+  const news = request.shotCancelNews;
+  if (!news) return;
+  for (const [i, writes] of news) {
+    if (peerEditUnverified(i + 1)) continue;
+    news.delete(i);
+    if (writes === statusWrites) announceShotCancel(i + 1, false);
+  }
 }
 // Cancel waiting SETs whose slot a reconciled edit replaced.
 function dropChangedShotWaits(request, edits) {
@@ -6060,7 +6088,7 @@ function dropChangedShotWaits(request, edits) {
     const wait = waits[i];
     if (!wait || !shotWaitChanged(request, i + 1, wait, edits)) continue;
     delete waits[i];
-    cancelShotWait(i + 1);
+    cancelShotWait(request, i + 1);
   }
 }
 const shotProofUnavailable = (n, retryable) =>
@@ -6111,7 +6139,7 @@ function storeShot(n, shot, still) {
       // A peer edit of the slot outranks the proof result: say what the slot
       // holds now (Q1571). Otherwise only a matched proof may save (Q1581).
       if (shotWaitChanged(request, n, wait)) {
-        cancelShotWait(n);
+        cancelShotWait(request, n);
         return;
       }
       if (status !== 'matched') {
