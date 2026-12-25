@@ -32306,6 +32306,261 @@ surveyRaceCases.push([
   30_000,
 ]);
 
+surveyRaceCases.push(
+  [
+    'Q1579: a stale SET reads back only its slot before recall',
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, capture, peerGoto, request, initial, home }) => {
+          // Keep the page's known origin at +10 to exercise the slot definition
+          // independently of Q1577's reconciliation of a changed origin.
+          await peerGoto(10);
+          await client.connect();
+          await capture();
+          const slot = page.locator('#keys [data-slot="3"]');
+          const other = page.locator('#keys [data-slot="4"]');
+          const peer = { ...initial[2], name: 'Peer ten', pan: 10 };
+          const save = async (n, shot) =>
+            assert.equal(
+              (
+                await request('/api/shots/' + n, {
+                  method: 'POST',
+                  body: JSON.stringify(shot),
+                })
+              ).status,
+              200,
+            );
+          const writes = await gateRoute(page, /\/A\/api\/shots\/3\b/);
+          const reads = await gateRoute(page, '**/A/api/shots');
+          try {
+            writes.holding = true;
+            await setSlot(page, 3, 'Late replacement');
+            await writes.waitHeld();
+            await peerGoto(0);
+            await save(3, peer);
+            await save(4, { ...initial[3], name: 'External four' });
+            await peerGoto(10);
+            reads.holding = true;
+            writes.release();
+            await reads.waitHeld();
+            assert.ok(await slot.isDisabled());
+            assert.ok(await other.isEnabled());
+            reads.release();
+            await page.evaluate(() => globalThis.testShotWrites());
+            assert.deepEqual(
+              JSON.parse(
+                await readFile(
+                  join(home, '.config/ghostjack/shots.json'),
+                  'utf8',
+                ),
+              )[2],
+              peer,
+            );
+            assert.equal(await slot.getAttribute('title'), '3: Peer ten');
+            assert.match(await slot.getAttribute('aria-label'), /Peer ten/);
+            assert.equal(await other.getAttribute('title'), '4: s4');
+            assert.ok(await slot.isEnabled());
+            const trips = [];
+            page.on('request', (r) => {
+              if (r.url().endsWith('/api/travel')) trips.push(r.postDataJSON());
+            });
+            await slot.evaluate((b) => b.onclick());
+            assert.deepEqual(
+              trips.map(({ dx, dy }) => [dx, dy]),
+              [],
+            );
+            assert.equal(await slot.getAttribute('aria-current'), 'location');
+          } finally {
+            await reads.close();
+            await writes.close();
+          }
+        },
+      );
+    },
+    30000,
+  ],
+  [
+    'Q1579: a later local clear stays visible during stale slot readback',
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, capture, peerGoto, request }) => {
+          await client.connect();
+          await capture();
+          const slot = page.locator('#keys [data-slot="3"]');
+          const writes = await gateRoute(page, /\/A\/api\/shots\/3\b/);
+          const reads = await gateRoute(page, '**/A/api/shots');
+          try {
+            writes.holding = true;
+            await setSlot(page, 3, 'Stale center');
+            await writes.waitHeld();
+            await peerGoto(10);
+            reads.holding = true;
+            writes.release();
+            await reads.waitHeld();
+            await page.evaluate(() => {
+              document.getElementById('keySet').click();
+              document.querySelector('#keys [data-slot="3"]').click();
+              document.getElementById('shotClear').click();
+            });
+            writes.holding = true;
+            reads.release();
+            await writes.waitHeld();
+            assert.equal(await slot.getAttribute('title'), '3: center (empty)');
+            writes.release();
+            await statusIs(page, /^Shot 3 cleared\.$/);
+            assert.equal((await (await request('/api/shots')).json())[2], null);
+          } finally {
+            await reads.close();
+            await writes.close();
+          }
+        },
+      );
+    },
+    30000,
+  ],
+  ...['lost 412', 'lost success'].map((reply) => [
+    `Q1580: an identical frame-backed SET with a ${reply} reply`,
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, request, capture, peerGoto, home }) => {
+          await client.connect();
+          await capture();
+          await page.evaluate(() => globalThis.probe.filing);
+          await settleShotPics(page);
+          const file = join(home, '.config/ghostjack/shots.json');
+          const before = await readFile(file);
+          const edit = () =>
+            page.evaluate(() =>
+              Object.entries(localStorage).filter(([k]) =>
+                k.startsWith('gm-shotedit:'),
+              ),
+            );
+          const records = await edit();
+          const received = Promise.withResolvers();
+          const path = /\/A\/api\/shots\/1\b/;
+          await page.route(path, async (route) => {
+            try {
+              const req = route.request();
+              if (reply === 'lost 412') await peerGoto(10);
+              const url = new URL(req.url());
+              const response = await request(
+                url.pathname.slice(2) + url.search,
+                {
+                  method: 'POST',
+                  body: req.postData(),
+                },
+              );
+              received.resolve({
+                status: response.status,
+                body: await response.json(),
+                id: url.searchParams.get('write'),
+              });
+              // The real bridge finished. Leave only delivery to the page pending.
+            } catch (error) {
+              received.reject(error);
+            }
+          });
+          try {
+            await setSlot(page, 1, 's1');
+            await waitForRouteEntry(received.promise, 'stamped slot reply');
+            const result = await received.promise;
+            const applied = reply === 'lost success';
+            assert.equal(result.status, applied ? 200 : 412);
+            if (!applied) assert.equal(result.body.reason, 'stale-frame');
+            const abandoned = page.waitForResponse((r) =>
+              r.url().endsWith('/api/shots/abandon'),
+            );
+            await page.clock.fastForward(5100);
+            const response = await abandoned;
+            assert.deepEqual(response.request().postDataJSON(), {
+              write: result.id,
+            });
+            assert.deepEqual(await response.json(), { applied });
+            await page.evaluate(() => globalThis.testShotWrites());
+            const slot = page.locator('#keys [data-slot="1"]');
+            if (applied) {
+              await statusIs(page, /^Shot 1 saved: s1\.$/);
+              assert.equal(await slot.getAttribute('aria-current'), 'location');
+              assert.notDeepEqual(await edit(), records);
+            } else {
+              await statusIs(page, /^Shot 1 save unconfirmed\./);
+              assert.equal(await slot.getAttribute('aria-current'), null);
+              assert.deepEqual(await readFile(file), before);
+              assert.deepEqual(await edit(), records);
+            }
+          } finally {
+            await page.unroute(path);
+          }
+        },
+      );
+    },
+    30000,
+  ]),
+  ...['waiting', 'filed'].map((phase) => [
+    `Q1581: SET retries the same ${phase} still after a proof outage`,
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, capture, request, initial, stampAt }) => {
+          await client.connect();
+          await capture();
+          await page.evaluate(() => globalThis.probe.filing);
+          const stamp = await stampAt(0);
+          assert.ok(stamp);
+          const path = '**/A/api/snapshot-pose*';
+          const pending = Promise.withResolvers();
+          let outage = true;
+          let lookups = 0;
+          await page.route(path, (route) => {
+            lookups++;
+            if (!outage) return route.fallback();
+            pending.resolve(route);
+          });
+          try {
+            if (phase === 'waiting')
+              await page
+                .locator('#shot')
+                .evaluate((button) => button.onclick());
+            await setSlot(page, 3, 'Retry this still');
+            await waitForRouteEntry(pending.promise, 'position check');
+            if (phase === 'waiting') await statusIs(page, /^Shot 3 is waiting/);
+            await (
+              await pending.promise
+            ).fulfill({ status: 503, json: { error: 'offline' } });
+            await statusIs(
+              page,
+              /^Shot 3 not saved.*could not verify.*Try SET again/,
+            );
+            assert.equal(await stampAt(0), stamp);
+            assert.deepEqual(
+              (await (await request('/api/shots')).json())[2],
+              initial[2],
+            );
+            assert.equal(lookups, 1);
+            outage = false;
+            await setSlot(page, 3, 'Retry this still');
+            await statusIs(page, /^Shot 3 saved: Retry this still\.$/);
+            assert.ok(lookups > 1);
+            assert.equal(
+              (await (await request('/api/shots')).json())[2].name,
+              'Retry this still',
+            );
+            await page.evaluate(() => globalThis.probe.filing);
+            await settleShotPics(page);
+            assert.equal((await shotPicRecords(page)).A[3], 'red');
+          } finally {
+            await page.unroute(path);
+          }
+        },
+      );
+    },
+    30000,
+  ]),
+);
+
 // Shared browser fixtures for the storage suite.
 export {
   openApp,

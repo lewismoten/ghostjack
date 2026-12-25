@@ -1476,3 +1476,22 @@ with bounded backoff on the current connection and recover after a failed read
 or an open peer nudge, without recalling a shot. Disposable-bridge regressions
 cover a drag, a short move, a single failed aim read, and a peer nudge that
 settles later.
+
+OpenAI Codex fixed Q1579–Q1583 from the adversarial review `review-gj-08b1554`
+by OpenAI Codex (`gpt-6.2-astra`). SET reads back a rejected slot,
+distinguishes an unconfirmed save from a lost success reply, and keeps the
+still for an explicit retry after a position-check outage. Disposable bridge
+tests cover numeric stamped coordinates and a pose change after the bridge has
+received the first ten bytes of a slot write.
+
+Claude Opus 5.5 (`claude-opus-5-5`) integrated Q1579–Q1583 with Q1571, Q1577
+and Q1578. After a stale-frame refusal, SET now both fences recall until the
+shared aim is read again and reads back only the affected slot, with the aim
+check running alongside the readback. A waiting SET reports a peer's edit of
+its slot before the proof result. The bridge tests for numeric coordinates and
+a partial request body also cover the frame route.
+
+Claude Opus 5.5 (`claude-opus-5-5`) integrated Q1584 and Q1585 with the
+Q1579–Q1583 merge. A stale-frame refusal now stops any unsent movement and says
+so, starts a fresh bounded-backoff position check, and still reads back only
+the affected slot alongside that check.
