@@ -1458,3 +1458,13 @@ OpenAI Codex fixed Q1577 and Q1578 from the adversarial review
 camera position after a stale-frame refusal and uses a dedicated bridge route
 for snapshot-backed saves. Disposable-bridge regressions cover recall after a
 peer move and a current page paired with the server from `923a56a`.
+
+OpenAI Codex (`gpt-6.2-astra`) found, and Claude Opus 5.5 (`claude-opus-5-5`)
+fixed, Q1571 from the adversarial review `review-gj-9e99b31`. A SET waiting for
+a still's position check is now bound to the slot definition and peer-edit
+marker the user saw when submitting it, as the open form already was. When this
+tab reconciles another window's edit of that slot during the wait, the wait is
+cancelled and the status names the slot's new contents instead of saving over
+it. A disposable-bridge test with two tabs in one browser context holds the
+first tab's pose lookups while the second saves the slot, then checks the peer
+edit survives.

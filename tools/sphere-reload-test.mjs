@@ -31177,7 +31177,7 @@ async function withPoseStampCamera(page, test, serverSource) {
     await withAimBridge(
       page,
       { pan: 0, tilt: 0 },
-      async (client, _attach, read, _replace, home, request) => {
+      async (client, attach, read, _replace, home, request) => {
         for (const color of ['red', 'blue']) {
           await colorSnapshots(page, color, 'image/jpeg');
           const bytes = await page.evaluate(async () =>
@@ -31243,6 +31243,7 @@ async function withPoseStampCamera(page, test, serverSource) {
         };
         await test({
           client,
+          attach,
           read,
           request,
           initial,
@@ -32017,6 +32018,92 @@ surveyRaceCases.push(
     30_000,
   ],
 );
+
+surveyRaceCases.push([
+  'Q1571: a waiting SET never overwrites a peer edit this tab has displayed',
+  async (page) => {
+    await withPoseStampCamera(
+      page,
+      async ({ client, attach, request, initial, capture, home }) => {
+        // A second tab in the same browser context shares the edit records.
+        const peer = await page.context().newPage();
+        await peer.goto(page.url());
+        const peerClient = await attach(peer);
+        await peer.evaluate(() => {
+          globalThis.probe.realShots = true;
+          globalThis.probe.nativeFull = location.origin + '/A/api/snapshot.jpg';
+          globalThis.probe.nativeProfiled =
+            globalThis.probe.nativeFull + '?profile=p1';
+        });
+        await client.connect();
+        await peerClient.connect();
+        await capture();
+        await peer.locator('#shot').evaluate(async (button) => {
+          await button.onclick();
+          await Promise.all(globalThis.probe.poseFilings ?? []);
+        });
+        const slot3 = async () =>
+          (await (await request('/api/shots')).json())[2];
+        const disk = () =>
+          readFile(join(home, '.config/ghostjack/shots.json'), 'utf8').then(
+            JSON.parse,
+          );
+        const title = (tab) =>
+          tab.locator('#keys [data-slot="3"]').getAttribute('title');
+        // Hold every first-tab pose lookup, so no thumbnail lookup can
+        // settle the gate meant for the displayed still.
+        const lookups = await gateRoute(page, '**/A/api/snapshot-pose*');
+        try {
+          lookups.holding = true;
+          await page.locator('#shot').evaluate(async (button) => {
+            await button.onclick();
+          });
+          await lookups.waitHeld();
+          await setSlot(page, 3, 'Earlier edit');
+          await statusIs(
+            page,
+            /^Shot 3 is waiting for this view's position check\.$/,
+          );
+          assert.deepEqual(await slot3(), initial[2]);
+          // The peer saves slot 3; the first tab reconciles and shows it.
+          await setSlot(peer, 3, 'Peer edit');
+          await statusIs(peer, /^Shot 3 saved: Peer edit\.$/);
+          await page.waitForFunction(
+            () =>
+              document
+                .querySelector('#keys [data-slot="3"]')
+                ?.getAttribute('title') === '3: Peer edit',
+            undefined,
+            { timeout: 5000 },
+          );
+          assert.equal(await title(page), '3: Peer edit');
+          assert.equal((await slot3()).name, 'Peer edit');
+          // The wait is cancelled and the user hears which slot changed.
+          await statusIs(
+            page,
+            /^Shot 3 not saved\. It was changed in another window: now Peer edit\./,
+          );
+          lookups.release();
+          await page.evaluate(async () => {
+            await Promise.all(globalThis.probe.poseFilings ?? []);
+          });
+          await page.evaluate(() => globalThis.testShotWrites());
+          assert.doesNotMatch(
+            await page.locator('#status').textContent(),
+            /saved: Earlier edit/,
+          );
+          assert.equal((await slot3()).name, 'Peer edit');
+          assert.equal((await disk())[2].name, 'Peer edit');
+          assert.equal(await title(page), '3: Peer edit');
+        } finally {
+          await lookups.close();
+          await peer.close();
+        }
+      },
+    );
+  },
+  30_000,
+]);
 
 // Shared browser fixtures for the storage suite.
 export {
