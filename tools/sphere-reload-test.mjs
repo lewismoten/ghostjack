@@ -1874,7 +1874,7 @@ const sweepButtonText = (page) =>
 
 // Q1198: real HTTP holds the sweep picture's body open after its headers, so
 // cancellation must close the socket rather than abandon the read.
-async function withStalledSweep(page, test) {
+async function withStalledSweep(page, test, prepare) {
   const server = createServer((req, res) => {
     if (!req.url.startsWith('/A/api/snapshot.jpg'))
       return res.end('<!doctype html><title>Sweep tests</title>');
@@ -1898,6 +1898,7 @@ async function withStalledSweep(page, test) {
     const url = origin + '/A/api/snapshot.jpg?profile=p1';
     await page.route(url, (route) => route.continue());
     await page.evaluate((url) => (globalThis.probe.nativeProfiled = url), url);
+    await prepare?.();
     const pending = once(server, 'picture-read', {
       signal: AbortSignal.timeout(5000),
     });
@@ -24296,6 +24297,59 @@ export const surveyRaceCases = [
     },
     15000,
   ]),
+  [
+    'Q1590: a stale SET answered during a sweep closes its stalled picture read',
+    async (page) => {
+      await withStalledSweep(
+        page,
+        async () => {
+          // The bridge refuses the earlier save as stale (412) while the
+          // sweep's picture body stalls. The page clock stays paused, so only
+          // the refusal can end the sweep promptly; its SURVEY_SHOT_MS
+          // deadline never fires here.
+          await page.evaluate(() => globalThis.probe.releaseStaleSet());
+          await statusIs(page, /^Shot not saved: the view changed/);
+          // Real time is enough here: the page clock never reaches the
+          // picture deadline, so only the refusal can end the sweep.
+          const ended = await page
+            .waitForFunction(() => globalThis.probe.sweepEnded, null, {
+              timeout: 2000,
+            })
+            .then(
+              () => true,
+              () => false,
+            );
+          assert.ok(ended, 'the 412 ended the sweep and closed its picture');
+        },
+        async () => {
+          // Choosing a slot ends a running sweep, so the SET is submitted
+          // first and its POST is held until the sweep is running.
+          await page.evaluate(() => {
+            const probe = globalThis.probe;
+            const fetch = window.fetch;
+            const held = new Promise((r) => (probe.releaseStaleSet = r));
+            window.fetch = async (url, options) => {
+              if (
+                options?.method === 'POST' &&
+                /\/A\/api\/shots\/2(\/frame)?$/.test(new URL(url).pathname)
+              ) {
+                probe.staleSetHeld = true;
+                await held;
+                return Response.json(
+                  { error: 'stale frame', reason: 'stale-frame' },
+                  { status: 412 },
+                );
+              }
+              return fetch(url, options);
+            };
+          });
+          await setSlot(page, 2, 'Stale during sweep');
+          await page.waitForFunction(() => globalThis.probe.staleSetHeld);
+        },
+      );
+    },
+    15000,
+  ],
   ...['dark', 'light'].map((theme) => [
     `Q1202: at 320px in ${theme}, the Sweep button lies inside the stage and a tap starts the sweep`,
     async (page) => {
