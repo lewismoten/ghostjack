@@ -31370,11 +31370,14 @@ async function withPoseStampCamera(page, test, serverSource) {
       {
         serverSource,
         cameraSource: `
-        import { readFileSync } from 'node:fs';
+        import { readFileSync, writeFileSync } from 'node:fs';
         import { homedir } from 'node:os';
         import { join } from 'node:path';
         let pan = 0;
-        export async function move(dx) { pan += dx; }
+        export async function move(dx) {
+          pan += dx;
+          writeFileSync(join(homedir(), 'camera-pan'), String(pan));
+        }
         export async function snapshot() {
           return readFileSync(join(homedir(), pan === 0 ? 'red' : 'blue'));
         }
@@ -32060,6 +32063,79 @@ surveyRaceCases.push(
     },
     30_000,
   ],
+  [
+    'Q1598: a stale SET stops Find and recalls directly from the settled peer position',
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, capture, peerGoto, read, home }) => {
+          await client.connect();
+          await capture();
+          await setSlot(page, 1, 'Center');
+          await statusIs(page, /^Shot 1 saved: Center\.$/);
+          const selected = page.locator('#keys [aria-current="location"]');
+          assert.equal(await selected.getAttribute('data-slot'), '1');
+
+          const writes = await gateRoute(page, '**/A/api/shots/3/frame?*');
+          const aim = await gateRoute(page, '**/A/api/aim');
+          try {
+            writes.holding = true;
+            await setSlot(page, 3, 'Stale center');
+            await writes.waitHeld();
+            await peerGoto(10);
+            // Hold Find's initial aim read before it sends any steps. Its
+            // pre-refusal observation cannot release the recovery fence.
+            aim.holding = true;
+            await page.locator('#limitsGo').evaluate((b) => b.click());
+            await aim.waitHeld();
+            const rejected = page.waitForResponse('**/A/api/shots/3/frame?*');
+            writes.release();
+            assert.equal((await rejected).status(), 412);
+            await aim.waitHeld(2);
+            // Let the slot rollback finish while both aim reads stay held.
+            await page.waitForFunction(() => {
+              const slot = document.querySelector('#keys [data-slot="3"]');
+              return slot.title === '3: s3' && !slot.disabled;
+            });
+            assert.ok(
+              await page.locator('#limitsStop').evaluate((b) => b.hidden),
+              'Find must stop before its held read can start moving the camera',
+            );
+            assert.match(
+              await page.locator('#status').textContent(),
+              /^Shot not saved: the view changed.*Remaining movement stopped/,
+            );
+            assert.equal(await selected.count(), 0);
+            const slot = page.locator('#keys [data-slot="3"]');
+            await slot.evaluate((b) => b.click());
+            await statusIs(page, /^Checking camera position/);
+            assert.deepEqual(client.movements, []);
+            aim.release();
+            await page.evaluate(() => globalThis.testShotWrites());
+            await assertAim(page, 10, 0);
+            const [travel] = await Promise.all([
+              page.waitForResponse('**/A/api/travel'),
+              slot.evaluate((b) => b.click()),
+            ]);
+            const { dx, dy } = travel.request().postDataJSON();
+            assert.deepEqual([dx, dy], [20, 0]);
+            assert.equal(travel.status(), 200);
+            assert.equal((await read()).pan, 30);
+            assert.equal(
+              await readFile(join(home, 'camera-pan'), 'utf8'),
+              '30',
+            );
+          } finally {
+            await page.locator('#limitsStop').evaluate((b) => b.click());
+            await aim.close();
+            await writes.close();
+            await page.evaluate(() => globalThis.testShotWrites());
+          }
+        },
+      );
+    },
+    30_000,
+  ],
   ...['drag', 'short move'].map((motion) => [
     `Q1584: a stale SET cancels a ${motion} with a settled pose and visible feedback`,
     async (page) => {
@@ -32392,6 +32468,94 @@ surveyRaceCases.push(
   ],
 );
 
+async function openShotPeer(page, client, attach, capture) {
+  const peer = await page.context().newPage();
+  await peer.goto(page.url());
+  const peerClient = await attach(peer);
+  await peer.evaluate(() => {
+    globalThis.probe.realShots = true;
+    globalThis.probe.nativeFull = location.origin + '/A/api/snapshot.jpg';
+    globalThis.probe.nativeProfiled =
+      globalThis.probe.nativeFull + '?profile=p1';
+  });
+  await client.connect();
+  await peerClient.connect();
+  await capture();
+  await peer.locator('#shot').evaluate(async (button) => {
+    await button.onclick();
+    await Promise.all(globalThis.probe.poseFilings ?? []);
+  });
+  return peer;
+}
+
+surveyRaceCases.push(
+  ...[2, 3].map((peerSlot) => [
+    `Q1599: peer edit of slot ${peerSlot} during slot 3's final proof check`,
+    async (page) => {
+      await withPoseStampCamera(
+        page,
+        async ({ client, attach, capture, request, home }) => {
+          const peer = await openShotPeer(page, client, attach, capture);
+          const lookups = await gateRoute(page, '**/A/api/snapshot-pose*');
+          const reads = await gateRoute(page, '**/A/api/shots');
+          const writes = await gateRoute(page, '**/A/api/shots/3/frame?*');
+          try {
+            lookups.holding = true;
+            await setSlot(page, 3, 'Earlier edit');
+            await lookups.waitHeld();
+            reads.holding = peerSlot === 3;
+            await setSlot(peer, peerSlot, 'Peer edit');
+            await statusIs(peer, /^Shot \d saved: Peer edit\.$/);
+            if (peerSlot === 2) {
+              // A reconciled edit elsewhere must leave this SET eligible.
+              await page.waitForFunction(
+                () =>
+                  document.querySelector('#keys [data-slot="2"]').title ===
+                  '2: Peer edit',
+              );
+            }
+            lookups.release();
+            if (peerSlot === 3) {
+              await reads.waitHeld();
+              assert.equal(
+                writes.urls.length,
+                0,
+                'the older SET reached the bridge',
+              );
+              await statusIs(page, /^Shot 3 not saved.*Checking the bridge/);
+              reads.release();
+              await statusIs(page, /^Shot 3 not saved.*now Peer edit/);
+            } else {
+              await page.evaluate(() => globalThis.testShotWrites());
+              assert.equal(writes.urls.length, 1);
+              await statusIs(page, /^Shot 3 saved: Earlier edit\.$/);
+            }
+            const slots = await (await request('/api/shots')).json();
+            assert.equal(slots[peerSlot - 1].name, 'Peer edit');
+            assert.equal(
+              slots[2].name,
+              peerSlot === 3 ? 'Peer edit' : 'Earlier edit',
+            );
+            const saved = JSON.parse(
+              await readFile(
+                join(home, '.config/ghostjack/shots.json'),
+                'utf8',
+              ),
+            );
+            assert.deepEqual(saved, slots);
+          } finally {
+            await writes.close();
+            await reads.close();
+            await lookups.close();
+            await peer.close();
+          }
+        },
+      );
+    },
+    30_000,
+  ]),
+);
+
 surveyRaceCases.push([
   'Q1571: a waiting SET never overwrites a peer edit this tab has displayed',
   async (page) => {
@@ -32399,22 +32563,7 @@ surveyRaceCases.push([
       page,
       async ({ client, attach, request, initial, capture, home }) => {
         // A second tab in the same browser context shares the edit records.
-        const peer = await page.context().newPage();
-        await peer.goto(page.url());
-        const peerClient = await attach(peer);
-        await peer.evaluate(() => {
-          globalThis.probe.realShots = true;
-          globalThis.probe.nativeFull = location.origin + '/A/api/snapshot.jpg';
-          globalThis.probe.nativeProfiled =
-            globalThis.probe.nativeFull + '?profile=p1';
-        });
-        await client.connect();
-        await peerClient.connect();
-        await capture();
-        await peer.locator('#shot').evaluate(async (button) => {
-          await button.onclick();
-          await Promise.all(globalThis.probe.poseFilings ?? []);
-        });
+        const peer = await openShotPeer(page, client, attach, capture);
         const slot3 = async () =>
           (await (await request('/api/shots')).json())[2];
         const disk = () =>
@@ -32488,22 +32637,7 @@ const unverifiedPeerEditCase = (empty) => async (page) => {
   await withPoseStampCamera(
     page,
     async ({ client, attach, request, capture, home }) => {
-      const peer = await page.context().newPage();
-      await peer.goto(page.url());
-      const peerClient = await attach(peer);
-      await peer.evaluate(() => {
-        globalThis.probe.realShots = true;
-        globalThis.probe.nativeFull = location.origin + '/A/api/snapshot.jpg';
-        globalThis.probe.nativeProfiled =
-          globalThis.probe.nativeFull + '?profile=p1';
-      });
-      await client.connect();
-      await peerClient.connect();
-      await capture();
-      await peer.locator('#shot').evaluate(async (button) => {
-        await button.onclick();
-        await Promise.all(globalThis.probe.poseFilings ?? []);
-      });
+      const peer = await openShotPeer(page, client, attach, capture);
       const slot3 = async () => (await (await request('/api/shots')).json())[2];
       const disk = () =>
         readFile(join(home, '.config/ghostjack/shots.json'), 'utf8').then(

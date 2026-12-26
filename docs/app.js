@@ -6250,12 +6250,20 @@ function storeShot(n, shot, still) {
       // this exact frame was shown, even if it returned to the same coordinates.
       if (frame) {
         const proof = await checkFrame();
+        if (!current() || request.shotList !== list) return;
+        // A pending write keeps its optimistic label and leaves this slot's
+        // peer marker unverified until the write settles. Check it before
+        // sending the POST, even when the camera proof still matches.
+        if (peerEditUnverified(n)) {
+          shots[index] = request.savedShots[index];
+          renderKeys();
+          cancelShotWait(request, n);
+          return;
+        }
         if (proof === 'unavailable') {
-          if (current()) {
-            shots[index] = request.savedShots[index];
-            setStatus(shotProofUnavailable(n, true), true);
-            renderKeys();
-          }
+          shots[index] = request.savedShots[index];
+          setStatus(shotProofUnavailable(n, true), true);
+          renderKeys();
           return;
         }
         if (proof === 'changed')
@@ -6263,7 +6271,6 @@ function storeShot(n, shot, still) {
             'the view changed; take a fresh Snapshot before saving this view',
           );
       }
-      if (!current() || request.shotList !== list) return;
       // The bridge rechecks the stamp as it applies the slot, since a peer
       // can move between that check and this POST (Q1570).
       const applied = await saveShot(n, shot, id, frame?.stamp);
@@ -6312,11 +6319,18 @@ function storeShot(n, shot, still) {
           heldKey ||
           holdTimer ||
           sweeping ||
+          finding ||
+          stripping ||
           surveyController;
         holdStop();
         heldKey = null;
         cancelAim(request);
         cancelSweep();
+        // Find and Strip scan each own an abort controller. Find can also
+        // have a follow-up Sweep scheduled after releasing the camera.
+        scanGeneration++;
+        cancelFind();
+        stripController?.abort();
         request.shotAimStale = {};
         delete request.shotAimRetryDelay;
         const stoppedStatus =
@@ -6478,8 +6492,11 @@ function storeShot(n, shot, still) {
       ...(shot && !frame && { target, since: cap }),
     };
     const persisted = await writeEdit(picsKey(), n, pictureEdit);
+    // A newer SET can queue while this tab's confirmed clear waits for
+    // storage space. Its proof check must recognize our own edit marker.
+    if (persisted && request.shotList === list)
+      request.knownShotEdits[index] = JSON.stringify(pictureEdit);
     if (!current()) return;
-    if (persisted) request.knownShotEdits[index] = JSON.stringify(pictureEdit);
     // The bridge has acknowledged this edit. Let the next POST proceed while
     // the picture waits for its own lock or for space in browser storage.
     if (!shot || !frame) stageShotPic(n, pictureEdit);
