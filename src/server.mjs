@@ -1501,7 +1501,16 @@ const server = createServer(async (req, res) => {
       if (km[1] === 'GET' && !km[3]) return json(res, 200, asker.view(a));
       if (km[1] === 'POST' && km[3]) {
         const b = await readBody(req);
-        return json(res, 200, asker.answer(km[2], b.choice, b.text));
+        try {
+          return json(res, 200, asker.answer(km[2], b.choice, b.text));
+        } catch (e) {
+          if (e.code === 409)
+            return json(res, 409, {
+              error: e.message,
+              status: e.questionStatus,
+            });
+          throw e;
+        }
       }
     }
     if (route === 'POST /api/move') {

@@ -25,7 +25,20 @@ export async function runSphereTests(cases, timeoutMs = 10000) {
   const moduleSource =
     (await readFile(new URL('../web/sphere.js', import.meta.url), 'utf8')) +
     '\nexport { saves as testPendingSaves };\n';
+  let partialAnswers = 0,
+    closedAnswers = 0;
   const server = createServer((req, res) => {
+    if (req.url === '/question-fixture' && req.method === 'POST') {
+      partialAnswers++;
+      res.on('close', () => closedAnswers++);
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.write('{"error":');
+      return;
+    }
+    if (req.url === '/question-fixture-stats') {
+      res.setHeader('Content-Type', 'application/json');
+      return res.end(JSON.stringify({ partialAnswers, closedAnswers }));
+    }
     // Q840: native fetch resolves at headers, but JSON cannot finish. Only the
     // partial-body cases let this request through the page's offline routes.
     if (req.url === '/A/api/aim' && req.method === 'GET') {

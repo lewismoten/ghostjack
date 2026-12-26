@@ -5888,13 +5888,21 @@ async function pollAsk() {
 }
 function hideAsk(invalidate = true) {
   if (invalidate) latestAsk = ++askPoll;
+  askShown?.controller.abort();
   askShown = null;
   $('askBar').hidden = true;
   $('askChoices').replaceChildren();
   $('askBar').onsubmit = (e) => e.preventDefault();
 }
 function showAsk(a, owner, address, credential) {
-  const question = { id: a.id, owner, address, credential };
+  askShown?.controller.abort();
+  const question = {
+    id: a.id,
+    owner,
+    address,
+    credential,
+    controller: new AbortController(),
+  };
   askShown = question;
   $('askQ').textContent = a.question;
   const box = $('askChoices');
@@ -5927,29 +5935,48 @@ function showAsk(a, owner, address, credential) {
 }
 async function answerAsk(question, choice, text) {
   if (question !== askShown || question.owner !== bridgeRequest) return;
+  let status = null;
   try {
-    const r = await bridgeFetch(
-      question.address,
-      question.credential,
-      `/api/ask/${question.id}/answer`,
-      {
-        method: 'POST',
-        body: JSON.stringify(text ? { choice, text } : { choice }),
+    const result = await ownedRead(
+      question.controller.signal,
+      async (signal) => {
+        const r = await bridgeFetch(
+          question.address,
+          question.credential,
+          `/api/ask/${question.id}/answer`,
+          {
+            method: 'POST',
+            body: JSON.stringify(text ? { choice, text } : { choice }),
+            signal,
+          },
+        );
+        status = r.status;
+        if (r.ok) return { message: 'Answer sent.' };
+        const body = await r.json().catch(() => null);
+        if (r.status === 409) {
+          const messages = {
+            answered: 'Already answered (by voice or another screen).',
+            timeout: 'Question timed out without an answer.',
+            failed: 'Question failed before an answer was recorded.',
+          };
+          return {
+            message: messages[body?.status] || 'This question is closed.',
+          };
+        }
+        const detail = body?.error || r.statusText;
+        throw new Error(`HTTP ${r.status}${detail ? ' — ' + detail : ''}`);
       },
+      5000,
     );
-    if (!r.ok && r.status !== 409) {
-      const body = await r.json().catch(() => null);
-      const detail = body?.error || r.statusText;
-      throw new Error(`HTTP ${r.status}${detail ? ' — ' + detail : ''}`);
-    }
     if (question !== askShown || question.owner !== bridgeRequest) return;
-    setStatus(
-      r.ok ? 'Answer sent.' : 'Already answered (by voice or another screen).',
-    );
+    setStatus(result.message);
     hideAsk();
   } catch (e) {
     if (question !== askShown || question.owner !== bridgeRequest) return;
-    setStatus(`Answer not sent: ${e.message}`, true);
+    setStatus(
+      `Answer not sent: ${e instanceof BridgeTimeout && status ? `HTTP ${status}` : e.message}`,
+      true,
+    );
   }
 }
 setInterval(pollAsk, 2000);
