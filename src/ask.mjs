@@ -144,7 +144,10 @@ export function answer(id, choice, text) {
       source: 'button',
     })
   )
-    throw Object.assign(new Error('already answered'), { code: 409 });
+    throw Object.assign(new Error('question closed'), {
+      code: 409,
+      questionStatus: a.status,
+    });
   return view(a);
 }
 

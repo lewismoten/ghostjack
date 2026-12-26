@@ -380,7 +380,7 @@ const cases = [
       await draft.press('Enter');
       const result = page.locator('#status');
       if (status === 409) {
-        await result.filter({ hasText: 'Already answered' }).waitFor();
+        await result.filter({ hasText: 'This question is closed' }).waitFor();
       } else {
         await result.filter({ hasText: `HTTP ${status} — ${error}` }).waitFor();
         await page.clock.runFor(2100);
@@ -399,6 +399,100 @@ const cases = [
       );
     },
   ]),
+  ...[
+    ['timeout', 'Question timed out without an answer.'],
+    ['failed', 'Question failed before an answer was recorded.'],
+    ['answered', 'Already answered (by voice or another screen).'],
+  ].map(([status, message]) => [
+    `question conflict reports ${status}`,
+    async (page) => {
+      const connect = await openApp(page, false, false);
+      await page.evaluate((status) => {
+        const original = window.fetch;
+        window.fetch = async (url, options) => {
+          if (url.endsWith('/ask/pending'))
+            return Response.json({
+              id: 'q',
+              question: 'Which view?',
+              choices: ['Window'],
+            });
+          if (url.endsWith('/ask/q/answer'))
+            return Response.json(
+              { error: 'already answered', status },
+              { status: 409 },
+            );
+          return original(url, options);
+        };
+      }, status);
+      await connect('A');
+      await page.clock.runFor(2100);
+      await page.getByRole('button', { name: 'A: Window' }).press('Enter');
+      await page.locator('#status').filter({ hasText: message }).waitFor();
+      assert.ok(await page.locator('#askBar').isHidden());
+    },
+  ]),
+  [
+    'question partial 503 body is bounded and retryable',
+    async (page) => {
+      const url = new URL('/question-fixture', page.url()).href;
+      await page.addInitScript(() => {
+        globalThis.nativeQuestionFetch = window.fetch.bind(window);
+      });
+      const connect = await openApp(page, false, false);
+      await page.route(url, (route) => route.continue());
+      await page.evaluate((url) => {
+        const original = window.fetch;
+        window.fetch = async (path, options) => {
+          if (path.endsWith('/ask/pending'))
+            return Response.json({
+              id: 'q',
+              question: 'Which view?',
+              other: true,
+            });
+          if (path.endsWith('/ask/q/answer'))
+            return globalThis.nativeQuestionFetch(url, options);
+          return original(path, options);
+        };
+      }, url);
+      await connect('A');
+      await page.clock.runFor(2100);
+      const draft = page.getByRole('textbox', { name: 'Another answer' });
+      await draft.fill('the window');
+      const first = page.waitForResponse(
+        (res) => res.url() === url && res.request().method() === 'POST',
+      );
+      await draft.press('Enter');
+      await first;
+      await page.clock.runFor(6000);
+      await page
+        .locator('#status')
+        .filter({ hasText: 'Answer not sent: HTTP 503' })
+        .waitFor({ timeout: 2000 });
+      assert.equal(await draft.inputValue(), 'the window');
+      const second = page.waitForResponse(
+        (res) => res.url() === url && res.request().method() === 'POST',
+      );
+      await draft.press('Enter');
+      await second;
+      await page.clock.runFor(6000);
+      await page
+        .locator('#status')
+        .filter({ hasText: 'Answer not sent: HTTP 503' })
+        .waitFor();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const third = page.waitForResponse(
+        (res) => res.url() === url && res.request().method() === 'POST',
+      );
+      await draft.press('Enter');
+      await third;
+      await connect('B');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const stats = await (
+        await fetch(new URL('/question-fixture-stats', url))
+      ).json();
+      assert.deepEqual(stats, { partialAnswers: 3, closedAnswers: 3 });
+    },
+  ],
   ...[
     [320, 'dark'],
     [390, 'dark'],

@@ -2686,6 +2686,9 @@ test('Q1169 an ask answered during synthesis never requests the talk address', a
   const answered = await api(`ask/${id}/answer`, { choice: 'b' });
   assert.equal(answered.status, 200);
   assert.equal((await answered.json()).source, 'button');
+  const conflict = await api(`ask/${id}/answer`, { choice: 'a' });
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json()).status, 'answered');
   await sleep(2500); // past the synthesis delay
   assert.equal(count(f, 'talk-request'), 0);
   assert.equal(existsSync(f.path('talk-out.flv')), false);
@@ -2696,6 +2699,9 @@ test('Q1169 an ask answered during synthesis never requests the talk address', a
     const a = await (await api(`ask/${next.id}`)).json();
     return a.status === 'timeout';
   });
+  const timedOut = await api(`ask/${next.id}/answer`, { choice: 'a' });
+  assert.equal(timedOut.status, 409);
+  assert.equal((await timedOut.json()).status, 'timeout');
   assert.deepEqual(
     readdirSync(f.path('captures')).filter((n) => n.startsWith('say-')),
     [],
