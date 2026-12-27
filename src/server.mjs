@@ -103,6 +103,13 @@ async function readBody(req, emptyBody = {}) {
   }
 }
 
+async function readObjectBody(req) {
+  const body = await readBody(req, null);
+  if (body === null || typeof body !== 'object' || Array.isArray(body))
+    throw Object.assign(new Error('JSON object needed'), { code: 400 });
+  return body;
+}
+
 // A raw request body, at most `max` bytes.
 async function readRaw(req, max) {
   const parts = [];
@@ -1100,14 +1107,17 @@ function finishMovement(owner) {
     }
   }
 }
-const sayTimes = []; // timestamps of recent say, play and ask requests (10 per minute, shared)
-// Counts one use of the speaker; false when ten were used in the last minute.
-function sayAllowed() {
+const saySlots = new Set(); // Shared by say, play and ask.
+function reserveSaySlot() {
   const now = Date.now();
-  while (sayTimes.length && now - sayTimes[0] > 60000) sayTimes.shift();
-  if (sayTimes.length >= 10) return false;
-  sayTimes.push(now);
-  return true;
+  for (const slot of saySlots) {
+    if (now - slot.time <= 60000) break;
+    saySlots.delete(slot);
+  }
+  if (saySlots.size >= 10) return null;
+  const slot = { time: now };
+  saySlots.add(slot);
+  return slot;
 }
 const children = media.children;
 
@@ -1349,12 +1359,13 @@ async function play(req, res) {
   };
   const body = await readRaw(req, 2 * 1024 * 1024);
   if (!body.length) return json(res, 400, { error: 'audio body needed' });
-  if (!sayAllowed()) return json(res, 429, { error: 'ten says a minute' });
+  const slot = reserveSaySlot();
+  if (!slot) return json(res, 429, { error: 'ten says a minute' });
   let dec;
   try {
     dec = await speech.decodeUpload(body);
   } catch (e) {
-    sayTimes.pop();
+    saySlots.delete(slot);
     throw e;
   }
   const level = speech.capLevel(url.searchParams.get('level')),
@@ -1392,7 +1403,7 @@ async function ask(req, res) {
   if (voice && !(await speech.voices()).includes(voice))
     return json(res, 400, { error: 'unknown voice' });
   if (asker.pending()) return json(res, 409, { error: 'another ask is open' });
-  if (!sayAllowed()) return json(res, 429, { error: 'ten says a minute' });
+  if (!reserveSaySlot()) return json(res, 429, { error: 'ten says a minute' });
   const listen = Math.max(1, Math.min(15, Number(b.listen) || 6));
   const a = asker.ask({
     question,
@@ -1411,6 +1422,7 @@ const TYPES = {
   '.js': 'text/javascript',
   '.css': 'text/css',
   '.svg': 'image/svg+xml',
+  '.ico': 'image/vnd.microsoft.icon',
 };
 function serveStatic(req, res, pathname) {
   const rel = normalize(pathname === '/' ? '/index.html' : pathname).replace(
@@ -1514,7 +1526,7 @@ const server = createServer(async (req, res) => {
       }
     }
     if (route === 'POST /api/move') {
-      const b = await readBody(req);
+      const b = await readObjectBody(req);
       const dx = clamp(b.dx, 20),
         dy = clamp(b.dy, 20),
         speed = Math.max(1, clamp(b.speed ?? 100, 100));
@@ -1544,7 +1556,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, receipt);
     }
     if (route === 'POST /api/travel') {
-      const b = await readBody(req);
+      const b = await readObjectBody(req);
       const dx = clamp(b.dx, 480),
         dy = clamp(b.dy, 190);
       if (!dx && !dy) return json(res, 400, { error: 'dx or dy needed' });
@@ -1616,10 +1628,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { outcome, receipt });
     }
     if (route === 'POST /api/travel/done') {
-      const body = await readBody(req, null);
-      if (!body || typeof body !== 'object' || Array.isArray(body))
-        return json(res, 400, { error: 'JSON object needed' });
-      const { travelId } = body;
+      const { travelId } = await readObjectBody(req);
       if (travelId && movement?.travelId === travelId) {
         finishMovement(movement);
         clearArrival(); // An observed arrival ends any older uncertainty.
@@ -1674,7 +1683,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, list);
     }
     if (route === 'POST /api/night') {
-      const b = await readBody(req);
+      const b = await readObjectBody(req);
       if (!['night', 'auto'].includes(b.mode))
         return json(res, 400, { error: "mode is 'night' or 'auto'" });
       return json(res, 200, { mode: await camera.setNight(b.mode) });
@@ -1726,7 +1735,8 @@ const server = createServer(async (req, res) => {
       if (voice && !(await speech.voices()).includes(voice))
         return json(res, 400, { error: 'unknown voice' });
       // Charge the allowance only once the request is valid (Q1176).
-      if (!sayAllowed()) return json(res, 429, { error: 'ten says a minute' });
+      if (!reserveSaySlot())
+        return json(res, 429, { error: 'ten says a minute' });
       const level = speech.capLevel(b.level),
         chimeLevel = speech.chimeFor(level, b.chimeLevel);
       const rate = Math.max(
@@ -1761,7 +1771,7 @@ const server = createServer(async (req, res) => {
       return json(res, 200, { ...aimView(aim), trip: activeTrip() });
     if (route === 'POST /api/aim') {
       try {
-        return json(res, 200, aimView(setAim(await readBody(req))));
+        return json(res, 200, aimView(setAim(await readObjectBody(req))));
       } catch (e) {
         if (e.code === 409) return json(res, 409, aimView(aim));
         if (e.code === 400) return json(res, 400, { error: e.message });
