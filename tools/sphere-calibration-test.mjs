@@ -1,7 +1,7 @@
 // Offline integration checks for calibration, Sweep, and the SPH key.
 // Run: node tools/sphere-calibration-test.mjs
 import assert from 'node:assert/strict';
-import { openApp, aimReady } from './sphere-reload-test.mjs';
+import { openApp, aimReady, nudgeRight } from './sphere-reload-test.mjs';
 import { runSphereTests } from './sphere-test-runner.mjs';
 
 const click = (page, id) => page.locator(id).evaluate((el) => el.click());
@@ -245,6 +245,16 @@ await runSphereTests(
         await connect('B');
         await aimReady(page);
         await page.clock.fastForward(1100);
+        // A fresh read is read-only (Q1164); a user nudge supplies the write
+        // that checks whether B inherited A's lens.
+        assert.deepEqual(
+          await page.evaluate(() =>
+            globalThis.probe.aimPosts.filter(([bridge]) => bridge === 'B'),
+          ),
+          [],
+        );
+        await nudgeRight(page);
+        await page.clock.runFor(1000);
         const posts = await page.evaluate(() =>
           globalThis.probe.aimPosts
             .filter(([bridge]) => bridge === 'B')
@@ -252,6 +262,7 @@ await runSphereTests(
         );
         assert.ok(posts.length);
         for (const aim of posts) {
+          assert.equal(aim.pan, 10);
           assert.equal(aim.panMax, 50);
           for (const key of ['fovH', 'fovV', 'tiltDegPerUnit'])
             assert.equal(key in aim, false);
