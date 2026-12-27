@@ -1818,14 +1818,26 @@ const server = createServer(async (req, res) => {
       const d = new Date(r.started),
         z = (n) => String(n).padStart(2, '0');
       const name = `ghostjack-${d.getFullYear()}${z(d.getMonth() + 1)}${z(d.getDate())}-${z(d.getHours())}${z(d.getMinutes())}${z(d.getSeconds())}.mp4`;
-      res.writeHead(200, {
-        'Content-Type': 'video/mp4',
-        'Content-Length': r.bytes,
-        'X-Recording-Capped': String(r.capped),
-        'Content-Disposition': `attachment; filename="${name}"`,
-        'Cache-Control': 'no-store',
+      const download = createReadStream(r.file);
+      res.once('close', () => download.destroy());
+      download.on('error', (error) => {
+        if (res.destroyed) return;
+        if (res.headersSent) return res.destroy();
+        if (error.code === 'ENOENT')
+          return json(res, 404, { error: 'recording file missing' });
+        json(res, 500, { error: 'could not read recording' });
       });
-      return createReadStream(r.file).pipe(res);
+      download.once('open', () => {
+        res.writeHead(200, {
+          'Content-Type': 'video/mp4',
+          'Content-Length': r.bytes,
+          'X-Recording-Capped': String(r.capped),
+          'Content-Disposition': `attachment; filename="${name}"`,
+          'Cache-Control': 'no-store',
+        });
+        download.pipe(res);
+      });
+      return;
     }
     json(res, 404, { error: 'no such route' });
   } catch (e) {
@@ -1871,8 +1883,8 @@ async function stop() {
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);
 
-rec.sweep();
-media.sweep?.();
-server.listen(PORT, HOST, () =>
-  console.log(`Ghost Jack bridge on http://${HOST}:${PORT}`),
-);
+server.listen(PORT, HOST, () => {
+  rec.sweep();
+  media.sweep?.();
+  console.log(`Ghost Jack bridge on http://${HOST}:${PORT}`);
+});

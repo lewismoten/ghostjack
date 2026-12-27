@@ -121,22 +121,29 @@ esac
     await once(probe, 'listening');
     const port = probe.address().port;
     await new Promise((resolve) => probe.close(resolve));
-    const child = spawn(
-      process.execPath,
-      ['--require', path('home.cjs'), path('src/server.mjs')],
-      {
-        cwd: dir,
-        env: {
-          ...process.env,
-          ...env,
-          PORT: String(port),
-          HOST: '127.0.0.1',
-          FFMPEG: bin,
-          ...overrides,
-        },
-        stdio: ['ignore', 'pipe', 'inherit'],
+    const args = ['--require', path('home.cjs'), path('src/server.mjs')];
+    const options = {
+      cwd: dir,
+      env: {
+        ...process.env,
+        ...env,
+        PORT: String(port),
+        HOST: '127.0.0.1',
+        FFMPEG: bin,
+        ...overrides,
       },
-    );
+    };
+    const child = spawn(process.execPath, args, {
+      ...options,
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    const startDuplicate = () =>
+      childProcess.spawnSync(process.execPath, args, {
+        ...options,
+        timeout: 5000,
+        killSignal: 'SIGKILL',
+        encoding: 'utf8',
+      });
     const closed = once(child, 'close');
     const stop = async (signal = 'SIGTERM') => {
       child.kill(signal);
@@ -151,7 +158,7 @@ esac
         body: typeof body === 'string' ? body : body && JSON.stringify(body),
         headers: { Authorization: 'Bearer offline-test' },
       });
-    return { api, stop };
+    return { api, stop, startDuplicate };
   }
   async function load(module, bin = fakeFfmpeg) {
     const previous = new Map(
@@ -250,6 +257,57 @@ test('Q934 restart sweeps only bridge-generated capture names', async (t) => {
     'agent-keep.wav',
     'owner.wav',
   ]);
+});
+
+async function finishRecording(api) {
+  const start = await api('record/scoped/start', {});
+  assert.equal(start.status, 202);
+  const { id } = await start.json();
+  const stop = await api(`record/${id}/stop`, {});
+  assert.equal((await stop.json()).status, 'ready');
+  return id;
+}
+
+test('GJR-01 a port collision preserves the running bridge recording and active listen', async (t) => {
+  const f = fixture(t);
+  const { api, stop, startDuplicate } = await f.bridge();
+  const id = await finishRecording(api);
+  const recording = f.path(`captures/rec-${id}.mp4`);
+  const original = readFileSync(recording);
+
+  f.write('stubborn', '');
+  const listen = api('listen', { seconds: 20 }).catch(() => null);
+  await until(() => existsSync(f.path('encoder-pid')));
+  const dir = f.path('captures/agent-media');
+  const [name] = readdirSync(dir);
+  const audioFile = join(dir, name);
+  const audio = readFileSync(audioFile);
+  assert.ok(audio.length > 0);
+
+  const duplicate = startDuplicate();
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /EADDRINUSE/);
+  assert.deepEqual(readFileSync(recording), original);
+  assert.deepEqual(readFileSync(audioFile), audio);
+  const download = await api(`record/${id}`);
+  assert.equal(download.status, 200);
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()), original);
+  await stop();
+  await listen;
+});
+
+test('GJR-02 a deleted recording returns 404 and the bridge serves the next request', async (t) => {
+  const f = fixture(t);
+  const { api } = await f.bridge();
+  const id = await finishRecording(api);
+  rmSync(f.path(`captures/rec-${id}.mp4`));
+
+  const missing = await api(`record/${id}`);
+  assert.equal(missing.status, 404);
+  assert.ok((await missing.json()).error);
+  const next = await api('record');
+  assert.equal(next.status, 200);
+  assert.equal((await next.json()).recording, null);
 });
 
 test('Q1544 a capture stamp covers acquisition, coordinate revisions and bridge restarts', async (t) => {
