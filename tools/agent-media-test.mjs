@@ -151,12 +151,12 @@ esac
     };
     servers.push(stop);
     await once(child.stdout, 'data');
-    const api = (route, body, signal) =>
+    const api = (route, body, signal, headers = {}) =>
       fetch(`http://127.0.0.1:${port}/api/${route}`, {
         method: body != null ? 'POST' : 'GET',
         signal,
         body: typeof body === 'string' ? body : body && JSON.stringify(body),
-        headers: { Authorization: 'Bearer offline-test' },
+        headers: { Authorization: 'Bearer offline-test', ...headers },
       });
     return { api, stop, startDuplicate };
   }
@@ -1895,6 +1895,21 @@ for (const leave of [true, false]) {
   });
 }
 
+test('GJR-05 aim, move, travel and night require a JSON object', async (t) => {
+  const { api } = await fixture(t).bridge();
+  for (const route of ['aim', 'move', 'travel', 'night']) {
+    for (const body of ['null', '', '[]', 'false', '7', '"night"']) {
+      const response = await api(route, body);
+      assert.equal(
+        response.status,
+        400,
+        `${route} with body ${JSON.stringify(body)}`,
+      );
+      assert.deepEqual(await response.json(), { error: 'JSON object needed' });
+    }
+  }
+});
+
 test('Q1497 travel/done rejects a literal JSON null', async (t) => {
   const { api } = await fixture(t).bridge();
   const response = await api('travel/done', 'null');
@@ -2279,6 +2294,50 @@ test('Q1175 a 29.9 s and an exactly 30.0 s tone pass; one more sample is refused
     code: 400,
     message: 'audio is 30 seconds at most',
   });
+});
+
+test('GJR-07 a failed decode refunds only its own speaker slot', async (t) => {
+  const f = fixture(t);
+  f.write('clock', '100000');
+  f.write(
+    'clock.cjs',
+    "Date.now = () => Number(require('node:fs').readFileSync(__dirname + '/clock', 'utf8'));",
+  );
+  f.write('hold-decode', '');
+  writeFileSync(
+    f.path('reject-audio'),
+    `#!/bin/sh
+for output do :; done
+case "$output" in
+  */play-*.wav)
+    touch decoding
+    while test -f hold-decode; do sleep 0.02; done ;;
+esac
+exit 1
+`,
+    { mode: 0o755 },
+  );
+  const { api } = await f.bridge(f.path('reject-audio'), {
+    ...fakeSay(f, 0),
+    NODE_OPTIONS: `--require "${f.path('clock.cjs')}"`,
+  });
+  const say = () => api('say', { text: 'Test.' });
+  const upload = api('play', 'invalid clip', undefined, {
+    'Content-Type': 'audio/wav',
+  });
+  try {
+    await until(() => existsSync(f.path('decoding')));
+    f.write('clock', '110000');
+    for (let i = 0; i < 9; i++) assert.equal((await say()).status, 202);
+    assert.equal((await say()).status, 429);
+  } finally {
+    rmSync(f.path('hold-decode'));
+  }
+  assert.equal((await upload).status, 400);
+  assert.equal((await say()).status, 202);
+  // Only the upload's original reservation is now older than one minute.
+  f.write('clock', '160001');
+  assert.equal((await say()).status, 429);
 });
 
 test('Q1176 rejected voices do not use the shared speaking allowance', async (t) => {

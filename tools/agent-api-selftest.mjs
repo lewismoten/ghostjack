@@ -194,6 +194,16 @@ try {
   const un = await fetch(`${BASE}/api/aim`);
   ok(un.status === 401, 'no token is refused');
 
+  const icon = await fetch(`${BASE}/favicon.ico`);
+  ok(
+    icon.status === 200 &&
+      icon.headers.get('content-type') === 'image/vnd.microsoft.icon' &&
+      Buffer.from(await icon.arrayBuffer()).equals(
+        readFileSync(join(ROOT, 'web/favicon.ico')),
+      ),
+    'GJR-06 the bridge serves the page favicon',
+  );
+
   // snapshot width
   let b = Buffer.from(
     await (await api('GET', '/api/snapshot.jpg?width=320')).arrayBuffer(),
