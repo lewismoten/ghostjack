@@ -2,16 +2,17 @@
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  closeSync,
+  constants,
+  lstatSync,
   mkdirSync,
-  readlinkSync,
+  openSync,
   readdirSync,
   realpathSync,
-  symlinkSync,
-  unlinkSync,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { createServer } from 'node:net';
-import { setTimeout as delay } from 'node:timers/promises';
+import { spawn } from 'node:child_process';
+import { tmpdir } from 'node:os';
 
 const configuredCaptureDir = process.env.GJ_CAPTURE_DIR
   ? resolve(process.env.GJ_CAPTURE_DIR)
@@ -24,141 +25,171 @@ export const CAPTURE_DIR = realpathSync(configuredCaptureDir);
 // after any restart, including a crash during transcription.
 export const AGENT_MEDIA_DIR = join(CAPTURE_DIR, 'agent-media');
 
-// The link is outside the root so replacing the root cannot discard ownership.
+const LOCK_NAME = '.ghostjack-lock';
+const LOCK_SUFFIX = '.ghostjack-lock';
+
 export async function ownCaptureRoot() {
   mkdirSync(CAPTURE_DIR, { recursive: true });
-  const lock = `${CAPTURE_DIR}.ghostjack-lock`;
-  // Serialize acquisition and stale-lock recovery. A kernel-owned socket is
-  // released even if its process dies halfway through recovery. Hash collisions
-  // only serialize unrelated roots; an occupied port eventually fails closed.
-  const port =
-    49152 + (createHash('sha256').update(lock).digest().readUInt16BE() % 16384);
-  const guard = createServer();
-  const deadline = Date.now() + 2000;
-  for (;;) {
-    try {
-      await new Promise((resolve, reject) => {
-        guard.once('error', reject);
-        guard.listen(port, '127.0.0.1', () => {
-          guard.removeListener('error', reject);
-          resolve();
-        });
-      });
-      break;
-    } catch (error) {
-      if (error.code !== 'EADDRINUSE' || Date.now() >= deadline) throw error;
-      await delay(25);
-    }
-  }
+  // A stable path lock survives replacement of the directory. Its private
+  // per-user location needs no write access to the capture volume's parent.
+  const locks = lockDirectory();
+  const descriptors = [];
+  const release = () => {
+    // Never unlink a lock file: another process may already have it open.
+    for (const fd of descriptors.splice(0).reverse()) closeSync(fd);
+  };
   try {
-    const { release, recovered } = acquireLock(lock);
+    await flock(
+      openSync(pathLock(locks, CAPTURE_DIR), createFlags, 0o600),
+      descriptors,
+    );
+    // The volume lock lives inside the root. If it already existed, a previous
+    // flock-based bridge owned this root, so its captures are marked.
+    let recovered = false;
+    let fd;
     try {
-      assertNoOverlappingOwner();
-      // With no previous lock, existing captures may still belong to a legacy
-      // bridge. A completed download need not have any open file handles. Fail
-      // closed regardless of file age; stop legacy bridges and drain/remove
-      // their captures before cutover. A stale updated lock permits recovery.
-      if (!recovered && hasUnmarkedCaptures())
-        throw new Error(
-          'unmarked captures may belong to a live legacy bridge; stop it and drain captures before starting',
-        );
-      return release;
-    } catch (error) {
-      release();
-      throw error;
-    }
-  } finally {
-    guard.close();
-  }
-}
-
-function acquireLock(lock) {
-  const owner = String(process.pid);
-  let recovered = false;
-  for (;;) {
-    try {
-      symlinkSync(owner, lock);
-      break;
+      fd = openSync(
+        join(CAPTURE_DIR, LOCK_NAME),
+        createFlags | constants.O_EXCL,
+        0o600,
+      );
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
+      recovered = true;
+      fd = openSync(join(CAPTURE_DIR, LOCK_NAME), createFlags, 0o600);
     }
-    let previous;
-    try {
-      previous = readlinkSync(lock);
-    } catch (error) {
-      if (error.code === 'ENOENT') continue;
-      throw error;
-    }
-    if (!/^[1-9][0-9]*$/.test(previous))
-      throw new Error('invalid capture root ownership lock');
-    try {
-      process.kill(Number(previous), 0);
-    } catch (error) {
-      if (error.code === 'ESRCH') {
-        try {
-          unlinkSync(lock);
-        } catch (e) {
-          if (e.code !== 'ENOENT') throw e;
-        }
-        recovered = true;
-        continue;
-      }
-      if (error.code !== 'EPERM') throw error;
-    }
-    throw new Error('capture root is already owned by a running bridge');
+    await flock(fd, descriptors);
+    // Both of our locks are held before looking at relatives: simultaneous
+    // parent/child acquisitions then see one another, so neither sweeps a
+    // winner's captures.
+    await assertNoOverlappingOwner(locks);
+    // With no previous lock, existing captures may still belong to a legacy
+    // bridge. A completed download need not have any open file handles. Fail
+    // closed regardless of file age; stop legacy bridges and drain/remove
+    // their captures before cutover. An existing volume lock permits recovery.
+    if (!recovered && hasUnmarkedCaptures())
+      throw new Error(
+        'unmarked captures may belong to a live legacy bridge; stop it and drain captures before starting',
+      );
+    return release;
+  } catch (error) {
+    release();
+    throw error;
   }
-  const release = () => {
-    try {
-      if (readlinkSync(lock) === owner) unlinkSync(lock);
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-  };
-  return { release, recovered };
 }
 
-function liveLock(lock) {
-  let owner;
+const createFlags = constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW;
+const probeFlags = constants.O_RDWR | constants.O_NOFOLLOW;
+
+function lockDirectory() {
+  const locks = join(tmpdir(), `ghostjack-capture-locks-${process.getuid()}`);
+  mkdirSync(locks, { recursive: true, mode: 0o700 });
+  const info = lstatSync(locks);
+  if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077)
+    throw new Error('capture ownership lock directory must be private');
+  return locks;
+}
+
+function pathLock(locks, root) {
+  const key = createHash('sha256').update(root).digest('hex');
+  return join(locks, `${key}${LOCK_SUFFIX}`);
+}
+
+// Take ownership of an open lock file, keeping the descriptor so the lock is
+// held until release. On failure the descriptor is still tracked for release.
+async function flock(fd, descriptors) {
+  descriptors.push(fd);
+  const status = await tryFlock(fd);
+  if (status === 73)
+    throw new Error('capture root is already owned by a running bridge');
+  if (status !== 0)
+    throw new Error(`capture ownership flock failed: ${status}`);
+}
+
+function tryFlock(fd) {
+  // Node has no flock API. Perl's core Fcntl works on macOS and Linux. The
+  // helper locks inherited fd 3, sharing the bridge's open file description;
+  // its exit closes only its copy. The kernel releases ownership when the
+  // bridge closes its descriptor or exits, even before it is reaped.
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      'perl',
+      [
+        '-MFcntl=:flock',
+        '-e',
+        'open(my $lock, "+<&=3") or die "open lock: $!"; ' +
+          'flock($lock, LOCK_EX | LOCK_NB) or do { ' +
+          'exit 73 if $!{EWOULDBLOCK} || $!{EAGAIN}; die "flock: $!"; };',
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe', fd] },
+    );
+    let stderr = '';
+    child.stderr.on('data', (data) => (stderr += data));
+    child.once('error', reject);
+    child.once('close', (code) => {
+      if (code === 0 || code === 73) resolve(code);
+      else resolve(stderr.trim() || String(code));
+    });
+  });
+}
+
+// True when another process holds this lock file. A missing file means no
+// owner ever used it. The probe takes the lock only for an instant.
+async function lockHeld(file) {
+  let fd;
   try {
-    owner = readlinkSync(lock);
+    fd = openSync(file, probeFlags);
   } catch (error) {
     if (error.code === 'ENOENT') return false;
+    // A symlink (legacy PID lock) or unreadable file is not ours to judge.
     throw error;
   }
-  if (!/^[1-9][0-9]*$/.test(owner))
-    throw new Error('invalid capture root ownership lock');
   try {
-    process.kill(Number(owner), 0);
-    return true;
-  } catch (error) {
-    if (error.code === 'ESRCH') return false;
-    if (error.code === 'EPERM') return true;
-    throw error;
+    const status = await tryFlock(fd);
+    if (status === 73) return true;
+    if (status !== 0)
+      throw new Error(`capture ownership flock failed: ${status}`);
+    return false;
+  } finally {
+    closeSync(fd);
   }
 }
 
-function assertNoOverlappingOwner() {
+async function assertNoOverlappingOwner(locks) {
   const refuse = () => {
     throw new Error(
       'overlapping capture root is already owned by a running bridge',
     );
   };
-  // Install our lock before checking relatives: simultaneous parent/child
-  // acquisitions then see at least one another, so neither can sweep a winner.
+  // Ancestors are canonical already (CAPTURE_DIR is a real path), so an owner
+  // of one holds the path lock for that directory and a volume lock inside it.
   for (let parent = dirname(CAPTURE_DIR); ; parent = dirname(parent)) {
-    if (liveLock(`${parent}.ghostjack-lock`)) refuse();
+    if (
+      (await lockHeld(pathLock(locks, parent))) ||
+      (await lockHeld(join(parent, LOCK_NAME)))
+    )
+      refuse();
     if (parent === dirname(parent)) break;
   }
-  const visit = (dir) => {
+  const visit = async (dir) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const file = join(dir, entry.name);
-      if (entry.name.endsWith('.ghostjack-lock') && liveLock(file)) refuse();
+      // Our own volume lock is held by us; descendants' locks are theirs.
+      if (
+        entry.name === LOCK_NAME &&
+        dir !== CAPTURE_DIR &&
+        entry.isFile() &&
+        (await lockHeld(file))
+      )
+        refuse();
       // Never follow configured aliases out of this root while looking for
       // descendant markers. Real owners place their locks at canonical paths.
-      if (entry.isDirectory()) visit(file);
+      if (entry.isDirectory()) await visit(file);
     }
   };
-  visit(CAPTURE_DIR);
+  await visit(CAPTURE_DIR);
+  // A descendant's path lock is keyed by hash, so it cannot be enumerated; its
+  // volume lock inside that directory is what the scan above finds.
 }
 
 function hasUnmarkedCaptures() {

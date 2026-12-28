@@ -27,6 +27,9 @@ camera settings, a "Glassmouth says" box, optional generated sound and a light
 theme. The whole deck fits one screen, with Uplink, Rig, Dials, Glassmouth, Tape
 and Deck as tabs. Every cryptic label has a plain-language sublabel.
 
+The bridge also needs Perl with its core `Fcntl` module to acquire kernel
+advisory locks for capture ownership.
+
 ## Quick start
 
 Before the first login, identify the camera and make a full flash backup.

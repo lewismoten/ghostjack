@@ -7,7 +7,6 @@ import { join } from 'node:path';
 import { CAPTURE_DIR as DIR } from '../src/capture-paths.mjs';
 
 const FFMPEG = process.env.FFMPEG || '/opt/homebrew/bin/ffmpeg';
-mkdirSync(DIR, { recursive: true });
 export const files = {
   still: join(DIR, 'fake-still.jpg'),
   other: join(DIR, 'fake-other.jpg'),
@@ -19,27 +18,30 @@ const ff = (...a) =>
   execFileSync(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y', ...a]);
 const still = (src, size, out) =>
   ff('-f', 'lavfi', '-i', `${src}=s=${size}`, '-frames:v', '1', out);
-still('testsrc', '1920x1080', files.still);
-still('testsrc2', '1920x1080', files.other);
-still('testsrc', '640x360', files.small);
-still('testsrc2', '640x360', files.smallMoving);
-ff(
-  '-f',
-  'lavfi',
-  '-i',
-  'testsrc=s=1920x1080:r=10:d=8',
-  '-f',
-  'lavfi',
-  '-i',
-  'sine=f=440:r=16000:d=8',
-  '-c:v',
-  'libx264',
-  '-pix_fmt',
-  'yuv420p',
-  '-c:a',
-  'aac',
-  files.stream,
-);
+export async function initialize() {
+  mkdirSync(DIR, { recursive: true });
+  still('testsrc', '1920x1080', files.still);
+  still('testsrc2', '1920x1080', files.other);
+  still('testsrc', '640x360', files.small);
+  still('testsrc2', '640x360', files.smallMoving);
+  ff(
+    '-f',
+    'lavfi',
+    '-i',
+    'testsrc=s=1920x1080:r=10:d=8',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=f=440:r=16000:d=8',
+    '-c:v',
+    'libx264',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    files.stream,
+  );
+}
 
 let movingUntil = 0,
   flips = 0,
