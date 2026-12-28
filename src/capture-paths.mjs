@@ -6,17 +6,18 @@ import {
   constants,
   fstatSync,
   fsyncSync,
-  ftruncateSync,
   lstatSync,
   mkdirSync,
   openSync,
   readSync,
   realpathSync,
+  renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
 import { opendir } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 
@@ -42,10 +43,17 @@ export let CAPTURE_DIR = canonicalRoot;
 export let AGENT_MEDIA_DIR = join(CAPTURE_DIR, 'agent-media');
 
 const LOCK_NAME = '.ghostjack-lock';
+const VALIDATION_NAME = '.ghostjack-validated';
 const LEGACY_CAPTURE =
   /^(?:rec-[0-9a-f]{12}\.mp4|agent-[0-9a-f]{12}\.(?:mp4|wav|m4a))$/;
 const SCAN_ENTRY_LIMIT = 100_000;
 let owner;
+
+// Every media path remains bound to the acquired inode. Check that binding
+// before new work or a sweep; the canonical pathname may now name a stranger.
+export function assertCaptureRootIdentity() {
+  if (owner) assertIdentity(CAPTURE_DIR, owner.identity);
+}
 
 // A deleted directory cannot accept new files. Q1171 permits recording again
 // once the operator restores it. Admit that volume under the existing path
@@ -58,13 +66,20 @@ export async function captureDirectory() {
     });
     await current.pending;
   }
+  assertCaptureRootIdentity();
   return CAPTURE_DIR;
 }
 
 export async function ownCaptureRoot() {
   const locks = lockDirectory();
   const descriptors = [];
-  const current = { dirFd: null, admit, pending: null, released: false };
+  const current = {
+    dirFd: null,
+    identity: null,
+    admit,
+    pending: null,
+    released: false,
+  };
   async function admit() {
     // Serialize only admissions. The winner keeps its path and volume locks
     // after releasing this election flock, so the next overlapping root loses.
@@ -95,12 +110,13 @@ export async function ownCaptureRoot() {
       assertIdentity(root, identity);
       const volume = openSync(join(root, LOCK_NAME), createFlags, 0o600);
       await flock(volume, acquired);
-      await validateVolume(root, identity, volume, dirFd);
+      await validateVolume(root, identity, dirFd);
       if (current.released) throw new Error('capture root ownership released');
       // Keep old directory descriptors alive until release. Reusing an fd
       // while a download or an encoder still names it would redirect that job.
       descriptors.push(...acquired.splice(0));
       current.dirFd = dirFd;
+      current.identity = identity;
       CAPTURE_DIR = root;
       AGENT_MEDIA_DIR = join(root, 'agent-media');
     } finally {
@@ -123,7 +139,7 @@ export async function ownCaptureRoot() {
 function assertIdentity(path, expected) {
   const actual = statSync(path, { bigint: true });
   if (actual.dev !== expected.dev || actual.ino !== expected.ino)
-    throw new Error('capture directory identity changed during admission');
+    throw new Error('capture directory identity changed');
 }
 
 const createFlags = constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW;
@@ -224,25 +240,54 @@ async function assertNoAncestorOwner(locks) {
   }
 }
 
-async function validateVolume(root, identity, volume, dirFd) {
+async function validateVolume(root, identity, dirFd) {
   const proof = Buffer.from(
     `ghostjack-admitted-v1 ${identity.dev} ${identity.ino}\n`,
   );
   const saved = Buffer.alloc(proof.length);
-  const admitted =
-    fstatSync(volume).size === saved.length &&
-    readSync(volume, saved, 0, saved.length, 0) === saved.length &&
-    saved.equals(proof);
+  const validation = join(root, VALIDATION_NAME);
+  let admitted = false;
+  let fd;
+  try {
+    fd = openSync(validation, constants.O_RDONLY | constants.O_NOFOLLOW);
+    admitted =
+      fstatSync(fd).size === saved.length &&
+      readSync(fd, saved, 0, saved.length, 0) === saved.length &&
+      saved.equals(proof);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
   await scanRoot(root, admitted);
   if (realpathSync(canonicalRoot) !== canonicalRoot)
     throw new Error('capture root changed during admission');
   assertIdentity(canonicalRoot, identity);
   if (!admitted) {
-    ftruncateSync(volume, 0);
-    writeFileSync(volume, proof);
+    // The flock inode must never be replaced. Publish successful validation
+    // separately, so a refusal, partial write or death before rename cannot
+    // license a later sweep. Old lock contents alone are ambiguous.
+    const temp = join(
+      root,
+      `${VALIDATION_NAME}.${randomBytes(6).toString('hex')}.tmp`,
+    );
+    let pending;
+    try {
+      pending = openSync(
+        temp,
+        constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY,
+        0o600,
+      );
+      writeFileSync(pending, proof);
+      fsyncSync(pending);
+      closeSync(pending);
+      pending = undefined;
+      renameSync(temp, validation);
+    } finally {
+      if (pending !== undefined) closeSync(pending);
+      rmSync(temp, { force: true });
+    }
   }
-  // A previous bridge may have died between writing the proof and syncing it.
-  fsyncSync(volume);
   fsyncSync(dirFd);
 }
 

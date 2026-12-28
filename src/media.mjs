@@ -6,7 +6,11 @@ import { execFile, spawn } from 'node:child_process';
 import { mkdirSync, rmSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { AGENT_MEDIA_DIR as DIR, captureDirectory } from './capture-paths.mjs';
+import {
+  AGENT_MEDIA_DIR as DIR,
+  captureDirectory,
+  assertCaptureRootIdentity,
+} from './capture-paths.mjs';
 import { camera } from './camera-select.mjs';
 import * as rec from './record.mjs';
 
@@ -214,6 +218,7 @@ export function removeCapture(file) {
 // The directory is reserved before recording starts; no journal can be lost
 // between creating the file and registering it. Startup drops abandoned jobs.
 export function sweep() {
+  assertCaptureRootIdentity();
   rmSync(DIR, { recursive: true, force: true });
 }
 

@@ -347,15 +347,18 @@ alone.
 
 After a completed admission, startup can remove abandoned agent files, including
 audio left by interrupted transcription. Do not store owner files in
-`agent-media/`. The bridge records completed validation in the volume lock. An
-empty lock from an older bridge or an interrupted first scan still requires
-validation. Existing recording files or a nonempty `agent-media/` directory can
-belong to a legacy bridge, so first admission refuses to sweep them regardless
-of their age. The same check runs if the volume presents a different device or
-directory inode. When upgrading a bridge without a completed admission record,
-finish captures and downloads, stop every legacy bridge using the root, and then
-remove any leftover bridge captures before starting the updated bridge. Never
-remove files or ownership locks while a bridge is using them.
+`agent-media/`. The bridge atomically publishes completed validation in a
+separate `.ghostjack-validated` file, containing a version and the directory's
+device and inode. The `.ghostjack-lock` inode stays stable for flock; its mere
+existence or old contents never establish validation. An interrupted first scan
+or unpublished validation still requires the legacy check. Existing recording
+files or a nonempty `agent-media/` directory can belong to a legacy bridge, so
+first admission refuses to sweep them regardless of their age. The same check
+runs if the volume presents a different device or directory inode. When
+upgrading a bridge without a completed admission record, finish captures and
+downloads, stop every legacy bridge using the root, and then remove any leftover
+bridge captures before starting the updated bridge. Never remove files or
+ownership locks while a bridge is using them.
 
 Ownership uses kernel advisory file locks, with Perl's core `Fcntl` module as
 the system interface. The bridge keeps the locked file descriptors open until
@@ -368,7 +371,9 @@ capture directory cannot bypass a live owner. A second lock, the capture root's
 admissions in the private lock directory. Startup probes ancestors and scans
 descendants asynchronously. A scan that encounters an unreadable directory or
 exceeds 100,000 entries refuses startup before cleanup. Keep the lock location
-consistent between launches, and keep the volume lock with the captures so its
-admission record survives a restart. Linux needs access to the bridge's
-directory descriptor through procfs. On macOS the capture volume must support
-directory lookup by file ID under `/.vol`.
+consistent between launches, and keep both the volume lock and validation record
+with the captures so completed admission survives a restart. New media
+operations and startup sweeps verify that their inode-bound root still matches
+the acquired directory; an identity mismatch refuses the operation. Linux needs
+access to the bridge's directory descriptor through procfs. On macOS the capture
+volume must support directory lookup by file ID under `/.vol`.
