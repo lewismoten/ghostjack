@@ -9,6 +9,9 @@ async function delay(name, signal) {
   if (existsSync(file(name)))
     await sleep(Number(readFileSync(file(name))), null, { signal });
 }
+export async function status() {
+  return { night: '', inNightVision: false };
+}
 export async function move() {
   mark('move-request');
   await delay('move-delay');
