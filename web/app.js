@@ -6095,8 +6095,15 @@ function renderNaming() {
       `Shot ${n} was changed in another window. Checking the bridge before Save or Clear.`,
     );
   namingHeld = held;
-  $('shotSubmit').disabled = held;
-  $('shotClear').disabled = held;
+  // aria-disabled, not the native attribute: a disabled button drops keyboard
+  // focus to the page body, where Esc no longer reaches the form (Q1602). The
+  // submit and Clear handlers already refuse while held (namingCurrent).
+  for (const id of ['shotSubmit', 'shotClear'])
+    if (held) $(id).setAttribute('aria-disabled', 'true');
+    else $(id).removeAttribute('aria-disabled');
+  // Hiding a focused Clear (a peer cleared the slot) would drop focus too.
+  if (!namingSeen && document.activeElement === $('shotClear'))
+    $('shotName').focus();
   $('shotClear').hidden = !namingSeen;
 }
 // True when the open form still describes the slot as the bridge has it.
