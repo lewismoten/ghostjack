@@ -1015,6 +1015,16 @@ code {
     margin: 4px 0 2px;
   }
 }
+@media (min-width: 900px) and (max-width: 1199px) and (max-height: 760px) {
+  /* Reserve a usable 16:9 preview when four speech-status lines take room
+     from this compact deck (Q1600). Let the eye controls scroll if needed. */
+  .eyepanel {
+    overflow-y: auto;
+  }
+  .stagewrap {
+    min-height: 6rem;
+  }
+}
 @media (max-width: 899px) {
   .top .lede {
     font-size: 0.82rem;
