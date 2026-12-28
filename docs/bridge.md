@@ -394,14 +394,14 @@ registration requires a descendant scan. Inspection yields between batches and
 has a 100,000-entry scan limit and a ten-second inspection deadline, including
 its helpers. The election wait has a separate 30-second deadline; a timeout
 reports that another admission attempt appears stuck. `GJ_ADMISSION_WAIT_MS` can
-override that wait in milliseconds. A scan that cannot read a directory, or an
-incomplete inspection, refuses startup before recovery or cleanup. Keep both the
-volume lock and validation record with the captures so completed admission
-survives a restart. New media operations and startup sweeps verify that their
-inode-bound root still matches the acquired directory; an identity mismatch
-refuses the operation. Linux needs access to the bridge's directory descriptor
-through procfs. On macOS the capture volume must support directory lookup by
-file ID under `/.vol`.
+override that wait in milliseconds, capped at 2,147,483,647 ms. A scan that
+cannot read a directory, or an incomplete inspection, refuses startup before
+recovery or cleanup. Keep both the volume lock and validation record with the
+captures so completed admission survives a restart. New media operations and
+startup sweeps verify that their inode-bound root still matches the acquired
+directory; an identity mismatch refuses the operation. Linux needs access to the
+bridge's directory descriptor through procfs. On macOS the capture volume must
+support directory lookup by file ID under `/.vol`.
 
 Each admission retires the lock files and registrations of stopped bridges with
 an index entry, so rotating capture paths does not accumulate them. The most
