@@ -383,8 +383,10 @@ that is not a regular file refuses startup.
 Startup lists the root to check local capture names. First admission also checks
 the reserved `agent-media/` directory. Only a live bridge without a usable
 registration requires a descendant scan. Inspection yields between batches and
-has a 100,000-entry scan limit and a ten-second admission deadline, including
-the election wait and the helpers. A scan that cannot read a directory, or an
+has a 100,000-entry scan limit and a ten-second inspection deadline, including
+its helpers. The election wait has a separate 30-second deadline; a timeout
+reports that another admission attempt appears stuck. `GJ_ADMISSION_WAIT_MS` can
+override that wait in milliseconds. A scan that cannot read a directory, or an
 incomplete inspection, refuses startup before recovery or cleanup. Keep the lock
 location consistent between launches, and keep both the volume lock and
 validation record with the captures so completed admission survives a restart.

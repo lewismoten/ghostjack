@@ -20,7 +20,10 @@ import { opendir } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { setImmediate as yieldTurn } from 'node:timers/promises';
+import {
+  setImmediate as yieldTurn,
+  setTimeout as sleep,
+} from 'node:timers/promises';
 
 const configured =
   process.env.GJ_CAPTURE_DIR ||
@@ -55,6 +58,7 @@ export function isCaptureFile(entry) {
 // Keep the lock namespace with the capture configuration selected at import.
 const lockParent = tmpdir();
 const ADMISSION_TIMEOUT_MS = 10_000;
+const ELECTION_TIMEOUT_MS = 30_000;
 const SCAN_ENTRY_LIMIT = 100_000;
 let owner;
 
@@ -93,12 +97,12 @@ export async function ownCaptureRoot() {
   async function admit() {
     // Serialize only admissions. The winner keeps its path and volume locks
     // after releasing this election flock, so the next overlapping root loses.
-    const deadline = performance.now() + ADMISSION_TIMEOUT_MS;
     const key = pathLock(locks, canonicalRoot);
     const election = openSync(join(locks, 'admission'), createFlags, 0o600);
     const acquired = [];
     try {
-      await checkFlock(election, deadline, 'wait');
+      await waitForElection(election);
+      const deadline = performance.now() + ADMISSION_TIMEOUT_MS;
       if (current.dirFd === null)
         await flock(openSync(key, createFlags, 0o600), acquired, deadline);
       await assertNoAncestorOwner(locks, deadline);
@@ -210,6 +214,26 @@ async function checkFlock(fd, deadline, action = 'try') {
   if (status !== 0) throw flockFailure(status);
 }
 
+function electionTimeout() {
+  return new Error('another capture admission attempt appears stuck');
+}
+
+async function waitForElection(fd) {
+  const override = Number(process.env.GJ_ADMISSION_WAIT_MS);
+  const timeout =
+    Number.isFinite(override) && override > 0 ? override : ELECTION_TIMEOUT_MS;
+  const deadline = performance.now() + timeout;
+  while (true) {
+    if (performance.now() >= deadline) throw electionTimeout();
+    const status = await lockHelper(['try'], deadline, fd, electionTimeout);
+    if (status === 0) return;
+    if (status !== 73) throw flockFailure(status);
+    const delay = deadline - performance.now();
+    if (delay <= 0) throw electionTimeout();
+    await sleep(Math.min(50, delay));
+  }
+}
+
 function inspectionTimeout() {
   return new Error(
     'capture ownership inspection timed out; use a smaller capture root or stop older bridges and retry',
@@ -227,18 +251,25 @@ function remaining(deadline) {
 // election or the descriptors it was inspecting.
 const helper = fileURLToPath(new URL('./capture-owners.pl', import.meta.url));
 function lockHelper(args, deadline, ...fds) {
+  const timeoutError =
+    typeof fds.at(-1) === 'function' ? fds.pop() : inspectionTimeout;
   return new Promise((resolve, reject) => {
+    const ms = Math.ceil(deadline - performance.now());
+    if (ms <= 0) return reject(timeoutError());
     const child = spawn('perl', [helper, ...args], {
       stdio: ['ignore', 'ignore', 'pipe', ...fds],
-      timeout: remaining(deadline),
+      timeout: ms,
       killSignal: 'SIGKILL',
     });
     let stderr = '';
-    child.stderr.on('data', (data) => (stderr += data));
+    child.stderr.on('data', (data) => {
+      if (stderr.length < 4096)
+        stderr += data.toString().slice(0, 4096 - stderr.length);
+    });
     child.once('error', reject);
     child.once('close', (code, signal) => {
       if (signal === 'SIGKILL' || performance.now() >= deadline)
-        reject(inspectionTimeout());
+        reject(timeoutError());
       else if (code !== 0 && stderr) reject(flockFailure(stderr.trim()));
       else resolve(code ?? signal);
     });
