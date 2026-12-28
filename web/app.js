@@ -534,6 +534,9 @@ async function connect(e, retryStartup = false) {
     strikes: { l: 0, r: 0, u: 0, d: 0 },
   };
   bridgeRequest = poseRequest = request;
+  for (const job of pendingSays.values()) {
+    if (job.id) followInactiveSay(job);
+  }
   setConnectionState('pending');
   showPose(true);
   stopLive();
@@ -7272,12 +7275,14 @@ async function restoreSay(request) {
     const id = sessionStorage.getItem(request.sayReceiptKey);
     if (id && !pendingSays.has(identity)) {
       // This receipt predates any submission from this document.
-      pendingSays.set(identity, {
+      const job = {
         ...sayOwner(request),
         id,
         order: 0,
         line: waitingForSay,
-      });
+      };
+      pendingSays.set(identity, job);
+      followInactiveSay(job);
     }
   } catch {
     /* Storage or Web Crypto unavailable: keep following jobs in memory. */
@@ -7364,6 +7369,67 @@ function finishSay(job, verdict, liveLine = verdict) {
       sayOutcomes.delete(sayOutcomes.keys().next().value);
   }
 }
+// A bridge switch must not strand a receipt before its first status read
+// (Q1599). Follow each accepted job once, by its exact connection identity,
+// even while another connection owns the page. Jack out still pauses reads
+// on the last selected connection. Only a terminal status retires an inactive
+// job: a queue, an outage or elapsed time cannot prove it no longer needs its
+// draft and credential. Reuse finishSay's scrubbing and four-verdict cap.
+async function followInactiveSay(job) {
+  if (job.following) return;
+  const pending = () => pendingSays.get(job.identity) === job;
+  // poseRequest keeps the last selection even after Jack out closes its line.
+  const selected = () => poseRequest?.sayIdentity === job.identity;
+  job.following = true;
+  try {
+    while (pending() && !selected()) {
+      await sleep(1000);
+      if (!pending() || selected()) return;
+      try {
+        const [address, credential] = JSON.parse(job.identity);
+        const status = await bridgeJson(
+          `/${encodeURIComponent(job.id)}`,
+          {},
+          SAY_READ_TIMEOUT_MS,
+          { address, credential },
+        );
+        // A reconnect owns its own fresh reading; Forget may have dropped it.
+        if (pending() && !selected()) settleSay(job, status);
+      } catch {
+        // An unreachable bridge may still be speaking. Keep de-duplication.
+      }
+    }
+  } finally {
+    delete job.following;
+  }
+}
+function settleSay(job, status) {
+  const shown = connected?.sayJob === job;
+  if (status.status === 'done') {
+    finishSay(job, 'Done. Said it.');
+    if (shown) {
+      snd.sfx.relay();
+      if ($('sayText').value.trim() === job.text) $('sayText').value = '';
+    }
+  } else if (status.status === 'failed' && status.outcome === 'unknown') {
+    // The publish had begun when it failed: part of the line may have
+    // played, so this is no clean failure to retry (Q1598).
+    finishSay(
+      job,
+      'Speech outcome unknown.',
+      `Speech outcome unknown. ${sayDetail(status.error || status.status)}.`,
+    );
+    if (shown) snd.sfx.error();
+  } else if (status.status === 'failed' || status.status === 'canceled') {
+    finishSay(
+      job,
+      "Line's busy. It did not go out.",
+      `Line's busy. It did not go out (${sayDetail(status.error || status.status)}).`,
+    );
+    if (shown) snd.sfx.error();
+  } else return false;
+  return true;
+}
 async function resumeSay(request, restart = false) {
   const job = request.sayJob;
   if (restart) job.deadline = Date.now() + SAY_DEADLINE_MS;
@@ -7385,30 +7451,8 @@ async function resumeSay(request, restart = false) {
       if (request !== connected) return;
       if (s.status === 'speaking') showSay(job, 'On air.');
       else if (s.status === 'queued') showSay(job, sayAhead(s.ahead));
-      else if (s.status === 'done') {
-        finishSay(job, 'Done. Said it.');
-        snd.sfx.relay();
-        if ($('sayText').value.trim() === job.text) $('sayText').value = '';
-        return;
-      } else if (s.status === 'failed' && s.outcome === 'unknown') {
-        // The publish had begun when it failed: part of the line may have
-        // played, so this is no clean failure to retry (Q1598).
-        finishSay(
-          job,
-          'Speech outcome unknown.',
-          `Speech outcome unknown. ${sayDetail(s.error || s.status)}.`,
-        );
-        snd.sfx.error();
-        return;
-      } else if (s.status === 'failed' || s.status === 'canceled') {
-        finishSay(
-          job,
-          "Line's busy. It did not go out.",
-          `Line's busy. It did not go out (${sayDetail(s.error || s.status)}).`,
-        );
-        snd.sfx.error();
-        return;
-      } else throw new Error('unrecognized speech status');
+      else if (settleSay(job, s)) return;
+      else throw new Error('unrecognized speech status');
     }
     throw new Error('no word back from the rig');
   } catch (err) {
@@ -7459,6 +7503,7 @@ $('sayForm').addEventListener('submit', async (e) => {
     job.id = receipt.id;
     storeSayReceipt(job.receiptKey, job.id);
     job.line = waitingForSay;
+    followInactiveSay(job);
     if (connected?.sayJob === job) {
       snd.sfx.relay();
       resumeSay(connected);

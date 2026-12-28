@@ -8549,6 +8549,302 @@ done
     ],
   ),
   [
+    'Q1599: switching eight bridges before their first speech poll retires only completed jobs',
+    async (page) => {
+      const connect = await openApp(page, false, false, 'say-jobs');
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(() => {
+        const probe = globalThis.probe;
+        const fetch = window.fetch;
+        probe.sayPosts = [];
+        probe.sayPolls = [];
+        probe.sayActive = 'queued';
+        window.fetch = async (url, options) => {
+          const path = new URL(url).pathname;
+          const match = path.match(
+            /^\/(C[1-8])\/api\/say(?:\/(q1599-C[1-8]))?$/,
+          );
+          if (!match) return fetch(url, options);
+          const [, place, id] = match;
+          if (options.headers.Authorization !== 'Bearer fixture-token-' + place)
+            throw new Error('wrong fixture credential');
+          if (!id) {
+            probe.sayPosts.push(place);
+            return Response.json({ id: 'q1599-' + place }, { status: 202 });
+          }
+          probe.sayPolls.push(place);
+          return Response.json({
+            status:
+              place === 'C3'
+                ? probe.sayActive
+                : { C2: 'failed', C4: 'canceled' }[place] || 'done',
+          });
+        };
+      });
+      const names = Array.from({ length: 8 }, (_, i) => 'C' + (i + 1));
+      const jackIn = async (place) => {
+        await page.locator('#token').evaluate((input, place) => {
+          input.value = 'fixture-token-' + place;
+        }, place);
+        await connect(place);
+        await statusIs(page, /Night vision:/);
+      };
+      for (const place of names) {
+        await jackIn(place);
+        await page.locator('#sayText').evaluate((input, place) => {
+          input.value = 'Synthetic draft ' + place;
+          input.form.requestSubmit();
+        }, place);
+        await page.waitForFunction(
+          (place) =>
+            globalThis
+              .testSayJobs()
+              .pending.some((j) => j.id === 'q1599-' + place),
+          place,
+        );
+      }
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.sayPolls),
+        [],
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.testSayJobs().pending.length),
+        8,
+      );
+      // Hold references as well as observing the map: retired records must
+      // be scrubbed even if an older caller still has one (Q1307).
+      await page.evaluate(() => {
+        globalThis.probe.sayHeldJobs = globalThis.testSayJobs().pending;
+      });
+      const memory = () =>
+        page.evaluate(() => {
+          const { pending, outcomes } = globalThis.testSayJobs();
+          return {
+            pending: pending.map((job) => ({
+              place: new URL(job.place).pathname.split('/')[1],
+              draft: Object.hasOwn(job, 'text'),
+              credential: Object.hasOwn(job, 'identity'),
+              receipt: Object.hasOwn(job, 'receiptKey'),
+              id: Object.hasOwn(job, 'id'),
+            })),
+            outcomes: outcomes.map(
+              ([place]) => new URL(place).pathname.split('/')[1],
+            ),
+            receipts: Object.keys(sessionStorage).filter((key) =>
+              key.startsWith('gm-say:'),
+            ).length,
+            scrubbed: globalThis.probe.sayHeldJobs
+              .slice(1)
+              .map((job) =>
+                ['text', 'identity', 'receiptKey', 'id'].every(
+                  (key) => !Object.hasOwn(job, key),
+                ),
+              ),
+            retained: JSON.stringify({ pending, outcomes }),
+          };
+        });
+      // Revisit C1 without advancing time: all eight receipts precede their
+      // first poll. The other seven endpoints will never be selected to poll.
+      await jackIn('C1');
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.sayPolls),
+        [],
+      );
+      await page.clock.runFor(1100);
+      const stored = await memory();
+      assert.deepEqual(stored.pending, [
+        { place: 'C3', draft: true, credential: true, receipt: true, id: true },
+      ]);
+      assert.equal(stored.receipts, 1);
+      assert.deepEqual(stored.outcomes, ['C5', 'C6', 'C7', 'C8']);
+      assert.deepEqual(stored.scrubbed, [
+        true,
+        false,
+        true,
+        true,
+        true,
+        true,
+        true,
+      ]);
+      for (const place of names.filter((place) => place !== 'C3')) {
+        assert.ok(!stored.retained.includes('fixture-token-' + place));
+        assert.ok(!stored.retained.includes('Synthetic draft ' + place));
+      }
+      assert.equal(
+        await page.locator('#sayStatus').textContent(),
+        'Done. Said it.',
+      );
+      // An active job outlives the foreground's 95 s budget without losing
+      // its draft, credential, receipt or duplicate-submission fence.
+      await page.evaluate(() => (globalThis.probe.sayActive = 'speaking'));
+      await page.clock.fastForward(100_000);
+      assert.deepEqual((await memory()).pending, stored.pending);
+      await jackIn('C3');
+      assert.equal(
+        await page.locator('#sayStatus').textContent(),
+        'Back on the line. Checking on the job.',
+      );
+      assert.ok(await page.locator('#sayGo').isDisabled());
+      await page.locator('#sayForm').evaluate((form) => form.requestSubmit());
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.sayPosts),
+        names,
+      );
+      await jackIn('C1');
+      await page.evaluate(() => (globalThis.probe.sayActive = 'done'));
+      await page.clock.runFor(1100);
+      const done = await memory();
+      assert.deepEqual(done.pending, []);
+      assert.equal(done.receipts, 0);
+      assert.deepEqual(done.outcomes, ['C6', 'C7', 'C8', 'C3']);
+      assert.ok(done.scrubbed.every(Boolean));
+      assert.ok(!done.retained.includes('fixture-token-'));
+      assert.ok(!done.retained.includes('Synthetic draft'));
+    },
+    30000,
+  ],
+  ...['late', 'restored'].map((receipt) => [
+    `Q1599: a ${receipt} speech receipt survives an inactive status timeout until completion`,
+    async (page) => {
+      const connect = await openApp(page, false, false, 'say-jobs');
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(async (receipt) => {
+        document.getElementById('token').value = 'synthetic-receipt-token';
+        if (receipt === 'restored') {
+          const identity = JSON.stringify([
+            location.origin + '/A/api/say',
+            'synthetic-receipt-token',
+          ]);
+          const digest = await crypto.subtle.digest(
+            'SHA-256',
+            new TextEncoder().encode(identity),
+          );
+          sessionStorage.setItem(
+            'gm-say:' + btoa(String.fromCharCode(...new Uint8Array(digest))),
+            'q1599-receipt',
+          );
+        }
+        const probe = globalThis.probe;
+        const fetch = window.fetch;
+        probe.sayPosts = 0;
+        probe.sayPolls = 0;
+        probe.sayActive = 'queued';
+        window.fetch = async (url, options) => {
+          const path = new URL(url).pathname;
+          if (path === '/A/api/say') {
+            probe.sayPosts++;
+            await new Promise((resolve) => (probe.acceptSay = resolve));
+            return Response.json({ id: 'q1599-receipt' }, { status: 202 });
+          }
+          if (path === '/A/api/say/q1599-receipt') {
+            probe.sayPolls++;
+            if (
+              options.headers.Authorization !== 'Bearer synthetic-receipt-token'
+            )
+              throw new Error('wrong fixture credential');
+            if (probe.sayPolls === 1) {
+              return new Promise((resolve, reject) => {
+                options.signal.addEventListener(
+                  'abort',
+                  () => {
+                    probe.sayReadClosed = true;
+                    reject(new Error('fixture read aborted'));
+                  },
+                  { once: true },
+                );
+              });
+            }
+            return Response.json({ status: probe.sayActive });
+          }
+          return fetch(url, options);
+        };
+      }, receipt);
+      await connect('A');
+      await statusIs(page, /Night vision:/);
+      if (receipt === 'late') {
+        await page.locator('#sayText').evaluate((input) => {
+          input.value = 'Synthetic delayed draft';
+          input.form.requestSubmit();
+        });
+        await page.waitForFunction(() => globalThis.probe.acceptSay);
+      }
+      await page
+        .locator('#token')
+        .evaluate((input) => (input.value = 'different-fixture-token'));
+      await connect('B');
+      await statusIs(page, /Night vision:/);
+      assert.equal(await page.evaluate(() => globalThis.probe.sayPolls), 0);
+      const retained = () =>
+        page.evaluate(() => {
+          const job = globalThis.testSayJobs().pending[0];
+          return (
+            job && {
+              draft: Object.hasOwn(job, 'text'),
+              credential: Object.hasOwn(job, 'identity'),
+              id: job.id ?? null,
+            }
+          );
+        });
+      if (receipt === 'late') {
+        await page.clock.runFor(9000);
+        assert.deepEqual(await retained(), {
+          draft: true,
+          credential: true,
+          id: null,
+        });
+        await page.evaluate(() => globalThis.probe.acceptSay());
+        await page.waitForFunction(
+          () => globalThis.testSayJobs().pending[0]?.id,
+        );
+      }
+      const expected = {
+        draft: receipt === 'late',
+        credential: true,
+        id: 'q1599-receipt',
+      };
+      await page.clock.runFor(1000);
+      assert.equal(await page.evaluate(() => globalThis.probe.sayPolls), 1);
+      await page.clock.runFor(9900);
+      assert.deepEqual(await retained(), expected);
+      await page.clock.runFor(200);
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.sayReadClosed),
+        true,
+      );
+      assert.deepEqual(await retained(), expected);
+      await page.clock.runFor(1000);
+      assert.equal(await page.evaluate(() => globalThis.probe.sayPolls), 2);
+      assert.deepEqual(await retained(), expected);
+      assert.equal(
+        await page.locator('#sayStatus').textContent(),
+        'Quiet on the line.',
+      );
+      await page.evaluate(() => (globalThis.probe.sayActive = 'done'));
+      await page.clock.runFor(1000);
+      assert.deepEqual(await page.evaluate(() => globalThis.testSayJobs()), {
+        pending: [],
+        outcomes: [
+          [
+            new URL('/A/api/say', page.url()).href,
+            { order: receipt === 'late' ? 1 : 0, line: 'Done. Said it.' },
+          ],
+        ],
+      });
+      assert.deepEqual(
+        await page.evaluate(() =>
+          Object.keys(sessionStorage).filter((key) =>
+            key.startsWith('gm-say:'),
+          ),
+        ),
+        [],
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.probe.sayPosts),
+        receipt === 'late' ? 1 : 0,
+      );
+    },
+  ]),
+  [
     'Q1291: speech jobs that fail after Jack out do not accumulate',
     async (page) => {
       const connect = await openApp(page, false, false, 'say-jobs');

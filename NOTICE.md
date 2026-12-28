@@ -1588,3 +1588,8 @@ that invites a retry, both live and when a reloaded page resumes the job. A
 publisher killed by a signal no longer counts as finished. New
 disposable-bridge tests run a stand-in publisher that writes marker bytes and
 then fails.
+
+OpenAI Codex fixed Q1599's bridge-switch speech-job retention by following
+inactive accepted receipts through the existing bounded verdict cleanup, with
+browser regressions for eight endpoints, active jobs, late and restored
+receipts, and timed-out status reads.
