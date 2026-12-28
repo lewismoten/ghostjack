@@ -79,13 +79,20 @@ const run = (args, capture) =>
     const p = spawn(FFMPEG, ['-hide_banner', ...args], {
       stdio: ['ignore', 'ignore', capture ? 'pipe' : 'ignore'],
     });
-    let err = '';
+    // `started` says whether ffmpeg ran at all: once a publish has started,
+    // part of the line may already be at the camera (Q1598).
+    let err = '',
+      started = false;
+    p.once('spawn', () => (started = true));
     p.stderr?.on('data', (d) => {
       err += d;
     });
-    p.on('error', reject);
-    p.on('close', (c) =>
-      c ? reject(new Error('ffmpeg failed')) : resolve(err),
+    p.on('error', (e) => reject(Object.assign(e, { started })));
+    // A signal is a failure too, not a finished run.
+    p.on('close', (c, signal) =>
+      c || signal
+        ? reject(Object.assign(new Error('ffmpeg failed'), { started: true }))
+        : resolve(err),
     );
   });
 
@@ -269,6 +276,10 @@ async function speak(job) {
     } catch (e) {
       // Free the slot with a short silent publish to the same address.
       await silentPublish(url).catch(() => {});
+      // A publisher that ran may have sent part of the line before it
+      // failed, and the bridge cannot tell how much the room heard. That is
+      // an unknown outcome, not a clean failure to retry (Q1598).
+      if (e.started) e.partial = true;
       throw e;
     }
     job.status = 'done';
@@ -277,7 +288,12 @@ async function speak(job) {
     else {
       job.status = 'failed';
       // A talk request sent without a usable reply is not resent (GJR-03).
-      const unknown = e.talkSent ? 'talk address unknown: ' : '';
+      const unknown = e.talkSent
+        ? 'talk address unknown: '
+        : e.partial
+          ? 'publish interrupted, may have partly played: '
+          : '';
+      if (e.partial) job.outcome = 'unknown';
       job.error = (unknown + String(e.message || e)).slice(0, 120);
     }
   } finally {
@@ -347,6 +363,8 @@ export const sayStatus = (id) => {
       id,
       status: j.status,
       ahead: queue.indexOf(j),
+      // Only on a failed job whose publish had started (Q1598).
+      ...(j.outcome ? { outcome: j.outcome } : {}),
       ...(j.error ? { error: j.error } : {}),
     }
   );

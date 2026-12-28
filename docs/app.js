@@ -7411,6 +7411,15 @@ function settleSay(job, status) {
       snd.sfx.relay();
       if ($('sayText').value.trim() === job.text) $('sayText').value = '';
     }
+  } else if (status.status === 'failed' && status.outcome === 'unknown') {
+    // The publish had begun when it failed: part of the line may have
+    // played, so this is no clean failure to retry (Q1598).
+    finishSay(
+      job,
+      'Speech outcome unknown.',
+      `Speech outcome unknown. ${sayDetail(status.error || status.status)}.`,
+    );
+    if (shown) snd.sfx.error();
   } else if (status.status === 'failed' || status.status === 'canceled') {
     finishSay(
       job,
