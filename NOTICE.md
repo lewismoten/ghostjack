@@ -1589,6 +1589,9 @@ publisher killed by a signal no longer counts as finished. New
 disposable-bridge tests run a stand-in publisher that writes marker bytes and
 then fails.
 
+OpenAI Codex added Q1598's confirmed cancellation verdict, explicit repeat
+action, and partial-delivery warning on replay, with offline browser tests.
+
 OpenAI Codex fixed Q1599's bridge-switch speech-job retention by following
 inactive accepted receipts through the existing bounded verdict cleanup, with
 browser regressions for eight endpoints, active jobs, late and restored
