@@ -1580,3 +1580,11 @@ OpenAI Codex strengthened the capture admission election tests for Q1594.
 
 OpenAI Codex fixed session-only saved-shot reconciliation after a peer edit and
 added the Q1596 cross-page regression test.
+
+Claude Opus 5.5 (`claude-opus-5-5`) fixed Q1598 from the adversarial review of
+`52bb17a`. A speech publish that fails after it has started is now reported as
+an unknown outcome (the line may have partly played) instead of a clean failure
+that invites a retry, both live and when a reloaded page resumes the job. A
+publisher killed by a signal no longer counts as finished. New
+disposable-bridge tests run a stand-in publisher that writes marker bytes and
+then fails.
