@@ -16709,17 +16709,62 @@ export const surveyRaceCases = [
     'Modified arrows on the ordinary stage do not move the camera',
     async (page) => {
       await showStaleFrame(page);
-      await page.evaluate(() => document.activeElement.blur());
-      const start = await page.evaluate(() => globalThis.probe.moves);
+      await page.evaluate(() => {
+        document.activeElement.blur();
+        // Runs after the app's own listener: did the app consume the key?
+        globalThis.probe.prevented = [];
+        document.addEventListener('keydown', (e) => {
+          if (e.key.startsWith('Arrow'))
+            globalThis.probe.prevented.push(
+              `${e.altKey ? 'Alt+' : ''}${e.ctrlKey ? 'Ctrl+' : ''}${
+                e.metaKey ? 'Meta+' : ''
+              }${e.key}:${e.defaultPrevented}`,
+            );
+        });
+      });
+      const moves = () => page.evaluate(() => globalThis.probe.moves);
+      let start = await moves();
+      for (const mod of ['Alt', 'Control', 'Meta']) {
+        // Modifier first: the chord is the browser's, so nothing moves and
+        // the app leaves the event alone.
+        await page.keyboard.down(mod);
+        await page.keyboard.down('ArrowRight');
+        await page.clock.runFor(3500);
+        await page.keyboard.up('ArrowRight');
+        await page.keyboard.up(mod);
+        assert.equal(await moves(), start, `${mod} first`);
+        // Arrow first: the modifier joins mid-hold and ends the hold.
+        await page.keyboard.down('ArrowRight');
+        await page.waitForFunction((n) => globalThis.probe.moves > n, start);
+        const held = await moves();
+        await page.keyboard.down(mod);
+        await page.clock.runFor(3500);
+        assert.equal(await moves(), held, `${mod} joined mid-hold`);
+        await page.keyboard.up(mod);
+        await page.keyboard.up('ArrowRight');
+        await page.clock.runFor(3500);
+        assert.equal(await moves(), held, `${mod} after release`);
+        // A fresh plain arrow still moves.
+        await page.keyboard.press('ArrowRight');
+        await page.waitForFunction((n) => globalThis.probe.moves > n, held);
+        await page.clock.runFor(1500);
+        // Re-baseline for the next modifier.
+        start = await moves();
+      }
+      const prevented = await page.evaluate(() => globalThis.probe.prevented);
+      for (const mod of ['Alt+', 'Ctrl+', 'Meta+'])
+        assert.ok(
+          prevented.includes(`${mod}ArrowRight:false`) &&
+            !prevented.some((p) => p.startsWith(mod) && p.endsWith(':true')),
+          `${mod} arrows are left to the browser: ${prevented}`,
+        );
+      assert.ok(prevented.includes('ArrowRight:true'), 'plain arrow consumed');
       await page.keyboard.press('Alt+ArrowLeft');
-      await page.keyboard.down('Control');
-      await page.keyboard.down('ArrowRight');
-      await page.clock.runFor(3500);
-      await page.keyboard.up('ArrowRight');
-      await page.keyboard.up('Control');
-      assert.equal(await page.evaluate(() => globalThis.probe.moves), start);
-      await page.keyboard.press('ArrowRight');
-      await page.waitForFunction((n) => globalThis.probe.moves > n, start);
+      assert.ok(
+        (await page.evaluate(() => globalThis.probe.prevented)).includes(
+          'Alt+ArrowLeft:false',
+        ),
+      );
     },
   ],
   [

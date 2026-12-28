@@ -107,6 +107,40 @@ async function record(page) {
     }
   });
 }
+// Count live resize/scroll listeners on window and visualViewport by target,
+// whatever the callback is called (a renamed wrapper still counts).
+const trackViewportListeners = (page) =>
+  page.evaluate(() => {
+    const live = new Map();
+    const key = (target, type, options) =>
+      `${target === window ? 'window' : 'visualViewport'}:${type}:${
+        typeof options === 'boolean' ? options : !!options?.capture
+      }`;
+    const watched = (target, type) =>
+      (target === window || target === window.visualViewport) &&
+      (type === 'resize' || type === 'scroll');
+    const add = EventTarget.prototype.addEventListener;
+    const remove = EventTarget.prototype.removeEventListener;
+    EventTarget.prototype.addEventListener = function (type, fn, options) {
+      if (watched(this, type)) {
+        const k = key(this, type, options);
+        if (!live.has(k)) live.set(k, new Set());
+        live.get(k).add(fn);
+      }
+      return add.call(this, type, fn, options);
+    };
+    EventTarget.prototype.removeEventListener = function (type, fn, options) {
+      if (watched(this, type)) live.get(key(this, type, options))?.delete(fn);
+      return remove.call(this, type, fn, options);
+    };
+    globalThis.probe.viewportListeners = () => {
+      const counts = { window: 0, visualViewport: 0 };
+      for (const [k, set] of live) counts[k.split(':')[0]] += set.size;
+      return counts;
+    };
+  });
+const viewportListeners = (page) =>
+  page.evaluate(() => globalThis.probe.viewportListeners());
 const startSweep = (page) =>
   page.getByRole('button', { name: /^Sweep:/ }).evaluate((b) => b.click());
 
@@ -216,6 +250,14 @@ await runSphereTests(
           moves: globalThis.probe.moves,
           snapshots: globalThis.probe.snapshots,
         }));
+        // The toolbar offers Sweep again; the Stop action is gone.
+        assert.equal(
+          await page.getByRole('button', { name: /^Stop the sweep/ }).count(),
+          0,
+        );
+        const sweep = page.getByRole('button', { name: /^Sweep:/ });
+        assert.equal(await sweep.count(), 1);
+        assert.equal(await sweep.textContent(), 'Sweep');
         assert.equal(before.travels, 1);
         assert.equal(before.moves, 0);
         assert.equal(before.snapshots, snapshots);
@@ -337,24 +379,11 @@ await runSphereTests(
         await openApp(page, false, false);
         const errors = [];
         page.on('pageerror', (error) => errors.push(error.message));
+        await trackViewportListeners(page);
         await page.evaluate(() => {
-          const add = EventTarget.prototype.addEventListener;
-          globalThis.probe.placeListeners = 0;
-          EventTarget.prototype.addEventListener = function (
-            type,
-            listener,
-            options,
-          ) {
-            if (
-              (this === window || this === window.visualViewport) &&
-              (type === 'resize' || type === 'scroll') &&
-              listener?.name === 'schedulePlace'
-            )
-              globalThis.probe.placeListeners++;
-            return add.call(this, type, listener, options);
-          };
           const get = HTMLCanvasElement.prototype.getContext;
           globalThis.probe.glAttempts = 0;
+          globalThis.probe.realGetContext = get;
           HTMLCanvasElement.prototype.getContext = function (type, ...options) {
             if (type.includes('webgl')) {
               globalThis.probe.glAttempts++;
@@ -363,9 +392,7 @@ await runSphereTests(
             return get.call(this, type, ...options);
           };
         });
-        const listeners = await page.evaluate(
-          () => globalThis.probe.placeListeners,
-        );
+        const listeners = await viewportListeners(page);
         await page.locator('#keySphere').focus();
         for (let i = 0; i < 2; i++) {
           const before = await page.evaluate(() => globalThis.probe.glAttempts);
@@ -378,17 +405,94 @@ await runSphereTests(
             before,
           );
           assert.equal(await page.locator('.sphereview:visible').count(), 0);
-          assert.equal(
-            await page.evaluate(() => globalThis.probe.placeListeners),
-            listeners,
-          );
+          assert.deepEqual(await viewportListeners(page), listeners);
           assert.equal(
             await page.locator('#keySphere').getAttribute('aria-pressed'),
             'false',
           );
           await page.clock.runFor(100);
         }
+        // Positive control: a successful boot installs two listeners on each
+        // target, and closing and reopening does not add more.
+        await page.evaluate(() => {
+          HTMLCanvasElement.prototype.getContext =
+            globalThis.probe.realGetContext;
+        });
+        await openView(page);
+        const opened = await viewportListeners(page);
+        assert.equal(opened.window, listeners.window + 2);
+        assert.equal(opened.visualViewport, listeners.visualViewport + 2);
+        await page.keyboard.press('Escape');
+        await openView(page);
+        assert.deepEqual(await viewportListeners(page), opened);
         assert.deepEqual(errors, []);
+      },
+    ],
+    [
+      'Q949b: a module that will not download says so, retries by keyboard, and leaks no listener',
+      async (page) => {
+        await openApp(page, false, false);
+        await trackViewportListeners(page);
+        const listeners = await viewportListeners(page);
+        let blocked = 1;
+        await page.route('**/vendor/three.module.js', (route) =>
+          blocked-- > 0 ? route.abort('connectionreset') : route.fallback(),
+        );
+        await page.locator('#keySphere').focus();
+        await page.keyboard.press('Enter');
+        await page.waitForFunction(() =>
+          document.getElementById('status').textContent.includes('try again'),
+        );
+        const status = await page.locator('#status').textContent();
+        assert.ok(!status.includes('WebGL'), status);
+        assert.ok(/load/i.test(status), status);
+        assert.equal(await page.locator('.sphereview:visible').count(), 0);
+        assert.deepEqual(await viewportListeners(page), listeners);
+        assert.equal(
+          await page.evaluate(() => document.activeElement.id),
+          'keySphere',
+        );
+        await page.keyboard.press('Enter');
+        await page.locator('.sphereview:visible').waitFor();
+        assert.equal(await page.locator('.spherecanvas').count(), 1);
+      },
+    ],
+    [
+      'Q949c: an idle panorama at a fractional display scale settles after one size',
+      async (page) => {
+        await page.setViewportSize({ width: 391, height: 800 });
+        await room(page);
+        await page.evaluate(() => {
+          Object.defineProperty(window, 'devicePixelRatio', { value: 1.5 });
+          globalThis.probe.canvasWrites = 0;
+          const desc = Object.getOwnPropertyDescriptor(
+            HTMLCanvasElement.prototype,
+            'width',
+          );
+          Object.defineProperty(HTMLCanvasElement.prototype, 'width', {
+            ...desc,
+            set(value) {
+              if (this.classList.contains('spherecanvas'))
+                globalThis.probe.canvasWrites++;
+              desc.set.call(this, value);
+            },
+          });
+        });
+        await openView(page);
+        const css = await page.evaluate(
+          () => document.querySelector('.spherecanvas').clientWidth,
+        );
+        assert.ok(css > 0 && (css * 1.5) % 1 !== 0, `${css} css px is whole`);
+        await page.clock.runFor(160);
+        const settled = await page.evaluate(
+          () => globalThis.probe.canvasWrites,
+        );
+        assert.ok(settled >= 1 && settled <= 2, `${settled} writes`);
+        await page.clock.runFor(160);
+        assert.equal(
+          await page.evaluate(() => globalThis.probe.canvasWrites),
+          settled,
+        );
       },
     ],
     [
