@@ -37,7 +37,8 @@ const configuredCaptureDir =
         ...parts.slice(lastParent + 1),
       );
 mkdirSync(configuredCaptureDir, { recursive: true });
-const canonicalRoot = realpathSync(configuredCaptureDir);
+// A symlink's own target can also contain symlinks followed by '..'.
+const canonicalRoot = realpathSync.native(configuredCaptureDir);
 // Standalone tools use the canonical path. The bridge publishes inode-bound
 // paths to all consumers before it initializes the camera or serves requests.
 export let CAPTURE_DIR = canonicalRoot;
@@ -47,6 +48,12 @@ const LOCK_NAME = '.ghostjack-lock';
 const VALIDATION_NAME = '.ghostjack-validated';
 const LEGACY_CAPTURE =
   /^(?:rec-[0-9a-f]{12}\.mp4|agent-[0-9a-f]{12}\.(?:mp4|wav|m4a))$/;
+export function isCaptureFile(entry) {
+  return entry.isFile() && LEGACY_CAPTURE.test(entry.name);
+}
+
+// Keep the lock namespace with the capture configuration selected at import.
+const lockParent = tmpdir();
 const ADMISSION_TIMEOUT_MS = 10_000;
 const SCAN_ENTRY_LIMIT = 100_000;
 let owner;
@@ -95,7 +102,7 @@ export async function ownCaptureRoot() {
       if (current.dirFd === null)
         await flock(openSync(key, createFlags, 0o600), acquired, deadline);
       await assertNoAncestorOwner(locks, deadline);
-      if (realpathSync(canonicalRoot) !== canonicalRoot)
+      if (realpathSync.native(canonicalRoot) !== canonicalRoot)
         throw new Error('capture root changed during admission');
       const dirFd = openSync(
         canonicalRoot,
@@ -165,10 +172,11 @@ function assertIdentity(path, expected) {
 }
 
 const createFlags = constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW;
-const probeFlags = constants.O_RDWR | constants.O_NOFOLLOW;
+const probeFlags =
+  constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 function lockDirectory() {
-  const locks = join(tmpdir(), `ghostjack-capture-locks-${process.getuid()}`);
+  const locks = join(lockParent, `ghostjack-capture-locks-${process.getuid()}`);
   mkdirSync(locks, { recursive: true, mode: 0o700 });
   const info = lstatSync(locks);
   if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077)
@@ -238,7 +246,7 @@ function lockHelper(args, deadline, ...fds) {
 }
 
 // True when another process holds this lock file. A missing file means no
-// owner ever used it. The probe takes the lock only for an instant.
+// owner is visible there. Shared probes conflict only with exclusive owners.
 async function lockHeld(file, deadline) {
   let fd;
   try {
@@ -249,7 +257,9 @@ async function lockHeld(file, deadline) {
     throw error;
   }
   try {
-    const status = await lockHelper(['try'], deadline, fd);
+    if (!fstatSync(fd).isFile())
+      throw new Error('capture ownership marker must be a regular file');
+    const status = await lockHelper(['probe'], deadline, fd);
     if (status === 73) return true;
     if (status !== 0) throw flockFailure(status);
     return false;
@@ -275,6 +285,30 @@ async function assertNoAncestorOwner(locks, deadline) {
   }
 }
 
+function validationProof(identity) {
+  return Buffer.from(`ghostjack-admitted-v1 ${identity.dev} ${identity.ino}\n`);
+}
+
+function hasValidation(root, proof) {
+  const saved = Buffer.alloc(proof.length);
+  let fd;
+  try {
+    fd = openSync(join(root, VALIDATION_NAME), probeFlags);
+    const info = fstatSync(fd);
+    return (
+      info.isFile() &&
+      info.size === saved.length &&
+      readSync(fd, saved, 0, saved.length, 0) === saved.length &&
+      saved.equals(proof)
+    );
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
 async function validateVolume(
   root,
   identity,
@@ -282,24 +316,8 @@ async function validateVolume(
   inspectDescendants,
   deadline,
 ) {
-  const proof = Buffer.from(
-    `ghostjack-admitted-v1 ${identity.dev} ${identity.ino}\n`,
-  );
-  const saved = Buffer.alloc(proof.length);
-  const validation = join(root, VALIDATION_NAME);
-  let admitted = false;
-  let fd;
-  try {
-    fd = openSync(validation, constants.O_RDONLY | constants.O_NOFOLLOW);
-    admitted =
-      fstatSync(fd).size === saved.length &&
-      readSync(fd, saved, 0, saved.length, 0) === saved.length &&
-      saved.equals(proof);
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  } finally {
-    if (fd !== undefined) closeSync(fd);
-  }
+  const proof = validationProof(identity);
+  const admitted = hasValidation(root, proof);
   let timer;
   try {
     await Promise.race([
@@ -324,7 +342,7 @@ async function validateVolume(
     clearTimeout(timer);
   }
   remaining(deadline);
-  if (realpathSync(canonicalRoot) !== canonicalRoot)
+  if (realpathSync.native(canonicalRoot) !== canonicalRoot)
     throw new Error('capture root changed during admission');
   assertIdentity(canonicalRoot, identity);
   if (!admitted) {
@@ -346,7 +364,7 @@ async function validateVolume(
       fsyncSync(pending);
       closeSync(pending);
       pending = undefined;
-      renameSync(temp, validation);
+      renameSync(temp, join(root, VALIDATION_NAME));
     } finally {
       if (pending !== undefined) closeSync(pending);
       rmSync(temp, { force: true });
@@ -360,9 +378,11 @@ async function scanRoot(root, admitted, inspectDescendants, deadline) {
   // Walk other subtrees solely for a live owner without a usable index entry.
   const pending = [root];
   const agentDir = join(root, 'agent-media');
+  let unmarked = false;
   let entries = 0;
   while (pending.length) {
     const dir = pending.pop();
+    let reservedMarkers = 0;
     await yieldTurn();
     remaining(deadline);
     for await (const entry of await opendir(dir)) {
@@ -381,20 +401,36 @@ async function scanRoot(root, admitted, inspectDescendants, deadline) {
         (await lockHeld(file, deadline))
       )
         refuseOverlap();
-      if (
-        !admitted &&
-        ((dir === root && LEGACY_CAPTURE.test(entry.name)) ||
-          dir === agentDir ||
-          (file === agentDir && !entry.isDirectory()))
-      )
-        throw new Error(
-          'unmarked captures may belong to a live legacy bridge; stop it and drain captures before starting',
-        );
+      if (!admitted) {
+        if (dir === root && isCaptureFile(entry)) unmarked = true;
+        if (dir === agentDir) {
+          if (
+            entry.isFile() &&
+            [LOCK_NAME, VALIDATION_NAME].includes(entry.name)
+          )
+            reservedMarkers++;
+          else unmarked = true;
+        }
+        if (file === agentDir && !entry.isDirectory()) unmarked = true;
+      }
       if (
         entry.isDirectory() &&
         (inspectDescendants || (!admitted && file === agentDir))
       )
         pending.push(file);
     }
+    // The overlap probe above already excluded a live child. Only the
+    // complete metadata pair from an admitted child is safe to sweep.
+    if (
+      reservedMarkers &&
+      (reservedMarkers !== 2 ||
+        lstatSync(join(dir, LOCK_NAME)).size !== 0 ||
+        !hasValidation(dir, validationProof(statSync(dir, { bigint: true }))))
+    )
+      unmarked = true;
   }
+  if (unmarked)
+    throw new Error(
+      'unmarked captures may belong to a live legacy bridge; stop it and drain captures before starting',
+    );
 }

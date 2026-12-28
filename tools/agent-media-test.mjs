@@ -118,6 +118,7 @@ esac
     { mode: 0o755 },
   );
   const env = {
+    TMPDIR: dir,
     GJ_FAKE_CAMERA: path('camera.mjs'),
     FFMPEG: fakeFfmpeg,
     GJ_CAPTURE_DIR: path('captures'),
@@ -209,7 +210,7 @@ esac
         else process.env[key] = value;
     }
   }
-  return { path, write, bridge, load };
+  return { path, write, bridge, load, env };
 }
 
 test('Q1572 a short slot write leaves all nine saved shots readable', async (t) => {
@@ -506,7 +507,7 @@ function rootContender(t, f, dir = f.path('captures')) {
     ],
     {
       cwd: f.path('.'),
-      env: { ...process.env, GJ_CAPTURE_DIR: dir },
+      env: { ...process.env, ...f.env, GJ_CAPTURE_DIR: dir },
       stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     },
   );
@@ -521,6 +522,259 @@ function rootContender(t, f, dir = f.path('captures')) {
   });
   return { child, messages, closed, error: () => stderr };
 }
+
+test('72fffaa F4 all simultaneous siblings can own children of a retired root', async (t) => {
+  const f = fixture(t);
+  const parent = rootContender(t, f);
+  await until(() => parent.messages.includes('entered'));
+  parent.child.send('acquire');
+  await until(() => parent.messages.includes('owned'));
+  parent.child.send('release');
+  assert.deepEqual(await parent.closed, [0, null]);
+
+  for (let round = 0; round < 4; round++) {
+    const siblings = Array.from({ length: 6 }, (_, i) =>
+      rootContender(t, f, f.path('captures/child-' + i)),
+    );
+    await until(() => siblings.every((c) => c.messages.includes('entered')));
+    for (const c of siblings) c.child.send('acquire');
+    await until(() =>
+      siblings.every(
+        (c) => c.messages.includes('owned') || c.child.exitCode !== null,
+      ),
+    );
+    for (const c of siblings)
+      assert.ok(c.messages.includes('owned'), c.error());
+    for (const c of siblings) c.child.send('release');
+    for (const c of siblings) assert.deepEqual(await c.closed, [0, null]);
+  }
+});
+
+test('72fffaa F5 symlink parent traversal selects the native root for existing and missing tails', (t) => {
+  const f = fixture(t);
+  mkdirSync(f.path('shape/sub'), { recursive: true });
+  mkdirSync(f.path('shape/captures'));
+  symlinkSync(f.path('shape/sub'), f.path('alias'));
+  symlinkSync('alias/../captures', f.path('shortcut'));
+  for (const [configured, tail] of [
+    ['alias/../captures', 'captures'],
+    ['alias/../new/captures', 'new/captures'],
+    ['shortcut', 'captures'],
+  ]) {
+    // Pass the spelling unchanged, relative to the spawned process's cwd.
+    const result = childProcess.spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        "import {CAPTURE_DIR} from './src/capture-paths.mjs'; console.log(CAPTURE_DIR);",
+      ],
+      {
+        cwd: f.path('.'),
+        env: { ...process.env, ...f.env, GJ_CAPTURE_DIR: configured },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(
+      result.stdout.trim(),
+      join(realpathSync(f.path('shape')), tail),
+    );
+    assert.ok(statSync(f.path('shape/' + tail)).isDirectory());
+  }
+  assert.equal(existsSync(f.path('new')), false);
+});
+
+test(
+  '72fffaa F6 a child can observe a read-only retired volume lock',
+  {
+    skip: process.getuid() === 0 && 'root bypasses file permissions',
+  },
+  async (t) => {
+    const f = fixture(t);
+    const parent = await f.bridge();
+    // Rename the live parent so only its volume marker can identify the owner.
+    renameSync(f.path('captures'), f.path('retired'));
+    mkdirSync(f.path('retired/child'));
+    const child = { GJ_CAPTURE_DIR: f.path('retired/child') };
+    const marker = f.path('retired/.ghostjack-lock');
+    chmodSync(marker, 0o400);
+    await assert.rejects(
+      f.bridge(undefined, child),
+      /overlapping capture root/,
+    );
+    await parent.stop();
+    chmodSync(f.path('retired'), 0o555);
+    try {
+      chmodSync(marker, 0);
+      await assert.rejects(f.bridge(undefined, child), /EACCES/);
+      chmodSync(marker, 0o400);
+      const bridge = await f.bridge(undefined, child);
+      assert.equal((await bridge.api('hello')).status, 200);
+    } finally {
+      chmodSync(f.path('retired'), 0o755);
+    }
+  },
+);
+
+test('72fffaa F9 a directory named like a recording survives first admission and sweep', async (t) => {
+  const f = fixture(t);
+  const dir = f.path('captures/rec-abcdef123456.mp4');
+  mkdirSync(dir);
+  await f.bridge();
+  assert.ok(statSync(dir).isDirectory());
+});
+
+test('72fffaa F9 first admission recognizes only validated inactive reserved metadata', async (t) => {
+  const f = fixture(t);
+  const root = f.path('captures/agent-media');
+  const child = await f.bridge(undefined, { GJ_CAPTURE_DIR: root });
+  await assert.rejects(f.bridge(), /overlapping capture root/);
+  await child.stop();
+  const validation = join(root, '.ghostjack-validated');
+  const proof = readFileSync(validation);
+  rmSync(validation);
+  await assert.rejects(f.bridge(), /unmarked captures/);
+  writeFileSync(validation, 'ghostjack-admitted-v1 0 0\n');
+  await assert.rejects(f.bridge(), /unmarked captures/);
+  writeFileSync(validation, proof);
+  const lock = join(root, '.ghostjack-lock');
+  writeFileSync(lock, 'unknown contents');
+  await assert.rejects(f.bridge(), /unmarked captures/);
+  assert.equal(readFileSync(lock, 'utf8'), 'unknown contents');
+  writeFileSync(lock, '');
+  const unknown = join(root, 'owner-note');
+  writeFileSync(unknown, 'keep');
+  await assert.rejects(f.bridge(), /unmarked captures/);
+  assert.equal(readFileSync(unknown, 'utf8'), 'keep');
+  rmSync(unknown);
+  await f.bridge();
+  assert.equal(existsSync(root), false, 'startup swept the retired metadata');
+});
+
+test('72fffaa F10 accepted and refused path locks live and expire with the fixture', async (t) => {
+  let namespace;
+  await t.test('acquire, stop and refuse distinct roots', async (subtest) => {
+    const f = fixture(subtest);
+    namespace = f.path('ghostjack-capture-locks-' + process.getuid());
+    const bridge = await f.bridge();
+    await bridge.stop();
+    mkdirSync(f.path('refused'));
+    f.write('refused/rec-abcdef123456.mp4', 'legacy');
+    await assert.rejects(
+      f.bridge(undefined, { GJ_CAPTURE_DIR: f.path('refused') }),
+      /unmarked captures/,
+    );
+    const lockNames = ['captures', 'refused'].map(
+      (root) =>
+        createHash('sha256')
+          .update(realpathSync(f.path(root)))
+          .digest('hex') + '.ghostjack-lock',
+    );
+    // The refused admission's election retired the stopped bridge's indexed
+    // pair (finding 7). The refused root's own pair stays until the next
+    // admission retires it.
+    assert.deepEqual(
+      readdirSync(namespace).sort(),
+      ['admission', lockNames[1], lockNames[1] + '.owner'].sort(),
+    );
+  });
+  assert.equal(existsSync(namespace), false);
+});
+
+test('72fffaa F11 fake camera yields during generation and awaits all five exits', async (t) => {
+  const f = fixture(t);
+  copyFileSync(
+    new URL('tools/fake-camera.mjs', root),
+    f.path('src/fake-camera.mjs'),
+  );
+  f.write(
+    'encoder',
+    '#!/bin/sh\nsleep 0.06\nfor out do :; done\nprintf done > "$out"\n',
+  );
+  chmodSync(f.path('encoder'), 0o755);
+  const paths = await f.load('capture-paths.mjs');
+  const release = await paths.ownCaptureRoot();
+  try {
+    const camera = await f.load('fake-camera.mjs', f.path('encoder'));
+    let yielded = false;
+    setImmediate(() => {
+      yielded = true;
+    });
+    await camera.initialize();
+    assert.equal(yielded, true, 'queued callback ran during initialization');
+    for (const file of Object.values(camera.files))
+      assert.equal(readFileSync(file, 'utf8'), 'done');
+  } finally {
+    release();
+  }
+});
+
+test('72fffaa F11 the entire fake camera startup shares one encoder deadline', async (t) => {
+  const f = fixture(t);
+  copyFileSync(
+    new URL('tools/fake-camera.mjs', root),
+    f.path('src/fake-camera.mjs'),
+  );
+  f.write(
+    'encoder',
+    '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\necho $$ >> pids\nexec sleep 0.2\n',
+  );
+  chmodSync(f.path('encoder'), 0o755);
+  const paths = await f.load('capture-paths.mjs');
+  const release = await paths.ownCaptureRoot();
+  try {
+    const camera = await f.load('fake-camera.mjs', f.path('encoder'));
+    await assert.rejects(camera.initialize(500), /deadline/);
+    const pids = readFileSync(f.path('pids'), 'utf8').trim().split('\n');
+    assert.ok(pids.length >= 1 && pids.length < 5);
+    for (const pid of pids)
+      assert.throws(() => process.kill(Number(pid), 0), { code: 'ESRCH' });
+  } finally {
+    release();
+  }
+});
+
+test('72fffaa F11 the bridge serves startup status and reaps the fake encoder on shutdown', async (t) => {
+  const f = fixture(t);
+  copyFileSync(
+    new URL('tools/fake-camera.mjs', root),
+    f.path('src/fake-camera.mjs'),
+  );
+  f.write(
+    'encoder',
+    '#!/bin/sh\ncd "$(dirname "$0")" || exit 1\necho $$ >> pids\nexec sleep 1\n',
+  );
+  chmodSync(f.path('encoder'), 0o755);
+  let exit;
+  let status;
+  await assert.rejects(
+    f.bridge(
+      f.path('encoder'),
+      {
+        GJ_FAKE_CAMERA: f.path('src/fake-camera.mjs'),
+      },
+      async ({ child, url }) => {
+        await until(
+          () =>
+            existsSync(f.path('pids')) &&
+            readFileSync(f.path('pids'), 'utf8').trim(),
+        );
+        exit = once(child, 'close');
+        status = (
+          await fetch(url + '/api/hello', { signal: AbortSignal.timeout(2000) })
+        ).status;
+        child.kill('SIGTERM');
+      },
+    ),
+    /bridge exited before readiness/,
+  );
+  assert.equal(status, 503);
+  assert.deepEqual(await exit, [0, null]);
+  const pid = readFileSync(f.path('pids'), 'utf8').trim();
+  assert.match(pid, /^\d+$/, 'only one encoder started');
+  assert.throws(() => process.kill(Number(pid), 0), { code: 'ESRCH' });
+});
 
 test('72fffaa F1 refused starts and empty old locks never establish validation', async (t) => {
   const f = fixture(t);
@@ -575,7 +829,7 @@ for (const interruption of ['error', 'SIGKILL']) {
       ],
       {
         cwd: f.path('.'),
-        env: { ...process.env, GJ_CAPTURE_DIR: f.path('captures') },
+        env: { ...process.env, ...f.env },
         encoding: 'utf8',
         timeout: 5000,
       },
@@ -751,7 +1005,7 @@ test('GJR-08 review F1 death during first validation cannot admit legacy bytes o
     ],
     {
       cwd: f.path('.'),
-      env: { ...process.env, GJ_CAPTURE_DIR: f.path('captures') },
+      env: { ...process.env, ...f.env },
       timeout: 5000,
     },
   );
@@ -937,7 +1191,11 @@ for (const version of ['indexed', '68fb063']) {
     if (version !== 'indexed')
       f.write(
         source,
-        execFileSync('git', ['show', version + ':' + source], { cwd: root }),
+        // The old module predates the shared recording-name export.
+        execFileSync('git', ['show', version + ':' + source], {
+          cwd: root,
+        }).toString() +
+          '\nexport const isCaptureFile = (entry) => entry.isFile() && /^(?:rec-[0-9a-f]{12}\\.mp4|agent-[0-9a-f]{12}\\.(?:mp4|wav|m4a))$/.test(entry.name);\n',
       );
     const first = await f.bridge(undefined, { ...env, GJ_CAPTURE_DIR: before });
     f.write(source, read(source));
@@ -988,7 +1246,7 @@ test('GJR-08 review F6 ownership yields while scanning a deep and wide archive',
     ],
     {
       cwd: f.path('.'),
-      env: { ...process.env, GJ_CAPTURE_DIR: f.path('captures') },
+      env: { ...process.env, ...f.env },
       encoding: 'utf8',
       timeout: 10000,
     },
@@ -1189,7 +1447,7 @@ os.waitpid(pid, 0)
       ],
       {
         cwd: f.path('.'),
-        env: { ...process.env, GJ_CAPTURE_DIR: f.path('captures') },
+        env: { ...process.env, ...f.env },
         stdio: ['pipe', 'pipe', 'pipe'],
       },
     );
@@ -1285,11 +1543,7 @@ test('GJR-08 F8 importing the shipped fake camera does not generate fixtures', a
     ['--input-type=module', '-e', "await import('./tools/fake-camera.mjs')"],
     {
       cwd: f.path('.'),
-      env: {
-        ...process.env,
-        GJ_CAPTURE_DIR: f.path('captures'),
-        FFMPEG: f.path('ffmpeg'),
-      },
+      env: { ...process.env, ...f.env },
       encoding: 'utf8',
     },
   );

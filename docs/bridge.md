@@ -353,12 +353,15 @@ device and inode. The `.ghostjack-lock` inode stays stable for flock; its mere
 existence or old contents never establish validation. An interrupted first scan
 or unpublished validation still requires the legacy check. Existing recording
 files or a nonempty `agent-media/` directory can belong to a legacy bridge, so
-first admission refuses to sweep them regardless of their age. The same check
-runs if the volume presents a different device or directory inode. When
-upgrading a bridge without a completed admission record, finish captures and
-downloads, stop every legacy bridge using the root, and then remove any leftover
-bridge captures before starting the updated bridge. Never remove files or
-ownership locks while a bridge is using them.
+first admission refuses to sweep them regardless of their age. It accepts an
+empty directory named like a recording. It also accepts an `agent-media/`
+directory containing only a retired child's empty regular lock and matching
+validation record, after verifying the lock is idle. The same check runs if the
+volume presents a different device or directory inode. When upgrading a bridge
+without a completed admission record, finish captures and downloads, stop every
+legacy bridge using the root, and then remove any leftover bridge captures
+before starting the updated bridge. Never remove files or ownership locks while
+a bridge is using them.
 
 Ownership uses kernel advisory file locks, with Perl's core `Fcntl` module as
 the system interface. The bridge keeps the locked file descriptors open until
@@ -372,17 +375,33 @@ inspection and registration. Each bridge holds a locked `.owner` registration
 that identifies its open capture directory. Admission checks its physical
 ancestors even if the directory has moved. Under the election, one helper
 removes retired entries from the private index. It checks older, unregistered
-path files in the same pass and leaves those files in place.
+path files in the same pass and leaves those files in place. Probes of ancestor
+and descendant lock markers open them read-only and take a shared lock, so they
+conflict only with exclusive owners and work in a read-only parent. A marker
+that is not a regular file refuses startup.
 
 Startup lists the root to check local capture names. First admission also checks
 the reserved `agent-media/` directory. Only a live bridge without a usable
 registration requires a descendant scan. Inspection yields between batches and
 has a 100,000-entry scan limit and a ten-second admission deadline, including
-the election wait. An incomplete inspection refuses startup before recovery or
-cleanup. Keep the lock location consistent between launches, and keep both the
-volume lock and validation record with the captures so completed admission
-survives a restart. New media operations and startup sweeps verify that their
-inode-bound root still matches the acquired directory; an identity mismatch
-refuses the operation. Linux needs access to the bridge's directory descriptor
-through procfs. On macOS the capture volume must support directory lookup by
-file ID under `/.vol`.
+the election wait and the helpers. A scan that cannot read a directory, or an
+incomplete inspection, refuses startup before recovery or cleanup. Keep the lock
+location consistent between launches, and keep both the volume lock and
+validation record with the captures so completed admission survives a restart.
+New media operations and startup sweeps verify that their inode-bound root still
+matches the acquired directory; an identity mismatch refuses the operation.
+Linux needs access to the bridge's directory descriptor through procfs. On macOS
+the capture volume must support directory lookup by file ID under `/.vol`.
+
+Each admission retires the lock files and registrations of stopped bridges with
+an index entry, so rotating capture paths does not accumulate them. The most
+recently attempted root, including a refused one, keeps its hashed lock file and
+registration until the next admission. Lock files with no registration (from
+older bridges) are left in place. For offline cleanup, disable automatic
+restarts, stop every bridge using the same user's lock directory, and wait for
+all admission attempts and their helpers to exit. With new starts still
+disabled, remove the `*.ghostjack-lock` and `*.ghostjack-lock.owner` files in
+that private temporary directory. Future admissions recreate them. Leave the
+volume markers and validation records with their capture directories. Removing a
+path lock while a participant has it open can let two processes lock different
+inodes for the same path.

@@ -1930,6 +1930,7 @@ server.listen(PORT, HOST, async () => {
     recoverDispatches();
     await camera.initialize?.();
   } catch (error) {
+    if (stopping) return; // Shutdown is reaping the interrupted fixture encoder.
     console.error(`cannot own capture root: ${error.message}`);
     process.exit(1);
   }

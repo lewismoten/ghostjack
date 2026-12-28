@@ -1,7 +1,8 @@
 // A stand-in for src/camera.mjs for offline tests (set GJ_FAKE_CAMERA to this file's path). It touches no
 // camera and no network: pictures and a stream file are generated with ffmpeg's test sources into
 // captures/ (git-ignored; tools/agent-api-selftest.mjs deletes them). The "talk address" is a local file.
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CAPTURE_DIR as DIR } from '../src/capture-paths.mjs';
@@ -24,17 +25,45 @@ export const files = {
     return join(DIR, 'fake-stream.mp4');
   },
 };
-const ff = (...a) =>
-  execFileSync(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y', ...a]);
-const still = (src, size, out) =>
-  ff('-f', 'lavfi', '-i', `${src}=s=${size}`, '-frames:v', '1', out);
-export async function initialize() {
+const runEncoder = promisify(execFile);
+let encoder;
+let stopping = false;
+
+export async function initialize(timeoutMs = 30_000) {
   mkdirSync(DIR, { recursive: true });
-  still('testsrc', '1920x1080', files.still);
-  still('testsrc2', '1920x1080', files.other);
-  still('testsrc', '640x360', files.small);
-  still('testsrc2', '640x360', files.smallMoving);
-  ff(
+  const deadline = performance.now() + timeoutMs;
+  const ff = async (...args) => {
+    if (stopping) throw new Error('fake camera shutting down');
+    const timeout = Math.ceil(deadline - performance.now());
+    if (timeout <= 0) throw new Error('fake camera startup deadline exceeded');
+    encoder = runEncoder(
+      FFMPEG,
+      ['-hide_banner', '-loglevel', 'error', '-y', ...args],
+      { timeout, killSignal: 'SIGKILL' },
+    );
+    try {
+      await encoder;
+    } catch (error) {
+      if (
+        error.signal === 'SIGKILL' &&
+        !stopping &&
+        performance.now() >= deadline
+      )
+        throw new Error('fake camera startup deadline exceeded', {
+          cause: error,
+        });
+      throw error;
+    } finally {
+      encoder = undefined;
+    }
+  };
+  const still = (src, size, out) =>
+    ff('-f', 'lavfi', '-i', `${src}=s=${size}`, '-frames:v', '1', out);
+  await still('testsrc', '1920x1080', files.still);
+  await still('testsrc2', '1920x1080', files.other);
+  await still('testsrc', '640x360', files.small);
+  await still('testsrc2', '640x360', files.smallMoving);
+  await ff(
     '-f',
     'lavfi',
     '-i',
@@ -72,4 +101,10 @@ export async function talkUrl() {
   return talkFile(++talks);
 }
 export const status = async () => ({ night: 'auto', inNightVision: false });
-export const shutdown = async () => {};
+export async function shutdown() {
+  stopping = true;
+  if (encoder) {
+    encoder.child.kill('SIGKILL');
+    await encoder.catch(() => {});
+  }
+}
