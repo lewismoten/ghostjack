@@ -14,6 +14,12 @@ export const MAX_SECONDS = Math.max(
   5,
   Math.min(3600, Number(process.env.GJ_REC_MAX) || 600),
 );
+// ffmpeg's -t counts media time, which cannot advance on a stalled stream. A
+// wall-clock deadline this long after the cap stops the recording through the
+// same bounded path as Stop, so the capture slot is always released.
+export const DEADLINE_GRACE_SECONDS = 5;
+// ffmpeg exits 255 after handling SIGINT; it still writes the MP4 trailer.
+const FFMPEG_INTERRUPTED = 255;
 const recs = new Map(); // id -> { id, status, started, seconds, file, proc, capped }
 
 let stopping = false;
@@ -144,14 +150,22 @@ async function startRecording(request) {
   r.done = new Promise((resolve) => {
     // close normally finalizes the file. At the final deadline, discard partial
     // output and settle even if close is delayed (e.g. by inherited pipes).
-    const finish = (code, forced = false) => {
+    const finish = (code, signal, forced = false) => {
       if (r.status !== 'recording') return;
       clearTimeout(r.interruptTimer);
       clearTimeout(r.killTimer);
+      clearTimeout(r.deadlineTimer);
       r.proc = null;
       r.seconds = Math.round((Date.now() - r.started) / 1000);
-      // Reaching -t is a normal finish; the page is told it was capped.
-      r.capped = !r.stopping && r.seconds >= MAX_SECONDS - 1;
+      // Reaching -t (or the wall-clock deadline) is a normal finish; the page
+      // is told it was capped.
+      r.capped = r.deadline || (!r.stopping && r.seconds >= MAX_SECONDS - 1);
+      // Only a finished encoder has written the MP4's index (moov). A crash or
+      // an unexpected signal leaves bytes that no player can open.
+      const clean =
+        !forced &&
+        signal == null &&
+        (code === 0 || (r.interrupted && code === FFMPEG_INTERRUPTED));
       let size = 0;
       try {
         size = statSync(file).size;
@@ -159,24 +173,35 @@ async function startRecording(request) {
         /* no file */
       }
       r.bytes = size;
-      r.status = !forced && size > 1000 ? 'ready' : 'failed';
+      r.status = clean && size > 1000 ? 'ready' : 'failed';
       if (r.status === 'failed') {
         r.error = forced
           ? 'ffmpeg did not finish before the stop deadline'
-          : `ffmpeg exited ${code} without a picture`;
+          : signal
+            ? `ffmpeg was stopped by ${signal} before finishing the clip`
+            : clean
+              ? `ffmpeg exited ${code} without a picture`
+              : `ffmpeg exited ${code} before finishing the clip`;
         r.bytes = 0;
         rmSync(file, { force: true });
       }
       resolve();
     };
-    r.proc.once('close', (code) => finish(code));
+    r.proc.once('close', (code, signal) => finish(code, signal));
     r.forceStop = () => {
       r.proc?.kill('SIGKILL');
-      finish(null, true);
+      finish(null, null, true);
     };
     r.proc.on('error', () => r.proc?.kill());
   });
   recs.set(id, r);
+  r.deadlineTimer = setTimeout(
+    () => {
+      if (!r.stopping) r.deadline = true;
+      void stop(id);
+    },
+    (MAX_SECONDS + DEADLINE_GRACE_SECONDS) * 1000,
+  );
   return r;
 }
 
@@ -188,7 +213,10 @@ export async function stop(id) {
   if (!r.stopping) {
     r.stopping = true;
     r.proc.stdin.end('q');
-    r.interruptTimer = setTimeout(() => r.proc?.kill('SIGINT'), 8000);
+    r.interruptTimer = setTimeout(() => {
+      r.interrupted = true;
+      r.proc?.kill('SIGINT');
+    }, 8000);
     r.killTimer = setTimeout(r.forceStop, 10000);
   }
   await r.done;

@@ -23,6 +23,9 @@ export async function streamUrl() {
   while (existsSync(file('stream-gate'))) await sleep(10);
   mark('stream-answer');
   if (existsSync(file('stream-error'))) throw new Error('stream unavailable');
+  // A test-owned address, such as a loopback RTSP stand-in.
+  if (existsSync(file('stream-url')))
+    return readFileSync(file('stream-url'), 'utf8');
   if (existsSync(file('stream.mp4'))) return fileURLToPath(file('stream.mp4'));
   return existsSync(file('stream.wav'))
     ? fileURLToPath(file('stream.wav'))

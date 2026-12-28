@@ -95,6 +95,8 @@ case "$output" in
   *)
     echo "$seconds" > "$output"
     head -c 2048 /dev/zero >> "$output"
+    # An encoder that fails after writing part of its file.
+    if test -f encoder-exit; then exit "$(cat encoder-exit)"; fi
     if test -f stubborn; then
       trap '' INT
       echo $$ > encoder-pid
@@ -2146,6 +2148,118 @@ test('Q1086 a delayed stop retrieves its finished clip without stopping the next
   assert.equal((await (await api('record')).json()).recording.id, second.id);
   assert.equal((await api(`record/${first.id}`)).status, 200);
   assert.equal((await api('record/stop', { id: 'abcdef123456' })).status, 404);
+});
+
+for (const how of ['SIGKILL', 'exit 1']) {
+  test(`8388996-F2 an encoder ended by ${how} after writing 2 KB never yields a ready clip`, async (t) => {
+    const f = fixture(t);
+    if (how === 'SIGKILL') f.write('stubborn', '');
+    else f.write('encoder-exit', '1');
+    const { api } = await f.bridge();
+    const { id } = await (await api('record/scoped/start', {})).json();
+    const file = f.path(`captures/rec-${id}.mp4`);
+    if (how === 'SIGKILL') {
+      await until(() => existsSync(f.path('encoder-pid')));
+      assert.ok(statSync(file).size > 1000);
+      process.kill(Number(readFileSync(f.path('encoder-pid'))), 'SIGKILL');
+    }
+    await until(async () => !(await (await api('record')).json()).recording);
+    const receipt = await (await api(`record/${id}/stop`, {})).json();
+    assert.equal(receipt.status, 'failed');
+    assert.match(receipt.error, how === 'SIGKILL' ? /SIGKILL/ : /exited 1/);
+    assert.equal((await api(`record/${id}`)).status, 404);
+    assert.equal(existsSync(file), false);
+  });
+}
+
+test('8388996-F2 with real ffmpeg a killed encoder is discarded and a clean Stop stays playable', async (t) => {
+  const f = fixture(t);
+  // Ignore the camera input and encode a local test pattern in real time,
+  // writing each packet as it goes so a kill leaves a sizable partial file.
+  f.write(
+    'real-encoder',
+    `#!/bin/sh
+for output do :; done
+echo $$ > encoder-pid
+exec "${ffmpeg}" -hide_banner -loglevel error -re -f lavfi \
+  -i testsrc=size=320x240:rate=25 -c:v mpeg4 -q:v 2 -t 30 \
+  -flush_packets 1 -movflags +faststart -y "$output"
+`,
+  );
+  chmodSync(f.path('real-encoder'), 0o755);
+  const { api } = await f.bridge(f.path('real-encoder'));
+  const record = async () => {
+    rmSync(f.path('encoder-pid'), { force: true });
+    const { id } = await (await api('record/scoped/start', {})).json();
+    const file = f.path(`captures/rec-${id}.mp4`);
+    await until(() => existsSync(file) && statSync(file).size > 1000, 10000);
+    return id;
+  };
+  const killed = await record();
+  process.kill(Number(readFileSync(f.path('encoder-pid'))), 'SIGKILL');
+  await until(async () => !(await (await api('record')).json()).recording);
+  const lost = await (await api(`record/${killed}/stop`, {})).json();
+  assert.equal(lost.status, 'failed');
+  assert.match(lost.error, /SIGKILL/);
+  assert.equal((await api(`record/${killed}`)).status, 404);
+
+  const kept = await record();
+  const receipt = await (await api(`record/${kept}/stop`, {})).json();
+  assert.equal(receipt.status, 'ready');
+  const download = await api(`record/${kept}`);
+  assert.equal(download.status, 200);
+  const copy = f.path('downloaded.mp4');
+  writeFileSync(copy, Buffer.from(await download.arrayBuffer()));
+  const duration = execFileSync(
+    ffmpeg.replace(/ffmpeg$/, 'ffprobe'),
+    ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', copy],
+    { encoding: 'utf8' },
+  );
+  assert.ok(Number(duration) > 0, duration);
+});
+
+test('8388996-F3 a stalled stream ends at the wall-clock deadline and frees the camera', async (t) => {
+  const f = fixture(t);
+  // Accepts the RTSP connection and never answers, so no media arrives.
+  const sockets = new Set();
+  const rtsp = createServer((socket) => {
+    sockets.add(socket);
+    socket.on('error', () => {});
+  }).listen(0, '127.0.0.1');
+  await once(rtsp, 'listening');
+  t.after(() => {
+    for (const socket of sockets) socket.destroy();
+    rtsp.close();
+  });
+  f.write('stream-url', `rtsp://127.0.0.1:${rtsp.address().port}/live`);
+  const previous = process.env.GJ_REC_MAX;
+  process.env.GJ_REC_MAX = '5';
+  let rec;
+  try {
+    rec = await f.load('record.mjs', ffmpeg);
+  } finally {
+    if (previous === undefined) delete process.env.GJ_REC_MAX;
+    else process.env.GJ_REC_MAX = previous;
+  }
+  t.after(() => rec.cleanup());
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const connected = once(rtsp, 'connection');
+  const first = await rec.start();
+  assert.equal(first.max, 5);
+  await connected;
+  assert.throws(() => rec.reserveCapture(), { code: 409 });
+  // ffmpeg's -t cannot advance without media; only the bridge's clock can.
+  t.mock.timers.tick((5 + rec.DEADLINE_GRACE_SECONDS) * 1000 - 1);
+  assert.equal(rec.view(rec.get(first.id)).status, 'recording');
+  t.mock.timers.tick(1); // the deadline takes the bounded Stop path ('q')
+  t.mock.timers.tick(8000); // then SIGINT, which ffmpeg honors while waiting
+  await rec.get(first.id).done;
+  assert.equal(rec.view(rec.get(first.id)).status, 'failed');
+  assert.equal(rec.state().recording, null);
+  // A later capture starts without any operator Stop.
+  const second = await rec.start();
+  assert.equal(second.status, 'recording');
+  assert.notEqual(second.id, first.id);
 });
 
 test('Q1104 invalid stop bodies leave the active recording running', async (t) => {
