@@ -16006,9 +16006,18 @@ export const surveyRaceCases = [
         assert.equal(list[1].name, 'replacement');
         return;
       }
-      assert.ok(await clear.isDisabled(), 'Clear waits for verification');
-      assert.ok(await save.isDisabled(), 'Save waits for verification');
       await statusIs(page, /^Shot 1 was changed in another window\. Checking/);
+      // Held with aria-disabled, not the native attribute (Q1602).
+      assert.equal(
+        await clear.getAttribute('aria-disabled'),
+        'true',
+        'Clear waits for verification',
+      );
+      assert.equal(
+        await save.getAttribute('aria-disabled'),
+        'true',
+        'Save waits for verification',
+      );
       // Even a programmatic tap or submit is refused while unverified.
       await page.evaluate(() => {
         document.getElementById('shotClear').onclick();
@@ -16021,8 +16030,10 @@ export const surveyRaceCases = [
       await page.evaluate(() => (globalThis.probe.peerReadStatus = 0));
       await page.clock.fastForward(31000);
       await page.waitForFunction(
-        () => !document.getElementById('shotClear').disabled,
+        () =>
+          !document.getElementById('shotClear').hasAttribute('aria-disabled'),
       );
+      assert.equal(await save.getAttribute('aria-disabled'), null);
       assert.equal(await page.locator('#shotName').inputValue(), 'replacement');
       await statusIs(
         page,
@@ -16035,6 +16046,125 @@ export const surveyRaceCases = [
       assert.equal((await shared())[0], null);
     },
   ]),
+  // Q1602: holding Save and Clear for an unverified peer edit must not drop
+  // keyboard focus to the page body, where Esc no longer reaches the form.
+  // The held buttons stay focusable (aria-disabled) but refuse to act.
+  [
+    'Q1602: a peer edit holding a focused Clear keeps focus and Esc in the form',
+    async (page) => {
+      const peer = await shotPeers(page, 10, 30);
+      await initialPeerFrame(page);
+      const shared = () => peer.evaluate(() => globalThis.peerShots());
+      await page.evaluate(() => {
+        const fetch = window.fetch;
+        window.fetch = (url, options) => {
+          // The verification read fails, so the hold lasts.
+          if (url.endsWith('/A/api/shots') && !options?.method)
+            return Promise.resolve(new Response(null, { status: 503 }));
+          return fetch(url, options);
+        };
+        document.getElementById('keySet').click();
+        document.querySelector('#keys [data-slot="1"]').click();
+      });
+      const form = page.locator('#shotForm');
+      const clear = page.locator('#shotClear');
+      const save = page.locator('#shotSubmit');
+      await page.addScriptTag({ content: axe.source });
+      const axeForm = async (state) => {
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          for (const theme of ['dark', 'light']) {
+            // axe waits on timers, and this page's clock is paused: start
+            // the run, then advance the clock until it reports.
+            await page.evaluate((theme) => {
+              if (document.documentElement.dataset.theme !== theme)
+                document.getElementById('theme').click();
+              globalThis.q1602Axe = null;
+              window.axe.run('#shotForm').then(
+                ({ violations }) =>
+                  (globalThis.q1602Axe = violations.map(({ id }) => id)),
+                (error) => (globalThis.q1602Axe = [`axe error: ${error}`]),
+              );
+            }, theme);
+            while (!(await page.evaluate(() => globalThis.q1602Axe)))
+              await page.clock.runFor(50);
+            const result = await page.evaluate(() => ({
+              violations: globalThis.q1602Axe,
+              scroll: document.documentElement.scrollWidth <= innerWidth,
+            }));
+            const where = `${state} ${width}px ${theme}`;
+            assert.deepEqual(result.violations, [], where);
+            assert.ok(result.scroll, `horizontal scroll: ${where}`);
+          }
+        }
+      };
+      await axeForm('normal');
+      // The theme toggle took focus; return it to Clear as a Tab user would.
+      await clear.focus();
+      await setSlot(peer, 1, 'replacement');
+      await statusIs(peer, /^Shot 1 saved/);
+      await statusIs(page, /^Shot 1 was changed in another window\. Checking/);
+      const focused = () =>
+        page.evaluate(() => ({
+          id: document.activeElement?.id,
+          inForm: document
+            .getElementById('shotForm')
+            .contains(document.activeElement),
+        }));
+      assert.deepEqual(await focused(), { id: 'shotClear', inForm: true });
+      assert.equal(await clear.getAttribute('aria-disabled'), 'true');
+      assert.equal(await save.getAttribute('aria-disabled'), 'true');
+      // Held buttons refuse keyboard activation and leave the peer's shot.
+      await page.keyboard.press('Enter');
+      await page.keyboard.press('Space');
+      await save.focus();
+      await page.keyboard.press('Enter');
+      await page.clock.runFor(500);
+      assert.ok(await form.isVisible(), 'a held button closed the form');
+      assert.equal((await shared())[0].name, 'replacement');
+      assert.deepEqual(await focused(), { id: 'shotSubmit', inForm: true });
+      await axeForm('held');
+      await clear.focus();
+      assert.deepEqual(await focused(), { id: 'shotClear', inForm: true });
+      await page.keyboard.press('Escape');
+      await page.clock.runFor(100);
+      assert.ok(await form.isHidden(), 'Esc left the held form open');
+      await statusIs(page, /^Nothing saved\.$/);
+      assert.equal((await shared())[0].name, 'replacement');
+      await peer.close();
+    },
+    30000,
+  ],
+  [
+    'Q1602: a verified peer clear hiding a focused Clear keeps focus in the form',
+    async (page) => {
+      const peer = await shotPeers(page, 10, 30);
+      await initialPeerFrame(page);
+      await page.evaluate(() => {
+        document.getElementById('keySet').click();
+        document.querySelector('#keys [data-slot="1"]').click();
+      });
+      const form = page.locator('#shotForm');
+      const clear = page.locator('#shotClear');
+      await clear.focus();
+      await peer.evaluate(() => {
+        document.getElementById('keySet').click();
+        document.querySelector('#keys [data-slot="1"]').click();
+        document.getElementById('shotClear').click();
+      });
+      await statusIs(peer, /^Shot 1 cleared\.$/);
+      await statusIs(page, /^Shot 1 was cleared in another window\./);
+      assert.ok(await clear.isHidden());
+      assert.equal(
+        await page.evaluate(() => document.activeElement?.id),
+        'shotName',
+      );
+      await page.keyboard.press('Escape');
+      await page.clock.runFor(100);
+      assert.ok(await form.isHidden(), 'Esc left the form open');
+      await peer.close();
+    },
+  ],
   ...[
     ['Q1301', 'rename', 10, 10, 1, true],
     ['Q1301', 'pan', 10, 30, 1, false],
