@@ -1551,3 +1551,7 @@ regressions for interrupted validation and renamed capture roots.
 
 OpenAI Codex contributed the fixes and regression tests for findings 4–6 and
 9–11 from the review of `72fffaa`.
+
+OpenAI Codex implemented bounded capture ownership inspection and saved-session
+startup retries for findings 7 and 8 in the review of `72fffaa`, with offline
+regression tests.

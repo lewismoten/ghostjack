@@ -671,9 +671,12 @@ test('72fffaa F10 accepted and refused path locks live and expire with the fixtu
           .update(realpathSync(f.path(root)))
           .digest('hex') + '.ghostjack-lock',
     );
+    // The refused admission's election retired the stopped bridge's indexed
+    // pair (finding 7). The refused root's own pair stays until the next
+    // admission retires it.
     assert.deepEqual(
       readdirSync(namespace).sort(),
-      ['admission', ...lockNames].sort(),
+      ['admission', lockNames[1], lockNames[1] + '.owner'].sort(),
     );
   });
   assert.equal(existsSync(namespace), false);
@@ -1072,26 +1075,24 @@ test('GJR-08 review F3 a deleted root requires fresh admission before a new reco
 });
 
 test(
-  'GJR-08 review F4 a failed archive scan preserves completed admission on retry',
+  '72fffaa F7 an unreadable unrelated archive permits first admission and orphan recovery',
   { skip: process.getuid() === 0 },
   async (t) => {
     const f = fixture(t);
-    const owner = await f.bridge();
-    f.write('captures/rec-abcdef123456.mp4', 'orphan');
-    await owner.stop('SIGKILL');
     const archive = f.path('captures/archive');
     mkdirSync(archive, { mode: 0o000 });
+    mkdirSync(f.path('locks'));
+    const start = () => f.bridge(undefined, { TMPDIR: f.path('locks') });
     try {
-      await assert.rejects(f.bridge(), /EACCES/);
-      assert.equal(
-        readFileSync(f.path('captures/rec-abcdef123456.mp4'), 'utf8'),
-        'orphan',
-      );
+      const first = await start();
+      f.write('captures/rec-abcdef123456.mp4', 'orphan');
+      await first.stop('SIGKILL');
+      await start();
+      assert.equal(existsSync(f.path('captures/rec-abcdef123456.mp4')), false);
+      assert.equal(statSync(archive).mode & 0o777, 0);
     } finally {
       chmodSync(archive, 0o700);
     }
-    await f.bridge();
-    assert.equal(existsSync(f.path('captures/rec-abcdef123456.mp4')), false);
   },
 );
 
@@ -1122,6 +1123,96 @@ test('GJR-08 review F5 simultaneous parent and child admissions elect exactly on
     assert.deepEqual(await winners[0].closed, [0, null]);
   }
 });
+
+test('72fffaa F7 unrelated archives and retired roots cost no extra listings or flock helpers', async (t) => {
+  const f = fixture(t);
+  mkdirSync(f.path('locks'));
+  f.write(
+    'cost.cjs',
+    `
+    const fs = require('node:fs');
+    const cp = require('node:child_process');
+    const cost = global.cost = { listings: 0, helpers: 0 };
+    for (const [api, name] of [[fs, 'readdirSync'], [fs.promises, 'opendir']]) {
+      const original = api[name];
+      api[name] = function(...args) {
+        if (cost.listings++ === 0) setImmediate(() => { cost.yielded = true; });
+        return original.apply(this, args);
+      };
+    }
+    const spawn = cp.spawn;
+    cp.spawn = function(command, ...args) {
+      if (command === 'perl') cost.helpers++;
+      return spawn.call(this, command, ...args);
+    };
+    require('node:module').syncBuiltinESMExports();
+    `,
+  );
+  const measure = (root) => {
+    const child = childProcess.spawnSync(
+      process.execPath,
+      [
+        '--require',
+        f.path('cost.cjs'),
+        '--input-type=module',
+        '-e',
+        "import {ownCaptureRoot} from './src/capture-paths.mjs'; const release = await ownCaptureRoot(); release(); console.log(JSON.stringify(global.cost))",
+      ],
+      {
+        cwd: f.path('.'),
+        env: { ...process.env, TMPDIR: f.path('locks'), GJ_CAPTURE_DIR: root },
+        encoding: 'utf8',
+        timeout: 10000,
+      },
+    );
+    assert.equal(child.status, 0, child.stderr);
+    return JSON.parse(child.stdout);
+  };
+  const empty = measure(f.path('empty'));
+  mkdirSync(f.path('captures/' + 'd/'.repeat(128)), { recursive: true });
+  for (let i = 0; i < 512; i++) mkdirSync(f.path('captures/wide-' + i));
+  const archive = measure(f.path('captures'));
+  for (let i = 0; i < 32; i++) measure(f.path('history/retired-' + i));
+  const retired = measure(f.path('history'));
+  assert.deepEqual({ archive, retired }, { archive: empty, retired: empty });
+  assert.equal(archive.yielded, true);
+  t.diagnostic(
+    `ownership cost per scenario: ${empty.listings} capture listing(s), ${empty.helpers} Perl helpers`,
+  );
+});
+
+for (const version of ['indexed', '68fb063']) {
+  test(`72fffaa F7 a moved ${version} owner still excludes its new parent`, async (t) => {
+    const f = fixture(t);
+    const source = 'src/capture-paths.mjs';
+    const before = f.path('active');
+    mkdirSync(f.path('locks'));
+    const env = { TMPDIR: f.path('locks') };
+    if (version !== 'indexed')
+      f.write(
+        source,
+        // The old module predates the shared recording-name export.
+        execFileSync('git', ['show', version + ':' + source], {
+          cwd: root,
+        }).toString() +
+          '\nexport const isCaptureFile = (entry) => entry.isFile() && /^(?:rec-[0-9a-f]{12}\\.mp4|agent-[0-9a-f]{12}\\.(?:mp4|wav|m4a))$/.test(entry.name);\n',
+      );
+    const first = await f.bridge(undefined, { ...env, GJ_CAPTURE_DIR: before });
+    f.write(source, read(source));
+    const id = await finishRecording(first.api);
+    const bytes = await recordingBytes(first.api, id);
+    renameSync(before, f.path('captures/archive'));
+    const other = await duplicateOnFreePort(first, {
+      ...env,
+      GJ_CAPTURE_DIR: f.path('captures'),
+    });
+    assert.equal(other.status, 1);
+    assert.match(other.stderr, /overlapping capture root.*owned/);
+    assert.deepEqual(await recordingBytes(first.api, id), bytes);
+    await first.stop('SIGKILL');
+    await f.bridge(undefined, env);
+  });
+}
 
 test('GJR-08 review F6 ownership yields while scanning a deep and wide archive', async (t) => {
   const f = fixture(t);
@@ -1184,6 +1275,80 @@ test('GJR-08 review F6 an exhausted scan budget refuses startup before cleanup',
   rmSync(f.path('captures/b'));
   await f.bridge();
   assert.equal(existsSync(f.path('captures/rec-abcdef123456.mp4')), false);
+});
+
+test('72fffaa F7 a stalled directory inspection reaches its deadline before validation', async (t) => {
+  const f = fixture(t);
+  f.write(
+    'src/capture-paths.mjs',
+    read('src/capture-paths.mjs').replace(
+      'ADMISSION_TIMEOUT_MS = 10_000',
+      'ADMISSION_TIMEOUT_MS = 500',
+    ),
+  );
+  f.write(
+    'stall.cjs',
+    `
+    require('node:fs').promises.opendir = () => new Promise(() => {});
+    require('node:module').syncBuiltinESMExports();
+  `,
+  );
+  await assert.rejects(
+    f.bridge(
+      undefined,
+      {
+        NODE_OPTIONS: `--require "${f.path('stall.cjs')}"`,
+      },
+      undefined,
+      2500,
+    ),
+    /capture ownership inspection timed out/,
+  );
+  assert.equal(existsSync(f.path('captures/.ghostjack-validated')), false);
+  await f.bridge();
+});
+
+test('72fffaa F7 waiting for the election shares the inspection deadline', async (t) => {
+  const f = fixture(t);
+  const tmp = f.path('locks');
+  const locks = join(tmp, 'ghostjack-capture-locks-' + process.getuid());
+  mkdirSync(locks, { recursive: true, mode: 0o700 });
+  f.write(
+    'src/capture-paths.mjs',
+    read('src/capture-paths.mjs').replace(
+      'ADMISSION_TIMEOUT_MS = 10_000',
+      'ADMISSION_TIMEOUT_MS = 500',
+    ),
+  );
+  const holder = spawn(
+    'perl',
+    [
+      '-MFcntl=:flock',
+      '-e',
+      'open(my $f, ">>", $ARGV[0]) or die $!; flock($f, LOCK_EX) or die $!; $| = 1; print "ready"; <STDIN>;',
+      join(locks, 'admission'),
+    ],
+    { stdio: ['pipe', 'pipe', 'inherit'] },
+  );
+  const closed = once(holder, 'close');
+  t.after(() => {
+    holder.stdin.end();
+    return closed;
+  });
+  await Promise.race([
+    once(holder.stdout, 'data'),
+    closed.then(() =>
+      assert.fail('fixture exited before locking the election'),
+    ),
+  ]);
+  await assert.rejects(
+    f.bridge(undefined, { TMPDIR: tmp }, undefined, 2500),
+    /capture ownership inspection timed out/,
+  );
+  assert.equal(existsSync(f.path('captures/.ghostjack-lock')), false);
+  holder.stdin.end();
+  await closed;
+  await f.bridge(undefined, { TMPDIR: tmp });
 });
 
 test('GJR-08 review F7 parent traversal after a symlink cannot select the lexical root', async (t) => {
@@ -1421,7 +1586,7 @@ test('GJR-08 F8 a refused fake bridge preserves every owner fixture', async (t) 
     );
 });
 
-test('GJR-08 F9 first navigation during acquisition loads controls without a reload', async (t) => {
+test('72fffaa F8 a saved session connects after a startup hello on its first navigation', async (t) => {
   const f = fixture(t);
   cpSync(new URL('web/', root), f.path('web'), { recursive: true });
   const file = f.path('src/capture-paths.mjs');
@@ -1440,6 +1605,14 @@ test('GJR-08 F9 first navigation during acquisition loads controls without a rel
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage();
+  await page.addInitScript(() => {
+    localStorage.setItem('token', 'offline-test');
+  });
+  const hellos = [];
+  page.on('response', (response) => {
+    if (new URL(response.url()).pathname === '/api/hello')
+      hellos.push(response.status());
+  });
   let navigations = 0;
   page.on('framenavigated', (frame) => {
     if (frame === page.mainFrame()) navigations++;
@@ -1457,13 +1630,67 @@ test('GJR-08 F9 first navigation during acquisition loads controls without a rel
     assert.equal(response.status(), 200);
     await page.locator('#live').waitFor({ state: 'attached' });
     assert.equal(await page.locator('#live').isDisabled(), true);
-    assert.equal((await fetch(url + '/api/hello')).status, 503);
+    await until(() => hellos.includes(503));
     rmSync(f.path('startup-gate'));
   });
   assert.equal((await bridge.api('hello')).status, 200);
+  await until(() => hellos.includes(200));
+  await until(() => page.locator('#live').isEnabled());
+  assert.equal(hellos.at(-1), 200);
+  assert.equal(await page.locator('#demo').isHidden(), true);
   assert.equal(navigations, 1);
   assert.equal(await page.locator('#live').count(), 1);
 });
+
+for (const scenario of ['unrelated 503', 'deadline', 'jack out']) {
+  test(`72fffaa F8 saved hello retry stops on ${scenario}`, async (t) => {
+    const f = fixture(t);
+    cpSync(new URL('web/', root), f.path('web'), { recursive: true });
+    f.write(
+      'web/app.js',
+      read('web/app.js').replace(
+        'SAVED_STARTUP_MS = 15_000',
+        'SAVED_STARTUP_MS = 1250',
+      ),
+    );
+    const { url } = await f.bridge();
+    const browser = await chromium.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.addInitScript(() => {
+      localStorage.setItem('token', 'offline-test');
+    });
+    let hellos = 0;
+    await page.route('**/api/hello', (route) => {
+      hellos++;
+      return route.fulfill({
+        status: 503,
+        json: {
+          error:
+            scenario === 'unrelated 503'
+              ? 'under maintenance'
+              : 'capture root is starting',
+        },
+      });
+    });
+    await page.goto(url);
+    await until(() => hellos > 0);
+    if (scenario === 'jack out')
+      await page.locator('#jackOut').evaluate((button) => button.click());
+    await until(() => page.locator('#demo').isVisible());
+    const stopped = hellos;
+    if (scenario === 'deadline') {
+      assert.ok(stopped >= 2);
+      assert.match(
+        await page.locator('#status').textContent(),
+        /still starting/,
+      );
+    } else assert.equal(stopped, 1);
+    await sleep(650);
+    assert.equal(hellos, stopped);
+    assert.equal(await page.locator('#live').isDisabled(), true);
+  });
+}
 
 test('GJR-08 F11 git ignores a running bridge ownership lock', async (t) => {
   const f = fixture(t);

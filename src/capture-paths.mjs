@@ -1,5 +1,5 @@
 // One configurable root for bridge captures and offline camera fixtures.
-import { dirname, join, sep } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   closeSync,
@@ -20,6 +20,7 @@ import { opendir } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
 
 const configured =
   process.env.GJ_CAPTURE_DIR ||
@@ -53,6 +54,7 @@ export function isCaptureFile(entry) {
 
 // Keep the lock namespace with the capture configuration selected at import.
 const lockParent = tmpdir();
+const ADMISSION_TIMEOUT_MS = 10_000;
 const SCAN_ENTRY_LIMIT = 100_000;
 let owner;
 
@@ -81,6 +83,7 @@ export async function ownCaptureRoot() {
   const locks = lockDirectory();
   const descriptors = [];
   const current = {
+    registrationFd: null,
     dirFd: null,
     identity: null,
     admit,
@@ -90,16 +93,15 @@ export async function ownCaptureRoot() {
   async function admit() {
     // Serialize only admissions. The winner keeps its path and volume locks
     // after releasing this election flock, so the next overlapping root loses.
+    const deadline = performance.now() + ADMISSION_TIMEOUT_MS;
+    const key = pathLock(locks, canonicalRoot);
     const election = openSync(join(locks, 'admission'), createFlags, 0o600);
     const acquired = [];
     try {
-      await checkFlock(election, true);
+      await checkFlock(election, deadline, 'wait');
       if (current.dirFd === null)
-        await flock(
-          openSync(pathLock(locks, canonicalRoot), createFlags, 0o600),
-          acquired,
-        );
-      await assertNoAncestorOwner(locks);
+        await flock(openSync(key, createFlags, 0o600), acquired, deadline);
+      await assertNoAncestorOwner(locks, deadline);
       if (realpathSync.native(canonicalRoot) !== canonicalRoot)
         throw new Error('capture root changed during admission');
       const dirFd = openSync(
@@ -116,12 +118,32 @@ export async function ownCaptureRoot() {
           : `/proc/${process.pid}/fd/${dirFd}`;
       assertIdentity(root, identity);
       const volume = openSync(join(root, LOCK_NAME), createFlags, 0o600);
-      await flock(volume, acquired);
-      await validateVolume(root, identity, dirFd);
+      acquired.push(volume);
+      const registration =
+        current.registrationFd ?? openSync(key + '.owner', createFlags, 0o600);
+      if (current.registrationFd === null) acquired.push(registration);
+      const status = await lockHelper(
+        [
+          'register',
+          locks,
+          basename(key),
+          root,
+          String(identity.dev),
+          String(identity.ino),
+        ],
+        deadline,
+        volume,
+        registration,
+      );
+      if (status === 72) refuseOverlap();
+      if (status === 73) throw alreadyOwned();
+      if (status !== 0 && status !== 74) throw flockFailure(status);
+      await validateVolume(root, identity, dirFd, status === 74, deadline);
       if (current.released) throw new Error('capture root ownership released');
       // Keep old directory descriptors alive until release. Reusing an fd
       // while a download or an encoder still names it would redirect that job.
       descriptors.push(...acquired.splice(0));
+      current.registrationFd = registration;
       current.dirFd = dirFd;
       current.identity = identity;
       CAPTURE_DIR = root;
@@ -159,7 +181,7 @@ function lockDirectory() {
   const info = lstatSync(locks);
   if (!info.isDirectory() || info.uid !== process.getuid() || info.mode & 0o077)
     throw new Error('capture ownership lock directory must be private');
-  return locks;
+  return realpathSync(locks);
 }
 
 function pathLock(locks, root) {
@@ -169,49 +191,63 @@ function pathLock(locks, root) {
 
 // Take ownership of an open lock file, keeping the descriptor so the lock is
 // held until release. On failure the descriptor is still tracked for release.
-async function flock(fd, descriptors) {
+async function flock(fd, descriptors, deadline) {
   descriptors.push(fd);
-  await checkFlock(fd);
+  await checkFlock(fd, deadline);
 }
 
-async function checkFlock(fd, wait = false) {
-  const status = await tryFlock(fd, wait ? 'LOCK_EX' : 'LOCK_EX | LOCK_NB');
-  if (status === 73)
-    throw new Error('capture root is already owned by a running bridge');
-  if (status !== 0)
-    throw new Error(`capture ownership flock failed: ${status}`);
+function flockFailure(status) {
+  return new Error(`capture ownership flock failed: ${status}`);
 }
 
-function tryFlock(fd, operation) {
-  // Node has no flock API. Perl's core Fcntl works on macOS and Linux. The
-  // helper locks inherited fd 3, sharing the bridge's open file description;
-  // its exit closes only its copy. The kernel releases ownership when the
-  // bridge closes its descriptor or exits, even before it is reaped.
+function alreadyOwned() {
+  return new Error('capture root is already owned by a running bridge');
+}
+
+async function checkFlock(fd, deadline, action = 'try') {
+  const status = await lockHelper([action], deadline, fd);
+  if (status === 73) throw alreadyOwned();
+  if (status !== 0) throw flockFailure(status);
+}
+
+function inspectionTimeout() {
+  return new Error(
+    'capture ownership inspection timed out; use a smaller capture root or stop older bridges and retry',
+  );
+}
+
+function remaining(deadline) {
+  const ms = Math.ceil(deadline - performance.now());
+  if (ms <= 0) throw inspectionTimeout();
+  return ms;
+}
+
+// Perl's flock on an inherited fd shares Node's open file description.
+// Wait for the helper to exit, including on timeout, before releasing the
+// election or the descriptors it was inspecting.
+const helper = fileURLToPath(new URL('./capture-owners.pl', import.meta.url));
+function lockHelper(args, deadline, ...fds) {
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      'perl',
-      [
-        '-MFcntl=:flock',
-        '-e',
-        'open(my $lock, "<&=3") or die "open lock: $!"; ' +
-          `flock($lock, ${operation}) or do { ` +
-          'exit 73 if $!{EWOULDBLOCK} || $!{EAGAIN}; die "flock: $!"; };',
-      ],
-      { stdio: ['ignore', 'ignore', 'pipe', fd] },
-    );
+    const child = spawn('perl', [helper, ...args], {
+      stdio: ['ignore', 'ignore', 'pipe', ...fds],
+      timeout: remaining(deadline),
+      killSignal: 'SIGKILL',
+    });
     let stderr = '';
     child.stderr.on('data', (data) => (stderr += data));
     child.once('error', reject);
-    child.once('close', (code) => {
-      if (code === 0 || code === 73) resolve(code);
-      else resolve(stderr.trim() || String(code));
+    child.once('close', (code, signal) => {
+      if (signal === 'SIGKILL' || performance.now() >= deadline)
+        reject(inspectionTimeout());
+      else if (code !== 0 && stderr) reject(flockFailure(stderr.trim()));
+      else resolve(code ?? signal);
     });
   });
 }
 
 // True when another process holds this lock file. A missing file means no
 // owner is visible there. Shared probes conflict only with exclusive owners.
-async function lockHeld(file) {
+async function lockHeld(file, deadline) {
   let fd;
   try {
     fd = openSync(file, probeFlags);
@@ -223,10 +259,9 @@ async function lockHeld(file) {
   try {
     if (!fstatSync(fd).isFile())
       throw new Error('capture ownership marker must be a regular file');
-    const status = await tryFlock(fd, 'LOCK_SH | LOCK_NB');
+    const status = await lockHelper(['probe'], deadline, fd);
     if (status === 73) return true;
-    if (status !== 0)
-      throw new Error(`capture ownership flock failed: ${status}`);
+    if (status !== 0) throw flockFailure(status);
     return false;
   } finally {
     closeSync(fd);
@@ -239,11 +274,11 @@ function refuseOverlap() {
   );
 }
 
-async function assertNoAncestorOwner(locks) {
+async function assertNoAncestorOwner(locks, deadline) {
   for (let parent = dirname(canonicalRoot); ; parent = dirname(parent)) {
     if (
-      (await lockHeld(pathLock(locks, parent))) ||
-      (await lockHeld(join(parent, LOCK_NAME)))
+      (await lockHeld(pathLock(locks, parent), deadline)) ||
+      (await lockHeld(join(parent, LOCK_NAME), deadline))
     )
       refuseOverlap();
     if (parent === dirname(parent)) break;
@@ -274,10 +309,39 @@ function hasValidation(root, proof) {
   }
 }
 
-async function validateVolume(root, identity, dirFd) {
+async function validateVolume(
+  root,
+  identity,
+  dirFd,
+  inspectDescendants,
+  deadline,
+) {
   const proof = validationProof(identity);
   const admitted = hasValidation(root, proof);
-  await scanRoot(root, admitted);
+  let timer;
+  try {
+    await Promise.race([
+      scanRoot(root, admitted, inspectDescendants, deadline),
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(inspectionTimeout()),
+          remaining(deadline),
+        );
+      }),
+    ]);
+  } catch (error) {
+    if (error.code === 'EACCES')
+      throw new Error(
+        inspectDescendants
+          ? 'capture ownership inspection needs read access to check for an unindexed bridge; stop the older bridge or restore access and retry'
+          : 'capture ownership inspection needs read access to the capture root and its reserved media directory',
+        { cause: error },
+      );
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+  remaining(deadline);
   if (realpathSync.native(canonicalRoot) !== canonicalRoot)
     throw new Error('capture root changed during admission');
   assertIdentity(canonicalRoot, identity);
@@ -309,9 +373,9 @@ async function validateVolume(root, identity, dirFd) {
   fsyncSync(dirFd);
 }
 
-async function scanRoot(root, admitted) {
-  // Read in batches without following directory aliases or recursing on the
-  // JS stack. Check legacy names in the same pass as descendant volume locks.
+async function scanRoot(root, admitted, inspectDescendants, deadline) {
+  // Unvalidated media can only be at the top level or inside agent-media.
+  // Walk other subtrees solely for a live owner without a usable index entry.
   const pending = [root];
   const agentDir = join(root, 'agent-media');
   let unmarked = false;
@@ -319,17 +383,22 @@ async function scanRoot(root, admitted) {
   while (pending.length) {
     const dir = pending.pop();
     let reservedMarkers = 0;
+    await yieldTurn();
+    remaining(deadline);
     for await (const entry of await opendir(dir)) {
       if (++entries > SCAN_ENTRY_LIMIT)
         throw new Error(
           `capture ownership scan exceeded ${SCAN_ENTRY_LIMIT} entries; use a smaller capture root`,
         );
+      if (entries % 128 === 0) await yieldTurn();
+      remaining(deadline);
       const file = join(dir, entry.name);
       if (
+        inspectDescendants &&
         dir !== root &&
         entry.name === LOCK_NAME &&
         entry.isFile() &&
-        (await lockHeld(file))
+        (await lockHeld(file, deadline))
       )
         refuseOverlap();
       if (!admitted) {
@@ -344,7 +413,11 @@ async function scanRoot(root, admitted) {
         }
         if (file === agentDir && !entry.isDirectory()) unmarked = true;
       }
-      if (entry.isDirectory()) pending.push(file);
+      if (
+        entry.isDirectory() &&
+        (inspectDescendants || (!admitted && file === agentDir))
+      )
+        pending.push(file);
     }
     // The overlap probe above already excluded a live child. Only the
     // complete metadata pair from an admitted child is safe to sweep.
