@@ -1593,3 +1593,6 @@ OpenAI Codex fixed Q1599's bridge-switch speech-job retention by following
 inactive accepted receipts through the existing bounded verdict cleanup, with
 browser regressions for eight endpoints, active jobs, late and restored
 receipts, and timed-out status reads.
+
+OpenAI Codex fixed Q1600's compact desktop preview collapse and added offline
+browser regressions for four-line speech errors in both themes.
