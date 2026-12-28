@@ -44,6 +44,7 @@ const server = spawn(process.execPath, [join(ROOT, 'src', 'server.mjs')], {
     ...process.env,
     HOME: home,
     TMPDIR: home,
+    GJ_LOCK_PARENT: home,
     HOST: '127.0.0.1',
     PORT: String(PORT),
     PATH: `${join(home, 'bin')}:${process.env.PATH}`,

@@ -119,6 +119,7 @@ esac
   );
   const env = {
     TMPDIR: dir,
+    GJ_LOCK_PARENT: dir,
     GJ_FAKE_CAMERA: path('camera.mjs'),
     FFMPEG: fakeFfmpeg,
     GJ_CAPTURE_DIR: path('captures'),
@@ -406,6 +407,7 @@ for (const childFirst of [true, false]) {
       const id = await finishRecording(first.api);
       const original = await recordingBytes(first.api, id);
       const duplicate = await duplicateOnFreePort(first, {
+        TMPDIR: mkdtempSync(f.path('other-tmp-')),
         GJ_CAPTURE_DIR: childFirst ? parent : nested,
       });
       assert.equal(duplicate.status, 1);
@@ -1344,7 +1346,8 @@ test(
     const archive = f.path('captures/archive');
     mkdirSync(archive, { mode: 0o000 });
     mkdirSync(f.path('locks'));
-    const start = () => f.bridge(undefined, { TMPDIR: f.path('locks') });
+    const start = () =>
+      f.bridge(undefined, { GJ_LOCK_PARENT: f.path('locks') });
     try {
       const first = await start();
       f.write('captures/rec-abcdef123456.mp4', 'orphan');
@@ -1422,7 +1425,11 @@ test('72fffaa F7 unrelated archives and retired roots cost no extra listings or 
       ],
       {
         cwd: f.path('.'),
-        env: { ...process.env, TMPDIR: f.path('locks'), GJ_CAPTURE_DIR: root },
+        env: {
+          ...process.env,
+          GJ_LOCK_PARENT: f.path('locks'),
+          GJ_CAPTURE_DIR: root,
+        },
         encoding: 'utf8',
         timeout: 10000,
       },
@@ -1449,7 +1456,8 @@ for (const version of ['indexed', '68fb063']) {
     const source = 'src/capture-paths.mjs';
     const before = f.path('active');
     mkdirSync(f.path('locks'));
-    const env = { TMPDIR: f.path('locks') };
+    // The older bridge still locates its index through TMPDIR.
+    const env = { TMPDIR: f.path('locks'), GJ_LOCK_PARENT: f.path('locks') };
     if (version !== 'indexed')
       f.write(
         source,
@@ -1570,13 +1578,38 @@ test('72fffaa F7 a stalled directory inspection reaches its deadline before vali
   await f.bridge();
 });
 
-test('ae5c0ce F1 election contention times out for startup and re-admission', async (t) => {
+test('Q1589 the default lock namespace ignores the bridge TMPDIR', (t) => {
   const f = fixture(t);
-  const tmp = f.path('locks');
-  const locks = join(tmp, 'ghostjack-capture-locks-' + process.getuid());
-  mkdirSync(locks, { recursive: true, mode: 0o700 });
+  const env = { ...process.env, ...f.env };
+  delete env.GJ_LOCK_PARENT;
+  // Stop each process at mkdir so the default probe never enters a live index.
+  const probe = `
+    import { ownCaptureRoot } from './src/capture-paths.mjs';
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    fs.mkdirSync = (path) => { fs.writeSync(1, path); process.exit(0); };
+    syncBuiltinESMExports();
+    await ownCaptureRoot();
+  `;
+  for (const tmp of [f.env.TMPDIR, mkdtempSync(f.path('other-tmp-'))]) {
+    const directory = execFileSync(
+      process.execPath,
+      ['--input-type=module', '-e', probe],
+      {
+        cwd: f.path('.'),
+        env: { ...env, TMPDIR: tmp },
+        encoding: 'utf8',
+      },
+    );
+    assert.equal(directory, '/tmp/ghostjack-capture-locks-' + process.getuid());
+  }
+});
+
+test('ae5c0ce F1 / Q1589 bridges with different TMPDIRs time out on the same election at startup and re-admission', async (t) => {
+  const f = fixture(t);
+  const locks = f.path('ghostjack-capture-locks-' + process.getuid());
+  const otherTmp = mkdtempSync(f.path('other-tmp-'));
   const bridge = await f.bridge(undefined, {
-    TMPDIR: tmp,
     GJ_ADMISSION_WAIT_MS: '500',
   });
   const holder = spawn(
@@ -1605,7 +1638,7 @@ test('ae5c0ce F1 election contention times out for startup and re-admission', as
     f.bridge(
       undefined,
       {
-        TMPDIR: tmp,
+        TMPDIR: otherTmp,
         GJ_CAPTURE_DIR: f.path('other'),
         GJ_ADMISSION_WAIT_MS: '500',
       },

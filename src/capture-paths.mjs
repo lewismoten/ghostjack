@@ -1,5 +1,5 @@
 // One configurable root for bridge captures and offline camera fixtures.
-import { basename, dirname, join, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   closeSync,
@@ -20,7 +20,6 @@ import {
 import { opendir } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { tmpdir } from 'node:os';
 import {
   setImmediate as yieldTurn,
   setTimeout as sleep,
@@ -56,8 +55,8 @@ export function isCaptureFile(entry) {
   return entry.isFile() && LEGACY_CAPTURE.test(entry.name);
 }
 
-// Keep the lock namespace with the capture configuration selected at import.
-const lockParent = tmpdir();
+// All bridges for a user share one election, even with different TMPDIRs.
+const lockParent = process.env.GJ_LOCK_PARENT || '/tmp';
 const ADMISSION_TIMEOUT_MS = 10_000;
 const ELECTION_TIMEOUT_MS = 30_000;
 const SCAN_ENTRY_LIMIT = 100_000;
@@ -187,6 +186,8 @@ const probeFlags =
   constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 function lockDirectory() {
+  if (!isAbsolute(lockParent))
+    throw new Error('GJ_LOCK_PARENT must be an absolute path');
   const locks = join(lockParent, `ghostjack-capture-locks-${process.getuid()}`);
   mkdirSync(locks, { recursive: true, mode: 0o700 });
   const info = lstatSync(locks);
