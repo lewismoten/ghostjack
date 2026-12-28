@@ -336,6 +336,30 @@ Find limits plus a multi-row scan, against the fake room.
 `GJ_CAPTURE_DIR` overrides the bridge capture root (default: `captures/` beside
 the source tree). Offline test runners set it to a disposable directory shared
 by their fake camera and bridge. Agent recordings live in its bridge-owned
-`agent-media/` subdirectory; startup removes abandoned files there, including
-audio left by interrupted transcription. Do not store owner files in that
-subdirectory.
+`agent-media/` subdirectory. The bridge resolves the root's real path once at
+startup; changing a configured symlink affects only future bridge processes. A
+running bridge excludes other owners of that root, its ancestors and its
+descendants. A refused start leaves movement recovery and its journals alone.
+
+When a previous ownership lock exists in the root, startup removes abandoned
+agent files, including audio left by interrupted transcription. Do not store
+owner files in `agent-media/`. Without a previous lock, existing recording files
+or a nonempty `agent-media/` directory can belong to a legacy bridge, so startup
+refuses to sweep them regardless of their age. For the first upgrade from a
+bridge without ownership locks, finish captures and downloads, stop every legacy
+bridge using the root, and then remove any leftover bridge captures before
+starting the updated bridge. Never remove files or ownership locks while a
+bridge is using them.
+
+Ownership uses kernel advisory file locks, with Perl's core `Fcntl` module as
+the system interface. The bridge keeps the locked file descriptors open until
+shutdown; process exit releases them even before the process is reaped. The
+volume's parent needs no write access. A private
+`ghostjack-capture-locks-<uid>/` directory in the system temporary directory
+holds a stable path lock, keyed by the canonical root path, so replacing a
+capture directory cannot bypass a live owner. A second lock, the capture root's
+`.ghostjack-lock`, travels with the volume. Overlap checks test the same locks
+of every ancestor and descendant while holding both of this bridge's locks. Keep
+the lock location consistent between bridge launches. Neither those lock files
+nor the root's `.ghostjack-lock` should be removed while a bridge is running;
+empty files left after exit are safe to retain.
