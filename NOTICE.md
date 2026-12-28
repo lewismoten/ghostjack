@@ -1593,3 +1593,6 @@ OpenAI Codex fixed Q1599's bridge-switch speech-job retention by following
 inactive accepted receipts through the existing bounded verdict cleanup, with
 browser regressions for eight endpoints, active jobs, late and restored
 receipts, and timed-out status reads.
+
+OpenAI Codex fixed Q1601's failed-save naming form regression and added browser
+tests that preserve the entered name and real error through rollback and retry.
