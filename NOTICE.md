@@ -1525,3 +1525,8 @@ request whose reply is lost is no longer sent again: the speech job fails with
 the outcome marked unknown, as the motor path already does. The image and
 microphone routes now refuse null, string and NaN settings with 400 instead of
 zeroing them, and still accept zero. New tests cover both.
+
+OpenAI Codex (GPT-6; exact model ID unavailable in session) fixed the four HIGH
+GJR-08 ownership review findings: canonical capture paths, overlapping roots,
+ownership-gated movement recovery and safe legacy cutover, with regression
+tests.

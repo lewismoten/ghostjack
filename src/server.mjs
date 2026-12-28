@@ -267,12 +267,15 @@ function loadAim(saved) {
     };
   return next;
 }
-try {
-  aim = loadAim(JSON.parse(readFileSync(AIM_FILE, 'utf8')));
-} catch (e) {
-  // A record that exists but cannot be parsed is a position nobody knows.
-  if (e.code !== 'ENOENT') aim = { ...aim, poseUnknown: true };
+function recoverAim() {
+  try {
+    aim = loadAim(JSON.parse(readFileSync(AIM_FILE, 'utf8')));
+  } catch (e) {
+    // A record that exists but cannot be parsed is a position nobody knows.
+    if (e.code !== 'ENOENT') aim = { ...aim, poseUnknown: true };
+  }
 }
+
 function persistAim(next, saveRemainingGrace = false) {
   mkdirSync(dirname(AIM_FILE), { recursive: true, mode: 0o700 });
   const tmp = AIM_FILE + '.tmp';
@@ -406,7 +409,6 @@ function scheduleMoveExpiry() {
   );
   moveExpiry.unref();
 }
-if (aim.openMoves.length) commitAim(aim);
 // Accepted movements by the page's movement ID, so a page whose reply was lost
 // can still learn the displacement and ticket, even after a restart (Q1227).
 const MAX_JOURNAL = 64;
@@ -902,48 +904,52 @@ function saveGuard(owner) {
     console.error(`movement guard write failed (${e.code ?? 'error'})`);
   }
 }
-try {
-  const g = JSON.parse(readFileSync(GUARD_FILE, 'utf8'));
-  const ms = g?.ms;
-  if (
-    !Number.isSafeInteger(ms) ||
-    ms < 0 ||
-    ms > 600000 ||
-    (g.until !== null && !Number.isFinite(g.until)) ||
-    (g.travelId !== undefined &&
-      (typeof g.travelId !== 'string' || !/^[0-9a-f]{12}$/.test(g.travelId))) ||
-    (g.motion !== undefined && !isCount(g.motion))
-  )
-    throw new Error('invalid movement guard');
-  // Every dispatch numbers itself in the guard and then in aim.json before
-  // calling the camera. A guard ahead of aim.json means that aim write never
-  // landed, so nothing says whether the camera took the step: the saved
-  // pending target may be obsolete, and the step's endpoint was never
-  // published, so the position is unknown (Q1534; conservative where a
-  // refusal before the motor command would have kept the target, Q1529).
-  if (g.motion > aim.motion) {
-    const next = { ...aim, motion: g.motion, poseUnknown: true };
-    for (const k of ['unconfirmedArrival', 'pan', 'tilt']) delete next[k];
-    commitAim(next);
+function recoverMovementGuard() {
+  try {
+    const g = JSON.parse(readFileSync(GUARD_FILE, 'utf8'));
+    const ms = g?.ms;
+    if (
+      !Number.isSafeInteger(ms) ||
+      ms < 0 ||
+      ms > 600000 ||
+      (g.until !== null && !Number.isFinite(g.until)) ||
+      (g.travelId !== undefined &&
+        (typeof g.travelId !== 'string' ||
+          !/^[0-9a-f]{12}$/.test(g.travelId))) ||
+      (g.motion !== undefined && !isCount(g.motion))
+    )
+      throw new Error('invalid movement guard');
+    // Every dispatch numbers itself in the guard and then in aim.json before
+    // calling the camera. A guard ahead of aim.json means that aim write never
+    // landed, so nothing says whether the camera took the step: the saved
+    // pending target may be obsolete, and the step's endpoint was never
+    // published, so the position is unknown (Q1534; conservative where a
+    // refusal before the motor command would have kept the target, Q1529).
+    if (g.motion > aim.motion) {
+      const next = { ...aim, motion: g.motion, poseUnknown: true };
+      for (const k of ['unconfirmedArrival', 'pan', 'tilt']) delete next[k];
+      commitAim(next);
+    }
+    // Never longer than one full estimate from now, even if the clock moved.
+    const full = Math.max(ms, 1000);
+    const left =
+      g.until === null ? full : Math.min(full, Math.ceil(g.until - Date.now()));
+    if (left > 0) {
+      movement = {
+        until: performance.now() + left,
+        ms,
+        travelId: g.travelId,
+        motion: g.motion ?? aim.motion,
+      };
+      if (g.until === null) lastDispatch = performance.now();
+      // A pending record now has an end, so later restarts do not extend it.
+      if (g.until === null) saveGuard(movement);
+    }
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
   }
-  // Never longer than one full estimate from now, even if the clock moved.
-  const full = Math.max(ms, 1000);
-  const left =
-    g.until === null ? full : Math.min(full, Math.ceil(g.until - Date.now()));
-  if (left > 0) {
-    movement = {
-      until: performance.now() + left,
-      ms,
-      travelId: g.travelId,
-      motion: g.motion ?? aim.motion,
-    };
-    if (g.until === null) lastDispatch = performance.now();
-    // A pending record now has an end, so later restarts do not extend it.
-    if (g.until === null) saveGuard(movement);
-  }
-} catch (e) {
-  if (e.code !== 'ENOENT') throw e;
 }
+
 function checkMovement() {
   if (
     performance.now() - lastDispatch < 1000 ||
@@ -982,18 +988,21 @@ const travelReplies = new Map();
 // from aim.json so a failed receipt write still reports an accepted move.
 const DISPATCH_FILE = join(dirname(AIM_FILE), 'movement-dispatches.json');
 let uncertainDispatches;
-try {
-  const ids = JSON.parse(readFileSync(DISPATCH_FILE, 'utf8'));
-  if (
-    !Array.isArray(ids) ||
-    !ids.every((id) => typeof id === 'string' && WRITE_ID.test(id))
-  )
-    throw new Error('invalid movement dispatch fences');
-  uncertainDispatches = new Set(ids);
-} catch (e) {
-  if (e.code !== 'ENOENT') throw e;
-  uncertainDispatches = new Set();
+function recoverDispatches() {
+  try {
+    const ids = JSON.parse(readFileSync(DISPATCH_FILE, 'utf8'));
+    if (
+      !Array.isArray(ids) ||
+      !ids.every((id) => typeof id === 'string' && WRITE_ID.test(id))
+    )
+      throw new Error('invalid movement dispatch fences');
+    uncertainDispatches = new Set(ids);
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+    uncertainDispatches = new Set();
+  }
 }
+
 function fenceDispatch(attempt) {
   if (attempt === undefined) return;
   // Only acknowledged entries can be retired. Never evict unresolved moves to
@@ -1894,8 +1903,10 @@ async function stop() {
     media.cleanup(),
     camera.shutdown(),
   ]);
-  releaseCaptureRoot?.();
-  if (Object.values(aim.moveTimers).some((timer) => timer.graceGiven)) {
+  if (
+    releaseCaptureRoot &&
+    Object.values(aim.moveTimers).some((timer) => timer.graceGiven)
+  ) {
     try {
       persistAim(aim, true);
     } catch (e) {
@@ -1905,6 +1916,7 @@ async function stop() {
       process.exit(1);
     }
   }
+  releaseCaptureRoot?.();
   process.exit(results.some((result) => result.status === 'rejected') ? 1 : 0);
 }
 process.on('SIGINT', stop);
@@ -1913,6 +1925,12 @@ process.on('SIGTERM', stop);
 server.listen(PORT, HOST, async () => {
   try {
     releaseCaptureRoot = await ownCaptureRoot();
+    // A refused duplicate must not recover, persist or expire the live owner's
+    // tickets, pending movement guard or dispatch journal.
+    recoverAim();
+    if (aim.openMoves.length) commitAim(aim);
+    recoverMovementGuard();
+    recoverDispatches();
   } catch (error) {
     console.error(`cannot own capture root: ${error.message}`);
     process.exit(1);
