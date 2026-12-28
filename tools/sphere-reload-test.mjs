@@ -3486,6 +3486,18 @@ async function checkNoticeAccessibility(page, widths = [1440, 390]) {
   }
 }
 
+function denyShotOrderDatabase(page, locks) {
+  return page.addInitScript((locks) => {
+    const nativeOpen = indexedDB.open.bind(indexedDB);
+    indexedDB.open = (name, ...args) => {
+      if (name === 'ghostjack-shot-order')
+        throw new DOMException('Denied', 'SecurityError');
+      return nativeOpen(name, ...args);
+    };
+    if (!locks) Object.defineProperty(navigator, 'locks', { value: undefined });
+  }, locks);
+}
+
 export const reloadCases = [
   [
     'Q1281: switching during Stills startup leaves one periodic snapshot pending on B',
@@ -3588,16 +3600,7 @@ export const reloadCases = [
   ...[false, true].map((locks) => [
     `Q1072: denied order database ${locks ? 'with' : 'without'} Web Locks`,
     async (page) => {
-      await page.addInitScript((locks) => {
-        const nativeOpen = indexedDB.open.bind(indexedDB);
-        indexedDB.open = (name, ...args) => {
-          if (name === 'ghostjack-shot-order')
-            throw new DOMException('Denied', 'SecurityError');
-          return nativeOpen(name, ...args);
-        };
-        if (!locks)
-          Object.defineProperty(navigator, 'locks', { value: undefined });
-      }, locks);
+      await denyShotOrderDatabase(page, locks);
       await surveyApp(page, { shots: nineShots(() => 0) });
       await colorSnapshots(page, 'red');
       await page.evaluate(() => document.getElementById('shot').click());
@@ -3633,6 +3636,55 @@ export const reloadCases = [
       }
     },
   ]),
+  [
+    'Q1596: session-only thumbnails keep saved shots callable after a peer edit',
+    async (page) => {
+      await denyShotOrderDatabase(page, false);
+      await surveyApp(page, { shots: nineShots(0) });
+      const enabled = page.locator(
+        '#keys [data-slot]:enabled, #keyAll:enabled',
+      );
+      await page.waitForFunction(
+        () => !document.getElementById('keyAll').disabled,
+      );
+      assert.equal(await enabled.count(), 10);
+
+      const shot = { name: 'Peer edit', pan: 20, tilt: 0 };
+      await page.evaluate((shot) => {
+        globalThis.probe.shots[0] = shot;
+        globalThis.probe.holdShots = 'A';
+      }, shot);
+      const peer = await page.context().newPage();
+      await peer.goto(new URL(page.url()).origin);
+      await peer.evaluate((shot) => {
+        localStorage.setItem(
+          `gm-shotedit:gm-shotpics:${location.origin}/A:1`,
+          JSON.stringify({ pose: '0,0,', at: Date.now(), shot }),
+        );
+      }, shot);
+
+      await page.waitForFunction(() => globalThis.probe.resumeShots);
+      assert.equal(await enabled.count(), 0);
+      await page.evaluate(() => {
+        globalThis.probe.holdShots = null;
+        globalThis.probe.resumeShots();
+      });
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#keys [data-slot="1"] span').textContent ===
+          'Peer edit',
+      );
+      assert.equal(await enabled.count(), 10);
+      await page.keyboard.press('1');
+      await page.waitForFunction(() => globalThis.probe.travelRequests.length);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.travelRequests.map(({ dx, dy }) => [dx, dy]),
+        ),
+        [[20, 0]],
+      );
+    },
+  ],
   [
     'Q1073: a new same-pose capture replaces an old picture after order database deletion',
     async (page) => {

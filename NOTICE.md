@@ -1577,3 +1577,6 @@ OpenAI Codex fixed Q1595 from the review of `c744ed5` and added a regression
 test for path locks left by refused child roots.
 
 OpenAI Codex strengthened the capture admission election tests for Q1594.
+
+OpenAI Codex fixed session-only saved-shot reconciliation after a peer edit and
+added the Q1596 cross-page regression test.

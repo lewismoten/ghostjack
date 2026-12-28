@@ -5732,7 +5732,7 @@ async function reconcileShotPics() {
   request.picsFlushing = true;
   clearTimeout(request.picsRetryTimer);
   let deadline, verified;
-  function finish(saved) {
+  function finish(saved, sessionOnly = false) {
     clearTimeout(deadline);
     request.picsFlushing = false;
     if (request !== bridgeRequest) return;
@@ -5740,7 +5740,7 @@ async function reconcileShotPics() {
       reconcileShotPics();
       return;
     }
-    if (saved) {
+    if (saved || sessionOnly) {
       request.picsRetryDelay = 1000;
       return;
     }
@@ -5783,8 +5783,12 @@ async function reconcileShotPics() {
     } else await serializePictureWrite(key, merge);
   } catch (error) {
     if (picturePersistenceUnavailable(error)) {
-      clearTimeout(deadline);
-      request.picsFlushing = false;
+      // Recheck edit markers and apply the bridge response in memory. A new
+      // marker still needs a fresh GET, even though pictures cannot be saved.
+      finish(
+        request === bridgeRequest && mergeShotPics(key, false, verified),
+        true,
+      );
     } else finish(false);
   }
 }
