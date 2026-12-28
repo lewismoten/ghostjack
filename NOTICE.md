@@ -1555,3 +1555,6 @@ OpenAI Codex contributed the fixes and regression tests for findings 4–6 and
 OpenAI Codex implemented bounded capture ownership inspection and saved-session
 startup retries for findings 7 and 8 in the review of `72fffaa`, with offline
 regression tests.
+
+OpenAI Codex (gpt-6.1-terra) fixed the admission election deadline and added
+regression tests for finding 1 in the review of `ae5c0ce`.

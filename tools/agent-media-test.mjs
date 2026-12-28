@@ -1308,18 +1308,15 @@ test('72fffaa F7 a stalled directory inspection reaches its deadline before vali
   await f.bridge();
 });
 
-test('72fffaa F7 waiting for the election shares the inspection deadline', async (t) => {
+test('ae5c0ce F1 election contention times out for startup and re-admission', async (t) => {
   const f = fixture(t);
   const tmp = f.path('locks');
   const locks = join(tmp, 'ghostjack-capture-locks-' + process.getuid());
   mkdirSync(locks, { recursive: true, mode: 0o700 });
-  f.write(
-    'src/capture-paths.mjs',
-    read('src/capture-paths.mjs').replace(
-      'ADMISSION_TIMEOUT_MS = 10_000',
-      'ADMISSION_TIMEOUT_MS = 500',
-    ),
-  );
+  const bridge = await f.bridge(undefined, {
+    TMPDIR: tmp,
+    GJ_ADMISSION_WAIT_MS: '500',
+  });
   const holder = spawn(
     'perl',
     [
@@ -1341,14 +1338,82 @@ test('72fffaa F7 waiting for the election shares the inspection deadline', async
       assert.fail('fixture exited before locking the election'),
     ),
   ]);
+  const start = performance.now();
   await assert.rejects(
-    f.bridge(undefined, { TMPDIR: tmp }, undefined, 2500),
-    /capture ownership inspection timed out/,
+    f.bridge(
+      undefined,
+      {
+        TMPDIR: tmp,
+        GJ_CAPTURE_DIR: f.path('other'),
+        GJ_ADMISSION_WAIT_MS: '500',
+      },
+      undefined,
+      2500,
+    ),
+    /another capture admission attempt appears stuck/,
   );
-  assert.equal(existsSync(f.path('captures/.ghostjack-lock')), false);
+  assert.ok(performance.now() - start < 2500);
+  rmSync(f.path('captures'), { recursive: true });
+  mkdirSync(f.path('captures'));
+  const reentry = performance.now();
+  const response = await bridge.api('record/scoped/start', {});
+  assert.equal(response.status, 502);
+  assert.match(
+    (await response.json()).error,
+    /another capture admission attempt appears stuck/,
+  );
+  assert.ok(performance.now() - reentry < 2500);
   holder.stdin.end();
   await closed;
-  await f.bridge(undefined, { TMPDIR: tmp });
+  const resumed = performance.now();
+  await finishRecording(bridge.api);
+  assert.ok(performance.now() - resumed < 4000);
+});
+
+test('ae5c0ce F1 a stalled election probe is killed and reaped', async (t) => {
+  const f = fixture(t);
+  mkdirSync(f.path('bin'));
+  writeFileSync(
+    f.path('bin/perl'),
+    `#!/bin/sh\necho $$ > "$TMPDIR/probe-pid"\nexec sleep 30\n`,
+    { mode: 0o755 },
+  );
+  const child = spawn(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      `
+    import { ownCaptureRoot } from './src/capture-paths.mjs';
+    import { readFileSync } from 'node:fs';
+    try { await ownCaptureRoot(); process.exitCode = 1; }
+    catch (error) {
+      console.log(error.message);
+      const pid = Number(readFileSync(process.env.TMPDIR + '/probe-pid', 'utf8'));
+      try { process.kill(pid, 0); console.log('probe still alive'); process.exitCode = 1; }
+      catch (error) { if (error.code !== 'ESRCH') throw error; console.log('probe reaped'); }
+    }
+  `,
+    ],
+    {
+      cwd: f.path('.'),
+      env: {
+        ...process.env,
+        ...f.env,
+        PATH: f.path('bin') + ':' + process.env.PATH,
+        GJ_ADMISSION_WAIT_MS: '500',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  let output = '';
+  child.stdout.on('data', (data) => (output += data));
+  const timer = setTimeout(() => child.kill('SIGKILL'), 2500);
+  const result = await once(child, 'close');
+  clearTimeout(timer);
+  assert.deepEqual(result, [0, null]);
+  assert.match(output, /another capture admission attempt appears stuck/);
+  assert.match(output, /probe reaped/);
 });
 
 test('GJR-08 review F7 parent traversal after a symlink cannot select the lexical root', async (t) => {

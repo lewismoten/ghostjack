@@ -47,7 +47,7 @@ my ($action, @args) = @ARGV;
 open(my $lock, '<&=3') or die "open capture lock: $!\n";
 # 'probe' takes a shared lock, so it conflicts only with exclusive owners and
 # never with another probe.
-my %modes = (wait => LOCK_EX, try => LOCK_EX | LOCK_NB, probe => LOCK_SH | LOCK_NB, register => LOCK_EX | LOCK_NB);
+my %modes = (try => LOCK_EX | LOCK_NB, probe => LOCK_SH | LOCK_NB, register => LOCK_EX | LOCK_NB);
 exit 73 unless try_lock($lock, $modes{$action} // die "unknown action: $action\n");
 if ($action eq 'register') {
     # fd 3 is the volume lock. fd 4 holds the registration for this generation.
