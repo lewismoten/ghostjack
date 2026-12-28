@@ -3,8 +3,16 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import axe from 'axe-core';
@@ -8339,6 +8347,207 @@ export const reloadCases = [
       assert.equal(posts, 2);
     },
   ],
+  // Q1598: a publish that fails after it began may have played part of the
+  // line. The real bridge runs a stand-in publisher that writes seven marker
+  // bytes to the talk sink and exits 1; its verdict is unknown, not a clean
+  // failure, both live and when a reloaded page resumes the job from its tab
+  // receipt. A failure before any publish keeps the clean wording.
+  ...['before publishing', 'mid-publish', 'mid-publish across a reload'].map(
+    (scenario) => [
+      `Q1598 partial publish: a speech job that fails ${scenario} gets an honest verdict`,
+      async (page) => {
+        const partial = scenario !== 'before publishing';
+        const reload = scenario.endsWith('reload');
+        const bin = await mkdtemp(join(tmpdir(), 'gj-q1598-'));
+        // The publisher holds after its marker bytes while "hold" exists,
+        // so the page can reload with the publish under way.
+        await writeFile(
+          join(bin, 'ffmpeg'),
+          `#!/bin/sh
+dir=$(dirname "$0")
+silent=''
+for arg do
+  test "$arg" = anullsrc=r=16000:cl=mono && silent=1
+  last=$arg
+done
+if test -n "$silent"; then echo >> "$dir/silent-publishes"; exit 0; fi
+case "$last" in
+  *.mix.wav) if test -f "$dir/fail-mix"; then exit 1; fi; : > "$last" ;;
+  *talk-sink.flv)
+    printf Q1598ab >> "$last"
+    while test -f "$dir/hold"; do sleep 0.05; done
+    exit 1 ;;
+  -) ;;
+  *) : > "$last" ;;
+esac
+`,
+        );
+        await writeFile(
+          join(bin, 'say'),
+          `#!/bin/sh
+cat >/dev/null
+while test "$#" -gt 0; do
+  if test "$1" = -o; then output=$2; fi
+  shift
+done
+: > "$output"
+`,
+        );
+        await chmod(join(bin, 'ffmpeg'), 0o755);
+        await chmod(join(bin, 'say'), 0o755);
+        if (!partial) await writeFile(join(bin, 'fail-mix'), '');
+        if (reload) await writeFile(join(bin, 'hold'), '');
+        const saved = ['FFMPEG', 'PATH', 'GJ_SAY_PACE'].map((key) => [
+          key,
+          process.env[key],
+        ]);
+        // The bridge reads these when it starts.
+        process.env.FFMPEG = join(bin, 'ffmpeg');
+        process.env.PATH = `${bin}:${process.env.PATH}`;
+        process.env.GJ_SAY_PACE = 'fast';
+        const until = async (check, what) => {
+          const end = Date.now() + 10_000;
+          while (!(await check())) {
+            assert.ok(Date.now() < end, 'timed out waiting for ' + what);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+        };
+        try {
+          await withBridge(
+            async ({ request, home }) => {
+              const connect = await openApp(page, false, false);
+              const sink = join(home, 'talk-sink.flv');
+              const receipts = [];
+              // Speech goes to the real bridge; everything else is synthetic.
+              await page.route('**/A/api/**', async (route) => {
+                const asked = route.request();
+                const resource = new URL(asked.url()).pathname.slice(
+                  '/A/api/'.length,
+                );
+                if (resource === 'say' || resource.startsWith('say/')) {
+                  const res = await request('/api/' + resource, {
+                    method: asked.method(),
+                    body: asked.postData() ?? undefined,
+                  });
+                  const json = await res.json();
+                  if (resource === 'say') receipts.push(json);
+                  return route.fulfill({ status: res.status, json });
+                }
+                return route.fulfill({
+                  json: { status: cameraStatus, shots: [], voices: [] }[
+                    resource
+                  ] ?? { ok: true },
+                });
+              });
+              const line = 'Synthetic partial line';
+              await page.evaluate(() => {
+                globalThis.probe.nativeSay = true;
+                document.getElementById('token').value = 'q1598-token';
+              });
+              await connect('A');
+              await statusIs(page, /Night vision:/);
+              await page.evaluate((line) => {
+                document.getElementById('sayText').value = line;
+                document.getElementById('sayForm').requestSubmit();
+              }, line);
+              await until(() => receipts.length === 1, 'the speech receipt');
+              const { id } = receipts[0];
+              assert.match(id, /^[0-9a-f]{12}$/);
+              const job = async () => (await request('/api/say/' + id)).json();
+              if (reload) {
+                await until(
+                  async () =>
+                    (await readFile(sink, 'utf8').catch(() => '')) ===
+                    'Q1598ab',
+                  'the marker bytes',
+                );
+                await page.waitForFunction(
+                  (id) => JSON.stringify(sessionStorage).includes(id),
+                  id,
+                );
+                await page.reload();
+                await statusIs(page, /Night vision:/);
+                assert.equal(
+                  await page.locator('#sayStatus').textContent(),
+                  'Back on the line. Checking on the job.',
+                );
+                await rm(join(bin, 'hold'));
+              }
+              await until(
+                async () => (await job()).status === 'failed',
+                'the failed job',
+              );
+              // What the bridge itself reports to the page and to agents.
+              assert.deepEqual(
+                await job(),
+                partial
+                  ? {
+                      id,
+                      status: 'failed',
+                      ahead: -1,
+                      outcome: 'unknown',
+                      error:
+                        'publish interrupted, may have partly played: ffmpeg failed',
+                    }
+                  : { id, status: 'failed', ahead: -1, error: 'ffmpeg failed' },
+              );
+              if (partial) {
+                // Transfer had begun: the seven marker bytes reached the sink.
+                assert.equal(await readFile(sink, 'utf8'), 'Q1598ab');
+              } else {
+                await assert.rejects(readFile(sink), { code: 'ENOENT' });
+                await assert.rejects(readFile(join(bin, 'silent-publishes')), {
+                  code: 'ENOENT',
+                });
+              }
+              await page.clock.runFor(1100);
+              const expected = partial
+                ? 'Speech outcome unknown. publish interrupted, may have partly played: ffmpeg failed.'
+                : "Line's busy. It did not go out (ffmpeg failed).";
+              // A verdict re-enables Speak; then its wording must match.
+              await page.waitForFunction(
+                () => !document.getElementById('sayGo').disabled,
+              );
+              const shown = await page.locator('#sayStatus').textContent();
+              assert.equal(shown, expected);
+              if (partial) assert.ok(!shown.startsWith("Line's busy"), shown);
+              // Like any uncertain verdict, the draft stays for the operator
+              // to judge (a reload has none to keep); the job and its receipt
+              // are finished.
+              if (!reload)
+                assert.equal(await page.locator('#sayText').inputValue(), line);
+              assert.ok(await page.locator('#sayGo').isEnabled());
+              assert.ok(
+                !(
+                  await page.evaluate(() => JSON.stringify(sessionStorage))
+                ).includes(id),
+              );
+              assert.equal(receipts.length, 1);
+            },
+            [],
+            {
+              cameraSource: `
+            import { homedir } from 'node:os';
+            import { join } from 'node:path';
+            export async function talkUrl() {
+              return join(homedir(), 'talk-sink.flv');
+            }
+            export async function move() {}
+            export function status() { return {}; }
+            export async function shutdown() {}
+          `,
+            },
+          );
+        } finally {
+          for (const [key, value] of saved)
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+          await rm(bin, { recursive: true, force: true });
+        }
+      },
+      30_000,
+    ],
+  ),
   [
     'Q1291: speech jobs that fail after Jack out do not accumulate',
     async (page) => {

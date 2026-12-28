@@ -7390,6 +7390,16 @@ async function resumeSay(request, restart = false) {
         snd.sfx.relay();
         if ($('sayText').value.trim() === job.text) $('sayText').value = '';
         return;
+      } else if (s.status === 'failed' && s.outcome === 'unknown') {
+        // The publish had begun when it failed: part of the line may have
+        // played, so this is no clean failure to retry (Q1598).
+        finishSay(
+          job,
+          'Speech outcome unknown.',
+          `Speech outcome unknown. ${sayDetail(s.error || s.status)}.`,
+        );
+        snd.sfx.error();
+        return;
       } else if (s.status === 'failed' || s.status === 'canceled') {
         finishSay(
           job,
