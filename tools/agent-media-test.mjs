@@ -1735,6 +1735,52 @@ test('Q1591 REC can retry a timed-out admission without requesting a stale strea
   assert.equal(streams, 1);
 });
 
+test('Q1592 admission completes while a helper descendant holds stderr open', async (t) => {
+  const f = fixture(t);
+  f.write('arm-stderr-holder', '');
+  // Instrument just the first election probe. The descendant keeps stderr,
+  // drops the election fd and waits until the test releases it.
+  f.write(
+    'src/capture-owners.pl',
+    `use POSIX ();
+if ($ARGV[0] eq 'try' && rename('arm-stderr-holder', 'holding-stderr')) {
+    my $pid = fork() // die "fork: $!";
+    if ($pid == 0) {
+        POSIX::close(3);
+        select(undef, undef, undef, 0.1) while -e 'holding-stderr';
+        exit 0;
+    }
+}
+` + read('src/capture-owners.pl'),
+  );
+  try {
+    await f.bridge(
+      undefined,
+      { GJ_ADMISSION_WAIT_MS: '1000' },
+      undefined,
+      3000,
+    );
+    assert.ok(existsSync(f.path('holding-stderr')));
+    assert.ok(existsSync(f.path('captures/.ghostjack-validated')));
+  } finally {
+    rmSync(f.path('holding-stderr'), { force: true });
+  }
+});
+
+test('Q1592 a failing helper retains its first 4096 diagnostic bytes', async (t) => {
+  const f = fixture(t);
+  f.write('src/capture-owners.pl', 'print STDERR "\\xc3\\xa9" x 3000; exit 1;');
+  const paths = await f.load('capture-paths.mjs');
+  await assert.rejects(paths.ownCaptureRoot(), (error) => {
+    const prefix = 'capture ownership flock failed: ';
+    assert.ok(error.message.startsWith(prefix));
+    const diagnostic = error.message.slice(prefix.length);
+    assert.equal(Buffer.byteLength(diagnostic), 4096);
+    assert.equal(diagnostic, 'é'.repeat(2048));
+    return true;
+  });
+});
+
 test('ae5c0ce F1 a stalled election probe is killed and reaped', async (t) => {
   const f = fixture(t);
   mkdirSync(f.path('bin'));
