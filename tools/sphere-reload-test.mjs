@@ -9292,6 +9292,64 @@ done
       }
     },
   ],
+  ...['dark', 'light'].map((theme) => [
+    `Q1600: a four-line speech error keeps the compact desktop preview usable in ${theme}`,
+    async (page) => {
+      await page.setViewportSize({ width: 900, height: 600 });
+      const { reject } = await openSpeechRace(page);
+      await page.evaluate((theme) => {
+        if (document.documentElement.dataset.theme !== theme)
+          document.getElementById('theme').click();
+      }, theme);
+      const sizes = () =>
+        page.evaluate(() => {
+          const stage = document
+            .getElementById('stage')
+            .getBoundingClientRect();
+          const status = document.getElementById('sayStatus');
+          return {
+            width: stage.width,
+            height: stage.height,
+            statusHeight: status.getBoundingClientRect().height,
+            lineHeight: parseFloat(getComputedStyle(status).lineHeight),
+            scrollWidth: document.documentElement.scrollWidth,
+          };
+        });
+      const before = await sizes();
+      await reject('x'.repeat(4096));
+      assert.match(
+        await page.locator('#sayStatus').textContent(),
+        /^Line's busy\. x+…$/,
+      );
+      const after = await sizes();
+      const at = `900x600 ${theme}`;
+      assert.ok(
+        after.statusHeight >= after.lineHeight * 4 - 1 &&
+          after.statusHeight <= after.lineHeight * 4 + 1,
+        `${at}: diagnostic must exercise the four-line clamp`,
+      );
+      assert.ok(
+        after.width >= before.width * 0.8 &&
+          after.height >= before.height * 0.8,
+        `${at}: preview ${after.width}x${after.height}, was ` +
+          `${before.width}x${before.height}`,
+      );
+      assert.ok(
+        after.width >= 160 && after.height >= 90,
+        `${at}: preview ${after.width}x${after.height}`,
+      );
+      assert.ok(after.scrollWidth <= 900, `${at}: scrolls sideways`);
+      await page.locator('.sayopts summary').click();
+      assert.ok((await page.locator('.sayopts').getAttribute('open')) !== null);
+      await page.addScriptTag({ content: axe.source });
+      const violations = await page.evaluate(async () =>
+        (await window.axe.run('.eyepanel, #sayForm')).violations.map(
+          ({ id }) => id,
+        ),
+      );
+      assert.deepEqual(violations, [], at);
+    },
+  ]),
   ...[
     [400, 'unknown voice', "Line's busy."],
     [504, 'gateway timeout', 'Speech outcome unknown. It may still go out.'],
