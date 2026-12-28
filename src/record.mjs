@@ -24,6 +24,16 @@ export const MAX_SECONDS = Math.max(
 // wall-clock deadline this long after the cap stops the recording through the
 // same bounded path as Stop, so the capture slot is always released.
 export const DEADLINE_GRACE_SECONDS = 5;
+// After Stop's quit request and interrupt, ffmpeg may still be rewriting the
+// MP4 (faststart moves the index to the front, which can take many seconds for
+// a long clip). Keep waiting while the file is still changing; kill only when
+// it has been idle this long, or at the hard ceiling below.
+export const STOP_INTERRUPT_MS = 8000;
+export const STOP_IDLE_MS = 4000;
+export const STOP_CEILING_MS = 180000;
+const STOP_POLL_MS = 250;
+// A camera that stops sending fails after this long without data (microseconds).
+const READ_TIMEOUT_US = 15_000_000;
 // ffmpeg exits 255 after handling SIGINT; it still writes the MP4 trailer.
 const FFMPEG_INTERRUPTED = 255;
 const recs = new Map(); // id -> { id, status, started, seconds, file, proc, capped }
@@ -140,6 +150,8 @@ async function startRecording(attempt, signal) {
       'error',
       '-rtsp_transport',
       'tcp',
+      '-rw_timeout',
+      String(READ_TIMEOUT_US),
       '-i',
       url,
       '-t',
@@ -161,6 +173,7 @@ async function startRecording(attempt, signal) {
       if (r.status !== 'recording') return;
       clearTimeout(r.interruptTimer);
       clearTimeout(r.killTimer);
+      clearInterval(r.growthTimer);
       clearTimeout(r.deadlineTimer);
       r.proc = null;
       r.seconds = Math.round((Date.now() - r.started) / 1000);
@@ -220,11 +233,33 @@ export async function stop(id) {
   if (!r.stopping) {
     r.stopping = true;
     r.proc.stdin.end('q');
+    const stopped = Date.now();
     r.interruptTimer = setTimeout(() => {
       r.interrupted = true;
       r.proc?.kill('SIGINT');
-    }, 8000);
-    r.killTimer = setTimeout(r.forceStop, 10000);
+      // From here, kill only an encoder that has stopped touching the file,
+      // or one that outlives the hard ceiling.
+      const mark = () => {
+        try {
+          const st = statSync(r.file);
+          return `${st.size}:${st.mtimeMs}`;
+        } catch {
+          return '';
+        }
+      };
+      let last = mark();
+      let changed = Date.now();
+      r.growthTimer = setInterval(() => {
+        const now = Date.now();
+        const seen = mark();
+        if (seen !== last) {
+          last = seen;
+          changed = now;
+        }
+        if (now - changed >= STOP_IDLE_MS || now - stopped >= STOP_CEILING_MS)
+          r.forceStop();
+      }, STOP_POLL_MS);
+    }, STOP_INTERRUPT_MS);
   }
   await r.done;
   return view(r);
