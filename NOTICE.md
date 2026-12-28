@@ -1562,3 +1562,7 @@ regression tests.
 
 OpenAI Codex (gpt-6.1-terra) fixed the admission election deadline and added
 regression tests for finding 1 in the review of `ae5c0ce`.
+
+OpenAI Codex (gpt-6.1-sol) made the fake camera's startup deadline configurable
+and allowed reinitialization after shutdown for finding 3 in the review of
+`ae5c0ce`.

@@ -735,6 +735,113 @@ test('72fffaa F11 the entire fake camera startup shares one encoder deadline', a
   }
 });
 
+test('ae5c0ce F3 fake camera startup honors a 50 ms environment deadline', async (t) => {
+  const f = fixture(t);
+  copyFileSync(
+    new URL('tools/fake-camera.mjs', root),
+    f.path('src/fake-camera.mjs'),
+  );
+  f.write('encoder', '#!/bin/sh\nexec sleep 2\n');
+  chmodSync(f.path('encoder'), 0o755);
+  const paths = await f.load('capture-paths.mjs');
+  const release = await paths.ownCaptureRoot();
+  const previous = process.env.GJ_FAKE_CAMERA_STARTUP_MS;
+  try {
+    process.env.GJ_FAKE_CAMERA_STARTUP_MS = '50';
+    const camera = await f.load('fake-camera.mjs', f.path('encoder'));
+    const started = performance.now();
+    await assert.rejects(camera.initialize(), (error) => {
+      assert.equal(error.message, 'fake camera startup deadline exceeded');
+      assert.equal(error.cause.killed, true);
+      assert.equal(error.cause.signal, 'SIGKILL');
+      return true;
+    });
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed >= 45 && elapsed < 1500, `elapsed: ${elapsed} ms`);
+    t.diagnostic(`50 ms startup override: deadline error after ${elapsed} ms`);
+  } finally {
+    if (previous === undefined) delete process.env.GJ_FAKE_CAMERA_STARTUP_MS;
+    else process.env.GJ_FAKE_CAMERA_STARTUP_MS = previous;
+    release();
+  }
+});
+
+test('ae5c0ce F3 fake camera validates startup overrides and preserves explicit timeouts', async (t) => {
+  const f = fixture(t);
+  copyFileSync(
+    new URL('tools/fake-camera.mjs', root),
+    f.path('src/fake-camera.mjs'),
+  );
+  const paths = await f.load('capture-paths.mjs');
+  const release = await paths.ownCaptureRoot();
+  const previous = process.env.GJ_FAKE_CAMERA_STARTUP_MS;
+  const timeouts = [];
+  const original = childProcess.execFile;
+  // A plain replacement avoids execFile's custom promisify implementation.
+  childProcess.execFile = (_cmd, _args, options, done) => {
+    timeouts.push(options.timeout);
+    done(null, '', '');
+  };
+  syncBuiltinESMExports();
+  try {
+    const camera = await f.load('fake-camera.mjs');
+    for (const [value, explicit, expected] of [
+      [undefined, undefined, 30_000],
+      ['', undefined, 30_000],
+      ['invalid', undefined, 30_000],
+      ['0', undefined, 30_000],
+      ['-1', undefined, 30_000],
+      ['Infinity', undefined, 30_000],
+      ['NaN', undefined, 30_000],
+      ['60000', undefined, 60_000],
+      ['60000', 500, 500],
+    ]) {
+      if (value === undefined) delete process.env.GJ_FAKE_CAMERA_STARTUP_MS;
+      else process.env.GJ_FAKE_CAMERA_STARTUP_MS = value;
+      timeouts.length = 0;
+      await camera.initialize(explicit);
+      assert.equal(timeouts.length, 5);
+      assert.ok(timeouts[0] > expected - 100, `override: ${value}`);
+      assert.ok(
+        timeouts.every((timeout) => timeout > 0 && timeout <= expected),
+      );
+    }
+  } finally {
+    childProcess.execFile = original;
+    syncBuiltinESMExports();
+    if (previous === undefined) delete process.env.GJ_FAKE_CAMERA_STARTUP_MS;
+    else process.env.GJ_FAKE_CAMERA_STARTUP_MS = previous;
+    release();
+  }
+});
+
+test('ae5c0ce F3 fake camera reinitializes after shutdown and serves fresh media', async (t) => {
+  const f = fixture(t);
+  copyFileSync(
+    new URL('tools/fake-camera.mjs', root),
+    f.path('src/fake-camera.mjs'),
+  );
+  f.write('encoder', '#!/bin/sh\nfor out do :; done\nprintf done > "$out"\n');
+  chmodSync(f.path('encoder'), 0o755);
+  const paths = await f.load('capture-paths.mjs');
+  const release = await paths.ownCaptureRoot();
+  const camera = await f.load('fake-camera.mjs', f.path('encoder'));
+  try {
+    await camera.initialize();
+    await camera.shutdown();
+    for (const file of Object.values(camera.files)) rmSync(file);
+    await camera.initialize();
+    for (const file of Object.values(camera.files))
+      assert.equal(readFileSync(file, 'utf8'), 'done');
+    assert.equal((await camera.snapshot()).toString(), 'done');
+    assert.equal((await camera.snapshot('p1')).toString(), 'done');
+    assert.equal(readFileSync(await camera.streamUrl(), 'utf8'), 'done');
+  } finally {
+    await camera.shutdown();
+    release();
+  }
+});
+
 test('72fffaa F11 the bridge serves startup status and reaps the fake encoder on shutdown', async (t) => {
   const f = fixture(t);
   copyFileSync(
