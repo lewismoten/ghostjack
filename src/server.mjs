@@ -29,6 +29,7 @@ import * as speech from './say.mjs';
 import * as rec from './record.mjs';
 import * as media from './media.mjs';
 import * as asker from './ask.mjs';
+import { ownCaptureRoot } from './capture-paths.mjs';
 
 const PORT = Number(process.env.PORT) || 8787;
 const HOST = process.env.HOST || '127.0.0.1';
@@ -1438,7 +1439,13 @@ function serveStatic(req, res, pathname) {
   res.end(readFileSync(file));
 }
 
+let captureRootReady = false;
 const server = createServer(async (req, res) => {
+  if (!captureRootReady) {
+    res.writeHead(503);
+    res.end();
+    return;
+  }
   const url = new URL(req.url, 'http://x');
   cors(req, res);
   if (req.method === 'OPTIONS') {
@@ -1867,6 +1874,7 @@ const server = createServer(async (req, res) => {
 });
 
 let stopping = false;
+let releaseCaptureRoot;
 async function stop() {
   if (stopping) return;
   stopping = true;
@@ -1878,6 +1886,7 @@ async function stop() {
     media.cleanup(),
     camera.shutdown(),
   ]);
+  releaseCaptureRoot?.();
   if (Object.values(aim.moveTimers).some((timer) => timer.graceGiven)) {
     try {
       persistAim(aim, true);
@@ -1893,8 +1902,15 @@ async function stop() {
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);
 
-server.listen(PORT, HOST, () => {
+server.listen(PORT, HOST, async () => {
+  try {
+    releaseCaptureRoot = await ownCaptureRoot();
+  } catch (error) {
+    console.error(`cannot own capture root: ${error.message}`);
+    process.exit(1);
+  }
   rec.sweep();
   media.sweep?.();
+  captureRootReady = true;
   console.log(`Ghost Jack bridge on http://${HOST}:${PORT}`);
 });
