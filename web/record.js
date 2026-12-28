@@ -4,9 +4,10 @@ import * as tape from './tape.js';
 
 const CAP_FALLBACK = 600; // seconds, same as the bridge's default
 const DOWNLOAD_ATTEMPTS = 3;
-// A clip download that delivers no headers or body bytes for this long is
-// abandoned (and retried). A slow download that keeps making progress is not.
+// Bound both inactivity and the entire fetch/body read. Progress can extend
+// the idle timer, but a trickling response must eventually release REC too.
 const DOWNLOAD_IDLE_MS = 30000;
+const DOWNLOAD_MAX_MS = 5 * 60 * 1000;
 
 // Only the owning tab journals its handles. A connection that is still
 // finishing a Stop shares the same entries and locks with its successor.
@@ -17,9 +18,9 @@ function clipJournal(address) {
   const clips = new Set();
   try {
     const saved = JSON.parse(sessionStorage.getItem(key)) || [];
-    for (const { id, attempt, finish } of saved) {
+    for (const { id, attempt, finish, ready, capped, retryRequired } of saved) {
       if (typeof id === 'string' && /^[0-9a-f]{12}$/.test(id))
-        clips.add({ id, finish });
+        clips.add({ id, finish, ready, capped, retryRequired });
       else if (typeof attempt === 'string' && /^[\w-]{1,64}$/.test(attempt))
         clips.add({ attempt, finish });
     }
@@ -32,7 +33,10 @@ function clipJournal(address) {
       if (clips.size)
         sessionStorage.setItem(
           key,
-          JSON.stringify([...clips], ['id', 'attempt', 'finish']),
+          JSON.stringify(
+            [...clips],
+            ['id', 'attempt', 'finish', 'ready', 'capped', 'retryRequired'],
+          ),
         );
       else sessionStorage.removeItem(key);
     } catch {
@@ -104,20 +108,23 @@ export function createRecorder({ address, api, video, isLive, on }) {
   async function download(c, capped) {
     const path = '/api/record/' + c.id;
     const controller = new AbortController();
-    let r, blob, reader, timer, stall;
-    const stalled = new Promise((_, reject) => (stall = reject));
-    stalled.catch(() => {});
-    // Every step races the inactivity bound, which restarts on each chunk.
+    let r, blob, reader, timer, expire;
+    const expired = new Promise((_, reject) => (expire = reject));
+    const fail = (message) => {
+      const e = Object.assign(new Error(message), { retryable: true });
+      controller.abort(e);
+      expire(e);
+    };
+    const deadline = setTimeout(
+      () => fail('the download exceeded its deadline'),
+      DOWNLOAD_MAX_MS,
+    );
+    // Race every step even when a synthetic or interrupted fetch ignores
+    // abort. Only the inactivity timer restarts on each body chunk.
     const idle = (step) => {
       clearTimeout(timer);
-      timer = setTimeout(() => {
-        const e = Object.assign(new Error('the download stalled'), {
-          retryable: true,
-        });
-        controller.abort(e);
-        stall(e);
-      }, DOWNLOAD_IDLE_MS);
-      return Promise.race([step, stalled]);
+      timer = setTimeout(() => fail('the download stalled'), DOWNLOAD_IDLE_MS);
+      return Promise.race([step, expired]);
     };
     try {
       r = await idle(
@@ -135,11 +142,13 @@ export function createRecorder({ address, api, video, isLive, on }) {
         type: r.headers.get('Content-Type') || 'video/mp4',
       });
     } catch (e) {
+      controller.abort(e);
       reader?.cancel().catch(() => {});
       e.retryable ??= true; // network or interrupted response body
       throw e;
     } finally {
       clearTimeout(timer);
+      clearTimeout(deadline);
     }
     const result = await save(
       blob,
@@ -178,9 +187,14 @@ export function createRecorder({ address, api, video, isLive, on }) {
       }
       capped ||= state.capped;
     }
+    // A completed clip is distinct from an active capture. Keep its ID and
+    // metadata until saved, including across exhausted retries and reloads.
+    c.ready = true;
+    c.capped ||= capped;
+    persist();
     for (let attempt = 1; ; attempt++) {
       try {
-        const result = await download(c, capped);
+        const result = await download(c, c.capped);
         on.end(result);
         return result;
       } catch (e) {
@@ -188,7 +202,8 @@ export function createRecorder({ address, api, video, isLive, on }) {
           // Keep the journal entry for reload recovery and explicit Retrieve,
           // but do not let status polling restart the exhausted retry loop.
           c.retryRequired = true;
-          e.retryDownload = () => retryDownload(c, capped);
+          persist();
+          e.retryDownload = () => retryDownload(c, c.capped);
           throw e;
         }
         await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
@@ -230,7 +245,9 @@ export function createRecorder({ address, api, video, isLive, on }) {
       c.busy = true;
       updateControls();
       try {
-        if (c.attempt) {
+        if (c.ready) {
+          await collect(c, false);
+        } else if (c.attempt) {
           const state = await reconcileStart(c);
           if (state) await follow(c, state);
           else forget(c);
@@ -356,6 +373,10 @@ export function createRecorder({ address, api, video, isLive, on }) {
   }
   async function start() {
     if (cur || starting || detached || [...clips].some((c) => c.busy)) return;
+    // REC on a completed, uncollected clip is an explicit retry. Starting a
+    // replacement could otherwise age the original out of bridge retention.
+    if ([...clips].some((c) => c.ready || c.retryRequired))
+      return restore({ manual: true });
     starting = true;
     const attempt = crypto.getRandomValues(new Uint32Array(4)).join('-');
     const c = { attempt, busy: true };

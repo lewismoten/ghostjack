@@ -1609,3 +1609,8 @@ recovery, and saved-shot validation); e7274a3 was missing its itemized credit.
 OpenAI Codex fixed Q1603's late sphere calibration adoption and added offline
 browser regressions for pose persistence, aim publishing, limits text,
 same-address reconnect, and preservation of an authoritative calibration.
+
+OpenAI Codex fixed Q1604's recording recovery by persisting completed clip
+handles, bounding the entire download, and making REC retry an uncollected
+clip. Synthetic browser regressions cover stalled and endlessly trickling
+bodies, retained bridge files, transient 503 recovery, and later recordings.

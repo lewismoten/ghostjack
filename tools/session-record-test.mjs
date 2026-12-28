@@ -157,12 +157,17 @@ async function slowClipFixture(page, body) {
     const original = window.fetch;
     probe.clipCalls = [];
     probe.body = body;
+    probe.startIds = [];
+    probe.files = [];
+    probe.canceledBodies = 0;
     let active = null;
     window.fetch = async (url, opts = {}) => {
       const path = new URL(url).pathname;
       if (!path.includes('/api/record')) return original(url, opts);
       if (path === '/A/api/record/scoped/start') {
-        active = 'aaaaaaaaaaaa';
+        active = probe.startIds.length ? 'bbbbbbbbbbbb' : 'aaaaaaaaaaaa';
+        probe.startIds.push(active);
+        probe.files.push(active);
         return Response.json(
           { id: active, status: 'recording', seconds: 0, max: 600 },
           { status: 202 },
@@ -178,7 +183,12 @@ async function slowClipFixture(page, body) {
         return Response.json({ id: 'aaaaaaaaaaaa', status: 'ready' });
       }
       probe.clipCalls.push([opts.method ?? 'GET', path]);
-      if (opts.method === 'DELETE') return Response.json({});
+      if (opts.method === 'DELETE') {
+        probe.files = probe.files.filter((id) => !path.endsWith(id));
+        return Response.json({});
+      }
+      if (probe.body === '503' && probe.clipCalls.length === 1)
+        return Response.json({ error: 'try again' }, { status: 503 });
       const enc = new TextEncoder();
       let sent = 0;
       const stream =
@@ -187,18 +197,34 @@ async function slowClipFixture(page, body) {
               start(controller) {
                 controller.enqueue(new Uint8Array(16));
               }, // and never closes
+              cancel() {
+                probe.canceledBodies++;
+              },
             })
-          : probe.body === 'trickle'
+          : probe.body === 'endless trickle'
             ? new ReadableStream({
-                // Eight chunks, 20 s apart: 160 s in all, each gap inside
-                // the inactivity bound.
-                async pull(controller) {
-                  await new Promise((resolve) => setTimeout(resolve, 20000));
-                  if (sent === 8) return controller.close();
-                  controller.enqueue(enc.encode(`chunk${sent++};`));
+                start(controller) {
+                  this.timer = setInterval(
+                    () => controller.enqueue(enc.encode('partial;')),
+                    20000,
+                  );
+                },
+                cancel() {
+                  clearInterval(this.timer);
+                  probe.canceledBodies++;
                 },
               })
-            : enc.encode('synthetic clip');
+            : probe.body === 'trickle'
+              ? new ReadableStream({
+                  // Eight chunks, 20 s apart: 160 s in all, each gap inside
+                  // the inactivity bound.
+                  async pull(controller) {
+                    await new Promise((resolve) => setTimeout(resolve, 20000));
+                    if (sent === 8) return controller.close();
+                    controller.enqueue(enc.encode(`chunk${sent++};`));
+                  },
+                })
+              : enc.encode('synthetic clip');
       return new Response(stream, {
         headers: {
           'Content-Type': 'video/mp4',
@@ -226,6 +252,103 @@ const gets = (page) =>
   );
 
 const cases = [
+  ...['stall', 'endless trickle'].map((body) => [
+    `Q1604 ${body} releases REC and retains the completed clip for retry`,
+    async (page) => {
+      await slowClipFixture(page, body);
+      assert.ok(await button(page, 'Stop REC').isDisabled());
+      // Even a body that keeps supplying bytes has a total deadline. Three
+      // bounded attempts must release the UI without saving partial bytes.
+      for (let n = 0; n < 100 && !(await page.locator('#rec').isEnabled()); n++)
+        await page.clock.runFor(10000);
+      assert.ok(await button(page, 'REC').isEnabled());
+      assert.deepEqual(await savedClips(page), []);
+      assert.equal(await gets(page), 3);
+      assert.deepEqual(
+        await page.evaluate(() => ({
+          starts: probe.startIds,
+          files: probe.files,
+          canceled: probe.canceledBodies,
+          journal: JSON.parse(
+            sessionStorage.getItem('gm-record:' + location.origin + '/A'),
+          ).map(({ id }) => id),
+        })),
+        {
+          starts: [owned],
+          files: [owned],
+          canceled: 3,
+          journal: [owned],
+        },
+      );
+      await page.clock.runFor(30000);
+      assert.equal(await gets(page), 3); // polling cannot restart the loop
+      await button(page, 'Retrieve clip').waitFor();
+      await button(page, 'Retry clip download').waitFor();
+      await page.evaluate(() => (probe.body = 'whole'));
+      // REC must retry the pending clip instead of replacing its handle.
+      await button(page, 'REC').press('Enter');
+      await page.waitForFunction(() =>
+        document.querySelector('#tapeList video'),
+      );
+      assert.deepEqual(await savedClips(page), ['synthetic clip']);
+      assert.equal(await gets(page), 4);
+      assert.deepEqual(await page.evaluate(() => probe.startIds), [owned]);
+      await page.waitForFunction(() => probe.files.length === 0);
+      assert.ok(await button(page, 'Retrieve clip').isHidden());
+      assert.equal(await button(page, 'Retry clip download').count(), 0);
+    },
+    30000,
+  ]),
+  [
+    'Q1604 one 503 retries the same clip once and leaves the next REC independent',
+    async (page) => {
+      await slowClipFixture(page, '503');
+      assert.deepEqual(await savedClips(page), []);
+      assert.deepEqual(await page.evaluate(() => probe.files), [owned]);
+      await page.clock.runFor(1500);
+      await page.waitForFunction(() =>
+        document.querySelector('#tapeList video'),
+      );
+      assert.deepEqual(await savedClips(page), ['synthetic clip']);
+      await page.waitForFunction(() => probe.files.length === 0);
+      assert.deepEqual(
+        await page.evaluate(() => probe.clipCalls),
+        ['GET', 'GET', 'DELETE'].map((method) => [
+          method,
+          '/A/api/record/aaaaaaaaaaaa',
+        ]),
+      );
+      assert.equal(
+        await page.evaluate(() =>
+          sessionStorage.getItem('gm-record:' + location.origin + '/A'),
+        ),
+        null,
+      );
+      await button(page, 'REC').press('Enter');
+      await button(page, 'Stop REC').waitFor();
+      await page.clock.runFor(6000);
+      assert.deepEqual(await page.evaluate(() => probe.startIds), [
+        owned,
+        other,
+      ]);
+      assert.equal(await gets(page), 2);
+      assert.ok(await button(page, 'Stop REC').isEnabled());
+      await button(page, 'Stop REC').press('Enter');
+      await page.waitForFunction(() => probe.files.length === 0);
+      assert.deepEqual(await savedClips(page), [
+        'synthetic clip',
+        'synthetic clip',
+      ]);
+      assert.deepEqual(
+        await page.evaluate(() => probe.clipCalls.slice(3)),
+        ['GET', 'DELETE'].map((method) => [
+          method,
+          '/A/api/record/bbbbbbbbbbbb',
+        ]),
+      );
+      assert.ok(await button(page, 'REC').isEnabled());
+    },
+  ],
   [
     '8388996-F4 a stalled clip body releases REC across same-address reconnection',
     async (page) => {
@@ -761,7 +884,7 @@ const cases = [
   ]),
 
   [
-    'Q1089 capped download failure resets REC and permits a fresh start',
+    'Q1089 capped failure resets REC and retrieves the old clip before a fresh start',
     async (page) => {
       const connect = await openApp(page, false, false);
       await page.evaluate(() => {
@@ -773,18 +896,20 @@ const cases = [
           }
           if (url.endsWith('/api/record'))
             return Response.json({ recording: false });
-          if (url.endsWith('/api/record/aaaaaaaaaaaa'))
-            return Response.json(
-              { error: 'clip unavailable' },
-              { status: 500 },
-            );
+          if (url.endsWith('/api/record/aaaaaaaaaaaa')) {
+            if (options?.method === 'DELETE') return Response.json({});
+            probe.downloads = (probe.downloads ?? 0) + 1;
+            return probe.clipReady
+              ? new Response('recovered capped clip')
+              : Response.json({ error: 'clip unavailable' }, { status: 500 });
+          }
           return original(url, options);
         };
       });
       await connect('A');
       await page.locator('#rec').click();
       await page.waitForFunction(() => probe.starts === 1);
-      // Poll interval (3s) detects the mismatch, then finishBridge retries
+      // Poll interval (3s) detects the mismatch, then collection retries
       // the failing download DOWNLOAD_ATTEMPTS times with 1s/2s backoff
       // before giving up (Q1095) -- advance well past that total.
       await page.clock.runFor(9000);
@@ -794,6 +919,15 @@ const cases = [
           'false',
       );
       assert.equal(await page.locator('#rec').textContent(), 'REC');
+      assert.equal(await page.evaluate(() => probe.downloads), 3);
+      await page.evaluate(() => (probe.clipReady = true));
+      await page.locator('#rec').click();
+      await page.waitForFunction(() =>
+        document.querySelector('#tapeList video'),
+      );
+      assert.deepEqual(await savedClips(page), ['recovered capped clip']);
+      assert.equal(await page.evaluate(() => probe.downloads), 4);
+      assert.equal(await page.evaluate(() => probe.starts), 1);
       await page.locator('#rec').click();
       await page.waitForFunction(() => probe.starts === 2);
     },
