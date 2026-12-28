@@ -269,17 +269,23 @@ function lockHelper(args, deadline, ...fds) {
       timeout: ms,
       killSignal: 'SIGKILL',
     });
-    let stderr = '';
+    const stderr = Buffer.alloc(4096);
+    let size = 0;
     child.stderr.on('data', (data) => {
-      if (stderr.length < 4096)
-        stderr += data.toString().slice(0, 4096 - stderr.length);
+      size += data.copy(stderr, size);
     });
     child.once('error', reject);
-    child.once('close', (code, signal) => {
-      if (signal === 'SIGKILL' || performance.now() >= deadline)
-        reject(timeoutError());
-      else if (code !== 0 && stderr) reject(flockFailure(stderr.trim()));
-      else resolve(code ?? signal);
+    child.once('exit', (code, signal) => {
+      const timedOut = signal === 'SIGKILL' || performance.now() >= deadline;
+      // Let this I/O turn deliver pending stderr, then close our end even if a
+      // descendant of the reaped helper still holds the writer.
+      setImmediate(() => {
+        child.stderr.destroy();
+        if (timedOut) reject(timeoutError());
+        else if (code !== 0 && size)
+          reject(flockFailure(stderr.toString('utf8', 0, size).trim()));
+        else resolve(code ?? signal);
+      });
     });
   });
 }
