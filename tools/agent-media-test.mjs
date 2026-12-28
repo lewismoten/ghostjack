@@ -738,6 +738,105 @@ test('72fffaa F10 accepted and refused path locks live and expire with the fixtu
   assert.equal(existsSync(namespace), false);
 });
 
+test('Q1590 elections clean removed roots while preserving existing, held and unknown locks', async (t) => {
+  const f = fixture(t);
+  const locks = f.path('ghostjack-capture-locks-' + process.getuid());
+  mkdirSync(locks, { mode: 0o700 });
+  const seed = (root, record = `ghostjack-root-v1\n${root}`) => {
+    const key = createHash('sha256').update(root).digest('hex');
+    const file = join(locks, key + '.ghostjack-lock');
+    writeFileSync(file, record);
+    return file;
+  };
+  const dead = [0, 1, 2].map((i) => seed(f.path('removed-' + i)));
+  mkdirSync(f.path('retained-root'));
+  const existing = seed(f.path('retained-root'));
+  const unknown = seed(f.path('unknown'), '');
+  const mismatched = seed(
+    f.path('mismatched'),
+    `ghostjack-root-v1\n${f.path('different')}`,
+  );
+  const held = seed(f.path('held-removed'));
+  const holder = spawn(
+    'perl',
+    [
+      '-MFcntl=:flock',
+      '-e',
+      'open(my $fd, "+<", $ARGV[0]) or die $!; flock($fd, LOCK_EX | LOCK_NB) or die $!; $|=1; print "ready\\n"; <STDIN>;',
+      held,
+    ],
+    { stdio: ['pipe', 'pipe', 'pipe'] },
+  );
+  const closed = once(holder, 'close');
+  try {
+    await Promise.race([
+      once(holder.stdout, 'data'),
+      closed.then(() => assert.fail('fixture exited before locking the file')),
+    ]);
+    await f.bridge();
+    for (const file of dead) assert.equal(existsSync(file), false);
+    for (const file of [existing, held, unknown, mismatched])
+      assert.equal(existsSync(file), true);
+    holder.stdin.end();
+    assert.deepEqual(await closed, [0, null]);
+    await f.bridge(undefined, { GJ_CAPTURE_DIR: f.path('next') });
+    assert.equal(
+      existsSync(held),
+      false,
+      'an idle removed root is now retired',
+    );
+    for (const file of [existing, unknown, mismatched])
+      assert.equal(existsSync(file), true);
+  } finally {
+    holder.kill('SIGKILL');
+    await closed;
+  }
+});
+
+test('Q1590 a refused root records its path for cleanup after removal', async (t) => {
+  const f = fixture(t);
+  const bridge = await f.bridge();
+  const child = f.path('captures/child');
+  await assert.rejects(
+    f.bridge(undefined, { GJ_CAPTURE_DIR: child }),
+    /overlapping capture root is already owned/,
+  );
+  const root = realpathSync(child);
+  const key = createHash('sha256').update(root).digest('hex');
+  const file = f.path(
+    'ghostjack-capture-locks-' +
+      process.getuid() +
+      '/' +
+      key +
+      '.ghostjack-lock',
+  );
+  assert.equal(readFileSync(file, 'utf8'), `ghostjack-root-v1\n${root}`);
+  assert.equal(existsSync(file + '.owner'), false);
+  await f.bridge(undefined, { GJ_CAPTURE_DIR: f.path('other') });
+  assert.equal(existsSync(file), true, 'the refused root still exists');
+  await bridge.stop();
+  rmSync(child, { recursive: true });
+  await f.bridge(undefined, { GJ_CAPTURE_DIR: f.path('last') });
+  assert.equal(existsSync(file), false);
+});
+
+test('Q1590 cleanup bounds each election and drains a stale backlog over later elections', async (t) => {
+  const f = fixture(t);
+  const locks = f.path('ghostjack-capture-locks-' + process.getuid());
+  mkdirSync(locks, { mode: 0o700 });
+  const files = Array.from({ length: 40 }, (_, i) => {
+    const root = f.path('removed-' + i);
+    const key = createHash('sha256').update(root).digest('hex');
+    const file = join(locks, key + '.ghostjack-lock');
+    writeFileSync(file, `ghostjack-root-v1\n${root}`);
+    return file;
+  });
+  for (const remaining of [24, 8, 0]) {
+    await f.bridge(undefined, { GJ_CAPTURE_DIR: f.path('root-' + remaining) });
+    assert.equal(files.filter((file) => existsSync(file)).length, remaining);
+  }
+});
+
 test('72fffaa F11 fake camera yields during generation and awaits all five exits', async (t) => {
   const f = fixture(t);
   copyFileSync(

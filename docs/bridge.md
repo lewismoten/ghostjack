@@ -407,3 +407,5 @@ that private temporary directory. Future admissions recreate them. Leave the
 volume markers and validation records with their capture directories. Removing a
 path lock while a participant has it open can let two processes lock different
 inodes for the same path.
+
+Elections opportunistically prune idle locks whose recorded roots are gone.

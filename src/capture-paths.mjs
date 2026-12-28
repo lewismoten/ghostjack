@@ -6,6 +6,7 @@ import {
   constants,
   fstatSync,
   fsyncSync,
+  ftruncateSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -103,8 +104,14 @@ export async function ownCaptureRoot() {
     try {
       await waitForElection(election);
       const deadline = performance.now() + ADMISSION_TIMEOUT_MS;
-      if (current.dirFd === null)
-        await flock(openSync(key, createFlags, 0o600), acquired, deadline);
+      if (current.dirFd === null) {
+        const fd = openSync(key, createFlags, 0o600);
+        await flock(fd, acquired, deadline);
+        // A hash alone cannot identify a removed root. Keep its path on the
+        // locked inode, including when admission later refuses this root.
+        ftruncateSync(fd, 0);
+        writeFileSync(fd, `ghostjack-root-v1\n${canonicalRoot}`);
+      }
       await assertNoAncestorOwner(locks, deadline);
       if (realpathSync.native(canonicalRoot) !== canonicalRoot)
         throw new Error('capture root changed during admission');
