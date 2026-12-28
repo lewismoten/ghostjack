@@ -293,6 +293,9 @@ regression tests.
 OpenAI Codex (gpt-6.2-astra) contributed the Q942–Q951 panorama, Sweep, and
 sphere view fixes and regression tests.
 
+OpenAI Codex (gpt-6.1-terra) corrected the Q947 read-only aim test. OpenAI
+Codex contributed the GJR-05–07 bridge fixes and regression tests.
+
 OpenAI Codex (GPT-6; exact model ID unavailable in this session) contributed
 partial fixes for the Q952–Q969 strip scan review.
 

@@ -162,7 +162,7 @@ await runSphereTests(
         await room(page, { pan: -174, tilt: -20 });
         await openView(page);
         await page.evaluate((failure) => {
-          if (failure === 'travel') globalThis.probe.travelStatus = 503;
+          if (failure === 'travel') globalThis.probe.travelStatus = 429;
           else {
             const draw = CanvasRenderingContext2D.prototype.drawImage;
             CanvasRenderingContext2D.prototype.drawImage = function (...args) {
@@ -198,6 +198,38 @@ await runSphereTests(
           );
       },
     ]),
+    [
+      'Q944: uncertain travel stops Sweep and reports unknown position',
+      async (page) => {
+        await room(page, { pan: -174, tilt: -20 });
+        await openView(page);
+        await page.evaluate(() => (globalThis.probe.travelStatus = 503));
+        const snapshots = await page.evaluate(() => globalThis.probe.snapshots);
+        await startSweep(page);
+        await page.waitForFunction(() =>
+          document.body.textContent.includes(
+            'Travel reply lost. Position unknown.',
+          ),
+        );
+        const before = await page.evaluate(() => ({
+          travels: globalThis.probe.travelRequests.length,
+          moves: globalThis.probe.moves,
+          snapshots: globalThis.probe.snapshots,
+        }));
+        assert.equal(before.travels, 1);
+        assert.equal(before.moves, 0);
+        assert.equal(before.snapshots, snapshots);
+        await page.clock.fastForward(10000);
+        assert.deepEqual(
+          await page.evaluate(() => ({
+            travels: globalThis.probe.travelRequests.length,
+            moves: globalThis.probe.moves,
+            snapshots: globalThis.probe.snapshots,
+          })),
+          before,
+        );
+      },
+    ],
     [
       'Q946: Stop settles an accepted Sweep trip and ordinary pictures paint again',
       async (page) => {
@@ -306,6 +338,21 @@ await runSphereTests(
         const errors = [];
         page.on('pageerror', (error) => errors.push(error.message));
         await page.evaluate(() => {
+          const add = EventTarget.prototype.addEventListener;
+          globalThis.probe.placeListeners = 0;
+          EventTarget.prototype.addEventListener = function (
+            type,
+            listener,
+            options,
+          ) {
+            if (
+              (this === window || this === window.visualViewport) &&
+              (type === 'resize' || type === 'scroll') &&
+              listener?.name === 'schedulePlace'
+            )
+              globalThis.probe.placeListeners++;
+            return add.call(this, type, listener, options);
+          };
           const get = HTMLCanvasElement.prototype.getContext;
           globalThis.probe.glAttempts = 0;
           HTMLCanvasElement.prototype.getContext = function (type, ...options) {
@@ -316,9 +363,13 @@ await runSphereTests(
             return get.call(this, type, ...options);
           };
         });
+        const listeners = await page.evaluate(
+          () => globalThis.probe.placeListeners,
+        );
+        await page.locator('#keySphere').focus();
         for (let i = 0; i < 2; i++) {
           const before = await page.evaluate(() => globalThis.probe.glAttempts);
-          await click(page, '#keySphere');
+          await page.keyboard.press('Enter');
           await page.waitForFunction(
             (n) =>
               globalThis.probe.glAttempts > n &&
@@ -327,6 +378,10 @@ await runSphereTests(
             before,
           );
           assert.equal(await page.locator('.sphereview:visible').count(), 0);
+          assert.equal(
+            await page.evaluate(() => globalThis.probe.placeListeners),
+            listeners,
+          );
           assert.equal(
             await page.locator('#keySphere').getAttribute('aria-pressed'),
             'false',
