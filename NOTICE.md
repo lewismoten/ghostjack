@@ -1602,3 +1602,8 @@ browser regressions for four-line speech errors in both themes.
 
 OpenAI Codex fixed Q1601's failed-save naming form regression and added browser
 tests that preserve the entered name and real error through rollback and retry.
+
+OpenAI Codex fixed Q1604's recording recovery by persisting completed clip
+handles, bounding the entire download, and making REC retry an uncollected
+clip. Synthetic browser regressions cover stalled and endlessly trickling
+bodies, retained bridge files, transient 503 recovery, and later recordings.
