@@ -44,6 +44,12 @@ stream, digital zoom and speech; it is not included. Speech uses the macOS
 `say` command and the voices installed on your Mac; they are not included
 either.
 
+## Perl
+
+The bridge uses Perl's core `Fcntl` module to acquire kernel advisory locks on
+inherited file descriptors. Perl is supplied by the operator's system and is
+not included in this repository.
+
 ## whisper.cpp and Whisper models
 
 The optional local transcription in `src/ask.mjs` uses `whisper-cli` from
@@ -1530,3 +1536,8 @@ OpenAI Codex (GPT-6; exact model ID unavailable in session) fixed the four HIGH
 GJR-08 ownership review findings: canonical capture paths, overlapping roots,
 ownership-gated movement recovery and safe legacy cutover, with regression
 tests.
+
+OpenAI Codex contributed the GJR-08 capture-root implementation and regression
+tests.
+
+OpenAI Codex fixed GJR-08 review findings 5–12 and added regression tests.

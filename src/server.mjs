@@ -1454,11 +1454,6 @@ function serveStatic(req, res, pathname) {
 
 let captureRootReady = false;
 const server = createServer(async (req, res) => {
-  if (!captureRootReady) {
-    res.writeHead(503);
-    res.end();
-    return;
-  }
   const url = new URL(req.url, 'http://x');
   cors(req, res);
   if (req.method === 'OPTIONS') {
@@ -1468,6 +1463,8 @@ const server = createServer(async (req, res) => {
   try {
     if (!url.pathname.startsWith('/api/'))
       return serveStatic(req, res, url.pathname);
+    if (!captureRootReady)
+      return json(res, 503, { error: 'capture root is starting' });
     if (url.pathname === '/api/hello')
       return json(res, 200, { name: 'ghostjack-bridge', ok: true });
     if (!authorized(req)) return json(res, 401, { error: 'token needed' });
@@ -1931,6 +1928,7 @@ server.listen(PORT, HOST, async () => {
     if (aim.openMoves.length) commitAim(aim);
     recoverMovementGuard();
     recoverDispatches();
+    await camera.initialize?.();
   } catch (error) {
     console.error(`cannot own capture root: ${error.message}`);
     process.exit(1);
