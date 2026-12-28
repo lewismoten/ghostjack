@@ -550,6 +550,62 @@ test('72fffaa F4 all simultaneous siblings can own children of a retired root', 
   }
 });
 
+test(
+  'ae5c0ce F5 simultaneous parent and child capture roots elect exactly one owner',
+  { timeout: 10000 },
+  async (t) => {
+    const f = fixture(t);
+    for (let round = 0; round < 12; round++) {
+      const parent = mkdtempSync(f.path('captures/round-'));
+      const contenders = [parent, join(parent, 'child')].map((dir) =>
+        rootContender(t, f, dir),
+      );
+      try {
+        await Promise.all(
+          contenders.map(async (c) => {
+            const message = await Promise.race([
+              once(c.child, 'message').then(([message]) => message),
+              c.closed.then(() => assert.fail(c.error())),
+            ]);
+            assert.equal(message, 'entered');
+          }),
+        );
+        // Both processes have imported their roots before either may acquire.
+        // Alternate dispatch order without imposing an election winner.
+        const outcomes = Promise.all(
+          contenders.map((c) =>
+            Promise.race([
+              once(c.child, 'message').then(([message]) => message),
+              c.closed.then(() => 'refused'),
+            ]),
+          ),
+        );
+        for (const c of round % 2 ? [...contenders].reverse() : contenders)
+          c.child.send('acquire');
+        const results = await outcomes;
+        assert.deepEqual(
+          [...results].sort(),
+          ['owned', 'refused'],
+          `round ${round + 1}: exactly one overlapping root must own`,
+        );
+        const loser = contenders[results.indexOf('refused')];
+        assert.deepEqual(await loser.closed, [1, null], loser.error());
+        assert.equal(
+          loser.error().trim(),
+          'overlapping capture root is already owned by a running bridge',
+        );
+        const winner = contenders[results.indexOf('owned')];
+        winner.child.send('release');
+        assert.deepEqual(await winner.closed, [0, null], winner.error());
+      } finally {
+        for (const c of contenders) c.child.kill('SIGKILL');
+        await Promise.all(contenders.map((c) => c.closed));
+        rmSync(parent, { recursive: true, force: true });
+      }
+    }
+  },
+);
+
 test('72fffaa F5 symlink parent traversal selects the native root for existing and missing tails', (t) => {
   const f = fixture(t);
   mkdirSync(f.path('shape/sub'), { recursive: true });

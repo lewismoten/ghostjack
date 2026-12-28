@@ -1562,3 +1562,6 @@ regression tests.
 
 OpenAI Codex (gpt-6.1-terra) fixed the admission election deadline and added
 regression tests for finding 1 in the review of `ae5c0ce`.
+
+OpenAI Codex (gpt-6.1-sol) added the concurrent parent/child capture-root
+election regression for finding 5 in the review of `ae5c0ce`.
