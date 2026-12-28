@@ -1602,3 +1602,6 @@ browser regressions for four-line speech errors in both themes.
 
 OpenAI Codex fixed Q1601's failed-save naming form regression and added browser
 tests that preserve the entered name and real error through rollback and retry.
+
+OpenAI Codex (gpt-6.2-astra) fixed Q1088-Q1091 (sphere calibration, recording
+recovery, and saved-shot validation); e7274a3 was missing its itemized credit.
