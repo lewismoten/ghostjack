@@ -99,6 +99,16 @@ filePose = (...args) => {
       appSource +=
         '\nglobalThis.testSayJobs = () => ({ pending: [...pendingSays.values()],' +
         ' outcomes: [...sayOutcomes] });\n';
+    } else if (isolate === 'calibration-recovery') {
+      // Read only the synthetic page's calibration, including its pose copy.
+      appSource += `
+globalThis.testCalibration = () => ({
+  ready: bridgeRequest?.ready,
+  lens,
+  poseLens: bridgeRequest?.pose.lens,
+  sphereLens: sphereNow().calib,
+});
+`;
     } else if (isolate === 'aim-flush') {
       // Publish the page's pending pose on demand, as its next nudge or
       // reconnect would (Q1531).

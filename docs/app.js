@@ -2947,6 +2947,10 @@ async function loadAim(request, current) {
         fovV: storedLens.fovV,
         tiltDegPerUnit: storedLens.tiltDegPerUnit,
       };
+      // Recovery can finish after setup has cached and displayed the base
+      // calibration. Refresh the pose and its usual save path too (Q1603).
+      showPose(true);
+      showLimitsInfo();
     };
     const storedLens = await sphereKeep.use(key, current, adoptSphereLens);
     if (!current()) return;

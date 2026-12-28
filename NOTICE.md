@@ -1602,3 +1602,7 @@ browser regressions for four-line speech errors in both themes.
 
 OpenAI Codex fixed Q1601's failed-save naming form regression and added browser
 tests that preserve the entered name and real error through rollback and retry.
+
+OpenAI Codex fixed Q1603's late sphere calibration adoption and added offline
+browser regressions for pose persistence, aim publishing, limits text,
+same-address reconnect, and preservation of an authoritative calibration.

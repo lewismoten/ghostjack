@@ -15,12 +15,12 @@ import {
 } from './sphere-reload-test.mjs';
 import { savedShotCases } from './shots-test.mjs';
 
-async function openPainter(page) {
-  await page.evaluate(async () => {
+async function openPainter(page, key = 'A') {
+  await page.evaluate(async (key) => {
     const { createSphere, keep, EPOCH, AW, H } = await import('/sphere.js');
     const sphere = createSphere();
     const storage = keep(sphere);
-    await storage.use('A');
+    await storage.use(key);
     const tile = document.createElement('canvas');
     const brush = tile.getContext('2d');
     globalThis.painter = {
@@ -89,7 +89,7 @@ async function openPainter(page) {
         });
       },
     };
-  });
+  }, key);
 }
 async function secondPainter(page) {
   const other = await page.context().newPage();
@@ -3618,6 +3618,112 @@ const waitForPan = (page, pan) =>
     pan,
   );
 const aimCases = [
+  ...[false, true].map((authoritative) => [
+    `Q1603: late calibration ${authoritative ? 'preserves an authoritative estimate' : 'updates pose, cache, aim POST and limits across same-address reconnect'}`,
+    async (page) => {
+      const connect = await openApp(page, false, false, 'calibration-recovery');
+      const key = `gm-sphere:${new URL(page.url()).origin}/A`;
+      // Leave a durable base plus a newer journal patch, as an interrupted
+      // encoder would. Its writer has a separate pending-save registry.
+      const writer = await page.context().newPage();
+      await writer.goto(new URL(page.url()).origin);
+      await writer.clock.install();
+      await writer.clock.pauseAt(await writer.evaluate(() => Date.now() + 100));
+      await openPainter(writer, key);
+      await writer.evaluate(async () => {
+        const { painter } = globalThis;
+        painter.sphere.calib = { fovH: 45, fovV: 30, tiltDegPerUnit: 1 };
+        painter.paint('blue', 90, 1);
+        await painter.storage.save();
+        painter.sphere.calib = { fovH: 73, fovV: 41, tiltDegPerUnit: 0.7 };
+        painter.paint('red', -90, 10);
+        painter.holdSave();
+        painter.paint('red', 0, 11);
+      });
+      await writer.clock.runFor(4000);
+      await waitForSequence(writer, 3, [key, 3]);
+      await writer.close();
+
+      await page.evaluate((authoritative) => {
+        if (authoritative)
+          globalThis.probe.aimLens = {
+            A: { fovH: 90, fovV: 55, tiltDegPerUnit: 0.9 },
+          };
+        // Hold replay at its cooperative yield until use() returns its base
+        // and the page completes setup, then allow the real late callback.
+        // The simulated clock stays fixed within a task. Advance its budget
+        // reads until the first yield so this interleaving is deterministic.
+        const now = performance.now.bind(performance);
+        let elapsed = 0;
+        performance.now = () => now() + (elapsed += 10);
+        const postTask = scheduler.postTask.bind(scheduler);
+        scheduler.postTask = (...args) => {
+          performance.now = now;
+          scheduler.postTask = postTask;
+          return new Promise((resolve) => {
+            globalThis.probe.releaseCalibration = () =>
+              resolve(postTask(...args));
+          });
+        };
+      }, authoritative);
+      await connect('A');
+      await page.waitForFunction(() => !!globalThis.probe.releaseCalibration);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+      await page.clock.runFor(3001);
+      await aimReady(page);
+      const initial = authoritative
+        ? { fovH: 90, fovV: 55, tiltDegPerUnit: 0.9 }
+        : { fovH: 45, fovV: 30, tiltDegPerUnit: 1 };
+      assert.deepEqual((await cachedAim(page, 'A')).lens, initial);
+      assert.equal(
+        await page.evaluate(() => globalThis.testCalibration().ready),
+        true,
+      );
+      await page.evaluate(() => globalThis.probe.releaseCalibration());
+      await page.waitForFunction(
+        () => globalThis.testCalibration().sphereLens?.fovH === 73,
+      );
+      const expected = authoritative
+        ? initial
+        : { fovH: 73, fovV: 41, tiltDegPerUnit: 0.7 };
+      const assertCalibration = async () => {
+        const { lens, poseLens } = await page.evaluate(() =>
+          globalThis.testCalibration(),
+        );
+        assert.deepEqual(lens, expected);
+        assert.deepEqual(poseLens, expected);
+        assert.deepEqual((await cachedAim(page, 'A')).lens, expected);
+        assert.match(
+          await page.locator('#limitsInfo').textContent(),
+          new RegExp(
+            `Lens about ${expected.fovH}° wide; tilt about ${(expected.tiltDegPerUnit * 10).toFixed(1)}° a step`,
+          ),
+        );
+      };
+      await assertCalibration();
+      await page.clock.runFor(801);
+      if (authoritative) {
+        assert.deepEqual(
+          await page.evaluate(() => globalThis.probe.aimPosts),
+          [],
+        );
+      } else {
+        await page.waitForFunction(() => globalThis.probe.aimPosts.length > 0);
+        const posts = await page.evaluate(() => globalThis.probe.aimPosts);
+        assert.equal(posts.length, 1);
+        assert.equal(posts[0][0], 'A');
+        for (const [field, value] of Object.entries(expected))
+          assert.equal(posts[0][1][field], value);
+      }
+      // The legacy synthetic bridge continues to report only limits. The
+      // same-address reconnect must recover the adopted cached lens itself.
+      await connect('A');
+      await page.clock.runFor(3001);
+      await aimReady(page);
+      await assertCalibration();
+    },
+    30000,
+  ]),
   [
     'Q886: five nudges coalesce and late delivery after timeout cannot undo the committed pose',
     async (page) => {
