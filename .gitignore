@@ -12,6 +12,8 @@ page-text.txt
 *.m4a
 node_modules/
 captures/
+.ghostjack-lock
+*.ghostjack-lock
 !docs/images/preview.jpg
 
 # Published art (allowed through the image rules above)

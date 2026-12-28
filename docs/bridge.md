@@ -339,3 +339,13 @@ by their fake camera and bridge. Agent recordings live in its bridge-owned
 `agent-media/` subdirectory; startup removes abandoned files there, including
 audio left by interrupted transcription. Do not store owner files in that
 subdirectory.
+
+Ownership uses kernel advisory file locks, with Perl's core `Fcntl` module as
+the system interface. The bridge keeps the locked file descriptors open until
+shutdown; process exit releases them even before the process is reaped. The
+volume's parent needs no write access. A private
+`ghostjack-capture-locks-<uid>/` directory in the system temporary directory
+holds a stable path lock so replacing a capture directory cannot bypass a live
+owner. Keep that location consistent between bridge launches. Neither those lock
+files nor the capture root's `.ghostjack-lock` should be removed while a bridge
+is running; empty files left after exit are safe to retain.
