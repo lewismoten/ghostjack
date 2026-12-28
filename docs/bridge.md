@@ -403,17 +403,17 @@ directory; an identity mismatch refuses the operation. Linux needs access to the
 bridge's directory descriptor through procfs. On macOS the capture volume must
 support directory lookup by file ID under `/.vol`.
 
-Each admission retires the lock files and registrations of stopped bridges with
-an index entry, so rotating capture paths does not accumulate them. The most
-recently attempted root, including a refused one, keeps its hashed lock file and
-registration until the next admission. Lock files with no registration (from
-older bridges) are left in place. For offline cleanup, disable automatic
-restarts, stop every bridge using the same user's lock directory, and wait for
-all admission attempts and their helpers to exit. With new starts still
-disabled, remove the `*.ghostjack-lock` and `*.ghostjack-lock.owner` files in
-that private lock directory. Future admissions recreate them. Leave the volume
-markers and validation records with their capture directories. Removing a path
-lock while a participant has it open can let two processes lock different inodes
-for the same path.
+Admission checks for an owning ancestor before creating the child's path lock. A
+child refused at this check leaves the private index unchanged. Once a root has
+a path lock and registration, a later admission for another root retires the
+pair when idle, even if validation refused the registered root. Older
+unregistered locks can remain while their roots exist. For offline cleanup,
+disable automatic restarts, stop every bridge using the same user's lock
+directory, and wait for all admission attempts and their helpers to exit. With
+new starts still disabled, remove the `*.ghostjack-lock` and
+`*.ghostjack-lock.owner` files in that private lock directory. Future admissions
+recreate them. Leave the volume markers and validation records with their
+capture directories. Removing a path lock while a participant has it open can
+let two processes lock different inodes for the same path.
 
 Elections opportunistically prune idle locks whose recorded roots are gone.

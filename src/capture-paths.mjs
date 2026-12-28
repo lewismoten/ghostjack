@@ -104,6 +104,8 @@ export async function ownCaptureRoot() {
     try {
       await waitForElection(election);
       const deadline = performance.now() + ADMISSION_TIMEOUT_MS;
+      // Refuse an owned ancestor before creating an unregistered path lock.
+      await assertNoAncestorOwner(locks, deadline);
       if (current.dirFd === null) {
         const fd = openSync(key, createFlags, 0o600);
         await flock(fd, acquired, deadline);
@@ -112,7 +114,6 @@ export async function ownCaptureRoot() {
         ftruncateSync(fd, 0);
         writeFileSync(fd, `ghostjack-root-v1\n${canonicalRoot}`);
       }
-      await assertNoAncestorOwner(locks, deadline);
       if (realpathSync.native(canonicalRoot) !== canonicalRoot)
         throw new Error('capture root changed during admission');
       const dirFd = openSync(
@@ -323,6 +324,9 @@ function refuseOverlap() {
 }
 
 async function assertNoAncestorOwner(locks, deadline) {
+  // The filesystem root used to refuse itself when it probed its own lock.
+  if (dirname(canonicalRoot) === canonicalRoot)
+    throw new Error('capture root cannot be the filesystem root');
   for (let parent = dirname(canonicalRoot); ; parent = dirname(parent)) {
     if (
       (await lockHeld(pathLock(locks, parent), deadline)) ||
