@@ -36,7 +36,10 @@ execFileSync(
     '-e',
     "import { ownCaptureRoot } from './src/capture-paths.mjs'; const release = await ownCaptureRoot(); release();",
   ],
-  { cwd: root, env: { ...process.env, GJ_CAPTURE_DIR: captures } },
+  {
+    cwd: root,
+    env: { ...process.env, TMPDIR: home, GJ_CAPTURE_DIR: captures },
+  },
 );
 const swept = join(captures, 'rec-112233445566.mp4');
 writeFileSync(swept, 'synthetic startup recording');
@@ -62,6 +65,7 @@ const bridge = spawn(process.execPath, [join(root, 'src', 'server.mjs')], {
   env: {
     ...process.env,
     HOME: home,
+    TMPDIR: home,
     PORT: String(port),
     HOST: '127.0.0.1',
     GJ_FAKE_CAMERA: fake,

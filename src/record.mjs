@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import {
   CAPTURE_DIR as DIR,
   captureDirectory,
+  isCaptureFile,
   assertCaptureRootIdentity,
 } from './capture-paths.mjs';
 import { camera } from './camera-select.mjs';
@@ -54,13 +55,7 @@ export function sweep() {
   assertCaptureRootIdentity();
   if (!existsSync(DIR)) return;
   for (const f of readdirSync(DIR, { withFileTypes: true }))
-    if (
-      f.isFile() &&
-      /^(?:rec-[0-9a-f]{12}\.mp4|agent-[0-9a-f]{12}\.(?:mp4|wav|m4a))$/.test(
-        f.name,
-      )
-    )
-      rmSync(join(DIR, f.name), { force: true });
+    if (isCaptureFile(f)) rmSync(join(DIR, f.name), { force: true });
 }
 
 export const active = () =>
