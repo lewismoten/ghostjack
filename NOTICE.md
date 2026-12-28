@@ -1515,3 +1515,10 @@ during a Sweep now closes the Sweep's picture read at once instead of leaving
 it open until its 20-second deadline, and stops an All shots run even when its
 shot list was replaced. A new stalled-sweep test holds a SET's refusal until
 the Sweep is running.
+
+Claude Opus 5.5 (`claude-opus-5-5`) fixed findings 5 and 7 from the adversarial
+review `review-gj-8388996` (OpenAI Codex `gpt-6.2-astra`). A talk-address
+request whose reply is lost is no longer sent again: the speech job fails with
+the outcome marked unknown, as the motor path already does. The image and
+microphone routes now refuse null, string and NaN settings with 400 instead of
+zeroing them, and still accept zero. New tests cover both.

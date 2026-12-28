@@ -86,6 +86,10 @@ function cors(req, res) {
   }
 }
 
+// A camera setting from a request body: a real number (0 included), never
+// null, a string or NaN, which Number() would quietly turn into 0 or NaN.
+const isSetting = (v) => typeof v === 'number' && Number.isFinite(v);
+
 const json = (res, code, obj) => {
   res.writeHead(code, {
     'Content-Type': 'application/json',
@@ -1711,9 +1715,13 @@ const server = createServer(async (req, res) => {
     if (route === 'POST /api/image') {
       const b = await readBody(req);
       const p = {};
-      for (const k of ['brightness', 'contrast', 'saturation', 'sharpness'])
-        if (b[k] !== undefined && Number.isFinite(Number(b[k])))
-          p[k] = Number(b[k]);
+      // Number(null) and Number('') are 0: a null would zero the setting.
+      for (const k of ['brightness', 'contrast', 'saturation', 'sharpness']) {
+        if (b[k] === undefined) continue;
+        if (!isSetting(b[k]))
+          return json(res, 400, { error: `${k} must be a number` });
+        p[k] = b[k];
+      }
       if (!Object.keys(p).length)
         return json(res, 400, {
           error: 'brightness, contrast, saturation or sharpness needed',
@@ -1722,9 +1730,9 @@ const server = createServer(async (req, res) => {
     }
     if (route === 'POST /api/mic') {
       const b = await readBody(req);
-      if (!Number.isFinite(Number(b.level)))
+      if (!isSetting(b.level))
         return json(res, 400, { error: 'level 0-100 needed' });
-      return json(res, 200, { level: await camera.setMic(Number(b.level)) });
+      return json(res, 200, { level: await camera.setMic(b.level) });
     }
     if (route === 'POST /api/clock')
       return json(res, 200, await camera.setClock());
