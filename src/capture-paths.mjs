@@ -59,6 +59,7 @@ export function isCaptureFile(entry) {
 const lockParent = process.env.GJ_LOCK_PARENT || '/tmp';
 const ADMISSION_TIMEOUT_MS = 10_000;
 const ELECTION_TIMEOUT_MS = 30_000;
+const MAX_ELECTION_WAIT_MS = 2_147_483_647; // Largest Node child-process timer.
 const SCAN_ENTRY_LIMIT = 100_000;
 let owner;
 
@@ -229,7 +230,9 @@ function electionTimeout() {
 async function waitForElection(fd) {
   const override = Number(process.env.GJ_ADMISSION_WAIT_MS);
   const timeout =
-    Number.isFinite(override) && override > 0 ? override : ELECTION_TIMEOUT_MS;
+    Number.isFinite(override) && override > 0
+      ? Math.min(override, MAX_ELECTION_WAIT_MS)
+      : ELECTION_TIMEOUT_MS;
   const deadline = performance.now() + timeout;
   while (true) {
     if (performance.now() >= deadline) throw electionTimeout();

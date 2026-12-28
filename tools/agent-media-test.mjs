@@ -1672,6 +1672,36 @@ test('ae5c0ce F1 / Q1589 bridges with different TMPDIRs time out on the same ele
   assert.ok(performance.now() - resumed < 4000);
 });
 
+test('Q1593 an oversized admission wait expires at the election ceiling', async (t) => {
+  const f = fixture(t);
+  // Scale down the ceiling in the disposable bridge so we can wait it out.
+  const ceiling = 1000;
+  f.write(
+    'src/capture-paths.mjs',
+    read('src/capture-paths.mjs').replace(
+      'MAX_ELECTION_WAIT_MS = 2_147_483_647',
+      'MAX_ELECTION_WAIT_MS = ' + ceiling,
+    ),
+  );
+  mkdirSync(f.path('ghostjack-capture-locks-' + process.getuid()), {
+    mode: 0o700,
+  });
+  await holdElection(t, f);
+  const start = performance.now();
+  await assert.rejects(
+    f.bridge(
+      undefined,
+      { GJ_ADMISSION_WAIT_MS: '3000000000' },
+      undefined,
+      2500,
+    ),
+    /bridge exited before readiness:.*another capture admission attempt appears stuck/s,
+  );
+  const elapsed = Math.round(performance.now() - start);
+  t.diagnostic(`contended bridge startup took ${elapsed} ms`);
+  assert.ok(elapsed >= ceiling, `bridge exited after only ${elapsed} ms`);
+});
+
 test('Q1591 REC can retry a timed-out admission without requesting a stale stream', async (t) => {
   const f = fixture(t);
   for (const file of ['record.js', 'tape.js'])
