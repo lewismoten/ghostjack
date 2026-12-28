@@ -4,6 +4,9 @@ import * as tape from './tape.js';
 
 const CAP_FALLBACK = 600; // seconds, same as the bridge's default
 const DOWNLOAD_ATTEMPTS = 3;
+// A clip download that delivers no headers or body bytes for this long is
+// abandoned (and retried). A slow download that keeps making progress is not.
+const DOWNLOAD_IDLE_MS = 30000;
 
 // Only the owning tab journals its handles. A connection that is still
 // finishing a Stop shares the same entries and locks with its successor.
@@ -100,13 +103,43 @@ export function createRecorder({ address, api, video, isLive, on }) {
     });
   async function download(c, capped) {
     const path = '/api/record/' + c.id;
-    let r, blob;
+    const controller = new AbortController();
+    let r, blob, reader, timer, stall;
+    const stalled = new Promise((_, reject) => (stall = reject));
+    stalled.catch(() => {});
+    // Every step races the inactivity bound, which restarts on each chunk.
+    const idle = (step) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const e = Object.assign(new Error('the download stalled'), {
+          retryable: true,
+        });
+        controller.abort(e);
+        stall(e);
+      }, DOWNLOAD_IDLE_MS);
+      return Promise.race([step, stalled]);
+    };
     try {
-      r = await checked(await api(path), c);
-      blob = await r.blob();
+      r = await idle(
+        (async () =>
+          checked(await api(path, { signal: controller.signal }), c))(),
+      );
+      const chunks = [];
+      reader = r.body?.getReader();
+      while (reader) {
+        const { done, value } = await idle(reader.read());
+        if (done) break;
+        chunks.push(value);
+      }
+      blob = new Blob(chunks, {
+        type: r.headers.get('Content-Type') || 'video/mp4',
+      });
     } catch (e) {
+      reader?.cancel().catch(() => {});
       e.retryable ??= true; // network or interrupted response body
       throw e;
+    } finally {
+      clearTimeout(timer);
     }
     const result = await save(
       blob,

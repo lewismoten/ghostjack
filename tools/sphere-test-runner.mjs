@@ -70,7 +70,12 @@ export async function runSphereTests(cases, timeoutMs = 10000) {
   try {
     await new Promise((resolve, reject) => {
       server.once('error', reject);
-      server.listen(0, '127.0.0.1', resolve);
+      // GJ_TEST_PORT pins the loopback port; otherwise any free port.
+      server.listen(
+        Number(process.env.GJ_TEST_PORT) || 0,
+        '127.0.0.1',
+        resolve,
+      );
     });
     browser = await chromium.launch();
     let failed = 0;

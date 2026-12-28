@@ -147,13 +147,146 @@ async function startCappedClip(page, statuses) {
   await page.clock.fastForward(3000);
 }
 
+// A bridge clip whose download either stalls after 16 of a declared 2,048
+// bytes or keeps trickling chunks on the page clock (review 8388996, #4).
+async function slowClipFixture(page, body) {
+  const connect = await openApp(page, false, false);
+  await connect('A');
+  await page.waitForFunction(() => localStorage.getItem('lastFrame'));
+  await page.evaluate((body) => {
+    const original = window.fetch;
+    probe.clipCalls = [];
+    probe.body = body;
+    let active = null;
+    window.fetch = async (url, opts = {}) => {
+      const path = new URL(url).pathname;
+      if (!path.includes('/api/record')) return original(url, opts);
+      if (path === '/A/api/record/scoped/start') {
+        active = 'aaaaaaaaaaaa';
+        return Response.json(
+          { id: active, status: 'recording', seconds: 0, max: 600 },
+          { status: 202 },
+        );
+      }
+      if (path === '/A/api/record')
+        return Response.json({
+          max: 600,
+          recording: active && { id: active, status: 'recording' },
+        });
+      if (path.endsWith('/stop')) {
+        active = null;
+        return Response.json({ id: 'aaaaaaaaaaaa', status: 'ready' });
+      }
+      probe.clipCalls.push([opts.method ?? 'GET', path]);
+      if (opts.method === 'DELETE') return Response.json({});
+      const enc = new TextEncoder();
+      let sent = 0;
+      const stream =
+        probe.body === 'stall'
+          ? new ReadableStream({
+              start(controller) {
+                controller.enqueue(new Uint8Array(16));
+              }, // and never closes
+            })
+          : probe.body === 'trickle'
+            ? new ReadableStream({
+                // Eight chunks, 20 s apart: 160 s in all, each gap inside
+                // the inactivity bound.
+                async pull(controller) {
+                  await new Promise((resolve) => setTimeout(resolve, 20000));
+                  if (sent === 8) return controller.close();
+                  controller.enqueue(enc.encode(`chunk${sent++};`));
+                },
+              })
+            : enc.encode('synthetic clip');
+      return new Response(stream, {
+        headers: {
+          'Content-Type': 'video/mp4',
+          ...(probe.body === 'stall' ? { 'Content-Length': '2048' } : {}),
+        },
+      });
+    };
+  }, body);
+  await button(page, 'REC').press('Enter');
+  await button(page, 'Stop REC').waitFor();
+  await button(page, 'Stop REC').press('Enter');
+  await page.waitForFunction(() => probe.clipCalls.length === 1);
+  return connect;
+}
+async function savedClips(page) {
+  return page.evaluate(async () =>
+    Promise.all(
+      (await (await import('/tape.js')).list()).map((c) => c.blob.text()),
+    ),
+  );
+}
+const gets = (page) =>
+  page.evaluate(
+    () => probe.clipCalls.filter(([method]) => method === 'GET').length,
+  );
+
 const cases = [
+  [
+    '8388996-F4 a stalled clip body releases REC across same-address reconnection',
+    async (page) => {
+      const connect = await slowClipFixture(page, 'stall');
+      assert.ok(await page.locator('#rec').isDisabled());
+      // Jack in again to the same bridge while the body is held open.
+      await connect('A');
+      await page.waitForFunction(
+        () => document.getElementById('hConn').textContent === 'JACKED IN',
+      );
+      assert.ok(await page.locator('#rec').isDisabled());
+      // Three attempts of 30 s inactivity each, with 1 s and 2 s backoffs,
+      // then the next status poll hands the clip to this connection.
+      for (let n = 0; n < 25 && !(await page.locator('#rec').isEnabled()); n++)
+        await page.clock.runFor(5000);
+      assert.ok(await page.locator('#rec').isEnabled());
+      assert.equal(await gets(page), 3);
+      // The clip ID is kept: Retrieve collects it once the bridge answers.
+      await page.evaluate(() => (probe.body = 'whole'));
+      await button(page, 'Retrieve clip').press('Enter');
+      await page.waitForFunction(() =>
+        document.querySelector('#tapeList video'),
+      );
+      assert.deepEqual(await savedClips(page), ['synthetic clip']);
+      assert.equal(await gets(page), 4);
+      await page.waitForFunction(() =>
+        probe.clipCalls.some(([method]) => method === 'DELETE'),
+      );
+      assert.ok(await button(page, 'Retrieve clip').isHidden());
+    },
+  ],
+  [
+    '8388996-F4 a long clip download that keeps making progress is not cut off',
+    async (page) => {
+      await slowClipFixture(page, 'trickle');
+      for (
+        let n = 0;
+        n < 60 && !(await page.locator('#tapeList video').count());
+        n++
+      )
+        await page.clock.runFor(5000);
+      await page.waitForFunction(() =>
+        document.querySelector('#tapeList video'),
+      );
+      assert.deepEqual(await savedClips(page), [
+        Array.from({ length: 8 }, (_, i) => `chunk${i};`).join(''),
+      ]);
+      assert.equal(await gets(page), 1);
+      assert.ok(await page.locator('#rec').isEnabled());
+      assert.equal(
+        await page.getByRole('button', { name: 'Retry clip download' }).count(),
+        0,
+      );
+    },
+  ],
   ...['active', 'ready', 'retry', 'unrelated'].map((state) => [
     `Q1097 reload with ${state} bridge clip`,
     async (page) => {
       const b = await recordFixture(page);
       if (state !== 'unrelated') {
-        await button(page, 'REC').click();
+        await page.locator('#rec').click();
         await button(page, 'Stop REC').waitFor();
       }
       if (state === 'unrelated') b.active = other;
@@ -178,7 +311,7 @@ const cases = [
         await assertSaved(page, owned);
         assert.equal(b.active, state === 'ready' ? null : other);
       } else {
-        await button(page, 'REC').click();
+        await page.locator('#rec').click();
         await page.waitForFunction(() =>
           document
             .getElementById('status')
