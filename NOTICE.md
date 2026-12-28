@@ -1605,3 +1605,7 @@ tests that preserve the entered name and real error through rollback and retry.
 
 OpenAI Codex (gpt-6.2-astra) fixed Q1088-Q1091 (sphere calibration, recording
 recovery, and saved-shot validation); e7274a3 was missing its itemized credit.
+
+OpenAI Codex fixed Q1603's late sphere calibration adoption and added offline
+browser regressions for pose persistence, aim publishing, limits text,
+same-address reconnect, and preservation of an authoritative calibration.
