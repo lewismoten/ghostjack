@@ -88,11 +88,10 @@ const run = (args, capture) =>
       err += d;
     });
     p.on('error', (e) => reject(Object.assign(e, { started })));
-    // A signal is a failure too, not a finished run.
-    p.on('close', (c, signal) =>
-      c || signal
-        ? reject(Object.assign(new Error('ffmpeg failed'), { started: true }))
-        : resolve(err),
+    p.on('close', (code, signal) =>
+      code === 0 && signal === null
+        ? resolve(err)
+        : reject(Object.assign(new Error('ffmpeg failed'), { started })),
     );
   });
 

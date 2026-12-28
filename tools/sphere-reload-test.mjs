@@ -8347,16 +8347,22 @@ export const reloadCases = [
       assert.equal(posts, 2);
     },
   ],
-  // Q1598: a publish that fails after it began may have played part of the
-  // line. The real bridge runs a stand-in publisher that writes seven marker
-  // bytes to the talk sink and exits 1; its verdict is unknown, not a clean
-  // failure, both live and when a reloaded page resumes the job from its tab
-  // receipt. A failure before any publish keeps the clean wording.
-  ...['before publishing', 'mid-publish', 'mid-publish across a reload'].map(
+  // Speech verdicts from a real bridge and a fixture publisher.
+  ...[
+    'before publishing',
+    'mid-publish',
+    'mid-publish across a reload',
+    'SIGTERM',
+  ].map(
+    // Only the fixture can distinguish a signal before the first byte
+    // (Q1597) from an error after some speech reached the sink (Q1598).
     (scenario) => [
-      `Q1598 partial publish: a speech job that fails ${scenario} gets an honest verdict`,
+      scenario === 'SIGTERM'
+        ? 'Q1597: SIGTERM before the first publish byte leaves the verdict unknown and the draft intact'
+        : `Q1598 partial publish: a speech job that fails ${scenario} gets an honest verdict`,
       async (page) => {
-        const partial = scenario !== 'before publishing';
+        const started = scenario !== 'before publishing';
+        const signaled = scenario === 'SIGTERM';
         const reload = scenario.endsWith('reload');
         const bin = await mkdtemp(join(tmpdir(), 'gj-q1598-'));
         // The publisher holds after its marker bytes while "hold" exists,
@@ -8374,6 +8380,10 @@ if test -n "$silent"; then echo >> "$dir/silent-publishes"; exit 0; fi
 case "$last" in
   *.mix.wav) if test -f "$dir/fail-mix"; then exit 1; fi; : > "$last" ;;
   *talk-sink.flv)
+    if test -f "$dir/terminate"; then
+      : >> "$last"
+      kill -TERM "$$"
+    fi
     printf Q1598ab >> "$last"
     while test -f "$dir/hold"; do sleep 0.05; done
     exit 1 ;;
@@ -8395,7 +8405,8 @@ done
         );
         await chmod(join(bin, 'ffmpeg'), 0o755);
         await chmod(join(bin, 'say'), 0o755);
-        if (!partial) await writeFile(join(bin, 'fail-mix'), '');
+        if (!started) await writeFile(join(bin, 'fail-mix'), '');
+        if (signaled) await writeFile(join(bin, 'terminate'), '');
         if (reload) await writeFile(join(bin, 'hold'), '');
         const saved = ['FFMPEG', 'PATH', 'GJ_SAY_PACE'].map((key) => [
           key,
@@ -8474,26 +8485,14 @@ done
                 await rm(join(bin, 'hold'));
               }
               await until(
-                async () => (await job()).status === 'failed',
-                'the failed job',
+                async () => ['done', 'failed'].includes((await job()).status),
+                'the terminal job status',
               );
-              // What the bridge itself reports to the page and to agents.
-              assert.deepEqual(
-                await job(),
-                partial
-                  ? {
-                      id,
-                      status: 'failed',
-                      ahead: -1,
-                      outcome: 'unknown',
-                      error:
-                        'publish interrupted, may have partly played: ffmpeg failed',
-                    }
-                  : { id, status: 'failed', ahead: -1, error: 'ffmpeg failed' },
-              );
-              if (partial) {
-                // Transfer had begun: the seven marker bytes reached the sink.
-                assert.equal(await readFile(sink, 'utf8'), 'Q1598ab');
+              if (started) {
+                assert.equal(
+                  await readFile(sink, 'utf8'),
+                  signaled ? '' : 'Q1598ab',
+                );
               } else {
                 await assert.rejects(readFile(sink), { code: 'ENOENT' });
                 await assert.rejects(readFile(join(bin, 'silent-publishes')), {
@@ -8501,7 +8500,7 @@ done
                 });
               }
               await page.clock.runFor(1100);
-              const expected = partial
+              const expected = started
                 ? 'Speech outcome unknown. publish interrupted, may have partly played: ffmpeg failed.'
                 : "Line's busy. It did not go out (ffmpeg failed).";
               // A verdict re-enables Speak; then its wording must match.
@@ -8510,7 +8509,6 @@ done
               );
               const shown = await page.locator('#sayStatus').textContent();
               assert.equal(shown, expected);
-              if (partial) assert.ok(!shown.startsWith("Line's busy"), shown);
               // Like any uncertain verdict, the draft stays for the operator
               // to judge (a reload has none to keep); the job and its receipt
               // are finished.
@@ -8521,6 +8519,20 @@ done
                 !(
                   await page.evaluate(() => JSON.stringify(sessionStorage))
                 ).includes(id),
+              );
+              // What the bridge itself reports to the page and to agents.
+              assert.deepEqual(
+                await job(),
+                started
+                  ? {
+                      id,
+                      status: 'failed',
+                      ahead: -1,
+                      outcome: 'unknown',
+                      error:
+                        'publish interrupted, may have partly played: ffmpeg failed',
+                    }
+                  : { id, status: 'failed', ahead: -1, error: 'ffmpeg failed' },
               );
               assert.equal(receipts.length, 1);
             },
