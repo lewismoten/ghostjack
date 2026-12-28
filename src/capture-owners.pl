@@ -3,12 +3,30 @@
 use strict;
 use warnings;
 use Fcntl qw(:flock :DEFAULT SEEK_SET);
+use Digest::SHA qw(sha256_hex);
 
 sub try_lock {
     my ($fd, $mode) = @_;
     return 1 if flock($fd, $mode);
     return 0 if $!{EWOULDBLOCK} || $!{EAGAIN};
     die "capture ownership flock: $!\n";
+}
+
+# Called only while holding this path lock exclusively under the election.
+# Empty legacy files and incomplete or mismatched records need offline cleanup:
+# their hashes alone cannot tell us whether the original root still exists.
+sub removed_root {
+    my ($fd, $key) = @_;
+    my @info = stat($fd);
+    return 0 unless -f $fd && @info && $info[7] <= 65_536;
+    seek($fd, 0, SEEK_SET) or return 0;
+    my $size = sysread($fd, my $record, 65_537);
+    return 0 unless defined($size) && $size == $info[7];
+    $record =~ /\Aghostjack-root-v1\n(\/[^\0]*)\z/s or return 0;
+    my $root = $1;
+    return 0 unless sha256_hex($root) . '.ghostjack-lock' eq $key;
+    return 0 if stat($root);
+    return $!{ENOENT} || $!{ENOTDIR};
 }
 
 # A separate locked registration identifies an indexed owner even if an older
@@ -64,15 +82,19 @@ if ($action eq 'register') {
     closedir($dir) or die "close capture owner index: $!\n";
     # Finish enumeration before pruning entries from this same directory.
     my $legacy = 0;
+    my $removed = 0;
     for my $key (@keys) {
         my $file = "$locks/$key";
         sysopen(my $fd, $file, O_RDWR | O_NOFOLLOW) or die "open capture owner: $!\n";
         if (try_lock($fd, LOCK_EX | LOCK_NB)) {
-            # Only retire an indexed pair. Older path files with no registration
-            # retain their inode. The election excludes a new indexed admission.
+            # Retire indexed pairs as before. Reuse this walk for a bounded
+            # cleanup of unregistered locks whose recorded roots are gone.
+            # Keep the exclusive flock until after unlink, so a held lock is
+            # never removed. The election excludes new admissions throughout.
             unless (unlink("$file.owner")) {
-                next if $!{ENOENT};
-                die "retire capture registration: $!\n";
+                die "retire capture registration: $!\n" unless $!{ENOENT};
+                next unless $removed < 16 && removed_root($fd, $key);
+                $removed++;
             }
             unlink($file) or die "retire capture owner: $!\n";
         } else {
