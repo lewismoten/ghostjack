@@ -1573,4 +1573,7 @@ and allowed reinitialization after shutdown for finding 3 in the review of
 OpenAI Codex fixed the TMPDIR-dependent capture admission lock namespace and
 added regression coverage for Q1589 in the review of `ae5c0ce`.
 
+OpenAI Codex fixed Q1595 from the review of `c744ed5` and added a regression
+test for path locks left by refused child roots.
+
 OpenAI Codex strengthened the capture admission election tests for Q1594.

@@ -795,31 +795,35 @@ test('Q1590 elections clean removed roots while preserving existing, held and un
   }
 });
 
-test('Q1590 a refused root records its path for cleanup after removal', async (t) => {
+test('Q1590 a refusal opening the volume lock records the root for cleanup after removal', async (t) => {
   const f = fixture(t);
-  const bridge = await f.bridge();
-  const child = f.path('captures/child');
-  await assert.rejects(
-    f.bridge(undefined, { GJ_CAPTURE_DIR: child }),
-    /overlapping capture root is already owned/,
-  );
-  const root = realpathSync(child);
+  const root = realpathSync(f.path('captures'));
+  mkdirSync(join(root, '.ghostjack-lock'));
+  await assert.rejects(f.bridge(), /EISDIR/);
   const key = createHash('sha256').update(root).digest('hex');
-  const file = f.path(
-    'ghostjack-capture-locks-' +
-      process.getuid() +
-      '/' +
-      key +
-      '.ghostjack-lock',
-  );
+  const locks = f.path('ghostjack-capture-locks-' + process.getuid());
+  const file = join(locks, key + '.ghostjack-lock');
   assert.equal(readFileSync(file, 'utf8'), `ghostjack-root-v1\n${root}`);
   assert.equal(existsSync(file + '.owner'), false);
   await f.bridge(undefined, { GJ_CAPTURE_DIR: f.path('other') });
   assert.equal(existsSync(file), true, 'the refused root still exists');
-  await bridge.stop();
-  rmSync(child, { recursive: true });
+  rmSync(root, { recursive: true });
   await f.bridge(undefined, { GJ_CAPTURE_DIR: f.path('last') });
   assert.equal(existsSync(file), false);
+});
+
+test('Q1595 children refused by an owning ancestor leave the path index unchanged', async (t) => {
+  const f = fixture(t);
+  await f.bridge();
+  const locks = f.path('ghostjack-capture-locks-' + process.getuid());
+  const before = readdirSync(locks).sort();
+  for (const name of ['one', 'two', 'three']) {
+    await assert.rejects(
+      f.bridge(undefined, { GJ_CAPTURE_DIR: f.path('captures/' + name) }),
+      /overlapping capture root is already owned/,
+    );
+  }
+  assert.deepEqual(readdirSync(locks).sort(), before);
 });
 
 test('Q1590 cleanup bounds each election and drains a stale backlog over later elections', async (t) => {
