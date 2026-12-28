@@ -1641,8 +1641,9 @@ async function holdElection(t, f) {
 test('ae5c0ce F1 / Q1589 bridges with different TMPDIRs time out on the same election at startup and re-admission', async (t) => {
   const f = fixture(t);
   const otherTmp = mkdtempSync(f.path('other-tmp-'));
+  const waitMs = 500;
   const bridge = await f.bridge(undefined, {
-    GJ_ADMISSION_WAIT_MS: '500',
+    GJ_ADMISSION_WAIT_MS: String(waitMs),
   });
   const release = await holdElection(t, f);
   const start = performance.now();
@@ -1652,28 +1653,66 @@ test('ae5c0ce F1 / Q1589 bridges with different TMPDIRs time out on the same ele
       {
         TMPDIR: otherTmp,
         GJ_CAPTURE_DIR: f.path('other'),
-        GJ_ADMISSION_WAIT_MS: '500',
+        GJ_ADMISSION_WAIT_MS: String(waitMs),
       },
       undefined,
       2500,
     ),
     /another capture admission attempt appears stuck/,
   );
-  assert.ok(performance.now() - start < 2500);
+  const startupMs = performance.now() - start;
+  assert.ok(
+    startupMs >= waitMs && startupMs < 2500,
+    `startup: ${startupMs} ms`,
+  );
   rmSync(f.path('captures'), { recursive: true });
   mkdirSync(f.path('captures'));
   const reentry = performance.now();
-  const response = await bridge.api('record/scoped/start', {});
+  const response = await bridge.api(
+    'record/scoped/start',
+    {},
+    AbortSignal.timeout(2500),
+  );
   assert.equal(response.status, 502);
   assert.match(
     (await response.json()).error,
     /another capture admission attempt appears stuck/,
   );
-  assert.ok(performance.now() - reentry < 2500);
+  const reentryMs = performance.now() - reentry;
+  assert.ok(
+    reentryMs >= waitMs && reentryMs < 2500,
+    `re-entry: ${reentryMs} ms`,
+  );
   await release();
   const resumed = performance.now();
   await finishRecording(bridge.api);
   assert.ok(performance.now() - resumed < 4000);
+});
+
+test('ae5c0ce F1 / Q1594 a waiting recording starts after the election holder releases', async (t) => {
+  const f = fixture(t);
+  const bridge = await f.bridge(undefined, { GJ_ADMISSION_WAIT_MS: '2000' });
+  rmSync(f.path('captures'), { recursive: true });
+  mkdirSync(f.path('captures'));
+  const release = await holdElection(t, f);
+  // Signal only after the real nonblocking flock reports contention.
+  f.write(
+    'src/capture-owners.pl',
+    read('src/capture-owners.pl') +
+      `
+END {
+    if ($ARGV[0] eq 'try' && $? == 73) {
+        open(my $busy, '>', 'election-busy') or die $!;
+    }
+}
+`,
+  );
+  const [response] = await Promise.all([
+    bridge.api('record/scoped/start', {}, AbortSignal.timeout(4000)),
+    until(() => existsSync(f.path('election-busy'))).then(release),
+  ]);
+  assert.equal(response.status, 202, await response.text());
+  assert.ok(existsSync(f.path('captures/.ghostjack-validated')));
 });
 
 test('Q1593 an oversized admission wait expires at the election ceiling', async (t) => {
