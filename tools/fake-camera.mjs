@@ -29,7 +29,13 @@ const runEncoder = promisify(execFile);
 let encoder;
 let stopping = false;
 
-export async function initialize(timeoutMs = 30_000) {
+function startupTimeout() {
+  const override = Number(process.env.GJ_FAKE_CAMERA_STARTUP_MS);
+  return Number.isFinite(override) && override > 0 ? override : 30_000;
+}
+
+export async function initialize(timeoutMs = startupTimeout()) {
+  stopping = false;
   mkdirSync(DIR, { recursive: true });
   const deadline = performance.now() + timeoutMs;
   const ff = async (...args) => {

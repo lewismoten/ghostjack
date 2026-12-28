@@ -1565,3 +1565,7 @@ regression tests for finding 1 in the review of `ae5c0ce`.
 
 OpenAI Codex (gpt-6.1-sol) added the concurrent parent/child capture-root
 election regression for finding 5 in the review of `ae5c0ce`.
+
+OpenAI Codex (gpt-6.1-sol) made the fake camera's startup deadline configurable
+and allowed reinitialization after shutdown for finding 3 in the review of
+`ae5c0ce`.
