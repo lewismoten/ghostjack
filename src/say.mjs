@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { CAPTURE_DIR as TMP } from './capture-paths.mjs';
+import { CAPTURE_DIR as TMP, captureDirectory } from './capture-paths.mjs';
 import { camera } from './camera-select.mjs';
 
 const FFMPEG = process.env.FFMPEG || '/opt/homebrew/bin/ffmpeg';
@@ -239,7 +239,7 @@ async function speak(job) {
     mixed = null;
   try {
     if (job.canceled) throw canceled();
-    mkdirSync(TMP, { recursive: true });
+    mkdirSync(await captureDirectory(), { recursive: true });
     // Both sources end up as one audio file; the mixer below is the same for speech and uploads.
     if (!file) file = await synthesize(job.text, job);
     if (job.canceled) throw canceled();
@@ -372,7 +372,7 @@ function decodedSeconds(wav) {
 // Decode an uploaded audio body (any format ffmpeg reads) to a 16 kHz mono WAV in captures/.
 // Returns { file, seconds }; throws an error with code 400 when it is not audio or too long.
 export async function decodeUpload(buf) {
-  mkdirSync(TMP, { recursive: true });
+  mkdirSync(await captureDirectory(), { recursive: true });
   const id = randomBytes(6).toString('hex');
   const input = join(TMP, `play-${id}.in`),
     wav = join(TMP, `play-${id}.wav`);
