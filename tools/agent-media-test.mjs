@@ -15,6 +15,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:net';
@@ -316,6 +317,129 @@ test('GJR-08 a second port cannot sweep a live bridge capture root', async (t) =
   const after = await api(`record/${id}`);
   assert.equal(after.status, 200);
   assert.deepEqual(Buffer.from(await after.arrayBuffer()), original);
+});
+
+async function duplicateOnFreePort(bridge, overrides = {}) {
+  const probe = createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+  return bridge.startDuplicate({ PORT: String(port), ...overrides });
+}
+
+async function recordingBytes(api, id) {
+  const response = await api(`record/${id}`);
+  assert.equal(response.status, 200);
+  return Buffer.from(await response.arrayBuffer());
+}
+
+test('GJR-08 canonical capture paths survive configured symlink retargeting', async (t) => {
+  const f = fixture(t);
+  mkdirSync(f.path('other-captures'));
+  symlinkSync(f.path('captures'), f.path('capture-alias'));
+  const first = await f.bridge(undefined, {
+    GJ_CAPTURE_DIR: f.path('capture-alias'),
+  });
+  const id = await finishRecording(first.api);
+  const original = await recordingBytes(first.api, id);
+  rmSync(f.path('capture-alias'));
+  symlinkSync(f.path('other-captures'), f.path('capture-alias'));
+  // Existing downloads and new recordings both remain on the startup target.
+  assert.deepEqual(await recordingBytes(first.api, id), original);
+  const next = await finishRecording(first.api);
+  assert.ok(existsSync(f.path(`captures/rec-${next}.mp4`)));
+  const duplicate = await duplicateOnFreePort(first, {
+    GJ_CAPTURE_DIR: f.path('captures'),
+  });
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /capture root is already owned/);
+  // The new target is independent now that A never follows the alias again.
+  await f.bridge(undefined, { GJ_CAPTURE_DIR: f.path('other-captures') });
+  assert.deepEqual(await recordingBytes(first.api, id), original);
+  assert.deepEqual(await recordingBytes(first.api, next), original);
+});
+
+for (const childFirst of [true, false]) {
+  for (const child of ['agent-media', 'agent-media/nested']) {
+    test(`GJR-08 overlapping roots preserve downloads: ${child}, ${childFirst ? 'child' : 'parent'} first`, async (t) => {
+      const f = fixture(t);
+      const parent = f.path('captures');
+      const nested = join(parent, child);
+      const first = await f.bridge(undefined, {
+        GJ_CAPTURE_DIR: childFirst ? nested : parent,
+      });
+      const id = await finishRecording(first.api);
+      const original = await recordingBytes(first.api, id);
+      const duplicate = await duplicateOnFreePort(first, {
+        GJ_CAPTURE_DIR: childFirst ? parent : nested,
+      });
+      assert.equal(duplicate.status, 1);
+      assert.match(duplicate.stderr, /capture root.*owned/);
+      assert.deepEqual(await recordingBytes(first.api, id), original);
+    });
+  }
+}
+
+test('GJR-08 a refused duplicate preserves movement journals and restart grace', async (t) => {
+  const f = fixture(t);
+  const first = await f.bridge();
+  const move = await first.api('move', {
+    dx: 10,
+    trackAim: true,
+    attempt: 'ownership-grace',
+  });
+  assert.equal(move.status, 200);
+  const { ticket } = await move.json();
+  const config = f.path('.config/ghostjack');
+  const snapshot = () =>
+    Object.fromEntries(
+      readdirSync(config).map((name) => [
+        name,
+        readFileSync(join(config, name)).toString('base64'),
+      ]),
+    );
+  const before = snapshot();
+  const duplicate = await duplicateOnFreePort(first);
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /capture root is already owned/);
+  const after = snapshot();
+  await first.stop('SIGKILL');
+  const restarted = await f.bridge();
+  await sleep(250);
+  const restored = await (await restarted.api('aim')).json();
+  assert.ok(
+    restored.openMoves.includes(ticket),
+    'restart grace survives a refused duplicate',
+  );
+  assert.deepEqual(
+    after,
+    before,
+    'refused startup leaves every config byte intact',
+  );
+});
+
+test('GJR-08 a pre-lock legacy bridge keeps its verified recording download', async (t) => {
+  const f = fixture(t);
+  const files = ['server.mjs', 'record.mjs', 'capture-paths.mjs', 'media.mjs'];
+  for (const file of files) {
+    f.write(
+      `src/${file}`,
+      execFileSync('git', ['show', `8388996:src/${file}`], {
+        cwd: new URL('../', import.meta.url),
+        encoding: 'utf8',
+      }),
+    );
+  }
+  const legacy = await f.bridge();
+  assert.equal(existsSync(f.path('captures.ghostjack-lock')), false);
+  const id = await finishRecording(legacy.api);
+  const original = await recordingBytes(legacy.api, id);
+  for (const file of files) f.write(`src/${file}`, read(`src/${file}`));
+  const updated = await duplicateOnFreePort(legacy);
+  const download = await recordingBytes(legacy.api, id);
+  assert.deepEqual(download, original);
+  assert.equal(updated.status, 1);
+  assert.match(updated.stderr, /legacy|unmarked/);
 });
 
 test('GJR-08 concurrent recovery elects only one capture root owner', async (t) => {
