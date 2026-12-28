@@ -458,7 +458,39 @@ async function snapshotPoseStatus(request, stamp, view, current, signal) {
   }
 }
 
-async function connect(e) {
+// Only a saved-session restore waits for the bridge's capture admission.
+// Keep the original request's address, cancellation signal and total deadline.
+const SAVED_STARTUP_MS = 15_000;
+class StartupTimeout extends Error {}
+async function readHello(request, retryStartup) {
+  const deadline = performance.now() + SAVED_STARTUP_MS;
+  for (;;) {
+    const left = deadline - performance.now();
+    if (left <= 0) throw new StartupTimeout();
+    const { response, hello } = await handshakeRead(
+      request,
+      async (signal) => {
+        const response = await fetch(request.address + '/api/hello', {
+          signal,
+        });
+        return { response, hello: await response.json() };
+      },
+      Math.min(left, HELLO_TIMEOUT_MS),
+    );
+    if (response.ok && hello?.ok) return;
+    if (
+      !retryStartup ||
+      response.status !== 503 ||
+      hello?.error !== 'capture root is starting'
+    )
+      throw new Error('not a camera bridge');
+    const remaining = deadline - performance.now();
+    await pauseUntilAbort(Math.min(500, remaining), request.handshake.signal);
+    if (remaining <= 500) throw new StartupTimeout();
+  }
+}
+
+async function connect(e, retryStartup = false) {
   e?.preventDefault();
   // A pending Jack-in has no working connection yet, so a resubmission
   // inherits whether the sequence began from one (Q1283).
@@ -530,18 +562,17 @@ async function connect(e) {
   let ok = false;
   try {
     try {
-      const hello = await handshakeRead(
-        request,
-        (signal) =>
-          fetch(base + '/api/hello', { signal }).then((r) => r.json()),
-        HELLO_TIMEOUT_MS,
-      );
+      await readHello(request, retryStartup);
       if (!current()) return;
-      if (!hello.ok) throw new Error('not a camera bridge');
-    } catch {
+    } catch (err) {
       if (!current()) return;
       setConnectionState('disconnected');
       $('demo').hidden = false;
+      if (err instanceof StartupTimeout)
+        return setStatus(
+          'The bridge is still starting. Jack in again when it is ready. Demo shown.',
+          true,
+        );
       return setStatus(
         `${glass.line('jackFail')} Nothing answered at that address, or the browser blocked it (public pages need "local network access" allowed). Demo shown.`,
         true,
@@ -4792,8 +4823,9 @@ function nudgeSettling(request) {
   );
   return Math.min(TRAVEL_MS, settlesAt - performance.now());
 }
-// Waits up to ms, or until the survey is stopped.
-function surveyPause(ms, signal) {
+// Wait up to ms, or until the owning operation is cancelled.
+function pauseUntilAbort(ms, signal) {
+  if (signal.aborted) return;
   return new Promise((resolve) => {
     const done = () => {
       clearTimeout(timer);
@@ -4977,7 +5009,7 @@ async function survey(keyboard) {
           ctl.signal.addEventListener('abort', resolve, { once: true }),
         ),
       ]);
-    else await surveyPause(settling, ctl.signal);
+    else await pauseUntilAbort(settling, ctl.signal);
     if (!current()) return;
   }
   // An idle connected tab hears of another tab's or device's moves only when
@@ -8482,7 +8514,7 @@ showLimitsInfo();
 
 $('conn').addEventListener('submit', connect);
 setConnectionState('disconnected');
-if (store.get('token', '')) connect();
+if (store.get('token', '')) connect(undefined, true);
 else {
   $('demo').hidden = false; // the demo strip already says it; no second status line
 }

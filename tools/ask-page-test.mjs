@@ -43,6 +43,7 @@ const server = spawn(process.execPath, [join(ROOT, 'src', 'server.mjs')], {
   env: {
     ...process.env,
     HOME: home,
+    TMPDIR: home,
     HOST: '127.0.0.1',
     PORT: String(PORT),
     PATH: `${join(home, 'bin')}:${process.env.PATH}`,

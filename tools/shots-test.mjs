@@ -92,6 +92,7 @@ export async function withBridge(
       env: {
         ...process.env,
         HOME: home,
+        TMPDIR: home,
         HOST: '127.0.0.1',
         PORT: String(port),
         GJ_FAKE_CAMERA: fake,
