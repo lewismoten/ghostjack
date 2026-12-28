@@ -251,6 +251,7 @@ function setConnectionState(state, first = false) {
       }
     }
   }
+  $('sayGo').textContent = 'Speak';
   $('sayGo').disabled = !on || !!connected.sayJob;
   $('jackOut').disabled = offline;
   renderKeys();
@@ -7330,6 +7331,7 @@ const quietLine = $('sayStatus').textContent;
 function showSay(job, line) {
   job.line = line;
   if (connected?.sayJob === job) {
+    $('sayGo').textContent = 'Speak';
     $('sayStatus').textContent = line;
     $('sayGo').disabled = true;
   }
@@ -7405,22 +7407,31 @@ async function followInactiveSay(job) {
 }
 function settleSay(job, status) {
   const shown = connected?.sayJob === job;
-  if (status.status === 'done') {
-    finishSay(job, 'Done. Said it.');
+  if (status.status === 'done' || status.status === 'canceled') {
+    const done = status.status === 'done';
+    finishSay(
+      job,
+      done ? 'Done. Said it.' : 'Speech canceled before playback.',
+    );
     if (shown) {
-      snd.sfx.relay();
+      if (done) snd.sfx.relay();
       if ($('sayText').value.trim() === job.text) $('sayText').value = '';
     }
   } else if (status.status === 'failed' && status.outcome === 'unknown') {
-    // The publish had begun when it failed: part of the line may have
-    // played, so this is no clean failure to retry (Q1598).
+    // A later Jack-in keeps only the page-owned warning, without the diagnostic.
     finishSay(
       job,
-      'Speech outcome unknown.',
-      `Speech outcome unknown. ${sayDetail(status.error || status.status)}.`,
+      'Speech outcome unknown. Part of the line may have played. Sending again starts from the beginning.',
+      status.error
+        ? `Speech outcome unknown. ${sayDetail(status.error)}.`
+        : undefined,
     );
-    if (shown) snd.sfx.error();
-  } else if (status.status === 'failed' || status.status === 'canceled') {
+    if (shown) {
+      if (job.text && $('sayText').value.trim() === job.text)
+        $('sayGo').textContent = 'Repeat from start';
+      snd.sfx.error();
+    }
+  } else if (status.status === 'failed') {
     finishSay(
       job,
       "Line's busy. It did not go out.",
@@ -7465,6 +7476,9 @@ async function resumeSay(request, restart = false) {
     snd.sfx.error();
   }
 }
+$('sayText').addEventListener('input', () => {
+  $('sayGo').textContent = 'Speak';
+});
 $('sayForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const request = connected;

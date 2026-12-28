@@ -1411,6 +1411,64 @@ async function assertHeldClosed(read, what) {
 }
 // Let the browser deliver any request or close a timer just caused.
 const settle = () => new Promise((resolve) => setTimeout(resolve, 300));
+// Read a canceled speech receipt through the real status endpoint. Only the
+// fixture can look up the private speech ID for an ask. The synth waits for
+// the user's answer so the question never reaches a talk address.
+async function canceledAskSpeech() {
+  let receipt;
+  await withBridge(
+    async ({ home, request }) => {
+      await writeFile(
+        join(home, 'say'),
+        '#!/bin/sh\n: > "$HOME/synth-started"\nexec sleep 15\n',
+        { mode: 0o755 },
+      );
+      const post = (path, body) =>
+        request(path, { method: 'POST', body: JSON.stringify(body) });
+      const asked = await post('/api/ask', {
+        question: 'Ready?',
+        choices: ['Yes', 'No'],
+      });
+      assert.equal(asked.status, 202);
+      const { id } = await asked.json();
+      const { speechId } = await (await request('/api/info')).json();
+      assert.match(speechId, /^[0-9a-f]{12}$/);
+      const synthDeadline = Date.now() + 3000;
+      while (!(await readFile(join(home, 'synth-started')).catch(() => null))) {
+        assert.ok(Date.now() < synthDeadline, 'synthesis did not start');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const answered = await post(`/api/ask/${id}/answer`, { choice: 'a' });
+      assert.equal((await answered.json()).source, 'button');
+      const end = Date.now() + 3000;
+      for (;;) {
+        receipt = await (await request('/api/say/' + speechId)).json();
+        if (receipt.status === 'canceled') break;
+        assert.ok(Date.now() < end, 'speech cancellation timed out');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.deepEqual(receipt, {
+        id: speechId,
+        status: 'canceled',
+        ahead: -1,
+      });
+    },
+    [],
+    {
+      cameraSource: `
+      import { homedir } from 'node:os';
+      process.env.PATH = homedir() + ':' + process.env.PATH;
+      export async function info() {
+        const { pending } = await import('./src/ask.mjs');
+        return { speechId: pending().speechId };
+      }
+      export async function shutdown() {}
+    `,
+    },
+  );
+  return receipt;
+}
+
 // Two accepted fixture credentials share A. The first speech response stays
 // on the wire until the test releases it, even if its Jack-in has ended.
 async function openSpeechRace(page) {
@@ -9176,6 +9234,107 @@ done
       assert.ok(await speak.isEnabled());
     },
   ],
+  // The publisher fixtures above exercise real pre-publish and mid-publish
+  // exits. Drive their terminal replies through both foreground and background
+  // polling here. The canceled receipt comes from a user answering a real ask.
+  ...[
+    ['pre-publish failure', { status: 'failed', error: 'ffmpeg failed' }],
+    [
+      'partial publish',
+      {
+        status: 'failed',
+        outcome: 'unknown',
+        error: 'publish interrupted, may have partly played: ffmpeg failed',
+      },
+    ],
+    ['confirmed cancellation', { status: 'canceled' }],
+  ].map(([scenario, terminal]) => [
+    `Q1598: ${scenario} shows the live and replay verdict and retry action`,
+    async (page) => {
+      const canceled = terminal.status === 'canceled';
+      const partial = terminal.outcome === 'unknown';
+      const result = canceled ? await canceledAskSpeech() : terminal;
+      const connect = await openApp(page, false, false);
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10_000));
+      await page.evaluate((result) => {
+        const probe = globalThis.probe;
+        const fetch = window.fetch;
+        probe.sayPosts = 0;
+        window.fetch = async (url, options) => {
+          const path = new URL(url).pathname;
+          if (path === '/A/api/say' && options.method === 'POST')
+            return Response.json(
+              { id: 'receipt-' + ++probe.sayPosts },
+              { status: 202 },
+            );
+          if (path.startsWith('/A/api/say/receipt-'))
+            return Response.json(result);
+          return fetch(url, options);
+        };
+      }, result);
+      const jackIn = async (bridge) => {
+        await connect(bridge);
+        await statusIs(page, /Night vision:/);
+      };
+      const draft = page.locator('#sayText');
+      const speak = page.locator('#sayGo');
+      const status = page.locator('#sayStatus');
+      const submit = () =>
+        page.locator('#sayForm').evaluate((form) => form.requestSubmit());
+      const line = 'Synthetic line';
+      await jackIn('A');
+      await draft.evaluate((input, text) => {
+        input.value = text;
+      }, line);
+      await submit();
+      await page.clock.runFor(1100);
+      assert.equal(
+        await status.textContent(),
+        partial
+          ? 'Speech outcome unknown. publish interrupted, may have partly played: ffmpeg failed.'
+          : canceled
+            ? 'Speech canceled before playback.'
+            : "Line's busy. It did not go out (ffmpeg failed).",
+      );
+      assert.equal(await draft.inputValue(), canceled ? '' : line);
+      assert.equal(
+        await speak.textContent(),
+        partial ? 'Repeat from start' : 'Speak',
+      );
+      assert.equal(await page.evaluate(() => globalThis.probe.sayPosts), 1);
+      if (canceled) {
+        await submit();
+        assert.equal(await page.evaluate(() => globalThis.probe.sayPosts), 1);
+        await draft.evaluate((input) => {
+          input.value = 'A new line';
+        });
+      }
+      // Only a deliberate submission creates another job. Switch to B before
+      // its first poll so A must retain and later replay the verdict.
+      await submit();
+      await page.waitForFunction(() =>
+        JSON.stringify(sessionStorage).includes('receipt-2'),
+      );
+      await jackIn('B');
+      assert.equal(await speak.textContent(), 'Speak');
+      await page.clock.runFor(1100);
+      await page.waitForFunction(
+        () => !JSON.stringify(sessionStorage).includes('receipt-2'),
+      );
+      assert.equal(await status.textContent(), 'Quiet on the line.');
+      await jackIn('A');
+      assert.equal(
+        await status.textContent(),
+        partial
+          ? 'Speech outcome unknown. Part of the line may have played. Sending again starts from the beginning.'
+          : canceled
+            ? 'Speech canceled before playback.'
+            : "Line's busy. It did not go out.",
+      );
+      assert.equal(await page.evaluate(() => globalThis.probe.sayPosts), 2);
+    },
+    30_000,
+  ]),
   [
     'Q1305: a replayed speech verdict retains only page-owned text',
     async (page) => {
