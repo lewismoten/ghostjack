@@ -500,11 +500,6 @@ export async function createView(host, ctl) {
       placeFindStop();
     });
   };
-  window.visualViewport?.addEventListener('resize', schedulePlace);
-  window.visualViewport?.addEventListener('scroll', schedulePlace);
-  window.addEventListener('resize', schedulePlace);
-  window.addEventListener('scroll', schedulePlace, true);
-
   try {
     await boot();
   } catch {
@@ -514,6 +509,11 @@ export async function createView(host, ctl) {
       'the 3D view needs WebGL, which this browser would not start',
     );
   }
+  window.visualViewport?.addEventListener('resize', schedulePlace);
+  window.visualViewport?.addEventListener('scroll', schedulePlace);
+  window.addEventListener('resize', schedulePlace);
+  window.addEventListener('scroll', schedulePlace, true);
+
   host.append(root);
   ctl.sphere.onChange(() => (dirty = true));
   return {

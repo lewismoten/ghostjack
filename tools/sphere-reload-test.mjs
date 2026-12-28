@@ -16706,6 +16706,23 @@ export const surveyRaceCases = [
     30_000,
   ]),
   [
+    'Modified arrows on the ordinary stage do not move the camera',
+    async (page) => {
+      await showStaleFrame(page);
+      await page.evaluate(() => document.activeElement.blur());
+      const start = await page.evaluate(() => globalThis.probe.moves);
+      await page.keyboard.press('Alt+ArrowLeft');
+      await page.keyboard.down('Control');
+      await page.keyboard.down('ArrowRight');
+      await page.clock.runFor(3500);
+      await page.keyboard.up('ArrowRight');
+      await page.keyboard.up('Control');
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), start);
+      await page.keyboard.press('ArrowRight');
+      await page.waitForFunction((n) => globalThis.probe.moves > n, start);
+    },
+  ],
+  [
     'Q1354: modified arrows on the panorama do not move the camera, and Enter still aims',
     async (page) => {
       await page.setViewportSize({ width: 1024, height: 768 });

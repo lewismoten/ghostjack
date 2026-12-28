@@ -3381,6 +3381,9 @@ let heldKey = null;
 document.addEventListener('keydown', (e) => {
   if (
     e.defaultPrevented ||
+    e.altKey ||
+    e.ctrlKey ||
+    e.metaKey ||
     sphereView?.isOpen || // the panorama owns the arrows, modified or not (Q1354)
     !$('grid').hidden || // All shots covers the camera even when focus leaves the grid.
     !aimReady() ||
