@@ -137,9 +137,10 @@ esac
       ...options,
       stdio: ['ignore', 'pipe', 'inherit'],
     });
-    const startDuplicate = () =>
+    const startDuplicate = (overrides = {}) =>
       childProcess.spawnSync(process.execPath, args, {
         ...options,
+        env: { ...options.env, ...overrides },
         timeout: 5000,
         killSignal: 'SIGKILL',
         encoding: 'utf8',
@@ -294,6 +295,46 @@ test('GJR-01 a port collision preserves the running bridge recording and active 
   assert.deepEqual(Buffer.from(await download.arrayBuffer()), original);
   await stop();
   await listen;
+});
+
+test('GJR-08 a second port cannot sweep a live bridge capture root', async (t) => {
+  const f = fixture(t);
+  const { api, startDuplicate } = await f.bridge();
+  const id = await finishRecording(api);
+  const before = await api(`record/${id}`);
+  assert.equal(before.status, 200);
+  const original = Buffer.from(await before.arrayBuffer());
+  const probe = createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const port = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+  const duplicate = startDuplicate({ PORT: String(port) });
+  assert.equal(duplicate.status, 1);
+  assert.match(duplicate.stderr, /capture root is already owned/);
+  const after = await api(`record/${id}`);
+  assert.equal(after.status, 200);
+  assert.deepEqual(Buffer.from(await after.arrayBuffer()), original);
+});
+
+test('GJR-08 concurrent recovery elects only one capture root owner', async (t) => {
+  const f = fixture(t);
+  const first = await f.bridge();
+  await first.stop('SIGKILL');
+  const code = `
+    import { ownCaptureRoot } from './src/capture-paths.mjs';
+    const release = await ownCaptureRoot();
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    release();
+  `;
+  const run = () => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code], {
+      cwd: f.path('.'),
+      env: { ...process.env, GJ_CAPTURE_DIR: f.path('captures') },
+      stdio: 'ignore',
+    });
+    return once(child, 'close').then(([code]) => code);
+  };
+  assert.deepEqual((await Promise.all([run(), run()])).sort(), [0, 1]);
 });
 
 test('GJR-02 a deleted recording returns 404 and the bridge serves the next request', async (t) => {
