@@ -3,6 +3,7 @@
 // page downloads the file, then deletes it; leftovers are deleted when the bridge exits or starts.
 // captures/ is git-ignored: recordings show the owner's home and are never committed.
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdirSync, readdirSync, rmSync, statSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
@@ -73,7 +74,10 @@ function closeAttempt(attempt) {
 export function reconcile(attempt) {
   const r = [...recs.values()].find((r) => r.attempt === attempt);
   if (r) return view(r);
-  if (starting?.attempt === attempt) starting.closed = true;
+  if (starting?.attempt === attempt)
+    starting.controller.abort(
+      Object.assign(new Error('recording start cancelled'), { code: 409 }),
+    );
   closeAttempt(attempt);
   return null;
 }
@@ -89,10 +93,10 @@ export async function start(attempt) {
     });
   const release = reserveCapture();
   if (attempt) closeAttempt(attempt);
-  const request = { attempt, closed: false };
-  starting = request;
+  const controller = new AbortController();
+  starting = { attempt, controller };
   try {
-    const r = await startRecording(request);
+    const r = await startRecording(attempt, controller.signal);
     r.done.then(release);
     return view(r);
   } catch (error) {
@@ -103,18 +107,20 @@ export async function start(attempt) {
   }
 }
 
-async function startRecording(request) {
-  const dir = await captureDirectory();
+async function startRecording(attempt, signal) {
+  // Reconciliation can release this reservation while the shared directory
+  // admission continues for the next caller.
+  const dir = await Promise.race([captureDirectory(), once(signal, 'abort')]);
+  signal.throwIfAborted();
   mkdirSync(dir, { recursive: true });
   const url = await camera.streamUrl(); // never logged or sent to the client
   if (stopping) throw new Error('bridge is stopping');
-  if (request.closed)
-    throw Object.assign(new Error('recording start cancelled'), { code: 409 });
+  signal.throwIfAborted();
   const id = randomBytes(6).toString('hex');
   const file = join(dir, `rec-${id}.mp4`);
   const r = {
     id,
-    attempt: request.attempt,
+    attempt,
     status: 'recording',
     started: Date.now(),
     file,
