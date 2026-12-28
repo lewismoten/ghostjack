@@ -38,7 +38,12 @@ execFileSync(
   ],
   {
     cwd: root,
-    env: { ...process.env, TMPDIR: home, GJ_CAPTURE_DIR: captures },
+    env: {
+      ...process.env,
+      TMPDIR: home,
+      GJ_LOCK_PARENT: home,
+      GJ_CAPTURE_DIR: captures,
+    },
   },
 );
 const swept = join(captures, 'rec-112233445566.mp4');
@@ -66,6 +71,7 @@ const bridge = spawn(process.execPath, [join(root, 'src', 'server.mjs')], {
     ...process.env,
     HOME: home,
     TMPDIR: home,
+    GJ_LOCK_PARENT: home,
     PORT: String(port),
     HOST: '127.0.0.1',
     GJ_FAKE_CAMERA: fake,

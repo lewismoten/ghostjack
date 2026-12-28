@@ -1569,3 +1569,6 @@ election regression for finding 5 in the review of `ae5c0ce`.
 OpenAI Codex (gpt-6.1-sol) made the fake camera's startup deadline configurable
 and allowed reinitialization after shutdown for finding 3 in the review of
 `ae5c0ce`.
+
+OpenAI Codex fixed the TMPDIR-dependent capture admission lock namespace and
+added regression coverage for Q1589 in the review of `ae5c0ce`.
