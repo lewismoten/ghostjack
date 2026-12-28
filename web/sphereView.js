@@ -148,7 +148,13 @@ export async function createView(host, ctl) {
   const size = () => {
     const w = Math.max(2, root.clientWidth),
       h = Math.max(2, root.clientHeight);
-    if (renderer.domElement.width !== Math.round(w * renderer.getPixelRatio()))
+    // three.js floors the backing size (setSize), so compare with the same rule:
+    // rounding would see a 1-pixel mismatch every frame at fractional scales.
+    const ratio = renderer.getPixelRatio();
+    if (
+      renderer.domElement.width !== Math.floor(w * ratio) ||
+      renderer.domElement.height !== Math.floor(h * ratio)
+    )
       renderer.setSize(w, h, false);
     camera.aspect = w / h;
     if (overlay.width !== w || overlay.height !== h) {
@@ -231,9 +237,8 @@ export async function createView(host, ctl) {
     pts.push(pts[0]);
     return pts;
   };
-  function drawOverlay() {
-    const { w, h } = size(),
-      g = overlay.getContext('2d');
+  function drawOverlay({ w, h }) {
+    const g = overlay.getContext('2d');
     g.clearRect(0, 0, w, h);
     const r = ctl.range();
     if (r) {
@@ -290,14 +295,13 @@ export async function createView(host, ctl) {
     look.pitch = clamp(look.pitch, -89, 89);
     camera.rotation.set(look.pitch * rad, -look.yaw * rad, 0, 'YXZ');
     camera.fov = look.fov;
-    size();
+    const dims = size();
     camera.updateProjectionMatrix();
     renderer.render(scene, camera);
-    drawOverlay();
+    drawOverlay(dims);
   }
   let scene;
   async function boot() {
-    T = await import('./vendor/three.module.js');
     renderer = new T.WebGLRenderer({ antialias: true, alpha: false });
     renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
     renderer.domElement.className = 'spherecanvas';
@@ -500,6 +504,14 @@ export async function createView(host, ctl) {
       placeFindStop();
     });
   };
+  // A module that will not download is a load problem (retry), not a WebGL one.
+  try {
+    T = await import('./vendor/three.module.js');
+  } catch {
+    throw new Error(
+      'the 3D view could not load its code; check the connection and try again',
+    );
+  }
   try {
     await boot();
   } catch {

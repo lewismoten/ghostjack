@@ -3379,6 +3379,11 @@ const keys = {
 };
 let heldKey = null;
 document.addEventListener('keydown', (e) => {
+  // A modifier joining a held arrow ends the hold; the browser keeps the chord.
+  if ((e.altKey || e.ctrlKey || e.metaKey) && heldKey) {
+    heldKey = null;
+    holdStop();
+  }
   if (
     e.defaultPrevented ||
     e.altKey ||
@@ -7519,7 +7524,14 @@ function repaintRun(sp, res) {
   sphereNow().replaceWith(sp);
 }
 async function loadSphereView() {
-  const m = await import('./sphereView.js');
+  let m;
+  try {
+    m = await import('./sphereView.js');
+  } catch {
+    throw new Error(
+      'the 3D view could not load its code; check the connection and try again',
+    );
+  }
   return m.createView($('stage'), {
     sphere: sphereNow(),
     reduced,
