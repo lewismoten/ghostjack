@@ -4,7 +4,7 @@
 // the camera is a stand-in, so startup cannot touch the checkout or camera.
 // Run: node tools/shots-startup-test.mjs
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
   chmodSync,
@@ -28,6 +28,16 @@ for (const name of ['src', 'web'])
   });
 const captures = join(root, 'captures');
 mkdirSync(captures);
+// Model a previous owner before seeding its abandoned recording for recovery.
+execFileSync(
+  process.execPath,
+  [
+    '--input-type=module',
+    '-e',
+    "import { ownCaptureRoot } from './src/capture-paths.mjs'; const release = await ownCaptureRoot(); release();",
+  ],
+  { cwd: root, env: { ...process.env, GJ_CAPTURE_DIR: captures } },
+);
 const swept = join(captures, 'rec-112233445566.mp4');
 writeFileSync(swept, 'synthetic startup recording');
 const fake = join(root, 'camera.mjs');
@@ -67,13 +77,12 @@ const call = (path, options = {}) =>
 let failed = false;
 try {
   for (let i = 0; ; i++) {
-    try {
-      await call('/api/hello');
-      break;
-    } catch (e) {
-      if (i > 100) throw e;
-      await new Promise((r) => setTimeout(r, 100));
-    }
+    if (bridge.exitCode !== null || bridge.signalCode !== null)
+      throw new Error('disposable bridge exited during startup');
+    const hello = await call('/api/hello').catch(() => null);
+    if (hello?.ok) break;
+    if (i >= 100) throw new Error('disposable bridge readiness timed out');
+    await new Promise((r) => setTimeout(r, 100));
   }
   assert.ok(!existsSync(swept), 'the disposable startup sweep must run');
   // unreadable: no 200 + [], and neither write is accepted. All three routes

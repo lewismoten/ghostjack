@@ -6,7 +6,11 @@ import { execFile, spawn } from 'node:child_process';
 import { mkdirSync, rmSync, statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
-import { AGENT_MEDIA_DIR as DIR } from './capture-paths.mjs';
+import {
+  AGENT_MEDIA_DIR as DIR,
+  captureDirectory,
+  assertCaptureRootIdentity,
+} from './capture-paths.mjs';
 import { camera } from './camera-select.mjs';
 import * as rec from './record.mjs';
 
@@ -214,6 +218,7 @@ export function removeCapture(file) {
 // The directory is reserved before recording starts; no journal can be lost
 // between creating the file and registering it. Startup drops abandoned jobs.
 export function sweep() {
+  assertCaptureRootIdentity();
   rmSync(DIR, { recursive: true, force: true });
 }
 
@@ -224,7 +229,7 @@ export async function cleanup() {
 
 // The caller owns a successful file until it calls removeCapture; shutdown collects it too.
 function capture(seconds, ext, outArgs) {
-  const file = join(DIR, `agent-${randomBytes(6).toString('hex')}.${ext}`);
+  let file;
   const release = rec.reserveCapture();
   let proc = null,
     canceled = false;
@@ -240,7 +245,10 @@ function capture(seconds, ext, outArgs) {
   const stopped = () => Object.assign(new Error('canceled'), { code: 499 });
   const done = (async () => {
     try {
-      mkdirSync(DIR, { recursive: true, mode: 0o700 });
+      const dir = join(await captureDirectory(), 'agent-media');
+      if (canceled) throw stopped();
+      file = join(dir, `agent-${randomBytes(6).toString('hex')}.${ext}`);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
       const url = await camera.streamUrl();
       if (canceled) throw stopped();
       captureFiles.add(file);
@@ -311,7 +319,7 @@ function capture(seconds, ext, outArgs) {
       }
       return file;
     } catch (e) {
-      removeCapture(file);
+      if (file) removeCapture(file);
       throw e;
     } finally {
       activeCapture = null;

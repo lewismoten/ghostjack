@@ -1545,3 +1545,10 @@ OpenAI Codex contributed the GJR-08 capture-root implementation and regression
 tests.
 
 OpenAI Codex fixed GJR-08 review findings 5–12 and added regression tests.
+
+OpenAI Codex addressed the capture admission and directory identity findings
+from the review of `cf00b2b` and added regression tests.
+
+OpenAI Codex addressed findings 1 and 2 from the review of `72fffaa`: atomic
+validation records separate from flock files, current-owner inode checks, and
+regressions for interrupted validation and renamed capture roots.
