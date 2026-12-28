@@ -276,7 +276,9 @@ async function speak(job) {
     if (e.canceled || job.canceled) job.status = 'canceled';
     else {
       job.status = 'failed';
-      job.error = String(e.message || e).slice(0, 120);
+      // A talk request sent without a usable reply is not resent (GJR-03).
+      const unknown = e.talkSent ? 'talk address unknown: ' : '';
+      job.error = (unknown + String(e.message || e)).slice(0, 120);
     }
   } finally {
     if (file && existsSync(file)) rmSync(file, { force: true });

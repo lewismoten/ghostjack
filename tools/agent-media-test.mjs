@@ -1042,6 +1042,54 @@ test('Q1546 real camera.move tags pre-send failures and read-only calls still re
   }
 });
 
+test('GJR-03 real camera.talkUrl never resends a talk request after a lost reply', async (t) => {
+  let signIns = 0;
+  let talkRequests = 0;
+  const page = {
+    goto() {},
+    waitForTimeout() {},
+    isEnabled() {},
+    click() {},
+    fill() {},
+    waitForFunction() {},
+    evaluate(_fn, args) {
+      if (!Array.isArray(args) || args[1] !== 'ccm_talk') return {};
+      // The first reply is lost to the transport's timeout; a resend would
+      // receive this fixture address and leave the first one unpublished.
+      if (++talkRequests === 1) return { ret: { code: 'timeout' } };
+      return { uri: { url: 'rtmp://fixture.invalid/talk' } };
+    },
+  };
+  const keychain = t.mock.method(
+    childProcess,
+    'execFile',
+    (_cmd, args, _options, done) =>
+      done(null, args.includes('-w') ? 'fixture' : '"acct"<blob>="fixture"'),
+  );
+  syncBuiltinESMExports();
+  t.mock.method(chromium, 'launch', async () => {
+    signIns++;
+    return { newPage: () => page, close() {} };
+  });
+  const camera = await import(new URL('src/camera.mjs', root));
+  try {
+    await assert.rejects(
+      camera.talkUrl(),
+      (e) => e.talkSent === true && /ccm_talk failed: timeout/.test(e.message),
+    );
+    assert.equal(talkRequests, 1);
+    assert.equal(signIns, 1);
+    // A later speech job asks for its own address once.
+    assert.equal(await camera.talkUrl(), 'rtmp://fixture.invalid/talk');
+    assert.equal(talkRequests, 2);
+    assert.equal(signIns, 2);
+  } finally {
+    await camera.shutdown();
+    keychain.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 for (const recover of [true, false]) {
   test(`Q1557 a closed camera page recovers on the ${recover ? 'retry' : 'next move after a failed retry'}`, async (t) => {
     const f = fixture(t);
@@ -1951,6 +1999,62 @@ test('GJR-05 aim, move, travel and night require a JSON object', async (t) => {
       assert.deepEqual(await response.json(), { error: 'JSON object needed' });
     }
   }
+});
+
+test('GJR-05 follow-up: image and mic settings reject null, strings and NaN but keep zero', async (t) => {
+  const f = fixture(t);
+  // The real camera.mjs turns Number(null) into 0, so the fake does as well.
+  f.write(
+    'settings-camera.mjs',
+    `import { appendFileSync } from 'node:fs';
+export * from './camera.mjs';
+const conf = { brightness: 63, contrast: 50, saturation: 50, sharpness: 5 };
+let level = 57;
+const n = (v, hi) => Math.max(0, Math.min(hi, Math.round(Number(v))));
+const mark = () => appendFileSync(new URL('settings-set', import.meta.url), '1');
+export const info = async () => ({ image: { ...conf }, mic: { level } });
+export async function setImage(p) {
+  mark();
+  for (const k of Object.keys(p)) conf[k] = n(p[k], k === 'sharpness' ? 10 : 100);
+  return { ...conf };
+}
+export async function setMic(v) {
+  mark();
+  return (level = n(v, 100));
+}
+`,
+  );
+  const { api } = await f.bridge(undefined, {
+    GJ_FAKE_CAMERA: f.path('settings-camera.mjs'),
+  });
+  const original = await (await api('info')).json();
+  assert.deepEqual(original.mic, { level: 57 });
+  assert.equal(original.image.brightness, 63);
+  const bad = [null, '', '57', 'loud', 'NaN'];
+  for (const value of bad) {
+    for (const [route, body] of [
+      ['mic', { level: value }],
+      ['image', { brightness: value }],
+      ['image', { contrast: 40, brightness: value }],
+    ]) {
+      const response = await api(route, JSON.stringify(body));
+      assert.equal(response.status, 400, `${route} ${JSON.stringify(body)}`);
+    }
+  }
+  // JSON has no NaN; a bare NaN token is not valid JSON either.
+  assert.equal((await api('mic', '{"level":NaN}')).status, 400);
+  assert.equal((await api('mic', {})).status, 400);
+  assert.equal((await api('image', {})).status, 400);
+  assert.equal(count(f, 'settings-set'), 0);
+  assert.deepEqual(await (await api('info')).json(), original);
+  // Zero is a real setting and passes through untouched.
+  const mic = await api('mic', { level: 0 });
+  assert.equal(mic.status, 200);
+  assert.deepEqual(await mic.json(), { level: 0 });
+  const image = await api('image', { brightness: 0 });
+  assert.equal(image.status, 200);
+  assert.equal((await image.json()).brightness, 0);
+  assert.equal(count(f, 'settings-set'), 2);
 });
 
 test('Q1497 travel/done rejects a literal JSON null', async (t) => {

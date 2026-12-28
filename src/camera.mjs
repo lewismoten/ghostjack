@@ -483,11 +483,19 @@ async function infoNow() {
   };
 }
 
-const clampN = (n, lo, hi) => Math.max(lo, Math.min(hi, Math.round(Number(n))));
+const clampN = (n, lo, hi) => Math.max(lo, Math.min(hi, Math.round(n)));
+// Number(null) is 0: never let a missing value mute or zero a setting. Checked
+// before the camera queue, so a bad value never costs a session.
+function checkSetting(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n))
+    throw new Error('setting must be a number');
+}
 
 // Image settings: brightness, contrast, saturation 0-100, sharpness 0-10. Applies to the current
 // settings and to the day or night set in use. The whole conf is written back, as the web app does.
-export function setImage(p) {
+export async function setImage(p) {
+  for (const name of ['brightness', 'contrast', 'saturation', 'sharpness'])
+    if (p[name] !== undefined) checkSetting(p[name]);
   return run(async () => {
     const conf = await readConf();
     const set = (key, name, lo, hi) => {
@@ -509,7 +517,8 @@ export function setImage(p) {
   });
 }
 
-export function setMic(level) {
+export async function setMic(level) {
+  checkSetting(level);
   return run(async () => {
     const m = await call('ccm_mic_get', {});
     const entry = { ...m.conf[0], level: clampN(level, 0, 100) };
@@ -544,15 +553,29 @@ export function setClock() {
 
 // A fresh rtmp address to publish speech to. Request one ONLY when a publish follows at once:
 // an address nobody publishes to jams the speaker until the camera restarts (docs/discovery.md step 13).
-export function talkUrl() {
-  return run(async () => {
-    const msg = await call('ccm_talk', {
-      setup: { stream: 'RTP_Unicast', trans: { proto: 'rtmp' } },
-      token: 'p0',
+// Once ccm_talk is dispatched, a lost reply cannot tell us whether the camera
+// allocated an address. Asking again could leave that one unpublished, so the
+// outcome is reported as unknown instead of resent (GJR-03, like Q1546).
+export async function talkUrl() {
+  let sent = false;
+  try {
+    return await run(
+      async () => {
+        sent = true;
+        const msg = await call('ccm_talk', {
+          setup: { stream: 'RTP_Unicast', trans: { proto: 'rtmp' } },
+          token: 'p0',
+        });
+        const url = msg.uri?.url || msg.uri;
+        if (typeof url !== 'string' || !url.startsWith('rtmp://'))
+          throw new Error('no talk address');
+        return url;
+      },
+      { retry: () => !sent },
+    );
+  } catch (e) {
+    throw Object.assign(e instanceof Error ? e : new Error(String(e)), {
+      talkSent: sent,
     });
-    const url = msg.uri?.url || msg.uri;
-    if (typeof url !== 'string' || !url.startsWith('rtmp://'))
-      throw new Error('no talk address');
-    return url;
-  });
+  }
 }
