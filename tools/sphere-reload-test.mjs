@@ -15723,6 +15723,53 @@ export const surveyRaceCases = [
       assert.ok(await notice.isHidden());
     },
   ]),
+  ...[true, false].map((filled) => [
+    `Q1601: a failed local save preserves the reopened name and error for an ${filled ? 'existing' : 'empty'} slot`,
+    async (page) => {
+      const shots = nineShots(10);
+      if (!filled) shots[0] = null;
+      await surveyApp(page, { shots, aimPan: 30, paused: true });
+      await page.evaluate(() => (globalThis.probe.holdShotPost = 'A'));
+      await setSlot(page, 1, 'My new view');
+      await page.waitForFunction(() => globalThis.probe.finishShotPost);
+      // Reopen while this tab still shows its optimistic saved name.
+      await page.evaluate(() => {
+        document.getElementById('keySet').click();
+        document.querySelector('#keys [data-slot="1"]').click();
+      });
+      const form = page.locator('#shotForm');
+      const name = page.locator('#shotName');
+      assert.ok(await form.isVisible());
+      assert.equal(await name.inputValue(), 'My new view');
+      await page.evaluate(() => globalThis.probe.finishShotPost(503));
+      // Wait for rollback, rather than accepting a transient error before
+      // renderNaming has had a chance to overwrite it.
+      await page.waitForFunction(
+        (title) => {
+          return (
+            document.querySelector('#keys [data-slot="1"]').title === title
+          );
+        },
+        filled ? '1: s1' : '1: center (empty)',
+      );
+      assert.equal(
+        await page.locator('#status').textContent(),
+        'Shot not saved: save failed',
+      );
+      assert.equal(await name.inputValue(), 'My new view');
+      assert.ok(await form.isVisible());
+      assert.ok(await page.locator('#shotSubmit').isEnabled());
+      // Enter must retry the intended name at the current camera position.
+      await name.press('Enter');
+      await statusIs(page, /^Shot 1 saved: My new view\.$/);
+      assert.deepEqual(
+        await page.evaluate(() =>
+          globalThis.probe.shotPosts.map(([, shot]) => shot),
+        ),
+        Array(2).fill({ name: 'My new view', pan: 30, tilt: 0, crop: null }),
+      );
+    },
+  ]),
   // Q1314: an open naming form is bound to the shot it showed. A peer's
   // unverified edit to that slot holds Save and Clear; once verified, the
   // replacement is shown before either can act. Other slots stay usable.

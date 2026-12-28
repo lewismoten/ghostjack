@@ -4205,7 +4205,7 @@ function learnSpeed(units, took) {
 var shots = Array(MAX_SHOTS).fill(null);
 var setting = false;
 var atSlot = 0;
-function renderKeys() {
+function renderKeys(verifiedShots = false) {
   const box = $('keys');
   if (!box) return;
   box.classList.toggle('setting', setting);
@@ -4237,7 +4237,7 @@ function renderKeys() {
       : `go to shot ${n}${s ? '' : ' (empty)'}`;
     b.setAttribute('aria-label', `${n} ${caption}: ${action}`);
   }
-  renderNaming();
+  renderNaming(verifiedShots);
 }
 const SHOT_READ_TIMEOUT_MS = 5000;
 const SHOTS_REPAIR =
@@ -5694,7 +5694,7 @@ function mergeShotPics(key, persist, verified) {
     request.picsRefreshing = false;
     if (request.shotsReady) $('shotsLoadStatus').hidden = true;
   }
-  renderKeys();
+  renderKeys(!!verified);
   if (!readable) return false;
   let saved = true;
   for (let n = 1; n <= MAX_SHOTS; n++) {
@@ -6075,21 +6075,26 @@ function peerEditUnverified(n) {
 }
 // Hold Save and Clear while the open slot has an unverified peer edit, and
 // show a verified replacement before either can act on it.
-function renderNaming() {
+function renderNaming(verified = false) {
   const n = naming;
   if (!n) return;
   const held = peerEditUnverified(n);
   const current = shots[n - 1] ?? null;
   if (!held && !sameShot(current, namingSeen)) {
-    const name = $('shotName');
-    if (name.value.trim() === (namingSeen?.name ?? `Shot ${n}`))
-      name.value = current?.name ?? `Shot ${n}`;
+    // Only a verified peer read can replace the form's name or announce a
+    // peer change. Our own optimistic writes and rollbacks also change shots
+    // (Q1601); follow those silently so a failed save keeps its name and error.
+    if (verified && !bridgeRequest?.pendingShots?.[n - 1]) {
+      const name = $('shotName');
+      if (name.value.trim() === (namingSeen?.name ?? `Shot ${n}`))
+        name.value = current?.name ?? `Shot ${n}`;
+      setStatus(
+        current
+          ? `Shot ${n} was changed in another window: now ${current.name}. Save or Clear again to replace it.`
+          : `Shot ${n} was cleared in another window. Save again to use it.`,
+      );
+    }
     namingSeen = current;
-    setStatus(
-      current
-        ? `Shot ${n} was changed in another window: now ${current.name}. Save or Clear again to replace it.`
-        : `Shot ${n} was cleared in another window. Save again to use it.`,
-    );
   } else if (held && !namingHeld)
     setStatus(
       `Shot ${n} was changed in another window. Checking the bridge before Save or Clear.`,
