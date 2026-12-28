@@ -1580,3 +1580,8 @@ OpenAI Codex strengthened the capture admission election tests for Q1594.
 
 OpenAI Codex fixed session-only saved-shot reconciliation after a peer edit and
 added the Q1596 cross-page regression test.
+
+OpenAI Codex fixed Q1599's bridge-switch speech-job retention by following
+inactive accepted receipts through the existing bounded verdict cleanup, with
+browser regressions for eight endpoints, active jobs, late and restored
+receipts, and timed-out status reads.
