@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import childProcess, { spawn, execFileSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { once } from 'node:events';
-import {
+import fs, {
   chmodSync,
   copyFileSync,
   cpSync,
@@ -290,6 +290,7 @@ test('Q934 restart sweeps only bridge-generated capture names', async (t) => {
   await f.bridge();
   assert.deepEqual(readdirSync(f.path('captures')).sort(), [
     '.ghostjack-lock',
+    '.ghostjack-validated',
     'agent-abcdef123456.jpg',
     'agent-keep.wav',
     'owner.wav',
@@ -521,6 +522,207 @@ function rootContender(t, f, dir = f.path('captures')) {
   return { child, messages, closed, error: () => stderr };
 }
 
+test('72fffaa F1 refused starts and empty old locks never establish validation', async (t) => {
+  const f = fixture(t);
+  const file = 'captures/rec-abcdef123456.mp4';
+  const lock = f.path('captures/.ghostjack-lock');
+  const validation = f.path('captures/.ghostjack-validated');
+  f.write(file, 'legacy');
+  // An old empty marker is ambiguous, including after a routine refusal.
+  f.write('captures/.ghostjack-lock', '');
+  const inode = statSync(lock).ino;
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(f.bridge(), /unmarked captures/);
+    assert.equal(readFileSync(f.path(file), 'utf8'), 'legacy');
+    assert.equal(existsSync(validation), false);
+    assert.equal(statSync(lock).ino, inode);
+  }
+  rmSync(f.path(file));
+  await f.bridge();
+  assert.equal(statSync(lock).ino, inode, 'flock inode stays stable');
+  assert.equal(statSync(lock).size, 0, 'validation is separate from flock');
+  const identity = statSync(f.path('captures'), { bigint: true });
+  assert.equal(
+    readFileSync(validation, 'utf8'),
+    `ghostjack-admitted-v1 ${identity.dev} ${identity.ino}\n`,
+  );
+});
+
+for (const interruption of ['error', 'SIGKILL']) {
+  test(`72fffaa F1 interrupted validation publication (${interruption}) cannot license recovery`, async (t) => {
+    const f = fixture(t);
+    f.write(
+      'interrupt-validation.cjs',
+      `
+      const fs = require('node:fs');
+      const sync = fs.fsyncSync;
+      fs.fsyncSync = function(fd) {
+        if (fs.fstatSync(fd).isFile()) {
+          ${interruption === 'SIGKILL' ? "process.kill(process.pid, 'SIGKILL');" : "throw new Error('interrupted validation sync');"}
+        }
+        return sync(fd);
+      };
+      require('node:module').syncBuiltinESMExports();`,
+    );
+    const attempt = childProcess.spawnSync(
+      process.execPath,
+      [
+        '--require',
+        f.path('interrupt-validation.cjs'),
+        '--input-type=module',
+        '-e',
+        "import {ownCaptureRoot} from './src/capture-paths.mjs'; await ownCaptureRoot()",
+      ],
+      {
+        cwd: f.path('.'),
+        env: { ...process.env, GJ_CAPTURE_DIR: f.path('captures') },
+        encoding: 'utf8',
+        timeout: 5000,
+      },
+    );
+    if (interruption === 'SIGKILL') assert.equal(attempt.signal, 'SIGKILL');
+    else {
+      assert.equal(attempt.status, 1);
+      assert.match(attempt.stderr, /interrupted validation sync/);
+    }
+    assert.equal(existsSync(f.path('captures/.ghostjack-validated')), false);
+    const lock = statSync(f.path('captures/.ghostjack-lock')).ino;
+    // Bytes arriving after an incomplete first admission remain legacy bytes.
+    f.write('captures/rec-abcdef123456.mp4', 'legacy');
+    for (let i = 0; i < 2; i++)
+      await assert.rejects(f.bridge(), /unmarked captures/);
+    assert.equal(
+      readFileSync(f.path('captures/rec-abcdef123456.mp4'), 'utf8'),
+      'legacy',
+    );
+    assert.equal(statSync(f.path('captures/.ghostjack-lock')).ino, lock);
+  });
+}
+
+test('72fffaa F1 completed validation survives recovery and a refused rescan', async (t) => {
+  const f = fixture(t);
+  const first = await f.bridge();
+  const lock = statSync(f.path('captures/.ghostjack-lock')).ino;
+  const validation = readFileSync(f.path('captures/.ghostjack-validated'));
+  f.write('captures/rec-abcdef123456.mp4', 'orphan');
+  await first.stop('SIGKILL');
+  // Inject an inspection failure without depending on the test user's uid.
+  f.write(
+    'refuse-scan.cjs',
+    `
+    require('node:fs').promises.opendir = async () => {
+      throw new Error('interrupted recovery scan');
+    };
+    require('node:module').syncBuiltinESMExports();`,
+  );
+  await assert.rejects(
+    f.bridge(undefined, {
+      NODE_OPTIONS: `--require "${f.path('refuse-scan.cjs')}"`,
+    }),
+    /interrupted recovery scan/,
+  );
+  assert.equal(
+    readFileSync(f.path('captures/rec-abcdef123456.mp4'), 'utf8'),
+    'orphan',
+  );
+  assert.deepEqual(
+    readFileSync(f.path('captures/.ghostjack-validated')),
+    validation,
+  );
+  await f.bridge();
+  assert.equal(existsSync(f.path('captures/rec-abcdef123456.mp4')), false);
+  assert.equal(statSync(f.path('captures/.ghostjack-lock')).ino, lock);
+  assert.deepEqual(
+    readFileSync(f.path('captures/.ghostjack-validated')),
+    validation,
+  );
+});
+
+test('72fffaa F2 rename and replacement keep the current owner on its acquired inode', async (t) => {
+  const f = fixture(t);
+  const root = f.path('captures/nested');
+  const first = await f.bridge(undefined, { GJ_CAPTURE_DIR: root });
+  const identity = statSync(root);
+  const id = await finishRecording(first.api);
+  const original = await recordingBytes(first.api, id);
+  renameSync(root, f.path('moved'));
+  mkdirSync(root);
+  assert.notEqual(statSync(root).ino, identity.ino);
+  assert.equal(statSync(f.path('moved')).ino, identity.ino);
+  const name = `rec-${id}.mp4`;
+  const replacement = Buffer.alloc(original.length, 17);
+  writeFileSync(join(root, name), replacement);
+  mkdirSync(join(root, 'agent-media'));
+  writeFileSync(join(root, 'agent-media/owner.wav'), 'replacement audio');
+  assert.deepEqual(await recordingBytes(first.api, id), original);
+  const next = await finishRecording(first.api);
+  assert.deepEqual(readFileSync(f.path(`moved/rec-${next}.mp4`)), original);
+  // An ancestor of the replacement cannot redirect the old owner's media.
+  const parent = await f.bridge();
+  await finishRecording(parent.api);
+  assert.deepEqual(await recordingBytes(first.api, id), original);
+  assert.deepEqual(await first.stop(), [0, null]);
+  assert.equal(existsSync(f.path('moved/' + name)), false);
+  assert.equal(existsSync(f.path(`moved/rec-${next}.mp4`)), false);
+  assert.deepEqual(readFileSync(join(root, name)), replacement);
+  assert.equal(
+    readFileSync(join(root, 'agent-media/owner.wav'), 'utf8'),
+    'replacement audio',
+  );
+});
+
+for (const operation of ['capture', 'record sweep', 'media sweep']) {
+  test(`72fffaa F2 current owner rejects a changed inode before ${operation}`, async (t) => {
+    const f = fixture(t);
+    const paths = await f.load('capture-paths.mjs');
+    const release = await paths.ownCaptureRoot();
+    t.after(release);
+    const rec = await f.load('record.mjs');
+    const media = await f.load('media.mjs');
+    const identity = statSync(f.path('captures'));
+    renameSync(f.path('captures'), f.path('moved'));
+    mkdirSync(f.path('captures'));
+    const acquired = statSync(paths.CAPTURE_DIR);
+    assert.equal(acquired.dev, identity.dev);
+    assert.equal(acquired.ino, identity.ino);
+    assert.notEqual(acquired.ino, statSync(f.path('captures')).ino);
+    for (const dir of ['captures', 'moved']) {
+      f.write(`${dir}/rec-abcdef123456.mp4`, dir);
+      mkdirSync(f.path(dir + '/agent-media'));
+      f.write(dir + '/agent-media/owner.wav', dir);
+    }
+    // Model a failed inode-bound lookup: the current owner must check its
+    // permission too, even when no duplicate process attempts admission.
+    const stat = fs.statSync;
+    t.mock.method(fs, 'statSync', (path, ...args) =>
+      stat(path === paths.CAPTURE_DIR ? f.path('captures') : path, ...args),
+    );
+    syncBuiltinESMExports();
+    try {
+      if (operation === 'capture')
+        await assert.rejects(paths.captureDirectory(), /identity changed/);
+      else
+        assert.throws(
+          operation === 'record sweep' ? rec.sweep : media.sweep,
+          /identity changed/,
+        );
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    for (const dir of ['captures', 'moved']) {
+      assert.equal(
+        readFileSync(f.path(`${dir}/rec-abcdef123456.mp4`), 'utf8'),
+        dir,
+      );
+      assert.equal(
+        readFileSync(f.path(dir + '/agent-media/owner.wav'), 'utf8'),
+        dir,
+      );
+    }
+  });
+}
+
 test('GJR-08 review F1 death during first validation cannot admit legacy bytes on retry', async (t) => {
   const f = fixture(t);
   f.write('captures/rec-abcdef123456.mp4', 'legacy');
@@ -717,13 +919,13 @@ test('GJR-08 review F6 an exhausted scan budget refuses startup before cleanup',
   const source = read('src/capture-paths.mjs');
   f.write(
     'src/capture-paths.mjs',
-    source.replace('SCAN_ENTRY_LIMIT = 100_000', 'SCAN_ENTRY_LIMIT = 3'),
+    source.replace('SCAN_ENTRY_LIMIT = 100_000', 'SCAN_ENTRY_LIMIT = 4'),
   );
   for (const name of ['a', 'b']) f.write('captures/' + name, 'archive');
-  const first = await f.bridge(); // a, b and the volume lock
+  const first = await f.bridge(); // a, b and the volume lock; then validation
   await first.stop('SIGKILL');
   f.write('captures/rec-abcdef123456.mp4', 'orphan');
-  await assert.rejects(f.bridge(), /ownership scan exceeded 3 entries/);
+  await assert.rejects(f.bridge(), /ownership scan exceeded 4 entries/);
   assert.equal(
     readFileSync(f.path('captures/rec-abcdef123456.mp4'), 'utf8'),
     'orphan',
@@ -3102,7 +3304,10 @@ test('Q1101 a start receipt identifies the accepted clip and fences a late start
   await until(() => existsSync(f.path('stream-request')));
   assert.equal((await reconcile('pending')).clip, null);
   assert.equal((await pending).status, 409);
-  assert.deepEqual(readdirSync(f.path('captures')), ['.ghostjack-lock']);
+  assert.deepEqual(readdirSync(f.path('captures')).sort(), [
+    '.ghostjack-lock',
+    '.ghostjack-validated',
+  ]);
   const accepted = await (
     await api('record/scoped/start', { attempt: 'accepted' })
   ).json();
@@ -3156,7 +3361,10 @@ test(
         return e.code === 'ESRCH';
       }
     });
-    assert.deepEqual(readdirSync(f.path('captures')), ['.ghostjack-lock']);
+    assert.deepEqual(readdirSync(f.path('captures')).sort(), [
+      '.ghostjack-lock',
+      '.ghostjack-validated',
+    ]);
     rmSync(f.path('stubborn'));
     assert.equal((await api('clip', { seconds: 1 })).status, 200);
   },
