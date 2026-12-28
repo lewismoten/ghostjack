@@ -1605,13 +1605,8 @@ test('Q1589 the default lock namespace ignores the bridge TMPDIR', (t) => {
   }
 });
 
-test('ae5c0ce F1 / Q1589 bridges with different TMPDIRs time out on the same election at startup and re-admission', async (t) => {
-  const f = fixture(t);
+async function holdElection(t, f) {
   const locks = f.path('ghostjack-capture-locks-' + process.getuid());
-  const otherTmp = mkdtempSync(f.path('other-tmp-'));
-  const bridge = await f.bridge(undefined, {
-    GJ_ADMISSION_WAIT_MS: '500',
-  });
   const holder = spawn(
     'perl',
     [
@@ -1633,6 +1628,19 @@ test('ae5c0ce F1 / Q1589 bridges with different TMPDIRs time out on the same ele
       assert.fail('fixture exited before locking the election'),
     ),
   ]);
+  return async () => {
+    holder.stdin.end();
+    await closed;
+  };
+}
+
+test('ae5c0ce F1 / Q1589 bridges with different TMPDIRs time out on the same election at startup and re-admission', async (t) => {
+  const f = fixture(t);
+  const otherTmp = mkdtempSync(f.path('other-tmp-'));
+  const bridge = await f.bridge(undefined, {
+    GJ_ADMISSION_WAIT_MS: '500',
+  });
+  const release = await holdElection(t, f);
   const start = performance.now();
   await assert.rejects(
     f.bridge(
@@ -1658,11 +1666,73 @@ test('ae5c0ce F1 / Q1589 bridges with different TMPDIRs time out on the same ele
     /another capture admission attempt appears stuck/,
   );
   assert.ok(performance.now() - reentry < 2500);
-  holder.stdin.end();
-  await closed;
+  await release();
   const resumed = performance.now();
   await finishRecording(bridge.api);
   assert.ok(performance.now() - resumed < 4000);
+});
+
+test('Q1591 REC can retry a timed-out admission without requesting a stale stream', async (t) => {
+  const f = fixture(t);
+  for (const file of ['record.js', 'tape.js'])
+    f.write('web/' + file, read('web/' + file));
+  f.write('web/index.html', '<!doctype html><title>REC fixture</title>');
+  f.write('recording', '');
+  const { api, url } = await f.bridge();
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(url);
+  rmSync(f.path('captures'), { recursive: true });
+  mkdirSync(f.path('captures'));
+  const release = await holdElection(t, f);
+  const released = sleep(17000).then(release);
+  const events = await page.evaluate(async () => {
+    const { createRecorder } = await import('/record.js');
+    const events = [];
+    const start = performance.now();
+    const log = (event) =>
+      events.push([event, Math.round(performance.now() - start)]);
+    const recorder = createRecorder({
+      api: async (path, options) => {
+        try {
+          const r = await fetch(path, {
+            ...options,
+            headers: { Authorization: 'Bearer offline-test' },
+          });
+          log(path + ' ' + r.status);
+          return r;
+        } catch (error) {
+          log(path + ' ' + error.name);
+          throw error;
+        }
+      },
+      isLive: () => false,
+      on: { error: log, start: log, tick() {} },
+    });
+    await recorder.start();
+    await recorder.start();
+    return events;
+  });
+  await released;
+  await until(() => existsSync(f.path('captures/.ghostjack-validated')));
+  const { recording } = await (await api('record')).json();
+  const streams = statSync(f.path('stream-request')).size;
+  t.diagnostic(
+    JSON.stringify({ events, streams, status: recording?.status ?? null }),
+  );
+  assert.deepEqual(
+    events.map(([event]) => event),
+    [
+      '/api/record/scoped/start TimeoutError',
+      '/api/record/reconcile 200',
+      'the bridge cannot record; go live first to record in the browser',
+      '/api/record/scoped/start 202',
+      'bridge',
+    ],
+  );
+  assert.equal(recording?.status, 'recording');
+  assert.equal(streams, 1);
 });
 
 test('ae5c0ce F1 a stalled election probe is killed and reaped', async (t) => {
