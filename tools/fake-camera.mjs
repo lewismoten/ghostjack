@@ -8,11 +8,21 @@ import { CAPTURE_DIR as DIR } from '../src/capture-paths.mjs';
 
 const FFMPEG = process.env.FFMPEG || '/opt/homebrew/bin/ffmpeg';
 export const files = {
-  still: join(DIR, 'fake-still.jpg'),
-  other: join(DIR, 'fake-other.jpg'),
-  small: join(DIR, 'fake-small.jpg'),
-  smallMoving: join(DIR, 'fake-small2.jpg'),
-  stream: join(DIR, 'fake-stream.mp4'),
+  get still() {
+    return join(DIR, 'fake-still.jpg');
+  },
+  get other() {
+    return join(DIR, 'fake-other.jpg');
+  },
+  get small() {
+    return join(DIR, 'fake-small.jpg');
+  },
+  get smallMoving() {
+    return join(DIR, 'fake-small2.jpg');
+  },
+  get stream() {
+    return join(DIR, 'fake-stream.mp4');
+  },
 };
 const ff = (...a) =>
   execFileSync(FFMPEG, ['-hide_banner', '-loglevel', 'error', '-y', ...a]);

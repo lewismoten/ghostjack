@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { mkdirSync, readdirSync, rmSync, statSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
-import { CAPTURE_DIR as DIR } from './capture-paths.mjs';
+import { CAPTURE_DIR as DIR, captureDirectory } from './capture-paths.mjs';
 import { camera } from './camera-select.mjs';
 
 const FFMPEG = process.env.FFMPEG || '/opt/homebrew/bin/ffmpeg';
@@ -104,13 +104,14 @@ export async function start(attempt) {
 }
 
 async function startRecording(request) {
-  mkdirSync(DIR, { recursive: true });
+  const dir = await captureDirectory();
+  mkdirSync(dir, { recursive: true });
   const url = await camera.streamUrl(); // never logged or sent to the client
   if (stopping) throw new Error('bridge is stopping');
   if (request.closed)
     throw Object.assign(new Error('recording start cancelled'), { code: 409 });
   const id = randomBytes(6).toString('hex');
-  const file = join(DIR, `rec-${id}.mp4`);
+  const file = join(dir, `rec-${id}.mp4`);
   const r = {
     id,
     attempt: request.attempt,
