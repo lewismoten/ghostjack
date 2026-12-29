@@ -1614,3 +1614,7 @@ OpenAI Codex fixed Q1604's recording recovery by persisting completed clip
 handles, bounding the entire download, and making REC retry an uncollected
 clip. Synthetic browser regressions cover stalled and endlessly trickling
 bodies, retained bridge files, transient 503 recovery, and later recordings.
+
+OpenAI Codex fixed Q1607, Q1608, Q1609 and Q1610 in recording recovery and
+added offline Chromium tests for canceled downloads, ready clips after reload,
+deferred transfers and expired clips.

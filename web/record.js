@@ -18,9 +18,21 @@ function clipJournal(address) {
   const clips = new Set();
   try {
     const saved = JSON.parse(sessionStorage.getItem(key)) || [];
-    for (const { id, attempt, finish, ready, capped, retryRequired } of saved) {
+    for (const entry of saved) {
+      const { id, attempt, finish, ready, capped, downloadName, deferred } =
+        entry;
+      const recovery =
+        entry.recovery || (entry.retryRequired ? 'retry' : undefined);
       if (typeof id === 'string' && /^[0-9a-f]{12}$/.test(id))
-        clips.add({ id, finish, ready, capped, retryRequired });
+        clips.add({
+          id,
+          finish,
+          ready,
+          capped,
+          recovery,
+          downloadName,
+          deferred,
+        });
       else if (typeof attempt === 'string' && /^[\w-]{1,64}$/.test(attempt))
         clips.add({ attempt, finish });
     }
@@ -35,7 +47,16 @@ function clipJournal(address) {
           key,
           JSON.stringify(
             [...clips],
-            ['id', 'attempt', 'finish', 'ready', 'capped', 'retryRequired'],
+            [
+              'id',
+              'attempt',
+              'finish',
+              'ready',
+              'capped',
+              'recovery',
+              'downloadName',
+              'deferred',
+            ],
           ),
         );
       else sessionStorage.removeItem(key);
@@ -53,11 +74,33 @@ export function createRecorder({ address, api, video, isLive, on }) {
   let cur = null,
     detached = false,
     starting = false;
-  const updateControls = () =>
+  const needsRetrieval = (c) =>
+    !c.deferred && (c.ready || c.awaitRetrieve || c.recovery);
+  function updateControls() {
+    const pending = [...clips].filter((c) => !c.busy && cur !== c);
+    const retry = pending.find((c) => c.recovery === 'retry' && !c.deferred);
+    const defer = pending.find(
+      (c) => !c.deferred && (c.recovery || c.downloadName),
+    );
+    const confirm = pending.find((c) => c.downloadName);
     on.controls?.({
-      retrieve: [...clips].some((clip) => !clip.busy && cur !== clip),
+      retrieve: pending.length > 0,
       busy: !cur && (starting || [...clips].some((clip) => clip.busy)),
+      retry:
+        retry && (() => restore({ manual: true, only: retry, attempts: 1 })),
+      defer:
+        defer &&
+        (() => {
+          defer.deferred = true;
+          persist();
+          updateControls();
+        }),
+      confirmation: confirm && {
+        name: confirm.downloadName,
+        remove: () => removeConfirmed(confirm),
+      },
     });
+  }
 
   function activate(c) {
     cur = c;
@@ -93,7 +136,7 @@ export function createRecorder({ address, api, video, isLive, on }) {
 
   async function checked(r, c) {
     if (r.ok) return r;
-    if (r.status === 404) forget(c); // expired, failed, or already collected
+    if (r.status === 404 || r.status === 410) forget(c); // expired, failed, or already collected
     throw Object.assign(
       new Error((await r.json().catch(() => ({}))).error || r.status),
       { retryable: r.status >= 500 || [408, 429].includes(r.status) },
@@ -155,26 +198,42 @@ export function createRecorder({ address, api, video, isLive, on }) {
       'mp4',
       capped || r.headers.get('X-Recording-Capped') === 'true',
     );
-    forget(c);
-    api(path, { method: 'DELETE' }).catch(() => {});
-    return result;
+    if (result.kept) {
+      forget(c);
+      api(path, { method: 'DELETE' }).catch(() => {});
+    } else {
+      // Clicking a download link gives us no completion or cancellation signal.
+      c.downloadName = result.name;
+      delete c.recovery;
+      persist();
+    }
+    return { ...result, bridge: true };
   }
-  async function retryDownload(c, capped) {
-    if (!clips.has(c)) throw new Error('the clip has already been collected');
-    if (c.busy)
-      throw Object.assign(new Error('the clip is already being retrieved'), {
-        retryable: true,
-      });
+  async function removeConfirmed(c) {
+    if (detached || !clips.has(c) || c.busy || !c.downloadName) return;
     c.busy = true;
     updateControls();
     try {
-      return await download(c, capped);
+      await checked(
+        await api('/api/record/' + c.id, {
+          method: 'DELETE',
+          signal: AbortSignal.timeout(15000),
+        }),
+        c,
+      );
+      forget(c);
+      return true;
     } finally {
       c.busy = false;
       updateControls();
     }
   }
-  async function collect(c, stopFirst, capped = false) {
+  async function collect(
+    c,
+    stopFirst,
+    capped = false,
+    attempts = DOWNLOAD_ATTEMPTS,
+  ) {
     deactivate(c);
     if (stopFirst) {
       c.finish = true;
@@ -198,12 +257,13 @@ export function createRecorder({ address, api, video, isLive, on }) {
         on.end(result);
         return result;
       } catch (e) {
-        if (!e.retryable || attempt >= DOWNLOAD_ATTEMPTS) {
+        if (!e.retryable || attempt >= attempts) {
           // Keep the journal entry for reload recovery and explicit Retrieve,
           // but do not let status polling restart the exhausted retry loop.
-          c.retryRequired = true;
-          persist();
-          e.retryDownload = () => retryDownload(c, c.capped);
+          if (clips.has(c)) {
+            c.recovery = e.retryable ? 'retry' : 'manual';
+            persist();
+          }
           throw e;
         }
         await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
@@ -237,16 +297,27 @@ export function createRecorder({ address, api, video, isLive, on }) {
       }
     } else await collect(c, false, state.capped);
   }
-  async function restore({ reconnect = false, manual = false } = {}) {
+  async function restore({
+    reconnect = false,
+    manual = false,
+    only,
+    attempts,
+  } = {}) {
     if (detached) return;
-    for (const c of [...clips]) {
-      if (c.busy || detached || !clips.has(c) || (c.retryRequired && !manual))
+    for (const c of only ? [only] : [...clips]) {
+      if (
+        c.busy ||
+        detached ||
+        !clips.has(c) ||
+        (manual && c === cur) ||
+        (!manual && (c.recovery || c.downloadName || c.deferred))
+      )
         continue;
       c.busy = true;
       updateControls();
       try {
         if (c.ready) {
-          await collect(c, false);
+          await collect(c, false, c.capped, attempts);
         } else if (c.attempt) {
           const state = await reconcileStart(c);
           if (state) await follow(c, state);
@@ -270,11 +341,8 @@ export function createRecorder({ address, api, video, isLive, on }) {
           }
         }
       } catch (e) {
-        if (!detached && !cur)
-          on.error(
-            `the recording did not come through (${e.message})`,
-            e.retryable && e.retryDownload,
-          );
+        if (!detached && (manual || !cur))
+          on.error(`the recording did not come through (${e.message})`);
       } finally {
         c.busy = false;
         if (c.stopRequested && cur === c) {
@@ -375,8 +443,8 @@ export function createRecorder({ address, api, video, isLive, on }) {
     if (cur || starting || detached || [...clips].some((c) => c.busy)) return;
     // REC on a completed, uncollected clip is an explicit retry. Starting a
     // replacement could otherwise age the original out of bridge retention.
-    if ([...clips].some((c) => c.ready || c.retryRequired))
-      return restore({ manual: true });
+    const pending = [...clips].find(needsRetrieval);
+    if (pending) return restore({ manual: true, only: pending });
     starting = true;
     const attempt = crypto.getRandomValues(new Uint32Array(4)).join('-');
     const c = { attempt, busy: true };
@@ -388,7 +456,7 @@ export function createRecorder({ address, api, video, isLive, on }) {
       if (state) await follow(c, state);
       else if (!detached) startFallback();
     } catch (e) {
-      on.error(e.message, e.retryable && e.retryDownload);
+      on.error(e.message);
     } finally {
       starting = false;
       c.busy = false;
@@ -416,10 +484,7 @@ export function createRecorder({ address, api, video, isLive, on }) {
         await c.done;
       }
     } catch (e) {
-      on.error(
-        `the recording did not come through (${e.message})`,
-        e.retryable && e.retryDownload,
-      );
+      on.error(`the recording did not come through (${e.message})`);
     } finally {
       c.busy = false;
       updateControls();
