@@ -105,6 +105,9 @@ filePose = (...args) => {
 globalThis.testCalibration = () => ({
   ready: bridgeRequest?.ready,
   lens,
+  replaying: !!bridgeRequest?.sphereReplaying,
+  scanActive: !!bridgeRequest?.scanActive,
+  scanGeneration,
   poseLens: bridgeRequest?.pose.lens,
   sphereLens: sphereNow().calib,
   painted: sphereNow().painted,
@@ -1145,13 +1148,17 @@ const assertArrowsDisabled = async (page) => {
 const emptySnapshotFailed = () =>
   document.getElementById('status').textContent ===
   'Lost the angle. Snapshot failed: empty snapshot response';
-// A click queues admission before dispatch. Wait for the short reservation,
-// independently of the movement response, which a case can hold or drop.
+// Drain the reservation queued by the click, then any receipt write queued
+// by an immediate synthetic reply. Neither barrier waits for a held or
+// dropped network response.
 const nudgeRight = (page) =>
   page.locator('.pad [data-dx="10"][data-dy="0"]').evaluate(async (button) => {
     button.click();
     const bridge = document.getElementById('addr').value.replace(/\/+$/, '');
-    await navigator.locks?.request('gm-aim-pending:' + bridge + '#', () => {});
+    const barrier = () =>
+      navigator.locks?.request('gm-aim-pending:' + bridge + '#', () => {});
+    await barrier();
+    await barrier();
   });
 // A readable, still Live picture: white left half, black right half. Frame
 // callbacks are held so a test can choose which attempt's picture "arrives".
@@ -4690,6 +4697,9 @@ export const reloadCases = [
       await connect('A');
       await aimReady(page);
       await nudgeRight(page);
+      // The receipt is complete when the UI acknowledges it. The short
+      // admission lock above also permits a still-pending movement reply.
+      await statusIs(page, /^Nudged one small step\.$/);
       assert.match(
         await page.locator('#pose').textContent(),
         /^Pan \+10 · Tilt 0 /,
@@ -12741,7 +12751,11 @@ done
             (count) => globalThis.probe.moves === count,
             step + 1,
           );
-          if (!pendingMove) await assertAim(page, step === 0 ? 10 : 0, 0);
+          if (!pendingMove) {
+            // The fixture counts dispatch before the receipt reaches the page.
+            await statusIs(page, /^Nudged one small step\.$/);
+            await assertAim(page, step === 0 ? 10 : 0, 0);
+          }
           await page.clock.runFor(1150);
         }
         await page.evaluate((how) => {
