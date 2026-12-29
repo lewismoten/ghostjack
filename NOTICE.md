@@ -1634,3 +1634,7 @@ and added browser regressions for recovered and settled oversized ranges.
 OpenAI Codex fixed Q1630's pending-recovery Sweep range validation and added
 browser regressions preserving live video and camera ownership, and restored
 the missing Q1629 credit (Q1631).
+
+OpenAI Codex fixed touch-initiated All shots opening with the grid offscreen
+and added first-travel viewport regressions for both themes, including scroll
+preservation when the grid is already visible.
