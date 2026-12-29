@@ -2571,9 +2571,10 @@ function reconcileAim(
     Number.isSafeInteger(pending.revision) &&
     pending.revision === shared.revision &&
     pending.boot === shared.boot &&
-    !validLens(shared);
-  // A newer bridge observation supersedes this lens-only publication. A
-  // matching bridge lens also acknowledges a POST whose response was lost.
+    !sameLens(pending.lens, shared);
+  // The unchanged bridge revision may hold our own older provisional lens.
+  // Keep recovery intent and its source together until a newer revision/boot
+  // supersedes them or a matching lens acknowledges a lost POST response.
   if (pending && !keepPendingLens) delete state.pendingLens;
   state.sharedAim = request.sharedAim = shared;
   state.aimFresh = fresh;
@@ -2668,7 +2669,7 @@ function reconcileAim(
       tiltMin: shared.tiltMin,
       tiltMax: shared.tiltMax,
     };
-  if (!state.reset && shared.fovH > 0) {
+  if (!state.reset && shared.fovH > 0 && !keepPendingLens) {
     lens = {
       fovH: shared.fovH,
       fovV: shared.fovV,
@@ -7671,6 +7672,10 @@ function sphereNow() {
 }
 const calibNow = () =>
   lens && limits ? { ...lens, panDegPerUnit: degPer() } : null;
+// A recovered JPEG lens is provisional until its independent journal replay
+// finishes. Painting with it would fence that replay and persist the old lens.
+const provisionalSphereLens = (request) =>
+  request.sphereReplaying && request.pose.sphereCalibration;
 // Paint a picture the camera just took at the estimated pose (not while it is moving, and not zoomed).
 function canPaintFrame(request) {
   return (
@@ -7681,7 +7686,7 @@ function canPaintFrame(request) {
     !request.trip &&
     !aim &&
     !finding &&
-    !(request.sphereReplaying && request.pose.sphereCalibration) &&
+    !provisionalSphereLens(request) &&
     lens &&
     limits
   );
@@ -7939,14 +7944,19 @@ async function sweep() {
       out.push(n === 1 ? (min + max) / 2 : min + ((max - min) * i) / (n - 1));
     return out;
   };
-  const cols = axis(limits.panMin, limits.panMax, lens.fovH, degPer()),
-    rows = axis(limits.tiltMin, limits.tiltMax, lens.fovV, degPerTilt());
-  if (Math.abs(tilt - rows.at(-1)) < Math.abs(tilt - rows[0])) rows.reverse();
-  if (Math.abs(pan - cols.at(-1)) < Math.abs(pan - cols[0])) cols.reverse();
-  const total = cols.length * rows.length;
-  let n = 0,
-    at = { p: pan, t: tilt };
   try {
+    if (provisionalSphereLens(request)) {
+      sphereView?.note('Waiting for lens recovery before Sweep.');
+      while (current() && provisionalSphereLens(request)) await sleep(100);
+      if (!current()) return;
+    }
+    const cols = axis(limits.panMin, limits.panMax, lens.fovH, degPer()),
+      rows = axis(limits.tiltMin, limits.tiltMax, lens.fovV, degPerTilt());
+    if (Math.abs(tilt - rows.at(-1)) < Math.abs(tilt - rows[0])) rows.reverse();
+    if (Math.abs(pan - cols.at(-1)) < Math.abs(pan - cols[0])) cols.reverse();
+    const total = cols.length * rows.length;
+    let n = 0,
+      at = { p: pan, t: tilt };
     for (const [r, t] of rows.entries()) {
       const row = r % 2 ? [...cols].reverse() : cols;
       for (const p of row) {
@@ -8128,7 +8138,6 @@ async function stripScan(st, o) {
     setStatus(message, true);
     return;
   }
-  const calib = calibNow(); // only for painting the sphere
   const me = ++aimRun;
   stripping = true;
   const controller = (stripController = new AbortController());
@@ -8157,6 +8166,14 @@ async function stripScan(st, o) {
   }
   window.addEventListener('pagehide', stopStrips);
   try {
+    if (o.paint && provisionalSphereLens(request)) {
+      stripView.note('Waiting for lens recovery before painting the sphere.');
+      while (current() && provisionalSphereLens(request)) await sleep(100);
+      if (!current()) return;
+    }
+    // Capture only the settled lens; a later update must not reuse a
+    // provisional calibration from before recovery finished.
+    const calib = calibNow();
     const tell = (text, bad) => {
       setStatus(text, bad);
       lastWrite = statusWrites;
