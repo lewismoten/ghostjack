@@ -43,11 +43,17 @@ the first start.
 The page keeps a completed clip's ID until it saves the clip. Each download
 attempt allows at most 30 seconds without progress and five minutes in total,
 including headers and the response body. After three failed attempts, REC is
-released and the clip remains available through Retry clip download, Retrieve
-clip, or REC itself. REC retries a pending completed clip before starting a new
-recording. The pending ID and retry state survive a page reload in the same tab.
-The bridge file is deleted only after a successful save; an expired or missing
-file is reported as unavailable.
+released. Retry clip download, Retrieve clip, or REC retries the retained file.
+Choose Defer clip to let REC start a new recording while the old file remains
+available through Retrieve clip, subject to the bridge's retention limit. The
+tab remembers these choices across reloads.
+
+A committed Tape save lets the page delete the bridge copy automatically. If
+Tape storage fails, the page requests a browser download and keeps the bridge
+copy. Check that the downloaded MP4 is present and opens, then choose Confirm
+downloaded file to remove its bridge copy. If the download was canceled, use
+Retrieve clip to request it again. An expired or missing file is reported as
+unavailable.
 
 ## Endpoints
 

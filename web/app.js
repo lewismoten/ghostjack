@@ -1473,9 +1473,14 @@ $('shotSave').onclick = async () => {
 // Recording: REC button, red blinking dot and timer in the video HUD, lines from Glassmouth.
 const clock = (n) => `${Math.floor(n / 60)}:${String(n % 60).padStart(2, '0')}`;
 let recorder = null;
+function recoveryAction(id, action) {
+  const button = $(id);
+  button.hidden = !action;
+  button.onclick = action ?? null;
+}
 function detachRecorder() {
-  for (const button of document.querySelectorAll('.retryRecording'))
-    button.remove();
+  for (const id of ['retryRec', 'deferRec', 'confirmRec'])
+    recoveryAction(id, null);
   const previous = recorder;
   recorder = null;
   if (previous) {
@@ -1489,6 +1494,26 @@ function attachRecorder() {
   const address = base;
   const credential = token;
   const current = () => owner === bridgeRequest && recorder === recording;
+  function deferClip(defer) {
+    defer();
+    setStatus('Clip deferred. Use Retrieve clip to try again later.');
+    $('rec').focus();
+  }
+  async function confirmDownload({ name, remove }) {
+    if (
+      !confirm(
+        `Do you have the downloaded file ${name}? Choose OK to delete its bridge copy.`,
+      )
+    )
+      return;
+    try {
+      if ((await remove()) && current())
+        setStatus('Downloaded file confirmed. Bridge copy removed.');
+    } catch (e) {
+      if (current())
+        setStatus(`Could not remove the bridge copy (${e.message}).`, true);
+    }
+  }
   const recording = createRecorder({
     address,
     api: (path, opts) => bridgeFetch(address, credential, path, opts),
@@ -1510,52 +1535,35 @@ function attachRecorder() {
         if (!current()) return;
         $('hRecT').textContent = clock(n);
       },
-      end: ({ capped, kept, size }) => {
+      end: ({ capped, kept, size, bridge }) => {
         renderTape(); // Saved clips belong to this browser across connections.
         if (!current()) return;
-        for (const button of document.querySelectorAll('.retryRecording'))
-          button.remove();
         if (!recording.active) endRec();
-        if (recording.active)
-          return setStatus(
-            'Bridge clip saved. Your current recording is still running.',
-          );
+        const outcome = kept
+          ? `Saved to the Tape (${tape.bytes(size)}), kept only in this browser.`
+          : 'Download requested. Check your downloads.' +
+            (bridge ? ' Verify the file before removing the bridge copy.' : '');
         setStatus(
-          `${glass.line(capped ? 'recCap' : 'recStop')} ${kept ? `Saved to the Tape (${tape.bytes(size)}), kept only in this browser.` : 'Downloaded (this browser would not keep it).'}`,
+          recording.active
+            ? outcome + ' Your current recording is still running.'
+            : `${glass.line(capped ? 'recCap' : 'recStop')} ${outcome}`,
         );
       },
-      controls: ({ retrieve, busy }) => {
+      controls: ({ retrieve, busy, retry, defer, confirmation }) => {
         if (!current()) return;
         $('retrieveRec').hidden = !retrieve;
         $('rec').disabled = busy;
+        recoveryAction('retryRec', retry);
+        recoveryAction('deferRec', defer && (() => deferClip(defer)));
+        recoveryAction(
+          'confirmRec',
+          confirmation && (() => confirmDownload(confirmation)),
+        );
       },
-      error: (m, retryDownload) => {
+      error: (m) => {
         if (!current()) return;
         if (!recording.active) endRec();
         setStatus(`Lost the angle. Recording: ${m}.`, true);
-        if (!retryDownload) return;
-        for (const button of document.querySelectorAll('.retryRecording'))
-          button.remove();
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'retryRecording';
-        button.textContent = 'Retry clip download';
-        $('rec').after(button);
-        button.onclick = async () => {
-          button.disabled = true;
-          try {
-            const { kept } = await retryDownload();
-            button.remove();
-            renderTape();
-            if (current() && !recording.active)
-              setStatus(kept ? 'Saved to the Tape.' : 'Recording downloaded.');
-          } catch (e) {
-            if (!e.retryable) button.remove();
-            button.disabled = false;
-            if (current() && !recording.active)
-              setStatus(`Clip download failed (${e.message}).`, true);
-          }
-        };
       },
     },
   });

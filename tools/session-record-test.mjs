@@ -2,6 +2,9 @@
 /* global document, window, probe, location */
 import axe from 'axe-core';
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { openApp, playBlueVideo } from './sphere-reload-test.mjs';
 import { runSphereTests } from './sphere-test-runner.mjs';
 
@@ -160,6 +163,7 @@ async function slowClipFixture(page, body) {
     probe.startIds = [];
     probe.files = [];
     probe.canceledBodies = 0;
+    probe.canceledChunks = [];
     let active = null;
     window.fetch = async (url, opts = {}) => {
       const path = new URL(url).pathname;
@@ -187,6 +191,8 @@ async function slowClipFixture(page, body) {
         probe.files = probe.files.filter((id) => !path.endsWith(id));
         return Response.json({});
       }
+      if (!probe.files.some((id) => path.endsWith(id)))
+        return Response.json({ error: 'no such recording' }, { status: 404 });
       if (probe.body === '503' && probe.clipCalls.length === 1)
         return Response.json({ error: 'try again' }, { status: 503 });
       const enc = new TextEncoder();
@@ -201,17 +207,23 @@ async function slowClipFixture(page, body) {
                 probe.canceledBodies++;
               },
             })
-          : probe.body === 'endless trickle'
+          : ['endless trickle', 'slow finite'].includes(probe.body)
             ? new ReadableStream({
                 start(controller) {
-                  this.timer = setInterval(
-                    () => controller.enqueue(enc.encode('partial;')),
-                    20000,
-                  );
+                  this.timer = setInterval(() => {
+                    if (probe.body === 'slow finite') {
+                      controller.enqueue(new Uint8Array(1024));
+                      if (++sent === 16) {
+                        clearInterval(this.timer);
+                        controller.close();
+                      }
+                    } else controller.enqueue(enc.encode('partial;'));
+                  }, 20000);
                 },
                 cancel() {
                   clearInterval(this.timer);
                   probe.canceledBodies++;
+                  probe.canceledChunks.push(sent);
                 },
               })
             : probe.body === 'trickle'
@@ -228,6 +240,9 @@ async function slowClipFixture(page, body) {
       return new Response(stream, {
         headers: {
           'Content-Type': 'video/mp4',
+          ...(probe.body === 'slow finite'
+            ? { 'Content-Length': '16384' }
+            : {}),
           ...(probe.body === 'stall' ? { 'Content-Length': '2048' } : {}),
         },
       });
@@ -251,7 +266,214 @@ const gets = (page) =>
     () => probe.clipCalls.filter(([method]) => method === 'GET').length,
   );
 
+async function checkRecoveryControls(page, selector) {
+  await page.addScriptTag({ content: axe.source });
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const theme of ['dark', 'light']) {
+      await page.evaluate((theme) => {
+        if (document.documentElement.dataset.theme !== theme)
+          document.getElementById('theme').click();
+      }, theme);
+      assert.deepEqual(
+        await page.evaluate(
+          async (selector) =>
+            (await window.axe.run(selector)).violations.map((v) => v.id),
+          selector,
+        ),
+        [],
+      );
+      assert.ok(
+        await page.evaluate(
+          () => document.documentElement.scrollWidth <= window.innerWidth,
+        ),
+      );
+    }
+  }
+}
+
+const journalIds = (page) =>
+  page.evaluate(() =>
+    JSON.parse(
+      sessionStorage.getItem('gm-record:' + location.origin + '/A') || '[]',
+    ).map(({ id }) => id),
+  );
+
 const cases = [
+  [
+    'Q1607 a canceled fallback download retains the clip until confirmation',
+    async (page) => {
+      // Fail after the add request succeeds but before the transaction commits.
+      await page.addInitScript(() => {
+        const proto = globalThis.IDBObjectStore.prototype;
+        const add = proto.add;
+        proto.add = function (...args) {
+          const req = add.apply(this, args);
+          if (this.transaction.db.name === 'ghostjack-tape')
+            req.addEventListener('success', () => this.transaction.abort());
+          return req;
+        };
+      });
+      const b = await recordFixture(page);
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send('Page.setDownloadBehavior', { behavior: 'deny' });
+      await button(page, 'REC').press('Enter');
+      b.failRead = true;
+      await button(page, 'Stop REC').press('Enter');
+      for (
+        let i = 0;
+        i < 15 && !(await button(page, 'Retry clip download').count());
+        i++
+      )
+        await page.clock.runFor(1000);
+      await button(page, 'Retry clip download').waitFor();
+      assert.equal(b.files.has(owned), true);
+      b.failRead = false;
+      const denied = page.waitForEvent('download');
+      await button(page, 'REC').press('Enter');
+      assert.match(await (await denied).failure(), /canceled/i);
+      assert.deepEqual(await journalIds(page), [owned]);
+      assert.ok(!b.calls.some(([method]) => method === 'DELETE'));
+      assert.deepEqual(await savedClips(page), []);
+      assert.ok(b.files.has(owned));
+      assert.match(await page.locator('#status').textContent(), /requested/i);
+      await button(page, 'Retrieve clip').waitFor();
+      await checkRecoveryControls(page, '#confirmRec');
+      await page.reload();
+      const confirm = button(page, 'Confirm downloaded file');
+      await confirm.waitFor();
+      await page.clock.runFor(9000);
+      const reads = () =>
+        b.calls.filter(([m, p]) => m === 'GET' && p.endsWith(owned)).length;
+      assert.equal(reads(), 4);
+      page.once('dialog', (dialog) => dialog.dismiss());
+      await confirm.press('Enter');
+      assert.deepEqual(await journalIds(page), [owned]);
+      assert.ok(b.files.has(owned));
+      // The operator retries, verifies the downloaded file and confirms it.
+      const dir = await mkdtemp(join(tmpdir(), 'ghostjack-download-'));
+      try {
+        await cdp.send('Page.setDownloadBehavior', {
+          behavior: 'allow',
+          downloadPath: dir,
+        });
+        const offered = page.waitForEvent('download');
+        await button(page, 'Retrieve clip').press('Enter');
+        const file = await offered;
+        assert.equal(await file.failure(), null);
+        assert.equal(
+          await readFile(join(dir, file.suggestedFilename()), 'utf8'),
+          owned,
+        );
+        assert.ok(b.files.has(owned));
+        assert.deepEqual(await journalIds(page), [owned]);
+        let prompt;
+        page.once('dialog', (dialog) => {
+          prompt = dialog.message();
+          return dialog.accept();
+        });
+        await confirm.press('Enter');
+        await page.waitForFunction(
+          () => !sessionStorage.getItem('gm-record:' + location.origin + '/A'),
+        );
+        await confirm.waitFor({ state: 'hidden' });
+        assert.ok(prompt.includes(file.suggestedFilename()));
+        assert.equal(b.files.size, 0);
+        assert.deepEqual(await journalIds(page), []);
+        assert.equal(b.calls.filter(([m]) => m === 'DELETE').length, 1);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  ],
+  [
+    'Q1608 REC retrieves a clip completed during reload before starting another',
+    async (page) => {
+      const b = await recordFixture(page);
+      await button(page, 'REC').press('Enter');
+      await button(page, 'Stop REC').waitFor();
+      b.active = null;
+      await page.reload();
+      await button(page, 'Retrieve clip').waitFor();
+      const before = b.calls.length;
+      await button(page, 'REC').press('Enter');
+      await page.waitForFunction(
+        () =>
+          document.querySelector('#tapeList video') ||
+          document.getElementById('rec').textContent === 'Stop REC',
+      );
+      const starts = () =>
+        b.calls.filter(([, path]) => path === 'record/scoped/start').length;
+      assert.equal(starts(), 1);
+      assert.ok(
+        b.calls
+          .slice(before)
+          .some(
+            ([method, path]) => method === 'GET' && path === 'record/' + owned,
+          ),
+      );
+      await assertSaved(page, owned);
+      await button(page, 'REC').press('Enter');
+      await button(page, 'Stop REC').waitFor();
+      assert.equal(starts(), 2);
+    },
+  ],
+  [
+    'Q1609 a finite transfer over the deadline can be deferred for a new REC',
+    async (page) => {
+      await slowClipFixture(page, 'slow finite');
+      for (let i = 0; i < 100 && !(await page.locator('#rec').isEnabled()); i++)
+        await page.clock.runFor(10000);
+      assert.equal(await gets(page), 3);
+      const canceled = await page.evaluate(() => probe.canceledChunks);
+      assert.equal(canceled.length, 3);
+      assert.ok(canceled.every((chunks) => chunks >= 14 && chunks < 16));
+      assert.deepEqual(await savedClips(page), []);
+      const defer = button(page, 'Defer clip');
+      assert.ok(await defer.isVisible());
+      await checkRecoveryControls(page, '#deferRec');
+      await defer.press('Enter');
+      await button(page, 'REC').press('Enter');
+      await button(page, 'Stop REC').waitFor();
+      await page.clock.runFor(6000);
+      assert.deepEqual(await page.evaluate(() => probe.startIds), [
+        owned,
+        other,
+      ]);
+      assert.equal(await gets(page), 3);
+      assert.deepEqual(await journalIds(page), [owned, other]);
+      assert.deepEqual(await page.evaluate(() => probe.files), [owned, other]);
+      await page.evaluate(() => (probe.body = 'whole'));
+      await button(page, 'Retrieve clip').press('Enter');
+      await page.waitForFunction(() => probe.files.length === 1);
+      assert.deepEqual(await savedClips(page), ['synthetic clip']);
+      assert.deepEqual(await journalIds(page), [other]);
+      assert.deepEqual(await page.evaluate(() => probe.files), [other]);
+      assert.ok(await button(page, 'Stop REC').isEnabled());
+    },
+    30000,
+  ],
+  ...['REC', 'Retrieve clip'].map((action) => [
+    `Q1610 terminal 404 through ${action} removes the old retry action`,
+    async (page) => {
+      await slowClipFixture(page, 'stall');
+      await page.clock.runFor(100000);
+      const retry = button(page, 'Retry clip download');
+      await retry.waitFor();
+      await page.evaluate(() => (probe.files = []));
+      await button(page, action).press('Enter');
+      await page.waitForFunction(() =>
+        document
+          .getElementById('status')
+          .textContent.includes('no such recording'),
+      );
+      assert.deepEqual(await journalIds(page), []);
+      assert.ok(await button(page, 'Retrieve clip').isHidden());
+      assert.ok(await retry.isHidden());
+      assert.deepEqual(await savedClips(page), []);
+      assert.equal(await gets(page), 4);
+    },
+  ]),
   ...['stall', 'endless trickle'].map((body) => [
     `Q1604 ${body} releases REC and retains the completed clip for retry`,
     async (page) => {
@@ -1035,29 +1257,7 @@ const cases = [
       if (manual) {
         await page.clock.fastForward(30000);
         assert.equal(await page.evaluate(() => probe.clipCalls.length), 3);
-        await page.addScriptTag({ content: axe.source });
-        for (const width of [1440, 390]) {
-          await page.setViewportSize({ width, height: 900 });
-          for (const theme of ['dark', 'light']) {
-            await page.evaluate((theme) => {
-              if (document.documentElement.dataset.theme !== theme)
-                document.getElementById('theme').click();
-            }, theme);
-            assert.deepEqual(
-              await page.evaluate(async () =>
-                (await window.axe.run('.retryRecording')).violations.map(
-                  (v) => v.id,
-                ),
-              ),
-              [],
-            );
-            assert.ok(
-              await page.evaluate(
-                () => document.documentElement.scrollWidth <= window.innerWidth,
-              ),
-            );
-          }
-        }
+        await checkRecoveryControls(page, '.retryRecording');
         await retry.press('Enter');
       }
       if (terminal) {
