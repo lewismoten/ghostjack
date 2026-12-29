@@ -4943,6 +4943,30 @@ function showGrid(keyboard) {
   updateCaptionCoverage();
   // The group itself takes focus, so a held Enter cannot press a cell.
   $('grid').focus({ preventScroll: !keyboard });
+  if (!keyboard) {
+    // A tap can leave ALL at the top of a phone's screen and the grid above
+    // it. Reveal the grid before travel, preserving scroll when it fits.
+    const grid = $('grid'),
+      r = grid.getBoundingClientRect(),
+      v = window.visualViewport,
+      top = v?.offsetTop ?? 0,
+      left = v?.offsetLeft ?? 0,
+      height = v?.height ?? window.innerHeight,
+      width = v?.width ?? window.innerWidth;
+    if (
+      r.top < top ||
+      r.bottom > top + height ||
+      r.left < left ||
+      r.right > left + width
+    )
+      grid.scrollIntoView({
+        // Keep Close at the top right reachable even if the grid is larger
+        // than the visual viewport (for example, after a pinch zoom).
+        block: r.height > height ? 'start' : 'nearest',
+        inline: r.width > width ? 'end' : 'nearest',
+        behavior: 'instant',
+      });
+  }
 }
 function closeGrid() {
   if ($('grid').hidden) return;

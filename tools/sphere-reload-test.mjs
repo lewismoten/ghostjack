@@ -589,6 +589,26 @@ globalThis.testCalibration = () => ({
         return Response.json({ receipt: null });
       }
       if (resource === 'travel') {
+        // Sample before answering the first travel, so later test actions
+        // cannot scroll an offscreen survey into view and hide a regression.
+        const bounds = (id) => {
+          const { top, right, bottom, left } = document
+            .getElementById(id)
+            .getBoundingClientRect();
+          return { top, right, bottom, left };
+        };
+        const v = visualViewport;
+        state.firstTravelViewport ??= {
+          grid: bounds('grid'),
+          close: bounds('gridClose'),
+          viewport: {
+            top: v.offsetTop,
+            right: v.offsetLeft + v.width,
+            bottom: v.offsetTop + v.height,
+            left: v.offsetLeft,
+          },
+          scroll: [scrollX, scrollY],
+        };
         state.firstTravelStage ??= {
           focus: document.activeElement.id,
           sphereVisible: !!document
@@ -17583,6 +17603,93 @@ export const surveyRaceCases = [
       );
     },
   ],
+  ...['dark', 'light'].flatMap((theme) =>
+    ['start', 'partial', 'center'].map((alignment) => [
+      `ALL touch viewport: ${alignment}-aligned button in ${theme} reveals the grid before travel`,
+      async (page) => {
+        const { touch, context } = await touchSurveyApp(
+          page,
+          { width: 320, height: 568 },
+          { shots: nineShots(10), aimPan: 0 },
+        );
+        try {
+          await settleFirstSnapshot(touch);
+          await touch.clock.runFor(3500);
+          await touch.locator('#radar').waitFor({ state: 'hidden' });
+          await touch.evaluate((theme) => {
+            document.documentElement.dataset.theme = theme;
+            globalThis.probe.holdTravel = true;
+          }, theme);
+          const before = await touch
+            .locator('#keyAll')
+            .evaluate((el, block) => {
+              el.scrollIntoView({
+                block: block === 'partial' ? 'start' : block,
+              });
+              // The grid intersects the screen here, but Close is still above it.
+              if (block === 'partial') scrollBy(0, -100);
+              return {
+                top: el.getBoundingClientRect().top,
+                scroll: [scrollX, scrollY],
+              };
+            }, alignment);
+          if (alignment === 'start') assert.ok(Math.abs(before.top) <= 1);
+          // Native touch has no locator auto-scrolling. From here until the
+          // assertions, nothing in the test changes the scroll position.
+          await nativeTap(touch, '#keyAll');
+          await touch.waitForFunction(() => globalThis.probe.resumeTravel);
+          const observed = await touch.evaluate(() => ({
+            ...globalThis.probe.firstTravelViewport,
+            stage: globalThis.probe.firstTravelStage,
+            travels: globalThis.probe.travelRequests.length,
+          }));
+          const { grid, close, viewport: v } = observed;
+          const intersects = (r) =>
+            Math.min(r.right, v.right) > Math.max(r.left, v.left) &&
+            Math.min(r.bottom, v.bottom) > Math.max(r.top, v.top);
+          assert.ok(
+            intersects(grid),
+            `grid intersects viewport: ${JSON.stringify(observed)}`,
+          );
+          assert.ok(
+            intersects(close) &&
+              close.top >= v.top - 1 &&
+              close.bottom <= v.bottom + 1 &&
+              close.left >= v.left - 1 &&
+              close.right <= v.right + 1,
+            `Close fits viewport: ${JSON.stringify(observed)}`,
+          );
+          assert.equal(observed.stage.focus, 'grid');
+          assert.equal(observed.travels, 1);
+          if (alignment === 'center')
+            assert.deepEqual(
+              observed.scroll,
+              before.scroll,
+              'visible grid preserves scroll',
+            );
+          else
+            assert.ok(
+              observed.scroll[1] < before.scroll[1],
+              'offscreen grid is revealed',
+            );
+          assert.ok(
+            await touch.evaluate(
+              () => document.documentElement.scrollWidth <= innerWidth,
+            ),
+            'no horizontal scroll',
+          );
+          await nativeTap(touch, '#gridClose');
+          assert.ok(
+            await touch.locator('#grid').isHidden(),
+            'Close works without scrolling',
+          );
+          await touch.evaluate(() => globalThis.probe.resumeTravel());
+        } finally {
+          await context.close();
+        }
+      },
+    ]),
+  ),
   ...['Shift+Tab', 'Tab'].map((key) => [
     `Q1353: ${key} out of the open grid never reaches a covered camera control (Q1372)`,
     async (page) => {
