@@ -1618,3 +1618,8 @@ bodies, retained bridge files, transient 503 recovery, and later recordings.
 OpenAI Codex fixed Q1607, Q1608, Q1609 and Q1610 in recording recovery and
 added offline Chromium tests for canceled downloads, ready clips after reload,
 deferred transfers and expired clips.
+
+OpenAI Codex fixed Q1611–Q1618's sphere recovery races: conditional lens
+publication, durable source and retry markers, provisional painting guards,
+validated metadata, and Dials status ownership. Offline Chromium regressions
+use synthetic paints and disposable legacy and revision-aware bridges.

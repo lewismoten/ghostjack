@@ -675,7 +675,12 @@ async function connect(e, retryStartup = false) {
         }
         showPose(true, false);
         // Recover only this page's interrupted changes; a fresh read is read-only.
-        if (request.pose.moves.length || request.pose.reset) saveAim();
+        if (
+          request.pose.moves.length ||
+          request.pose.reset ||
+          request.pose.pendingLens
+        )
+          saveAim();
         updateAimControls();
         $('shot').disabled = moveReplyPending(request);
         renderKeys();
@@ -1756,6 +1761,24 @@ function showRange() {
 // A connection owns its reads and timers. Its bridge owns the displacements,
 // including acceptances that arrive after another connection has taken over.
 const bridgePoses = new Map();
+// Use the same bounds as the bridge's AIM_LENS. Journal data is untrusted,
+// including old or incomplete records from another version of the page.
+const lensBounds = {
+  fovH: [10, 170],
+  fovV: [5, 120],
+  tiltDegPerUnit: [0.01, 5],
+};
+const validLens = (value) =>
+  !!value &&
+  Object.entries(lensBounds).every(
+    ([field, [min, max]]) =>
+      Number.isFinite(value[field]) &&
+      value[field] >= min &&
+      value[field] <= max,
+  );
+const sameLens = (a, b) =>
+  Object.keys(lensBounds).every((field) => a?.[field] === b?.[field]);
+
 // The bridge can reconcile at most its last 32 open movement tickets.
 const receiptLimit = 32;
 function receiptProblem(state) {
@@ -1808,6 +1831,8 @@ function restoreLocalAim(request) {
       tilt: mine?.tilt ?? 0,
       limits: mine?.limits ?? null,
       lens: mine?.lens ?? null,
+      sphereCalibration: mine?.sphereCalibration,
+      pendingLens: mine?.pendingLens,
       moves: Array.isArray(mine?.moves) ? mine.moves.slice(-receiptLimit) : [],
       receiptOverflow:
         mine?.receiptOverflow ??
@@ -2023,6 +2048,9 @@ function writeCachedPose(state) {
   retireCachedMoves(state, stored);
   const { pan, tilt, limits, lens, moves, reset } = state;
   const record = { pan, tilt, limits, lens, trusted: state.trusted };
+  if (state.sphereCalibration)
+    record.sphereCalibration = state.sphereCalibration;
+  if (state.pendingLens) record.pendingLens = state.pendingLens;
   // Resolve the warnings first: they name the run of the bridge whose
   // settled coordinates the record starts from (Q1539).
   // aimWarnings reads the fresh flag; the write then consumes it (Q1540).
@@ -2047,6 +2075,8 @@ function writeCachedPose(state) {
     record.tilt = pose.tilt;
     record.limits = stored.limits ?? null;
     record.lens = stored.lens ?? null;
+    record.sphereCalibration = stored.sphereCalibration;
+    record.pendingLens = stored.pendingLens;
   };
   if (theirs && !reset && newerBase(theirs, mine, warnings.warningBoot)) {
     // A peer read a later revision: start from its settled coordinates, not
@@ -2533,7 +2563,18 @@ function reconcileAim(
 ) {
   const state = request.pose;
   state.aimGeneration++;
-  const before = { pan: state.pan, tilt: state.tilt };
+  const before = { pan: state.pan, tilt: state.tilt, lens: state.lens };
+  const pending = state.pendingLens;
+  const keepPendingLens =
+    !state.reset &&
+    validLens(pending?.lens) &&
+    Number.isSafeInteger(pending.revision) &&
+    pending.revision === shared.revision &&
+    pending.boot === shared.boot &&
+    !validLens(shared);
+  // A newer bridge observation supersedes this lens-only publication. A
+  // matching bridge lens also acknowledges a POST whose response was lost.
+  if (pending && !keepPendingLens) delete state.pendingLens;
   state.sharedAim = request.sharedAim = shared;
   state.aimFresh = fresh;
   state.aimReadBoot = readBoot;
@@ -2615,7 +2656,10 @@ function reconcileAim(
     Number.isFinite(shared.tilt)
   ) {
     if (shared.panMax === undefined) limits = null;
-    if (!(shared.fovH > 0)) lens = null;
+    if (!(shared.fovH > 0) && !keepPendingLens) {
+      lens = null;
+      delete state.sphereCalibration;
+    }
   }
   if (!state.reset && shared.panMax !== undefined)
     limits = {
@@ -2624,12 +2668,16 @@ function reconcileAim(
       tiltMin: shared.tiltMin,
       tiltMax: shared.tiltMax,
     };
-  if (!state.reset && shared.fovH > 0)
+  if (!state.reset && shared.fovH > 0) {
     lens = {
       fovH: shared.fovH,
       fovV: shared.fovV,
       tiltDegPerUnit: shared.tiltDegPerUnit,
     };
+    delete state.sphereCalibration;
+    delete state.pendingLens;
+  }
+  if (keepPendingLens) lens = { ...pending.lens };
   shiftRangeToFit(limits, pan, tilt);
   Object.assign(state, {
     pan,
@@ -2646,6 +2694,8 @@ function reconcileAim(
     if (bridgeRequest?.pose === state && bridgeRequest !== request)
       invalidatePoseFrames(bridgeRequest);
   }
+  if (request === bridgeRequest && !sameLens(before.lens, lens))
+    showLimitsInfo();
 }
 const legacyAimFields = [
   'updated',
@@ -2715,7 +2765,12 @@ async function refreshSharedAim(request, current) {
       reconcileAim(request, shared, before);
       const recover = request.aimUnknown;
       request.aimUnknown = false;
-      if (recover && (request.pose.moves.length || request.pose.reset))
+      if (
+        recover &&
+        (request.pose.moves.length ||
+          request.pose.reset ||
+          request.pose.pendingLens)
+      )
         saveAim(false, request);
       else cachePose(request.pose);
     }
@@ -2762,6 +2817,7 @@ async function flushAim(request) {
   // and revision. The bridge owns the lock even across same-address reconnects.
   const moves = state.moves.slice(0, 128);
   const reset = state.reset;
+  const pendingLens = state.pendingLens;
   const body = {
     pan: state.pan,
     tilt: state.tilt,
@@ -2848,6 +2904,16 @@ async function flushAim(request) {
       resetConfirmed(state, reset, shared);
       if (state.reset === reset) delete state.reset;
       delete state.rejected;
+      if (
+        state.pendingLens === pendingLens &&
+        sameLens(pendingLens?.lens, body)
+      )
+        delete state.pendingLens;
+      else if (state.pendingLens && shared)
+        Object.assign(state.pendingLens, {
+          revision: shared.revision,
+          boot: shared.boot,
+        });
       saved = true;
       cachePose(state);
       showPoseLabel();
@@ -2946,24 +3012,50 @@ async function loadAim(request, current) {
     sp.clear();
     const key = `gm-sphere:${base}`;
     sp.calib = null;
-    let sphereLens = null;
-    const adoptSphereLens = (storedLens) => {
-      if (!current() || !storedLens || !limits || (lens && lens !== sphereLens))
+    const state = request.pose;
+    const adoptSphereLens = (storedLens, sequence) => {
+      if (
+        !current() ||
+        !validLens(storedLens) ||
+        !limits ||
+        (lens && state.sphereCalibration?.key !== key) ||
+        (state.sphereCalibration?.key === key &&
+          sequence < state.sphereCalibration.sequence)
+      )
         return;
-      lens = sphereLens = {
+      if (sameLens(lens, storedLens)) return;
+      lens = {
         fovH: storedLens.fovH,
         fovV: storedLens.fovV,
         tiltDegPerUnit: storedLens.tiltDegPerUnit,
       };
-      // Recovery can finish after setup has cached and displayed the base
-      // calibration. Refresh the pose and its usual save path too (Q1603).
-      showPose(true);
+      state.sphereCalibration = { key, sequence };
+      Object.assign(state, { lens });
+      // Legacy bridges cannot condition this full-pose write on the read
+      // revision. Keep their recovery local until a user changes the aim.
+      if (request.ready && Number.isSafeInteger(request.sharedAim?.revision)) {
+        state.pendingLens = {
+          lens: { ...lens },
+          revision: request.sharedAim.revision,
+          boot: request.sharedAim.boot,
+        };
+        saveAim(false, request);
+      } else cachePose(state);
+      showPose(true, false);
       showLimitsInfo();
     };
-    const storedLens = await sphereKeep.use(key, current, adoptSphereLens);
+    request.sphereReplaying = true;
+    const storedLens = await sphereKeep.use(
+      key,
+      current,
+      adoptSphereLens,
+      () => {
+        request.sphereReplaying = false;
+      },
+    );
     if (!current()) return;
     request.sphereKey = key;
-    adoptSphereLens(storedLens);
+    adoptSphereLens(storedLens, sphereKeep.calibrationSequence);
   } catch {
     /* keep the estimate as it is */
   }
@@ -7589,6 +7681,7 @@ function canPaintFrame(request) {
     !request.trip &&
     !aim &&
     !finding &&
+    !(request.sphereReplaying && request.pose.sphereCalibration) &&
     lens &&
     limits
   );
@@ -8214,6 +8307,7 @@ const lensText = () =>
     ? ` Lens about ${Math.round(lens.fovH)}\u00b0 wide; tilt about ${(lens.tiltDegPerUnit * lim.STEP).toFixed(1)}\u00b0 a step.`
     : '';
 function showLimitsInfo() {
+  if (finding) return;
   $('limitsInfo').textContent = limitsText();
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -8555,6 +8649,8 @@ $('limitsGo').onclick = async (event) => {
         tiltDegPerUnit: res.lens.tiltDegPerUnit,
       };
     }
+    delete request.pose.sphereCalibration;
+    delete request.pose.pendingLens;
     showLimitsInfo();
     showPose(true, false);
     const saved = await saveAim(true, request);

@@ -3,6 +3,8 @@
 // or owner's bridge is contacted. This also runs sphere-reload-test.mjs cases.
 // Run: node tools/sphere-storage-test.mjs
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import axe from 'axe-core';
 import { runSphereTests } from './sphere-test-runner.mjs';
 import {
   reloadCases,
@@ -13,7 +15,7 @@ import {
   nudgeRight,
   withAimBridge,
 } from './sphere-reload-test.mjs';
-import { savedShotCases } from './shots-test.mjs';
+import { savedShotCases, withBridge } from './shots-test.mjs';
 
 async function openPainter(page, key = 'A') {
   await page.evaluate(async (key) => {
@@ -3617,18 +3619,659 @@ const waitForPan = (page, pan) =>
       document.getElementById('pose').textContent.startsWith(`Pan +${p} ·`),
     pan,
   );
+// The review's Q1603 paused-replay fixture: a blue 45-degree JPEG and a
+// newer red 73-degree journal, written by a separate keeper/document.
+const baseCalibration = { fovH: 45, fovV: 30, tiltDegPerUnit: 1 };
+const recoveredCalibration = { fovH: 73, fovV: 41, tiltDegPerUnit: 0.7 };
+const calibrationRange = {
+  pan: 0,
+  tilt: 0,
+  panMin: -100,
+  panMax: 100,
+  tiltMin: -20,
+  tiltMax: 20,
+};
+async function pausedCalibration(
+  page,
+  newer = recoveredCalibration,
+  configure,
+) {
+  const connect = await openApp(page, false, false, 'calibration-recovery');
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+  const key = `gm-sphere:${new URL(page.url()).origin}/A`;
+  const writer = await page.context().newPage();
+  try {
+    await writer.goto(new URL(page.url()).origin);
+    await writer.clock.install();
+    await writer.clock.pauseAt(await writer.evaluate(() => Date.now() + 10000));
+    await openPainter(writer, key);
+    await writer.evaluate(
+      async ({ baseCalibration, newer }) => {
+        const { painter } = globalThis;
+        painter.sphere.calib = baseCalibration;
+        painter.paint('blue', 90, 1);
+        await painter.storage.save();
+        painter.sphere.calib = newer;
+        painter.paint('red', -90, 10);
+        painter.holdSave();
+        painter.paint('red', 0, 11);
+      },
+      { baseCalibration, newer },
+    );
+    await writer.clock.runFor(4000);
+    await waitForSequence(writer, 3, [key, 3]);
+  } finally {
+    await writer.close();
+  }
+  await configure?.(page);
+  await page.evaluate(() => {
+    const now = performance.now.bind(performance);
+    let elapsed = 0;
+    performance.now = () => now() + (elapsed += 10);
+    const postTask = scheduler.postTask.bind(scheduler);
+    scheduler.postTask = (...args) => {
+      performance.now = now;
+      scheduler.postTask = postTask;
+      return new Promise((resolve) => {
+        globalThis.probe.releaseCalibration = () => resolve(postTask(...args));
+      });
+    };
+  });
+  await connect('A');
+  await page.waitForFunction(() => !!globalThis.probe.releaseCalibration);
+  await page.clock.runFor(3001);
+  await aimReady(page);
+  assert.deepEqual((await cachedAim(page, 'A')).lens, baseCalibration);
+  return {
+    connect,
+    key,
+    async release() {
+      await page.evaluate(() => globalThis.probe.releaseCalibration());
+      // A task after the cooperative yield observes completion even when
+      // metadata is absent; waiting for a particular lens would hide that case.
+      await page.evaluate(() => scheduler.postTask(() => {}));
+      await page.waitForTimeout(150);
+    },
+  };
+}
+async function independentCalibration(page, key) {
+  const reader = await page.context().newPage();
+  try {
+    await reader.goto(new URL(page.url()).origin);
+    return await reader.evaluate(async (key) => {
+      const { createSphere, keep } = await import('/sphere.js');
+      const sphere = createSphere();
+      await keep(sphere).use(key);
+      return sphere.calib;
+    }, key);
+  } finally {
+    await reader.close();
+  }
+}
+async function recoveryBridge(page, test, legacy = false) {
+  // Exercise actual revision conflicts and independent bridge GETs, rather
+  // than manufacturing a 409 in the browser's fetch fixture.
+  const serverSource = legacy
+    ? execFileSync('git', ['show', 'e944348:src/server.mjs'], {
+        encoding: 'utf8',
+      })
+    : undefined;
+  await withBridge(
+    async ({ request }) => {
+      assert.equal(
+        (
+          await request('/api/aim', {
+            method: 'POST',
+            body: JSON.stringify(calibrationRange),
+          })
+        ).status,
+        200,
+      );
+      const writes = [];
+      const configure = async () => {
+        await page.route('**/A/api/aim', async (route) => {
+          const req = route.request();
+          const response = await request('/api/aim', {
+            method: req.method(),
+            body: req.postData() ?? undefined,
+          });
+          if (req.method() === 'POST')
+            writes.push({ body: req.postDataJSON(), status: response.status });
+          await route.fulfill({
+            status: response.status,
+            json: await response.json(),
+          });
+        });
+        await page.evaluate(() => {
+          globalThis.probe.realAimBridge = 'A';
+        });
+      };
+      await test({ request, writes, configure });
+    },
+    undefined,
+    {
+      serverSource,
+      testPort: Number(process.env.GJ_RECOVERY_BRIDGE_PORT) || 6198,
+    },
+  );
+}
+async function waitForAimWrite(writes, status) {
+  for (let tries = 0; tries < 200 && writes.at(-1)?.status !== status; tries++)
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(writes.at(-1)?.status, status, 'bridge publication response');
+}
+const recoveryCases = [
+  [
+    'Q1611: the next user aim write includes the locally recovered legacy lens',
+    async (page) => {
+      const fixture = await pausedCalibration(page);
+      await fixture.release();
+      await page.clock.runFor(810);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+      await nudgeRight(page);
+      await page.clock.runFor(810);
+      await page.waitForFunction(() => globalThis.probe.aimPosts.length === 1);
+      const [[, body]] = await page.evaluate(() => globalThis.probe.aimPosts);
+      for (const [field, value] of Object.entries(recoveredCalibration))
+        assert.equal(body[field], value);
+    },
+    30000,
+  ],
+  [
+    'Q1613: a fresh document restores the recovered aim cache with the sphere store removed',
+    async (page) => {
+      const fixture = await pausedCalibration(page);
+      await fixture.release();
+      await page.waitForFunction(
+        () => globalThis.testCalibration().lens?.fovH === 73,
+      );
+      await page.evaluate(async () => {
+        const db = await new Promise((resolve) => {
+          const opening = indexedDB.open('ghostjack-sphere', 1);
+          opening.onsuccess = () => resolve(opening.result);
+        });
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction('spheres', 'readwrite');
+          tx.objectStore('spheres').clear();
+          tx.oncomplete = resolve;
+          tx.onerror = reject;
+        });
+        db.close();
+      });
+      const origin = new URL(page.url()).origin;
+      const context = page.context();
+      await page.close();
+      const fresh = await context.newPage();
+      try {
+        await fresh.goto(origin);
+        const connect = await openApp(
+          fresh,
+          false,
+          false,
+          'calibration-recovery',
+        );
+        await fresh.clock.pauseAt(
+          await fresh.evaluate(() => Date.now() + 10000),
+        );
+        await connect('A');
+        await fresh.clock.runFor(3001);
+        await aimReady(fresh);
+        assert.deepEqual(
+          await fresh.evaluate(() => globalThis.testCalibration().lens),
+          recoveredCalibration,
+        );
+        assert.deepEqual(
+          (await cachedAim(fresh, 'A')).lens,
+          recoveredCalibration,
+        );
+      } finally {
+        await fresh.close();
+      }
+    },
+    30000,
+  ],
+  [
+    'Q1614: a newer bridge revision supersedes pending recovery on reconnect',
+    async (page) =>
+      recoveryBridge(page, async ({ request, writes, configure }) => {
+        const fixture = await pausedCalibration(
+          page,
+          recoveredCalibration,
+          configure,
+        );
+        await fixture.release();
+        const peer = {
+          ...calibrationRange,
+          pan: 60,
+          tilt: 10,
+          fovH: 90,
+          fovV: 55,
+          tiltDegPerUnit: 0.9,
+        };
+        assert.equal(
+          (
+            await request('/api/aim', {
+              method: 'POST',
+              body: JSON.stringify(peer),
+            })
+          ).status,
+          200,
+        );
+        await fixture.connect('A');
+        await page.clock.runFor(4001);
+        await aimReady(page);
+        assert.equal(writes.length, 0);
+        assert.equal((await (await request('/api/aim')).json()).fovH, 90);
+        assert.equal((await cachedAim(page, 'A')).pendingLens, undefined);
+        assert.match(
+          await page.locator('#limitsInfo').textContent(),
+          /Lens about 90° wide/,
+        );
+      }),
+    30000,
+  ],
+  [
+    'Q1611: background recovery preserves a peer pose on a real legacy bridge',
+    async (page) =>
+      recoveryBridge(
+        page,
+        async ({ request, writes, configure }) => {
+          const fixture = await pausedCalibration(
+            page,
+            recoveredCalibration,
+            configure,
+          );
+          const peer = {
+            ...calibrationRange,
+            pan: 60,
+            tilt: 10,
+            fovH: 90,
+            fovV: 55,
+            tiltDegPerUnit: 0.9,
+          };
+          assert.equal(
+            (
+              await request('/api/aim', {
+                method: 'POST',
+                body: JSON.stringify(peer),
+              })
+            ).status,
+            200,
+          );
+          assert.equal((await (await request('/api/aim')).json()).pan, 60);
+          await fixture.release();
+          await page.clock.runFor(810);
+          await page.waitForTimeout(100);
+          const accepted = await (await request('/api/aim')).json();
+          assert.equal(accepted.pan, 60);
+          assert.equal(accepted.tilt, 10);
+          assert.equal(accepted.fovH, 90);
+          assert.equal(writes.length, 0);
+          assert.deepEqual(
+            (await cachedAim(page, 'A')).lens,
+            recoveredCalibration,
+          );
+        },
+        true,
+      ),
+    30000,
+  ],
+  [
+    'Q1612: startup snapshot displays without replacing journal calibration after autosave',
+    async (page) => {
+      const fixture = await pausedCalibration(page);
+      await page.clock.runFor(350);
+      await page.waitForFunction(() => globalThis.probe.snapshotResponses > 0);
+      await page.waitForFunction(() =>
+        document
+          .getElementById('snap')
+          .getAttribute('src')
+          ?.startsWith('blob:'),
+      );
+      await fixture.release();
+      await page.waitForFunction(
+        () => globalThis.testCalibration().lens?.fovH === 73,
+      );
+      const painted = await page.evaluate(
+        () => globalThis.testCalibration().painted,
+      );
+      await page.evaluate(() => document.getElementById('shot').click());
+      await page.waitForFunction(
+        (painted) => globalThis.testCalibration().painted > painted,
+        painted,
+      );
+      await page.clock.runFor(4001);
+      await page.waitForFunction(async (key) => {
+        const db = await new Promise((resolve) => {
+          const opening = indexedDB.open('ghostjack-sphere', 1);
+          opening.onsuccess = () => resolve(opening.result);
+        });
+        const stored = await new Promise((resolve) => {
+          const read = db
+            .transaction('spheres')
+            .objectStore('spheres')
+            .get(key);
+          read.onsuccess = () => resolve(read.result);
+        });
+        db.close();
+        return stored?.sequence >= 4;
+      }, fixture.key);
+      const durable = await independentCalibration(page, fixture.key);
+      for (const [field, value] of Object.entries(recoveredCalibration))
+        assert.equal(durable[field], value);
+      assert.deepEqual((await cachedAim(page, 'A')).lens, recoveredCalibration);
+    },
+    30000,
+  ],
+  ...['reconnect', 'reload'].map((interruption) => [
+    `Q1613: ${interruption} during replay accepts a newer sphere lens`,
+    async (page) => {
+      const fixture = await pausedCalibration(page);
+      let fresh;
+      try {
+        if (interruption === 'reconnect') {
+          await fixture.connect('A');
+          await page.clock.runFor(3001);
+          await aimReady(page);
+          await fixture.release();
+        } else {
+          // New document with the same durable browser stores, and no
+          // in-memory bridgePoses entry or old callback to help it.
+          const context = page.context();
+          const origin = new URL(page.url()).origin;
+          await page.close();
+          fresh = await context.newPage();
+          await fresh.goto(origin);
+          const connect = await openApp(
+            fresh,
+            false,
+            false,
+            'calibration-recovery',
+          );
+          await fresh.clock.pauseAt(
+            await fresh.evaluate(() => Date.now() + 10000),
+          );
+          await connect('A');
+          await fresh.clock.runFor(3001);
+          await aimReady(fresh);
+        }
+        assert.deepEqual(
+          (await cachedAim(fresh ?? page, 'A')).lens,
+          recoveredCalibration,
+        );
+      } finally {
+        await fresh?.close();
+      }
+    },
+    30000,
+  ]),
+  ...['debounce', '503', 'reload'].map((interruption) => [
+    `Q1614: pending conditional recovery survives ${interruption}`,
+    async (page) =>
+      recoveryBridge(page, async ({ request, writes, configure }) => {
+        const fixture = await pausedCalibration(
+          page,
+          recoveredCalibration,
+          configure,
+        );
+        if (interruption === '503')
+          await page.route('**/A/api/aim', async (route) => {
+            if (route.request().method() !== 'POST') return route.fallback();
+            writes.push({ status: 503 });
+            await route.fulfill({
+              status: 503,
+              json: { error: 'temporary outage' },
+            });
+          });
+        await fixture.release();
+        await page.waitForFunction(
+          () => globalThis.testCalibration().lens?.fovH === 73,
+        );
+        assert.ok(
+          (await cachedAim(page, 'A')).pendingLens,
+          'recovery intent is durable before interruption',
+        );
+        if (interruption === '503') {
+          await page.clock.runFor(810);
+          await waitForAimWrite(writes, 503);
+          assert.equal(writes.length, 1);
+          await page.unroute('**/A/api/aim');
+          await configure();
+        }
+        let fresh;
+        try {
+          if (interruption === 'reload') {
+            const context = page.context();
+            const origin = new URL(page.url()).origin;
+            await page.close();
+            fresh = await context.newPage();
+            await fresh.goto(origin);
+            const connect = await openApp(
+              fresh,
+              false,
+              false,
+              'calibration-recovery',
+            );
+            await fresh.clock.pauseAt(
+              await fresh.evaluate(() => Date.now() + 10000),
+            );
+            await fresh.route('**/A/api/aim', async (route) => {
+              const req = route.request();
+              const response = await request('/api/aim', {
+                method: req.method(),
+                body: req.postData() ?? undefined,
+              });
+              if (req.method() === 'POST')
+                writes.push({
+                  body: req.postDataJSON(),
+                  status: response.status,
+                });
+              await route.fulfill({
+                status: response.status,
+                json: await response.json(),
+              });
+            });
+            await fresh.evaluate(() => {
+              globalThis.probe.realAimBridge = 'A';
+            });
+            await connect('A');
+            await fresh.clock.runFor(4001);
+            await aimReady(fresh);
+          } else {
+            await fixture.connect('A');
+            await page.clock.runFor(4001);
+            await aimReady(page);
+          }
+          await (fresh ?? page).clock.runFor(1000);
+          await waitForAimWrite(writes, 200);
+          await (fresh ?? page).waitForFunction(
+            () =>
+              !JSON.parse(localStorage.getItem(`gm-aim:${location.origin}/A`))
+                ?.pendingLens,
+          );
+          const accepted = await (await request('/api/aim')).json();
+          assert.equal(accepted.fovH, 73);
+          assert.equal(writes.at(-1)?.status, 200);
+          assert.ok(writes.at(-1).body.settle.revision >= 0);
+          assert.equal(
+            (await cachedAim(fresh ?? page, 'A')).pendingLens,
+            undefined,
+          );
+        } finally {
+          await fresh?.close();
+        }
+      }),
+    30000,
+  ]),
+  [
+    'Q1615: real 409 refreshes Dials to the accepted peer lens',
+    async (page) =>
+      recoveryBridge(page, async ({ request, writes, configure }) => {
+        const fixture = await pausedCalibration(
+          page,
+          recoveredCalibration,
+          configure,
+        );
+        const peer = {
+          ...calibrationRange,
+          pan: 60,
+          tilt: 10,
+          fovH: 90,
+          fovV: 55,
+          tiltDegPerUnit: 0.9,
+        };
+        assert.equal(
+          (
+            await request('/api/aim', {
+              method: 'POST',
+              body: JSON.stringify(peer),
+            })
+          ).status,
+          200,
+        );
+        await fixture.release();
+        await page.clock.runFor(810);
+        await page.waitForFunction(
+          () => globalThis.testCalibration().lens?.fovH === 90,
+        );
+        assert.equal(writes[0].status, 409);
+        assert.equal((await (await request('/api/aim')).json()).fovH, 90);
+        assert.match(
+          await page.locator('#limitsInfo').textContent(),
+          /Lens about 90° wide; tilt about 9.0° a step/,
+        );
+        await page.evaluate(() =>
+          document.querySelector('[data-tab="dials"]').click(),
+        );
+        await page.clock.resume();
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        await page.addScriptTag({ content: axe.source });
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({ width, height: 900 });
+          for (const theme of ['dark', 'light']) {
+            await page.evaluate((theme) => {
+              document.documentElement.dataset.theme = theme;
+            }, theme);
+            assert.deepEqual(
+              await page.evaluate(async () =>
+                (
+                  await window.axe.run({
+                    runOnly: {
+                      type: 'tag',
+                      values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'],
+                    },
+                  })
+                ).violations.map(({ id }) => id),
+              ),
+              [],
+            );
+            assert.ok(
+              await page.evaluate(
+                () => document.documentElement.scrollWidth <= innerWidth,
+              ),
+            );
+          }
+        }
+      }),
+    30000,
+  ],
+  ...[
+    ['absent', null],
+    ['partial', { fovH: 73, fovV: 41 }],
+    ['out of range', { fovH: 999999, fovV: -30, tiltDegPerUnit: 0.7 }],
+    ['non-finite', { fovH: 73, fovV: 41, tiltDegPerUnit: Infinity }],
+    ['non-numeric', { fovH: '73', fovV: 41, tiltDegPerUnit: 0.7 }],
+  ].map(([name, metadata]) => [
+    `Q1616: ${name} recovered metadata preserves the usable lens without writes`,
+    async (page) => {
+      const fixture = await pausedCalibration(page, metadata, () =>
+        page.evaluate((range) => {
+          globalThis.probe.aimResponses = { A: { ...range, revision: 1 } };
+        }, calibrationRange),
+      );
+      await fixture.release();
+      await page.clock.runFor(810);
+      assert.deepEqual((await cachedAim(page, 'A')).lens, baseCalibration);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+      assert.doesNotMatch(
+        await page.locator('#limitsInfo').textContent(),
+        /NaN|999999/,
+      );
+    },
+    30000,
+  ]),
+  [
+    'Q1617: Find retains its live status until cancellation during recovery',
+    async (page) => {
+      const fixture = await pausedCalibration(page);
+      await page.evaluate(() => {
+        globalThis.probe.holdSnapshot = true;
+        document.getElementById('limitsGo').click();
+      });
+      await page.waitForFunction(() =>
+        document
+          .getElementById('limitsInfo')
+          .textContent.includes('Calibrating the noise'),
+      );
+      const progress = await page.locator('#limitsInfo').textContent();
+      await fixture.release();
+      assert.equal(await page.locator('#limitsInfo').textContent(), progress);
+      assert.equal(
+        await page.locator('#limitsStop').evaluate((button) => button.hidden),
+        false,
+      );
+      await page.evaluate(() => document.getElementById('limitsStop').click());
+      await page.waitForFunction(
+        () => document.getElementById('limitsStop').hidden,
+      );
+      assert.match(
+        await page.locator('#limitsInfo').textContent(),
+        /Lens about 73° wide/,
+      );
+    },
+    30000,
+  ],
+  [
+    'Q1618: equal journal calibration causes zero recovery writes',
+    async (page) => {
+      const fixture = await pausedCalibration(page, baseCalibration, () =>
+        page.evaluate((range) => {
+          globalThis.probe.aimResponses = { A: { ...range, revision: 1 } };
+        }, calibrationRange),
+      );
+      await fixture.release();
+      await page.clock.runFor(810);
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
+    },
+    30000,
+  ],
+];
+
 const aimCases = [
+  ...recoveryCases,
   ...[false, true].map((authoritative) => [
-    `Q1603: late calibration ${authoritative ? 'preserves an authoritative estimate' : 'updates pose, cache, aim POST and limits across same-address reconnect'}`,
+    `Q1603: late calibration ${authoritative ? 'preserves an authoritative estimate' : 'updates local pose, cache and limits across same-address reconnect'}`,
     async (page) => {
       const connect = await openApp(page, false, false, 'calibration-recovery');
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
       const key = `gm-sphere:${new URL(page.url()).origin}/A`;
       // Leave a durable base plus a newer journal patch, as an interrupted
       // encoder would. Its writer has a separate pending-save registry.
       const writer = await page.context().newPage();
       await writer.goto(new URL(page.url()).origin);
       await writer.clock.install();
-      await writer.clock.pauseAt(await writer.evaluate(() => Date.now() + 100));
+      await writer.clock.pauseAt(
+        await writer.evaluate(() => Date.now() + 10000),
+      );
       await openPainter(writer, key);
       await writer.evaluate(async () => {
         const { painter } = globalThis;
@@ -3668,7 +4311,6 @@ const aimCases = [
       }, authoritative);
       await connect('A');
       await page.waitForFunction(() => !!globalThis.probe.releaseCalibration);
-      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
       await page.clock.runFor(3001);
       await aimReady(page);
       const initial = authoritative
@@ -3702,19 +4344,10 @@ const aimCases = [
       };
       await assertCalibration();
       await page.clock.runFor(801);
-      if (authoritative) {
-        assert.deepEqual(
-          await page.evaluate(() => globalThis.probe.aimPosts),
-          [],
-        );
-      } else {
-        await page.waitForFunction(() => globalThis.probe.aimPosts.length > 0);
-        const posts = await page.evaluate(() => globalThis.probe.aimPosts);
-        assert.equal(posts.length, 1);
-        assert.equal(posts[0][0], 'A');
-        for (const [field, value] of Object.entries(expected))
-          assert.equal(posts[0][1][field], value);
-      }
+      assert.deepEqual(
+        await page.evaluate(() => globalThis.probe.aimPosts),
+        [],
+      );
       // The legacy synthetic bridge continues to report only limits. The
       // same-address reconnect must recover the adopted cached lens itself.
       await connect('A');
