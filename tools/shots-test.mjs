@@ -34,6 +34,7 @@ export async function withBridge(
     aimSource,
     serverSource,
     observeBody = false,
+    testPort = 0,
   } = {},
 ) {
   const home = await mkdtemp(join(tmpdir(), 'ghostjack-shots-'));
@@ -84,7 +85,7 @@ export async function withBridge(
     if (mediaSource)
       await writeFile(join(home, 'src', 'media.mjs'), mediaSource);
     const portServer = createServer();
-    portServer.listen(0, '127.0.0.1');
+    portServer.listen(testPort, '127.0.0.1');
     await once(portServer, 'listening');
     const { port } = portServer.address();
     await new Promise((resolve) => portServer.close(resolve));

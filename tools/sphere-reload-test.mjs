@@ -107,6 +107,7 @@ globalThis.testCalibration = () => ({
   lens,
   poseLens: bridgeRequest?.pose.lens,
   sphereLens: sphereNow().calib,
+  painted: sphereNow().painted,
 });
 `;
     } else if (isolate === 'aim-flush') {

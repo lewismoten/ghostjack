@@ -1262,7 +1262,15 @@ export function keep(sphere) {
     deadline ||= setTimeout(autosave, MAX_DIRTY);
   });
   return {
-    async use(k, selected = () => true, onCalibration = () => {}) {
+    get calibrationSequence() {
+      return room?.calibrationSequence ?? 0;
+    },
+    async use(
+      k,
+      selected = () => true,
+      onCalibration = () => {},
+      onReplayDone = () => {},
+    ) {
       cancel();
       retryAvailable = false;
       const selectedRoom = {
@@ -1332,6 +1340,7 @@ export function keep(sphere) {
               : (snapshot?.base ?? 0);
             selectedRoom.savedEdit = edit;
             selectedRoom.recovered = !!available?.checkpoints.length;
+            selectedRoom.calibrationSequence = stored?.sequence ?? 0;
             if (restoredSnapshot && (snapshot.footprint || snapshot.cleared)) {
               const offset = edit - snapshot.savedEdit;
               sphere.markFootprint(snapshot, offset);
@@ -1385,7 +1394,8 @@ export function keep(sphere) {
           if (!late() || revisionOf(base.stored) <= selectedRoom.revision)
             return false;
           const calibration = await show(base);
-          if (unchanged() && calibration) onCalibration(calibration);
+          if (unchanged() && calibration)
+            onCalibration(calibration, selectedRoom.calibrationSequence);
           return true;
         };
         do {
@@ -1424,7 +1434,8 @@ export function keep(sphere) {
             available = result;
             if (released) {
               const calibration = await show(result);
-              if (unchanged() && calibration) onCalibration(calibration);
+              if (unchanged() && calibration)
+                onCalibration(calibration, selectedRoom.calibrationSequence);
             }
           }
           return;
@@ -1439,6 +1450,11 @@ export function keep(sphere) {
         await reading;
         if (waiting.pending && active()) await load(true);
       })();
+      // The foreground save wait can expire while the independent journal
+      // read is still replaying. Painting remains provisional until both end.
+      Promise.allSettled([reading, loading]).then(() => {
+        if (current()) onReplayDone();
+      });
       try {
         timeout = setTimeout(expire, Math.max(0, expires - performance.now()));
         await Promise.race([loading, foregroundDone]);
