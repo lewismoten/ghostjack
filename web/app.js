@@ -8026,14 +8026,24 @@ async function downloadPanorama(full) {
     sphereView?.note('Could not save the sphere picture. Try again.');
   }
 }
+// Range shape does not depend on the lens, even while it is recovering.
+function validSweepRange() {
+  return (
+    limits &&
+    [
+      [limits.panMin, limits.panMax],
+      [limits.tiltMin, limits.tiltMax],
+    ].every(
+      ([min, max]) => Number.isFinite(min) && Number.isFinite(max) && min < max,
+    )
+  );
+}
 // Count both axes before allocating either. A narrow lens on a corrupt
 // range must not reserve the camera or queue an impractically long scan.
 const MAX_SWEEP_STOPS = 1024;
 function sweepDimensions() {
-  if (!limits || !lens) return null;
+  if (!validSweepRange() || !lens) return null;
   const count = (min, max, scale, fov) => {
-    if (!Number.isFinite(min) || !Number.isFinite(max) || min >= max)
-      return NaN;
     const span = (max - min) * scale;
     return Number.isFinite(span) && span > 0 && Number.isFinite(fov) && fov > 0
       ? 1 + Math.ceil(span / (0.8 * fov))
@@ -8056,6 +8066,7 @@ async function sweep() {
   const request = bridgeRequest;
   const key = `gm-sphere:${base}`;
   if (request.sphereKey !== key) return;
+  if (!validSweepRange()) return sphereView?.note(sweepRangeError);
   const pendingLens = provisionalSphereLens(request);
   let dimensions = pendingLens ? null : sweepDimensions();
   if (!pendingLens && !dimensions) return sphereView?.note(sweepRangeError);

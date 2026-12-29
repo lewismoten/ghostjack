@@ -1627,3 +1627,10 @@ use synthetic paints and disposable legacy and revision-aware bridges.
 OpenAI Codex fixed provisional lens publication and scan recovery for
 Q1621–Q1628 and added browser regressions for peer writes, tab closure, lost
 responses, scan deadlines, range validation, and active Sweep resumption.
+
+OpenAI Codex (`gpt-6.2-astra`) fixed Q1629's provisional Sweep grid validation
+and added browser regressions for recovered and settled oversized ranges.
+
+OpenAI Codex fixed Q1630's pending-recovery Sweep range validation and added
+browser regressions preserving live video and camera ownership, and restored
+the missing Q1629 credit (Q1631).

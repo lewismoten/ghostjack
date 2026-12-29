@@ -4106,6 +4106,62 @@ const scanRecoveryCases = [
     },
     30000,
   ]),
+  ...[
+    ['zero-span pan', { panMax: -100 }],
+    ['inverted pan', { panMax: -101 }],
+    ['zero-span tilt', { tiltMax: -20 }],
+    ['inverted tilt', { tiltMax: -21 }],
+  ].map(([name, range]) => [
+    `Q1630: pending-replay ${name} Sweep preserves live video and camera ownership`,
+    async (page) => {
+      const fixture = await pausedCalibration(page, recoveredCalibration, () =>
+        page.evaluate(
+          (range) => {
+            globalThis.probe.aimResponses = { A: range };
+          },
+          { ...calibrationRange, ...range, pan: -100, tilt: -20 },
+        ),
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.testCalibration().replaying),
+        true,
+      );
+      // Keep a synthetic live session open without fetching camera media.
+      await page.evaluate(() => {
+        HTMLMediaElement.prototype.play = () => Promise.resolve();
+        HTMLMediaElement.prototype.load = () => {};
+        Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+          set() {},
+          get() {
+            return '';
+          },
+          configurable: true,
+        });
+        document.getElementById('live').click();
+      });
+      const state = () =>
+        page.evaluate(() => ({
+          live: document.getElementById('live').getAttribute('aria-pressed'),
+          scanActive: globalThis.testCalibration().scanActive,
+          generation: globalThis.testCalibration().scanGeneration,
+        }));
+      const before = await state();
+      assert.equal(before.live, 'true');
+      assert.equal(before.scanActive, false);
+      await startScan(page, 'Sweep');
+      assert.deepEqual(await state(), before);
+      assert.match(
+        await page.locator('.spherenote').textContent(),
+        /range.*Find limits/i,
+      );
+      assert.deepEqual(await scanActivity(page), idleScan);
+      await fixture.release();
+      await page.clock.runFor(101);
+      assert.deepEqual(await state(), before);
+      assert.deepEqual(await scanActivity(page), idleScan);
+    },
+    30000,
+  ]),
   [
     'Q1629: oversized provisional Sweep waits and resumes on the recovered grid',
     async (page) => {
