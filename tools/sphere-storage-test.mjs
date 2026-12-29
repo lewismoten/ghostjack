@@ -4107,6 +4107,90 @@ const scanRecoveryCases = [
     30000,
   ]),
   [
+    'Q1629: oversized provisional Sweep waits and resumes on the recovered grid',
+    async (page) => {
+      const range = { ...calibrationRange, tiltMin: -1200, tiltMax: 1200 };
+      const fixture = await pausedCalibration(page, recoveredCalibration, () =>
+        page.evaluate((range) => {
+          globalThis.probe.aimResponses = {
+            A: { ...range, pan: -100, tilt: -1200 },
+          };
+        }, range),
+      );
+      await startScan(page, 'Sweep');
+      assert.match(await page.locator('.spherenote').textContent(), /Waiting/);
+      await page.clock.runFor(410);
+      assert.deepEqual(await scanActivity(page), idleScan);
+      await fixture.release();
+      const painted = await page.evaluate(
+        () => globalThis.testCalibration().painted,
+      );
+      await page.clock.runFor(101);
+      await page.waitForFunction(
+        () =>
+          globalThis.probe.travelRequests.length ||
+          !globalThis.testCalibration().scanActive,
+      );
+      const activity = await scanActivity(page);
+      assert.equal(activity.trips.length, 1);
+      assert.equal(activity.shots, 1);
+      assert.equal(activity.trips[0].dx, 33);
+      assert.equal(activity.trips[0].dy, 0);
+      assert.equal(
+        await page.evaluate(() => globalThis.testCalibration().painted),
+        painted + 1,
+      );
+      assert.match(
+        await page.locator('.spherenote').textContent(),
+        /Sweep: 1 of 371/,
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.testCalibration().sphereLens.fovH),
+        73,
+      );
+      await clickButton(page, 'Stop the sweep');
+    },
+    30000,
+  ],
+  [
+    'Q1629: settled oversized Sweep is rejected immediately',
+    async (page) => {
+      const connect = await openApp(page, false, false, 'calibration-recovery');
+      await page.clock.pauseAt(await page.evaluate(() => Date.now() + 10000));
+      await page.evaluate(
+        (range) => {
+          globalThis.probe.aimResponses = {
+            A: {
+              ...range,
+              pan: -100,
+              tilt: -1200,
+              fovH: 45,
+              fovV: 30,
+              tiltDegPerUnit: 1,
+            },
+          };
+        },
+        { ...calibrationRange, tiltMin: -1200, tiltMax: 1200 },
+      );
+      await connect('A');
+      await aimReady(page);
+      const generation = await page.evaluate(
+        () => globalThis.testCalibration().scanGeneration,
+      );
+      await startScan(page, 'Sweep');
+      assert.match(
+        await page.locator('.spherenote').textContent(),
+        /range.*Find limits/i,
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.testCalibration().scanGeneration),
+        generation,
+      );
+      assert.deepEqual(await scanActivity(page), idleScan);
+    },
+    30000,
+  ],
+  [
     'Q1628: active Sweep resumes on the recovered grid and paints its first stop',
     async (page) => {
       const fixture = await pausedCalibration(page, recoveredCalibration, () =>
