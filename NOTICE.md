@@ -1638,3 +1638,7 @@ the missing Q1629 credit (Q1631).
 OpenAI Codex fixed touch-initiated All shots opening with the grid offscreen
 and added first-travel viewport regressions for both themes, including scroll
 preservation when the grid is already visible.
+
+OpenAI Codex verified the existing Q1632/Q1633 fixes (previously Q1619/Q1620)
+and strengthened regressions for independent durable calibration, snapshot
+display during recovery, and reconnect/reload after newer peer publications.
