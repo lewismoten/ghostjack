@@ -1623,3 +1623,7 @@ OpenAI Codex fixed Q1611–Q1618's sphere recovery races: conditional lens
 publication, durable source and retry markers, provisional painting guards,
 validated metadata, and Dials status ownership. Offline Chromium regressions
 use synthetic paints and disposable legacy and revision-aware bridges.
+
+OpenAI Codex fixed provisional lens publication and scan recovery for
+Q1621–Q1628 and added browser regressions for peer writes, tab closure, lost
+responses, scan deadlines, range validation, and active Sweep resumption.

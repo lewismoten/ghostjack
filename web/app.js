@@ -203,6 +203,7 @@ const controls = [
 const pads = [...document.querySelectorAll('.pad button')];
 
 let statusOwner;
+const findSavedStatus = Symbol('saved range');
 // Every write to the status line, and every survey write, is counted. A
 // finished task compares these to tell whether a newer line has taken over
 // since it last wrote, or since it was armed (Q1456, Q1458).
@@ -665,14 +666,15 @@ async function connect(e, retryStartup = false) {
       lost = false;
       attachRecorder();
       loadInfo(request, false);
-      loadAim(request, current).then(() => {
+      loadAim(request, current).then(async () => {
         if (!current()) return;
         request.ready = request.pose.trusted;
-        request.snapshotReady = true;
         if (request.ready) {
           Object.assign(request.pose, { pan, tilt, limits, lens });
-          cachePose(request.pose);
+          await cachePose(request.pose);
+          if (!current()) return;
         }
+        request.snapshotReady = true;
         showPose(true, false);
         // Recover only this page's interrupted changes; a fresh read is read-only.
         if (
@@ -1154,6 +1156,7 @@ async function snapshot(
     setFrameNotice();
     if (!(
       behindSurvey() ||
+      (auto && statusOwner === findSavedStatus) ||
       (auto && request.initialSnapshotPending && sphereWanted)
     ))
       setStatus(
@@ -1833,6 +1836,7 @@ function restoreLocalAim(request) {
       lens: mine?.lens ?? null,
       sphereCalibration: mine?.sphereCalibration,
       pendingLens: mine?.pendingLens,
+      provisionalWrite: mine?.provisionalWrite,
       moves: Array.isArray(mine?.moves) ? mine.moves.slice(-receiptLimit) : [],
       receiptOverflow:
         mine?.receiptOverflow ??
@@ -1870,12 +1874,22 @@ function restoreLocalAim(request) {
   ({ pan, tilt, limits, lens } = state);
 }
 // Every tab in this browser shares one record per bridge address. A write
-// reads, compares and stores synchronously, so the record is current before
-// the next nudge is sent or the page reloads (Q826, Q1227).
-function cachePose(state) {
-  writeCachedPose(state);
+// reads, compares and stores together, including repairs from storage events.
+function withAimCacheLock(state, write) {
+  // Keep the in-memory estimate usable if browser storage is unavailable.
+  let entered = false;
+  return withBrowserWriteLock(journalPrefix(state.key), () => {
+    entered = true;
+    write();
+  }).catch((error) => {
+    if (entered) throw error;
+    write();
+  });
 }
-// Writes from separate tabs can still interleave: a tab may store a record
+function cachePose(state) {
+  return withAimCacheLock(state, () => writeCachedPose(state));
+}
+// Older tabs can still interleave writes: a tab may store a record
 // built from a copy it read before a peer's newer write. Each tab watches
 // the record and writes it again when a peer's write dropped a warning
 // counter or an accepted move that this tab knows is newer (Q1515).
@@ -1886,6 +1900,9 @@ addEventListener('storage', (event) => {
     delete state.lastWarnings;
     return;
   }
+  return withAimCacheLock(state, () => observeCachedPose(state));
+});
+function observeCachedPose(state) {
   const stored = readCachedAim(state.key);
   if (!stored) return;
   const previousProblem = receiptProblem(state);
@@ -1937,7 +1954,7 @@ addEventListener('storage', (event) => {
     )
       showPoseLabel();
   }
-});
+}
 const countedWarnings = (record) =>
   Number.isSafeInteger(record?.warningRevision) &&
   Number.isSafeInteger(record.warningIssued) &&
@@ -2039,6 +2056,41 @@ function observeOverflow(state, stored) {
   )
     delete state.receiptOverflow;
 }
+// On a revision tie the bridge may still show the provisional lens. Keep
+// the newest journal sequence and its conditional retry as a single unit.
+function mergeCachedRecovery(state, stored, shared = state.sharedAim) {
+  const source = stored?.sphereCalibration;
+  if (
+    state.reset ||
+    !source ||
+    (source.key === state.sphereCalibration?.key &&
+      source.sequence < state.sphereCalibration.sequence)
+  )
+    return;
+  const ownWrite = acceptedProvisionalWrite(stored, shared);
+  const pending = stored.pendingLens;
+  const retry =
+    validLens(pending?.lens) &&
+    Number.isSafeInteger(pending.revision) &&
+    (!shared ||
+      (pending.boot === shared.boot &&
+        (pending.revision === shared.revision || ownWrite) &&
+        !sameLens(pending.lens, shared)));
+  if (!retry && !(ownWrite && !state.pendingLens && !state.provisionalWrite))
+    return;
+  if (ownWrite) state.provisionalWrite = stored.provisionalWrite;
+  if (retry)
+    state.pendingLens = {
+      ...pending,
+      revision: shared?.revision ?? pending.revision,
+    };
+  state.sphereCalibration = source;
+  state.lens = retry ? pending.lens : stored.provisionalWrite.lens;
+  if (poseRequest?.pose === state && !sameLens(lens, state.lens)) {
+    lens = state.lens;
+    showLimitsInfo();
+  }
+}
 function writeCachedPose(state) {
   const stored = readCachedAim(state.key);
   // A peer published another run after this tab's read went out: the read
@@ -2046,11 +2098,13 @@ function writeCachedPose(state) {
   if (state.aimFresh && retiredReply(state, state.aimReadBoot, state.sharedAim))
     state.aimFresh = false;
   retireCachedMoves(state, stored);
+  mergeCachedRecovery(state, stored);
   const { pan, tilt, limits, lens, moves, reset } = state;
   const record = { pan, tilt, limits, lens, trusted: state.trusted };
   if (state.sphereCalibration)
     record.sphereCalibration = state.sphereCalibration;
   if (state.pendingLens) record.pendingLens = state.pendingLens;
+  if (state.provisionalWrite) record.provisionalWrite = state.provisionalWrite;
   // Resolve the warnings first: they name the run of the bridge whose
   // settled coordinates the record starts from (Q1539).
   // aimWarnings reads the fresh flag; the write then consumes it (Q1540).
@@ -2077,6 +2131,7 @@ function writeCachedPose(state) {
     record.lens = stored.lens ?? null;
     record.sphereCalibration = stored.sphereCalibration;
     record.pendingLens = stored.pendingLens;
+    record.provisionalWrite = stored.provisionalWrite;
   };
   if (theirs && !reset && newerBase(theirs, mine, warnings.warningBoot)) {
     // A peer read a later revision: start from its settled coordinates, not
@@ -2497,8 +2552,7 @@ function acceptMovement(request, receipt) {
   if (ticket && observed && !matchesAim(move, observed)) {
     if (!state.moves.some((held) => held.attempt === attempt))
       state.moves.push({ ...move, unverified: true });
-    cachePose(state);
-    return;
+    return cachePose(state);
   }
   // This address may have reconnected while the receipt was in flight.
   // Its latest read already includes every issued ticket that is closed.
@@ -2514,8 +2568,7 @@ function acceptMovement(request, receipt) {
   // in flight, let its existing revision check order the receipt and the save.
   if (shared && request === bridgeRequest && request.ready && !state.writing) {
     reconcileAim(request, shared);
-    cachePose(state);
-    return;
+    return cachePose(state);
   }
   state.moves.push(move);
   if (state === poseRequest.pose) {
@@ -2529,7 +2582,7 @@ function acceptMovement(request, receipt) {
     state.tilt += dy;
     shiftRangeToFit(state.limits, state.pan, state.tilt);
   }
-  cachePose(state);
+  return cachePose(state);
 }
 // Coordinates before this browser's outstanding movements. Older shared
 // records may need one or both axes from the local estimate.
@@ -2548,6 +2601,15 @@ function resetConfirmed(state, reset, shared) {
     state.measuredOverflow = reset.receiptOverflow;
   return true;
 }
+function acceptedProvisionalWrite(state, shared) {
+  const write = state?.provisionalWrite;
+  return (
+    !!write?.writer &&
+    write.writer === shared?.writer &&
+    write.boot === shared.boot &&
+    validLens(write.lens)
+  );
+}
 // readBoot is the run this browser's shared record described when the read
 // was sent. The observation stays fresh only while no peer has published a
 // different run since then: publishing can wait (for the panorama restore,
@@ -2564,7 +2626,12 @@ function reconcileAim(
   const state = request.pose;
   state.aimGeneration++;
   const before = { pan: state.pan, tilt: state.tilt, lens: state.lens };
+  mergeCachedRecovery(state, readCachedAim(state.key), shared);
+  const ownProvisional =
+    !state.reset && acceptedProvisionalWrite(state, shared);
   const pending = state.pendingLens;
+  if (ownProvisional && pending) pending.revision = shared.revision;
+  if (!ownProvisional) delete state.provisionalWrite;
   const keepPendingLens =
     !state.reset &&
     validLens(pending?.lens) &&
@@ -2669,7 +2736,7 @@ function reconcileAim(
       tiltMin: shared.tiltMin,
       tiltMax: shared.tiltMax,
     };
-  if (!state.reset && shared.fovH > 0 && !keepPendingLens) {
+  if (!state.reset && shared.fovH > 0 && !keepPendingLens && !ownProvisional) {
     lens = {
       fovH: shared.fovH,
       fovV: shared.fovV,
@@ -2679,6 +2746,7 @@ function reconcileAim(
     delete state.pendingLens;
   }
   if (keepPendingLens) lens = { ...pending.lens };
+  else if (ownProvisional) lens = { ...state.provisionalWrite.lens };
   shiftRangeToFit(limits, pan, tilt);
   Object.assign(state, {
     pan,
@@ -2801,7 +2869,15 @@ function saveAim(now, request = poseRequest) {
   request.aimSaveTimer = setTimeout(() => flushAim(request), 800);
 }
 async function flushAim(request) {
-  if (request !== bridgeRequest || !connected || request.aimUnknown) return;
+  let writing;
+  await withAimCacheLock(request.pose, () => {
+    if (request !== bridgeRequest || !connected || request.aimUnknown) return;
+    mergeCachedRecovery(request.pose, readCachedAim(request.pose.key));
+    writing = publishAim(request);
+  });
+  return writing;
+}
+async function publishAim(request) {
   const state = request.pose;
   if (
     state.receiptOverflow &&
@@ -2818,7 +2894,6 @@ async function flushAim(request) {
   // and revision. The bridge owns the lock even across same-address reconnects.
   const moves = state.moves.slice(0, 128);
   const reset = state.reset;
-  const pendingLens = state.pendingLens;
   const body = {
     pan: state.pan,
     tilt: state.tilt,
@@ -2856,6 +2931,23 @@ async function flushAim(request) {
     if (reset.untracked !== undefined) body.settle.untracked = reset.untracked;
   }
 
+  // Give this provisional lens its own writer ID before dispatch. A retry
+  // keeps that ID across a lost response. A peer's publication replaces it,
+  // even if the peer chose exactly the same lens.
+  if (body.settle?.boot && !reset && provisionalSphereLens(request)) {
+    if (
+      state.provisionalWrite?.boot !== body.settle.boot ||
+      !sameLens(state.provisionalWrite?.lens, body)
+    ) {
+      state.provisionalWrite = {
+        boot: body.settle.boot,
+        writer: crypto.getRandomValues(new Uint32Array(4)).join('-'),
+        lens: { ...state.lens },
+      };
+    }
+    body.settle.writer = state.provisionalWrite.writer;
+    writeCachedPose(state);
+  }
   // A Find finishing during an older write waits for its queued calibration
   // to reach the bridge before offering the automatic sweep.
   let finish;
@@ -2905,18 +2997,17 @@ async function flushAim(request) {
       resetConfirmed(state, reset, shared);
       if (state.reset === reset) delete state.reset;
       delete state.rejected;
-      if (
-        state.pendingLens === pendingLens &&
-        sameLens(pendingLens?.lens, body)
-      )
+      if (state.pendingLens && sameLens(state.pendingLens.lens, body))
         delete state.pendingLens;
       else if (state.pendingLens && shared)
         Object.assign(state.pendingLens, {
           revision: shared.revision,
           boot: shared.boot,
         });
+      if (!acceptedProvisionalWrite(state, shared))
+        delete state.provisionalWrite;
       saved = true;
-      cachePose(state);
+      await cachePose(state);
       showPoseLabel();
       if (state.moves.length) state.queued = request;
     }
@@ -3034,13 +3125,17 @@ async function loadAim(request, current) {
       Object.assign(state, { lens });
       // Legacy bridges cannot condition this full-pose write on the read
       // revision. Keep their recovery local until a user changes the aim.
-      if (request.ready && Number.isSafeInteger(request.sharedAim?.revision)) {
+      if (
+        (request.ready || acceptedProvisionalWrite(state, request.sharedAim)) &&
+        Number.isSafeInteger(request.sharedAim?.revision)
+      ) {
         state.pendingLens = {
           lens: { ...lens },
           revision: request.sharedAim.revision,
           boot: request.sharedAim.boot,
         };
-        saveAim(false, request);
+        if (request.ready) saveAim(false, request);
+        else cachePose(state);
       } else cachePose(state);
       showPose(true, false);
       showLimitsInfo();
@@ -3312,10 +3407,12 @@ async function move(dx, dy, quiet, afterArrival = false) {
   (request.pose.nudges ??= new Set()).add(nudge);
   try {
     const accepted = await trackedMove(request, dx, dy);
-    acceptMovement(request, accepted);
+    const cached = acceptMovement(request, accepted);
     // The camera is still traveling for this step's budget (Q1232), timed on
     // the monotonic clock (Q1234), even if another Jack-in owns the page now.
     request.settlesAt = request.pose.settlesAt = performance.now() + TRAVEL_MS;
+    // Publish the acknowledgment after its displacement is durable.
+    await cached;
     if (request !== bridgeRequest) return false;
     foley.servo(TRAVEL_MS / 1000);
     if (dx) request.blocked[dx > 0 ? 'l' : 'r'] = false;
@@ -3697,12 +3794,14 @@ function closeMove(state, attempt, receipt) {
   state.closedMoves.add(attempt);
   if (state.closedMoves.size > 256)
     state.closedMoves.delete(state.closedMoves.values().next().value);
-  store.remove(journalPrefix(state.key) + attempt);
-  if (
-    state.pendingMoves.delete(attempt) ||
-    readCachedAim(state.key)?.pendingMoves?.includes(attempt)
-  )
-    cachePose(state);
+  state.pendingMoves.delete(attempt);
+  // Keep the separate journal entry recoverable through the handoff to the
+  // serialized pose cache. A departing tab can disappear while waiting for
+  // the lock; its successor must still be able to look up this attempt.
+  withAimCacheLock(state, () => {
+    writeCachedPose(state);
+    store.remove(journalPrefix(state.key) + attempt);
+  });
   state.moveReplies?.delete(attempt);
   if (bridgeRequest?.pose === state) {
     updateAimControls();
@@ -3734,20 +3833,20 @@ async function trackedMove(request, dx, dy, stripStep, signal) {
       // A failed reservation must never send a move without a recovery ID.
       localStorage.setItem(journalPrefix(state.key) + attempt, '1');
       reserved = true;
+      if (stripStep) {
+        Object.assign(stripStep, { attempt, dx, dy });
+        state.stripSteps.push(stripStep);
+        // Steps this tab sent are its own to clear from the shared cache.
+        state.knownSteps ??= new Set();
+        state.knownSteps.add(attempt);
+        if (state.knownSteps.size > 256)
+          state.knownSteps.delete(state.knownSteps.values().next().value);
+      }
+      state.pendingMoves.add(attempt);
+      writeCachedPose(state);
     });
     if (request !== bridgeRequest || signal?.aborted)
       throw new DOMException('Stopped', 'AbortError');
-    if (stripStep) {
-      Object.assign(stripStep, { attempt, dx, dy });
-      state.stripSteps.push(stripStep);
-      // Steps this tab sent are its own to clear from the shared cache.
-      state.knownSteps ??= new Set();
-      state.knownSteps.add(attempt);
-      if (state.knownSteps.size > 256)
-        state.knownSteps.delete(state.knownSteps.values().next().value);
-    }
-    state.pendingMoves.add(attempt);
-    cachePose(state);
   } catch (error) {
     if (reserved) closeMove(state, attempt);
     else {
@@ -7676,6 +7775,18 @@ const calibNow = () =>
 // finishes. Painting with it would fence that replay and persist the old lens.
 const provisionalSphereLens = (request) =>
   request.sphereReplaying && request.pose.sphereCalibration;
+const SCAN_RECOVERY_MS = 15000;
+const recoveryTimeout =
+  'Lens recovery is still pending. Retry the scan shortly.';
+async function waitForScanLens(request, current) {
+  const deadline = performance.now() + SCAN_RECOVERY_MS;
+  while (current() && provisionalSphereLens(request)) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) return false;
+    await sleep(Math.min(100, remaining));
+  }
+  return current() && performance.now() <= deadline;
+}
 // Paint a picture the camera just took at the estimated pose (not while it is moving, and not zoomed).
 function canPaintFrame(request) {
   return (
@@ -7915,6 +8026,25 @@ async function downloadPanorama(full) {
     sphereView?.note('Could not save the sphere picture. Try again.');
   }
 }
+// Count both axes before allocating either. A narrow lens on a corrupt
+// range must not reserve the camera or queue an impractically long scan.
+const MAX_SWEEP_STOPS = 1024;
+function sweepDimensions() {
+  if (!limits || !lens) return null;
+  const count = (min, max, scale, fov) => {
+    if (!Number.isFinite(min) || !Number.isFinite(max) || min >= max)
+      return NaN;
+    const span = (max - min) * scale;
+    return Number.isFinite(span) && span > 0 && Number.isFinite(fov) && fov > 0
+      ? 1 + Math.ceil(span / (0.8 * fov))
+      : NaN;
+  };
+  const cols = count(limits.panMin, limits.panMax, degPer(), lens.fovH);
+  const rows = count(limits.tiltMin, limits.tiltMax, degPerTilt(), lens.fovV);
+  return cols * rows <= MAX_SWEEP_STOPS ? { cols, rows } : null;
+}
+const sweepRangeError =
+  'Sweep range is empty or too large. Run Find limits to measure it again.';
 // Sweep: visit a grid of angles over the measured range, spaced 0.8 lens widths (and heights), serpentine,
 // from the corner nearest the camera; one fast trip and one small picture each.
 async function sweep() {
@@ -7926,6 +8056,8 @@ async function sweep() {
   const request = bridgeRequest;
   const key = `gm-sphere:${base}`;
   if (request.sphereKey !== key) return;
+  let dimensions = sweepDimensions();
+  if (!dimensions) return sphereView?.note(sweepRangeError);
   const me = ++aimRun;
   sweeping = me;
   const controller = (sweepController = new AbortController());
@@ -7937,21 +8069,23 @@ async function sweep() {
     bridgeRequest === request &&
     request.sphereKey === key &&
     request.scanActive === scanOwner;
-  const axis = (min, max, fov, k) => {
-    const n = Math.max(1, Math.ceil((max - min) / ((0.8 * fov) / k)) + 1),
-      out = [];
-    for (let i = 0; i < n; i++)
-      out.push(n === 1 ? (min + max) / 2 : min + ((max - min) * i) / (n - 1));
-    return out;
-  };
+  const axis = (min, max, count) =>
+    Array.from(
+      { length: count },
+      (_, i) => min + (max - min) * (i / (count - 1)),
+    );
   try {
     if (provisionalSphereLens(request)) {
       sphereView?.note('Waiting for lens recovery before Sweep.');
-      while (current() && provisionalSphereLens(request)) await sleep(100);
-      if (!current()) return;
+      if (!(await waitForScanLens(request, current))) {
+        if (current()) sphereView?.note(recoveryTimeout);
+        return;
+      }
+      dimensions = sweepDimensions();
+      if (!dimensions) return sphereView?.note(sweepRangeError);
     }
-    const cols = axis(limits.panMin, limits.panMax, lens.fovH, degPer()),
-      rows = axis(limits.tiltMin, limits.tiltMax, lens.fovV, degPerTilt());
+    const cols = axis(limits.panMin, limits.panMax, dimensions.cols),
+      rows = axis(limits.tiltMin, limits.tiltMax, dimensions.rows);
     if (Math.abs(tilt - rows.at(-1)) < Math.abs(tilt - rows[0])) rows.reverse();
     if (Math.abs(pan - cols.at(-1)) < Math.abs(pan - cols[0])) cols.reverse();
     const total = cols.length * rows.length;
@@ -8155,6 +8289,7 @@ async function stripScan(st, o) {
   let lastWrite = statusWrites;
   const profile = o.hd ? 'p0' : 'p1';
   const painted = new Map(); // row -> strips already on the sphere
+  let stepped = false;
   let lastRows = [];
   let stripStep, finishStep, stripGuard;
   function releaseStep() {
@@ -8168,8 +8303,10 @@ async function stripScan(st, o) {
   try {
     if (o.paint && provisionalSphereLens(request)) {
       stripView.note('Waiting for lens recovery before painting the sphere.');
-      while (current() && provisionalSphereLens(request)) await sleep(100);
-      if (!current()) return;
+      if (!(await waitForScanLens(request, current))) {
+        stripView.note(current() ? recoveryTimeout : 'Strip scan stopped.');
+        return;
+      }
     }
     // Capture only the settled lens; a later update must not reuse a
     // provisional calibration from before recovery finished.
@@ -8213,6 +8350,7 @@ async function stripScan(st, o) {
           stripGuard = new Promise((resolve) => (finishStep = resolve));
           (request.pose.nudges ??= new Set()).add(stripGuard);
           await sendMove(dx, dy, controller.signal, current, stripStep);
+          stepped = true;
           if (request === poseRequest) showPoseLabel();
         },
         pose: () => ({ pan, tilt }),
@@ -8287,12 +8425,18 @@ async function stripScan(st, o) {
   } finally {
     window.removeEventListener('pagehide', stopStrips);
     releaseStep();
-    stripping = false;
-    if (stripController === controller) stripController = null;
-    updateAimControls();
-    stripView.setRunning(false);
-    if (request === bridgeRequest && request.ready) saveAim(true);
-    scanReleasesCamera(request, scanOwner);
+    try {
+      // A completed step's bridge receipt and cache must settle before the
+      // panel offers another run or a reload replays that displacement.
+      if (stepped && request === bridgeRequest && request.ready)
+        await saveAim(true);
+    } finally {
+      stripping = false;
+      if (stripController === controller) stripController = null;
+      updateAimControls();
+      stripView.setRunning(false);
+      scanReleasesCamera(request, scanOwner);
+    }
   }
 }
 $('keySphere').onclick = (event) =>
@@ -8666,6 +8810,7 @@ $('limitsGo').onclick = async (event) => {
         tiltDegPerUnit: res.lens.tiltDegPerUnit,
       };
     }
+    delete request.pose.provisionalWrite;
     delete request.pose.sphereCalibration;
     delete request.pose.pendingLens;
     showLimitsInfo();
@@ -8687,7 +8832,13 @@ $('limitsGo').onclick = async (event) => {
         'Range measured and saved, but a Strip scan step is still unmeasured. Run Find limits again.',
         true,
       );
-    setStatus(`${glass.line('limitsDone')} Estimated range saved.`);
+    // The automatic stage refresh after Find may arrive after this save.
+    // Keep its confirmation visible through the handoff to the next action.
+    setStatus(
+      `${glass.line('limitsDone')} Estimated range saved.`,
+      false,
+      findSavedStatus,
+    );
     // Find limits only looks along a cross (one row, one column); fill the
     // rest of the sphere with a sweep unless switched off.
     if (res.lens && $('limitsSweep').checked) {

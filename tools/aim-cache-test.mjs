@@ -69,6 +69,7 @@ function tab(store, boot, ticket) {
     poseRequest: null,
     limits: null,
     lens: null,
+    withBrowserWriteLock: (_, write) => Promise.resolve(write()),
     shiftRangeToFit() {},
     addEventListener: (_, handler) => {
       deliver = handler;
