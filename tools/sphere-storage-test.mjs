@@ -4306,7 +4306,7 @@ async function waitForAimWriteCount(writes, count) {
 const recoveryCases = [
   ...scanRecoveryCases,
   [
-    'Q1619: Sweep start/stop during provisional recovery preserves the active and durable newer lens',
+    'Q1619/Q1632: Sweep start/stop during provisional recovery preserves the active and durable newer lens',
     async (page) => {
       const fixture = await pausedCalibration(page, recoveredCalibration, () =>
         page.evaluate((range) => {
@@ -4333,10 +4333,36 @@ const recoveryCases = [
             .textContent.includes('Waiting for lens recovery'),
         painted,
       );
+      assert.deepEqual(await scanActivity(page), idleScan);
+      assert.equal(
+        await page.evaluate(() => globalThis.testCalibration().painted),
+        painted,
+      );
       await page
         .getByRole('button', { name: 'Stop the sweep', exact: true })
         .evaluate((b) => b.click());
       await page.clock.runFor(101);
+      // A stopped scan leaves ordinary snapshots usable for display while
+      // their sphere paints remain fenced until the journal selects its lens.
+      const snapshots = await page.evaluate(() => globalThis.probe.snapshots);
+      await clickButton(page, 'Snapshot');
+      await page.waitForFunction(
+        (n) =>
+          globalThis.probe.snapshots > n &&
+          document
+            .getElementById('snap')
+            .getAttribute('src')
+            ?.startsWith('blob:'),
+        snapshots,
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.testCalibration().replaying),
+        true,
+      );
+      assert.equal(
+        await page.evaluate(() => globalThis.testCalibration().painted),
+        painted,
+      );
       await fixture.release();
       assert.deepEqual(
         await page.evaluate(() => globalThis.testCalibration().lens),
@@ -4347,6 +4373,16 @@ const recoveryCases = [
         recoveredCalibration,
       );
       assert.deepEqual((await cachedAim(page, 'A')).lens, recoveredCalibration);
+      // Check the active sphere and an independent keeper BEFORE any new
+      // paint: repainting with the recovered lens could conceal a stale save.
+      const active = await page.evaluate(
+        () => globalThis.testCalibration().sphereLens,
+      );
+      const restored = await independentCalibration(page, fixture.key);
+      for (const [field, value] of Object.entries(recoveredCalibration)) {
+        assert.equal(active[field], value);
+        assert.equal(restored[field], value);
+      }
       // A real post-recovery paint and autosave prove the durable calibration
       // remains newer after the attempted Sweep has stopped.
       const after = await page.evaluate(
@@ -4366,7 +4402,7 @@ const recoveryCases = [
     30000,
   ],
   [
-    'Q1619: opt-in Strip waits for recovery before capturing the sphere lens',
+    'Q1619/Q1632: opt-in Strip waits for recovery before capturing the sphere lens',
     async (page) => {
       const fixture = await pausedCalibration(page);
       const painted = await page.evaluate(
@@ -4430,16 +4466,16 @@ export async function stripScan(d) {
       const deferred = await page.evaluate(
         () => !globalThis.probe.stripUpdated,
       );
-      if (deferred) {
-        assert.equal(
-          await page.evaluate(() => globalThis.testCalibration().painted),
-          painted,
-        );
-        assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
-        await fixture.release();
-        await page.clock.runFor(101);
-        await page.waitForFunction(() => globalThis.probe.stripUpdated);
-      }
+      assert.equal(deferred, true, 'Strip must defer its provisional paint');
+      assert.equal(
+        await page.evaluate(() => globalThis.testCalibration().painted),
+        painted,
+      );
+      assert.deepEqual(await scanActivity(page), idleScan);
+      assert.equal(await page.evaluate(() => globalThis.probe.moves), 0);
+      await fixture.release();
+      await page.clock.runFor(101);
+      await page.waitForFunction(() => globalThis.probe.stripUpdated);
       await page
         .getByRole('button', { name: 'Stop the strip scan', exact: true })
         .evaluate((b) => b.click());
@@ -4450,7 +4486,6 @@ export async function stripScan(d) {
             '.stripbar button[aria-label="Stop the strip scan"]',
           ),
       );
-      if (!deferred) await fixture.release();
       assert.deepEqual(
         await page.evaluate(() => globalThis.testCalibration().lens),
         recoveredCalibration,
@@ -4472,92 +4507,154 @@ export async function stripScan(d) {
     },
     45000,
   ],
-  ...['reconnect', 'reload'].map((interruption) => [
-    `Q1620: nudge before replay completion retains and publishes the pending newer lens through ${interruption}`,
-    async (page) =>
-      recoveryBridge(page, async ({ request, writes, configure }) => {
-        const fixture = await pausedCalibration(
-          page,
-          recoveredCalibration,
-          configure,
-        );
-        await publishProvisionalNudge(page, request, writes);
-        const baseline = await (await request('/api/aim')).json();
-        assert.equal(baseline.pan, 10);
-        assert.equal(baseline.fovH, baseCalibration.fovH);
-        assert.equal(writes.length, 1);
-        await fixture.release();
-        await page.waitForFunction(
-          () => globalThis.testCalibration().lens?.fovH === 73,
-        );
-        const pending = await cachedAim(page, 'A');
-        assert.deepEqual(pending.pendingLens.lens, recoveredCalibration);
-        assert.equal(pending.pendingLens.revision, baseline.revision);
-        assert.equal(pending.pendingLens.boot, baseline.boot);
-        assert.ok(pending.sphereCalibration);
-        let fresh;
-        try {
-          let target = page;
-          let connect = fixture.connect;
-          if (interruption === 'reload') {
-            const context = page.context();
-            const origin = new URL(page.url()).origin;
-            await page.close();
-            fresh = target = await context.newPage();
-            await fresh.goto(origin);
-            connect = await openApp(
-              fresh,
-              false,
-              false,
-              'calibration-recovery',
-            );
-            await fresh.clock.pauseAt(
-              await fresh.evaluate(() => Date.now() + 10000),
-            );
-            await configure(fresh);
-          }
-          // Do not advance the recovery debounce before reconnecting. Pause the
-          // new connection before its retry timer too, to inspect durable intent.
-          await connect('A');
-          await aimReady(target);
+  ...['reconnect', 'reload'].flatMap((interruption) =>
+    ['unchanged', 'peer-old', 'peer-new'].map((baselineKind) => [
+      `Q1620/Q1633: nudge before replay completion through ${interruption} against ${baselineKind} baseline`,
+      async (page) =>
+        recoveryBridge(page, async ({ request, writes, configure }) => {
+          const fixture = await pausedCalibration(
+            page,
+            recoveredCalibration,
+            configure,
+          );
+          await publishProvisionalNudge(page, request, writes);
+          const baseline = await (await request('/api/aim')).json();
+          assert.equal(baseline.pan, 10);
+          for (const [field, value] of Object.entries(baseCalibration))
+            assert.equal(baseline[field], value);
+          const provisional = (await cachedAim(page, 'A')).provisionalWrite;
+          assert.equal(provisional.writer, baseline.writer);
+          assert.equal(provisional.boot, baseline.boot);
+          assert.deepEqual(provisional.lens, baseCalibration);
           assert.equal(writes.length, 1);
-          const retained = await cachedAim(target, 'A');
-          assert.deepEqual(retained.pendingLens, pending.pendingLens);
-          assert.deepEqual(
-            retained.sphereCalibration,
-            pending.sphereCalibration,
+          await fixture.release();
+          await page.waitForFunction(
+            () => globalThis.testCalibration().lens?.fovH === 73,
           );
-          assert.deepEqual(retained.lens, recoveredCalibration);
-          assert.deepEqual(
-            await target.evaluate(() => globalThis.testCalibration().lens),
-            recoveredCalibration,
-          );
-          await target.clock.runFor(810);
-          for (let tries = 0; tries < 200 && writes.length < 2; tries++)
-            await new Promise((resolve) => setTimeout(resolve, 25));
-          assert.equal(writes.length, 2);
-          assert.equal(writes[1].status, 200);
-          assert.equal(writes[1].body.settle.revision, baseline.revision);
-          assert.equal(writes[1].body.settle.boot, baseline.boot);
-          const accepted = await (await request('/api/aim')).json();
-          assert.equal(accepted.pan, 10);
-          for (const [field, value] of Object.entries(recoveredCalibration))
-            assert.equal(accepted[field], value);
-          await target.waitForFunction(
-            () =>
-              !JSON.parse(localStorage.getItem(`gm-aim:${location.origin}/A`))
-                ?.pendingLens,
-          );
-          assert.deepEqual(
-            (await cachedAim(target, 'A')).lens,
-            recoveredCalibration,
-          );
-        } finally {
-          await fresh?.close();
-        }
-      }),
-    30000,
-  ]),
+          const pending = await cachedAim(page, 'A');
+          assert.deepEqual(pending.pendingLens.lens, recoveredCalibration);
+          assert.equal(pending.pendingLens.revision, baseline.revision);
+          assert.equal(pending.pendingLens.boot, baseline.boot);
+          assert.ok(pending.sphereCalibration);
+          assert.deepEqual(pending.provisionalWrite, provisional);
+          let peer;
+          if (baselineKind !== 'unchanged') {
+            // Even a peer choosing the SAME old lens is a newer authority.
+            // Lens equality alone must never stand in for write provenance.
+            peer = {
+              ...peerPose,
+              ...(baselineKind === 'peer-old' ? baseCalibration : {}),
+            };
+            const response = await request('/api/aim', {
+              method: 'POST',
+              body: JSON.stringify(peer),
+            });
+            assert.equal(response.status, 200);
+            const advanced = await response.json();
+            assert.ok(advanced.revision > baseline.revision);
+            assert.equal(advanced.boot, baseline.boot);
+            assert.notEqual(advanced.writer, baseline.writer);
+          }
+          let fresh;
+          try {
+            let target = page;
+            let connect = fixture.connect;
+            if (interruption === 'reload') {
+              const context = page.context();
+              const origin = new URL(page.url()).origin;
+              await page.close();
+              fresh = target = await context.newPage();
+              await fresh.goto(origin);
+              connect = await openApp(
+                fresh,
+                false,
+                false,
+                'calibration-recovery',
+              );
+              await fresh.clock.pauseAt(
+                await fresh.evaluate(() => Date.now() + 10000),
+              );
+              await configure(fresh);
+            }
+            // Do not advance the recovery debounce before reconnecting. Pause the
+            // new connection before its retry timer too, to inspect durable intent.
+            await connect('A');
+            await aimReady(target);
+            assert.equal(writes.length, 1);
+            const retained = await cachedAim(target, 'A');
+            if (peer) {
+              assert.equal(retained.pendingLens, undefined);
+              assert.equal(retained.sphereCalibration, undefined);
+              assert.equal(retained.provisionalWrite, undefined);
+              const expected = {
+                fovH: peer.fovH,
+                fovV: peer.fovV,
+                tiltDegPerUnit: peer.tiltDegPerUnit,
+              };
+              assert.deepEqual(retained.lens, expected);
+              assert.deepEqual(
+                await target.evaluate(() => globalThis.testCalibration().lens),
+                expected,
+              );
+              await target.clock.runFor(810);
+              assert.equal(
+                writes.length,
+                1,
+                'no recovery write over a newer peer',
+              );
+              const accepted = await (await request('/api/aim')).json();
+              for (const [field, value] of Object.entries(peer))
+                assert.equal(accepted[field], value, field);
+              return;
+            }
+            assert.deepEqual(retained.pendingLens, pending.pendingLens);
+            assert.deepEqual(
+              retained.sphereCalibration,
+              pending.sphereCalibration,
+            );
+            assert.deepEqual(retained.lens, recoveredCalibration);
+            assert.deepEqual(retained.provisionalWrite, provisional);
+            assert.deepEqual(
+              await target.evaluate(() => globalThis.testCalibration().lens),
+              recoveredCalibration,
+            );
+            assert.deepEqual(
+              await target.evaluate(
+                () => globalThis.testCalibration().poseLens,
+              ),
+              recoveredCalibration,
+            );
+            assert.match(
+              await target.locator('#limitsInfo').textContent(),
+              /Lens about 73° wide/,
+            );
+            await target.clock.runFor(810);
+            for (let tries = 0; tries < 200 && writes.length < 2; tries++)
+              await new Promise((resolve) => setTimeout(resolve, 25));
+            assert.equal(writes.length, 2);
+            assert.equal(writes[1].status, 200);
+            assert.equal(writes[1].body.settle.revision, baseline.revision);
+            assert.equal(writes[1].body.settle.boot, baseline.boot);
+            const accepted = await (await request('/api/aim')).json();
+            assert.equal(accepted.pan, 10);
+            for (const [field, value] of Object.entries(recoveredCalibration))
+              assert.equal(accepted[field], value);
+            await target.waitForFunction(
+              () =>
+                !JSON.parse(localStorage.getItem(`gm-aim:${location.origin}/A`))
+                  ?.pendingLens,
+            );
+            assert.deepEqual(
+              (await cachedAim(target, 'A')).lens,
+              recoveredCalibration,
+            );
+          } finally {
+            await fresh?.close();
+          }
+        }),
+      30000,
+    ]),
+  ),
   [
     'Q1611: the next user aim write includes the locally recovered legacy lens',
     async (page) => {
