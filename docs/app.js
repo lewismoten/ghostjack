@@ -8056,8 +8056,9 @@ async function sweep() {
   const request = bridgeRequest;
   const key = `gm-sphere:${base}`;
   if (request.sphereKey !== key) return;
-  let dimensions = sweepDimensions();
-  if (!dimensions) return sphereView?.note(sweepRangeError);
+  const pendingLens = provisionalSphereLens(request);
+  let dimensions = pendingLens ? null : sweepDimensions();
+  if (!pendingLens && !dimensions) return sphereView?.note(sweepRangeError);
   const me = ++aimRun;
   sweeping = me;
   const controller = (sweepController = new AbortController());
@@ -8075,7 +8076,7 @@ async function sweep() {
       (_, i) => min + (max - min) * (i / (count - 1)),
     );
   try {
-    if (provisionalSphereLens(request)) {
+    if (pendingLens) {
       sphereView?.note('Waiting for lens recovery before Sweep.');
       if (!(await waitForScanLens(request, current))) {
         if (current()) sphereView?.note(recoveryTimeout);
